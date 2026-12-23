@@ -139,16 +139,24 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                                 if ui.button(pause_lbl).clicked() {
                                     bridge.set_paused(!status.paused);
                                 }
+                                let sync_lbl = if state.sync_now_in_flight {
+                                    "Syncing..."
+                                } else {
+                                    "Sync Now"
+                                };
                                 if ui
                                     .add_enabled(
-                                        !status.paused,
-                                        primary_button(palette, "Sync Now"),
+                                        !status.paused
+                                            && status.recovery_issues.is_empty()
+                                            && !state.sync_now_in_flight,
+                                        primary_button(palette, sync_lbl),
                                     )
                                     .on_hover_text(
                                         "Check Box for updates and sync pending local changes now.",
                                     )
                                     .clicked()
                                 {
+                                    state.sync_now_in_flight = true;
                                     bridge.sync_now(None);
                                 }
                             }
@@ -452,7 +460,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
 
             // 3. Summary Metric Cards (3 columns)
             ui.add_space(density.section_gap());
-            let top_roots = crate::state::top_level_sync_roots(&status.roots);
+            let top_roots = state.top_level_sync_roots_cached(&status.roots);
             let top_root_count = top_roots.len();
             let carved_online_subfolders = status.roots.len().saturating_sub(top_root_count);
             let standalone_online_roots = top_roots
@@ -738,7 +746,7 @@ fn render_active_transfer_row(
         egui::ProgressBar::new(frac)
             .text(progress_text)
             .desired_width(ui.available_width())
-            .animate(true),
+            .animate(false),
     );
 }
 

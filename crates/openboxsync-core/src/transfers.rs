@@ -776,6 +776,17 @@ pub struct DownloadOutcome {
 struct PersistedUploadState {
     endpoints: UploadSessionEndpoints,
     parts: Vec<UploadedPart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_folder_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    box_file_name: Option<String>,
+}
+
+struct DecodedPersistedUploadState {
+    endpoints: UploadSessionEndpoints,
+    parts: Vec<UploadedPart>,
+    parent_folder_id: Option<String>,
+    box_file_name: Option<String>,
 }
 
 /// Hardware-accelerated streaming SHA-1 hasher backed by BoringSSL (`ring::digest`: SHA-NI /
@@ -891,7 +902,8 @@ pub async fn compute_file_sha1(
     path: &Path,
     buf_size: usize,
 ) -> Result<(String, String, u64), TransferError> {
-    let mut file = tokio::fs::File::open(path).await?;
+    let os_path = to_os_fs_path(path);
+    let mut file = tokio::fs::File::open(&os_path).await?;
     advise_tokio_file_sequential(&file);
     let mut buf = vec![0u8; buf_size.max(4096)];
     let mut hasher = FastSha1::new();
@@ -930,7 +942,8 @@ async fn hash_file_parts_streaming_with_options(
     buf_size: usize,
     compute_sha512: bool,
 ) -> Result<FileHashManifest, TransferError> {
-    let mut file = tokio::fs::File::open(path).await?;
+    let os_path = to_os_fs_path(path);
+    let mut file = tokio::fs::File::open(&os_path).await?;
     let snap = snapshot_open_file(&file, path).await?;
     let (manifest, _) = hash_open_file_parts_streaming_with_options(
         &mut file,
@@ -1951,122 +1964,6 @@ async fn upload_target_chunked_delta(
             .await
         {
             Ok(e) => e,
-            Err(api_err)
-                if matches!(
-                    api_err,
-                    BoxApiError::PreconditionFailed { .. } | BoxApiError::Conflict { .. }
-                ) =>
-            {
-                if let Some(reconciled) = reconcile_committed_session_entry(
-                    client,
-                    target,
-                    total_size,
-                    &manifest.file_sha1_hex,
-                )
-                .await
-                {
-                    reconciled
-                } else if api_err.is_non_retried_transfer_rejection() {
-                    abort_and_cleanup_session(
-                        client,
-                        store,
-                        store_arc,
-                        &endpoints.abort,
-                        &session_id,
-                        persisted_in_db,
-                    )
-                    .await;
-                    return Err(TransferError::Api(api_err));
-                } else {
-                    if !part_map.is_empty() {
-                        let _ = persist_upload_session_maybe_async(
-                            store,
-                            store_arc,
-                            target,
-                            &session_id,
-                            total_size,
-                            part_size,
-                            &endpoints,
-                            &part_map,
-                            &expires_at,
-                            Utc::now(),
-                        )
-                        .await;
-                    }
-                    return Err(TransferError::Api(api_err));
-                }
-            }
-            Err(api_err) if api_err.is_non_retried_transfer_rejection() => {
-                abort_and_cleanup_session(
-                    client,
-                    store,
-                    store_arc,
-                    &endpoints.abort,
-                    &session_id,
-                    persisted_in_db,
-                )
-                .await;
-                return Err(TransferError::Api(api_err));
-            }
-            Err(BoxApiError::NotFound(msg)) => {
-                if let Some(reconciled) = reconcile_committed_session_entry(
-                    client,
-                    target,
-                    total_size,
-                    &manifest.file_sha1_hex,
-                )
-                .await
-                {
-                    reconciled
-                } else {
-                    delete_transfer_session_maybe_async(
-                        store,
-                        store_arc,
-                        &session_id,
-                        persisted_in_db,
-                    )
-                    .await;
-                    return Err(TransferError::Api(BoxApiError::NotFound(msg)));
-                }
-            }
-            Err(api_err)
-                if matches!(
-                    api_err,
-                    BoxApiError::Http(_)
-                        | BoxApiError::Api {
-                            status: 500..=599,
-                            ..
-                        }
-                ) =>
-            {
-                if let Some(reconciled) = reconcile_committed_session_entry(
-                    client,
-                    target,
-                    total_size,
-                    &manifest.file_sha1_hex,
-                )
-                .await
-                {
-                    reconciled
-                } else {
-                    if !part_map.is_empty() {
-                        let _ = persist_upload_session_maybe_async(
-                            store,
-                            store_arc,
-                            target,
-                            &session_id,
-                            total_size,
-                            part_size,
-                            &endpoints,
-                            &part_map,
-                            &expires_at,
-                            Utc::now(),
-                        )
-                        .await;
-                    }
-                    return Err(TransferError::Api(api_err));
-                }
-            }
             Err(api_err) if is_commit_parts_mismatch_error(&api_err) => {
                 let list_url = effective_list_parts_url(client, &endpoints, &session_id);
                 tracing::warn!(
@@ -2192,121 +2089,43 @@ async fn upload_target_chunked_delta(
                     .await
                 {
                     Ok(e) => e,
-                    Err(err)
-                        if matches!(
-                            err,
-                            BoxApiError::PreconditionFailed { .. } | BoxApiError::Conflict { .. }
-                        ) =>
-                    {
-                        if let Some(reconciled) = reconcile_committed_session_entry(
-                            client,
-                            target,
-                            total_size,
-                            &manifest.file_sha1_hex,
-                        )
-                        .await
-                        {
-                            reconciled
-                        } else if err.is_non_retried_transfer_rejection() {
-                            abort_and_cleanup_session(
-                                client,
-                                store,
-                                store_arc,
-                                &endpoints.abort,
-                                &session_id,
-                                persisted_in_db,
-                            )
-                            .await;
-                            return Err(TransferError::Api(err));
-                        } else {
-                            if !part_map.is_empty() {
-                                let _ = persist_upload_session_maybe_async(
-                                    store,
-                                    store_arc,
-                                    target,
-                                    &session_id,
-                                    total_size,
-                                    part_size,
-                                    &endpoints,
-                                    &part_map,
-                                    &expires_at,
-                                    Utc::now(),
-                                )
-                                .await;
-                            }
-                            return Err(TransferError::Api(err));
-                        }
-                    }
-                    Err(err) if err.is_non_retried_transfer_rejection() => {
-                        abort_and_cleanup_session(
+                    Err(err) => {
+                        handle_commit_upload_error(
                             client,
                             store,
                             store_arc,
-                            &endpoints.abort,
-                            &session_id,
-                            persisted_in_db,
-                        )
-                        .await;
-                        return Err(TransferError::Api(err));
-                    }
-                    Err(BoxApiError::NotFound(msg)) => {
-                        if let Some(reconciled) = reconcile_committed_session_entry(
-                            client,
                             target,
+                            &session_id,
                             total_size,
+                            part_size,
                             &manifest.file_sha1_hex,
+                            &endpoints,
+                            &part_map,
+                            &expires_at,
+                            persisted_in_db,
+                            err,
                         )
-                        .await
-                        {
-                            reconciled
-                        } else {
-                            delete_transfer_session_maybe_async(
-                                store,
-                                store_arc,
-                                &session_id,
-                                persisted_in_db,
-                            )
-                            .await;
-                            return Err(TransferError::Api(BoxApiError::NotFound(msg)));
-                        }
-                    }
-                    Err(err) => {
-                        if !part_map.is_empty() {
-                            let _ = persist_upload_session_maybe_async(
-                                store,
-                                store_arc,
-                                target,
-                                &session_id,
-                                total_size,
-                                part_size,
-                                &endpoints,
-                                &part_map,
-                                &expires_at,
-                                Utc::now(),
-                            )
-                            .await;
-                        }
-                        return Err(TransferError::Api(err));
+                        .await?
                     }
                 }
             }
             Err(api_err) => {
-                if !part_map.is_empty() {
-                    let _ = persist_upload_session_maybe_async(
-                        store,
-                        store_arc,
-                        target,
-                        &session_id,
-                        total_size,
-                        part_size,
-                        &endpoints,
-                        &part_map,
-                        &expires_at,
-                        Utc::now(),
-                    )
-                    .await;
-                }
-                return Err(TransferError::Api(api_err));
+                handle_commit_upload_error(
+                    client,
+                    store,
+                    store_arc,
+                    target,
+                    &session_id,
+                    total_size,
+                    part_size,
+                    &manifest.file_sha1_hex,
+                    &endpoints,
+                    &part_map,
+                    &expires_at,
+                    persisted_in_db,
+                    api_err,
+                )
+                .await?
             }
         };
 
@@ -2335,6 +2154,141 @@ async fn upload_target_chunked_delta(
     }
 
     unreachable!("chunked upload fresh-session loop always returns")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_commit_upload_error(
+    client: &BoxApiClient,
+    store: &StateStore,
+    store_arc: Option<&Arc<StateStore>>,
+    target: &ChunkedUploadTarget<'_>,
+    session_id: &str,
+    total_size: u64,
+    part_size: u64,
+    expected_sha1_hex: &str,
+    endpoints: &UploadSessionEndpoints,
+    part_map: &BTreeMap<u64, UploadedPart>,
+    expires_at: &str,
+    persisted_in_db: bool,
+    api_err: BoxApiError,
+) -> Result<BoxEntry, TransferError> {
+    match api_err {
+        err if matches!(
+            err,
+            BoxApiError::PreconditionFailed { .. } | BoxApiError::Conflict { .. }
+        ) =>
+        {
+            if let Some(reconciled) =
+                reconcile_committed_session_entry(client, target, total_size, expected_sha1_hex)
+                    .await
+            {
+                Ok(reconciled)
+            } else if err.is_non_retried_transfer_rejection() {
+                abort_and_cleanup_session(
+                    client,
+                    store,
+                    store_arc,
+                    &endpoints.abort,
+                    session_id,
+                    persisted_in_db,
+                )
+                .await;
+                Err(TransferError::Api(err))
+            } else {
+                if !part_map.is_empty() {
+                    let _ = persist_upload_session_maybe_async(
+                        store,
+                        store_arc,
+                        target,
+                        session_id,
+                        total_size,
+                        part_size,
+                        endpoints,
+                        part_map,
+                        expires_at,
+                        Utc::now(),
+                    )
+                    .await;
+                }
+                Err(TransferError::Api(err))
+            }
+        }
+        err if err.is_non_retried_transfer_rejection() => {
+            abort_and_cleanup_session(
+                client,
+                store,
+                store_arc,
+                &endpoints.abort,
+                session_id,
+                persisted_in_db,
+            )
+            .await;
+            Err(TransferError::Api(err))
+        }
+        BoxApiError::NotFound(msg) => {
+            if let Some(reconciled) =
+                reconcile_committed_session_entry(client, target, total_size, expected_sha1_hex)
+                    .await
+            {
+                Ok(reconciled)
+            } else {
+                delete_transfer_session_maybe_async(store, store_arc, session_id, persisted_in_db)
+                    .await;
+                Err(TransferError::Api(BoxApiError::NotFound(msg)))
+            }
+        }
+        err if matches!(
+            err,
+            BoxApiError::Http(_)
+                | BoxApiError::Api {
+                    status: 500..=599,
+                    ..
+                }
+        ) =>
+        {
+            if let Some(reconciled) =
+                reconcile_committed_session_entry(client, target, total_size, expected_sha1_hex)
+                    .await
+            {
+                Ok(reconciled)
+            } else {
+                if !part_map.is_empty() {
+                    let _ = persist_upload_session_maybe_async(
+                        store,
+                        store_arc,
+                        target,
+                        session_id,
+                        total_size,
+                        part_size,
+                        endpoints,
+                        part_map,
+                        expires_at,
+                        Utc::now(),
+                    )
+                    .await;
+                }
+                Err(TransferError::Api(err))
+            }
+        }
+        err => {
+            if !part_map.is_empty() {
+                let _ = persist_upload_session_maybe_async(
+                    store,
+                    store_arc,
+                    target,
+                    session_id,
+                    total_size,
+                    part_size,
+                    endpoints,
+                    part_map,
+                    expires_at,
+                    Utc::now(),
+                )
+                .await;
+            }
+            Err(TransferError::Api(err))
+        }
+    }
 }
 
 async fn reconcile_committed_session_entry(
@@ -3366,17 +3320,35 @@ async fn resolve_or_create_upload_session(
         TransferDirection::Upload,
         now,
     )? {
+        let decoded = decode_persisted_upload_state(
+            &existing.completed_parts_json,
+            &existing.session_id,
+            client.config().upload_base_url.as_str(),
+        );
+        let target_metadata_matches = if target.existing_file_id.is_none() {
+            decoded
+                .parent_folder_id
+                .as_deref()
+                .is_none_or(|p| p == target.parent_folder_id)
+                && decoded
+                    .box_file_name
+                    .as_deref()
+                    .is_none_or(|n| n == target.box_file_name)
+        } else {
+            decoded
+                .box_file_name
+                .as_deref()
+                .is_none_or(|n| n == target.box_file_name)
+        };
         let same_target = existing.total_size == total_size as i64
             && existing.box_item_id.as_deref() == target.existing_file_id
             && existing.etag.as_deref() == target.if_match_etag
-            && existing.part_size > 0;
+            && existing.part_size > 0
+            && target_metadata_matches;
 
         if same_target {
-            let (endpoints, mut parts) = decode_persisted_upload_state(
-                &existing.completed_parts_json,
-                &existing.session_id,
-                client.config().upload_base_url.as_str(),
-            );
+            let endpoints = decoded.endpoints;
+            let mut parts = decoded.parts;
             let mut session_valid = true;
             if let Some(ref list_url) = endpoints.list_parts {
                 match client.list_upload_session_parts(list_url).await {
@@ -3465,6 +3437,8 @@ fn build_transfer_session_row(
     let persisted = PersistedUploadState {
         endpoints: endpoints.clone(),
         parts: part_map.values().cloned().collect(),
+        parent_folder_id: Some(target.parent_folder_id.to_string()),
+        box_file_name: Some(target.box_file_name.to_string()),
     };
     let json = serde_json::to_string(&persisted)
         .map_err(|e| TransferError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
@@ -3490,9 +3464,14 @@ fn decode_persisted_upload_state(
     raw: &str,
     session_id: &str,
     upload_base_url: &str,
-) -> (UploadSessionEndpoints, Vec<UploadedPart>) {
+) -> DecodedPersistedUploadState {
     if let Ok(state) = serde_json::from_str::<PersistedUploadState>(raw) {
-        return (state.endpoints, state.parts);
+        return DecodedPersistedUploadState {
+            endpoints: state.endpoints,
+            parts: state.parts,
+            parent_folder_id: state.parent_folder_id,
+            box_file_name: state.box_file_name,
+        };
     }
     let parts: Vec<UploadedPart> = serde_json::from_str(raw).unwrap_or_default();
     let base = upload_base_url.trim_end_matches('/');
@@ -3506,7 +3485,12 @@ fn decode_persisted_upload_state(
         log_event: None,
         plan: Some(format!("{session_url}/plan")),
     };
-    (endpoints, parts)
+    DecodedPersistedUploadState {
+        endpoints,
+        parts,
+        parent_folder_id: None,
+        box_file_name: None,
+    }
 }
 
 fn collect_plan_hits_and_misses(
@@ -3766,34 +3750,48 @@ pub async fn download_file_resumable(
         }
     }
 
-    if let Some(raw_ts) = req.content_modified_at {
-        if let Some(remote_mtime) = parse_rfc3339_to_system_time(raw_ts) {
-            if let Err(err) = fs::OpenOptions::new()
-                .write(true)
-                .open(&boxpart_path)
-                .and_then(|f| f.set_modified(remote_mtime))
-            {
-                tracing::warn!(
-                    path = %boxpart_path.display(),
-                    timestamp = raw_ts,
-                    error = %err,
-                    "failed to apply remote content_modified_at mtime before rename"
-                );
-            }
-        } else {
+    let parsed_remote_mtime = if let Some(raw_ts) = req.content_modified_at {
+        let parsed = parse_rfc3339_to_system_time(raw_ts);
+        if parsed.is_none() {
             tracing::warn!(
                 rel_path = req.rel_path,
                 timestamp = raw_ts,
                 "failed to parse remote content_modified_at RFC3339 timestamp"
             );
         }
-    }
+        parsed.map(|ts| (ts, raw_ts.to_string()))
+    } else {
+        None
+    };
 
-    let src_for_rename = boxpart_path.clone();
-    let dst_for_rename = target_os_path.clone();
-    tokio::task::spawn_blocking(move || rename_with_lock_retry(&src_for_rename, &dst_for_rename))
-        .await
-        .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
+    let src_for_finalize = boxpart_path.clone();
+    let dst_for_finalize = target_os_path.clone();
+    let (local_mtime_ns, local_dev, local_ino) = tokio::task::spawn_blocking(move || {
+        if let Some((remote_mtime, raw_ts)) = parsed_remote_mtime {
+            if let Err(err) = fs::OpenOptions::new()
+                .write(true)
+                .open(&src_for_finalize)
+                .and_then(|f| f.set_modified(remote_mtime))
+            {
+                tracing::warn!(
+                    path = %src_for_finalize.display(),
+                    timestamp = %raw_ts,
+                    error = %err,
+                    "failed to apply remote content_modified_at mtime before rename"
+                );
+            }
+        }
+        rename_with_lock_retry(&src_for_finalize, &dst_for_finalize)?;
+        let meta = fs::symlink_metadata(&dst_for_finalize)?;
+        let mtime_ns = metadata_mtime_ns(&meta);
+        let (dev, ino) = file_identity_for_path(&dst_for_finalize, Some(&meta))
+            .map(|id| (Some(id.dev), Some(id.ino)))
+            .unwrap_or((None, None));
+        Ok::<_, io::Error>((mtime_ns, dev, ino))
+    })
+    .await
+    .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
+
     let _ = store.delete_transfer_session(&session_id);
     let _ = store.log_activity(&NewActivityEntry {
         level: ActivityLevel::Info,
@@ -3808,12 +3806,6 @@ pub async fn download_file_resumable(
         ),
         details_json: Some(serde_json::json!({ "size": actual_size }).to_string()),
     });
-
-    let meta = fs::symlink_metadata(&target_os_path)?;
-    let local_mtime_ns = metadata_mtime_ns(&meta);
-    let (local_dev, local_ino) = file_identity_for_path(&target_os_path, Some(&meta))
-        .map(|id| (Some(id.dev), Some(id.ino)))
-        .unwrap_or((None, None));
 
     Ok(DownloadOutcome {
         size: actual_size,
@@ -5258,5 +5250,241 @@ mod tests {
             mut_err,
             TransferError::LocalFileChangedDuringTransfer { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn test_persisted_upload_session_verifies_parent_folder_and_box_file_name_on_resume() {
+        use crate::box_api::BoxApiConfig;
+        use crate::db::{NewSyncRoot, SyncMode};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "0".to_string(),
+                name: "Backup".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: tmp.path().to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-resume-target".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let client = BoxApiClient::new(
+            Arc::new(StaticTransferAuth),
+            BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                max_retries: 0,
+                base_retry_delay: Duration::from_millis(1),
+                request_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+
+        let old_endpoints = UploadSessionEndpoints {
+            upload_part: format!("{}/api/2.0/files/upload_sessions/sess-old", server.uri()),
+            commit: format!(
+                "{}/api/2.0/files/upload_sessions/sess-old/commit",
+                server.uri()
+            ),
+            abort: format!("{}/api/2.0/files/upload_sessions/sess-old", server.uri()),
+            list_parts: Some(format!(
+                "{}/api/2.0/files/upload_sessions/sess-old/parts",
+                server.uri()
+            )),
+            status: None,
+            log_event: None,
+            plan: None,
+        };
+        let target_a = ChunkedUploadTarget {
+            sync_root_id: root.id,
+            session_rel_path: "sub/doc.bin",
+            parent_folder_id: "fld-old",
+            box_file_name: "doc_safe_a.bin",
+            existing_file_id: None,
+            if_match_etag: None,
+            local_path: tmp.path(),
+            range_offset: 0,
+            range_len: 1024,
+            content_modified_at: None,
+            compute_sha256: false,
+        };
+        let row = build_transfer_session_row(
+            &target_a,
+            "sess-old",
+            1024,
+            512,
+            &old_endpoints,
+            &BTreeMap::new(),
+            "2099-01-01T00:00:00Z",
+            Utc::now(),
+        )
+        .unwrap();
+        store.upsert_transfer_session(&row).unwrap();
+
+        // Changing parent_folder_id or box_file_name for a new-file upload must NOT resume the
+        // old session — it must abort the stale session and create a fresh one!
+        Mock::given(method("DELETE"))
+            .and(path("/api/2.0/files/upload_sessions/sess-old"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/files/upload_sessions"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "sess-fresh-new-parent",
+                "part_size": 512,
+                "session_expires_at": "2099-01-01T00:00:00Z",
+                "session_endpoints": {
+                    "upload_part": format!("{}/api/2.0/files/upload_sessions/sess-fresh-new-parent", server.uri()),
+                    "commit": format!("{}/api/2.0/files/upload_sessions/sess-fresh-new-parent/commit", server.uri()),
+                    "abort": format!("{}/api/2.0/files/upload_sessions/sess-fresh-new-parent", server.uri()),
+                    "list_parts": format!("{}/api/2.0/files/upload_sessions/sess-fresh-new-parent/parts", server.uri())
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let target_b = ChunkedUploadTarget {
+            parent_folder_id: "fld-recreated",
+            ..target_a
+        };
+        let (sid, _, _, _, _, resumed) =
+            resolve_or_create_upload_session(&client, &store, &target_b, 1024, Utc::now())
+                .await
+                .unwrap();
+        assert!(
+            !resumed,
+            "session targeting old parent_folder_id must not be resumed"
+        );
+        assert_eq!(sid, "sess-fresh-new-parent");
+
+        // Legacy persisted JSON (without parent_folder_id/box_file_name) still decodes & resumes.
+        let legacy_json = serde_json::json!({
+            "endpoints": {
+                "upload_part": format!("{}/api/2.0/files/upload_sessions/sess-legacy", server.uri()),
+                "commit": format!("{}/api/2.0/files/upload_sessions/sess-legacy/commit", server.uri()),
+                "abort": format!("{}/api/2.0/files/upload_sessions/sess-legacy", server.uri()),
+                "list_parts": format!("{}/api/2.0/files/upload_sessions/sess-legacy/parts", server.uri())
+            },
+            "parts": []
+        })
+        .to_string();
+        let decoded = decode_persisted_upload_state(&legacy_json, "sess-legacy", &server.uri());
+        assert!(decoded.parent_folder_id.is_none());
+        assert!(decoded.box_file_name.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_post_refresh_commit_5xx_reconciles_already_committed_entry() {
+        use crate::box_api::BoxApiConfig;
+        use crate::db::{NewSyncRoot, SyncMode};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "0".to_string(),
+                name: "Sync".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: tmp.path().to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-commit-reconcile".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let file_path = tmp.path().join("chunked.bin");
+        let payload = vec![0x5Au8; 64];
+        fs::write(&file_path, &payload).unwrap();
+        let expected_sha1 = hex::encode(FastSha1::digest(&payload).as_ref());
+
+        // Simulate commit returning 502 after Box actually committed the file in folder "0".
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/0/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [{
+                    "id": "committed-5xx-1",
+                    "type": "file",
+                    "name": "chunked.bin",
+                    "size": payload.len(),
+                    "sha1": expected_sha1,
+                    "etag": "0",
+                    "item_status": "active",
+                    "parent": { "id": "0", "type": "folder" }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = BoxApiClient::new(
+            Arc::new(StaticTransferAuth),
+            BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                max_retries: 0,
+                base_retry_delay: Duration::from_millis(1),
+                request_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let target = ChunkedUploadTarget {
+            sync_root_id: root.id,
+            session_rel_path: "chunked.bin",
+            parent_folder_id: "0",
+            box_file_name: "chunked.bin",
+            existing_file_id: None,
+            if_match_etag: None,
+            local_path: &file_path,
+            range_offset: 0,
+            range_len: payload.len() as u64,
+            content_modified_at: None,
+            compute_sha256: false,
+        };
+        let endpoints = UploadSessionEndpoints {
+            upload_part: format!("{}/upload", server.uri()),
+            commit: format!("{}/commit", server.uri()),
+            abort: format!("{}/abort", server.uri()),
+            list_parts: None,
+            status: None,
+            log_event: None,
+            plan: None,
+        };
+        let reconciled = handle_commit_upload_error(
+            &client,
+            &store,
+            Some(&store),
+            &target,
+            "sess-5xx",
+            payload.len() as u64,
+            32,
+            &expected_sha1,
+            &endpoints,
+            &BTreeMap::new(),
+            "2099-01-01T00:00:00Z",
+            false,
+            BoxApiError::Api {
+                status: 502,
+                code: None,
+                message: "bad gateway".to_string(),
+                request_id: None,
+            },
+        )
+        .await
+        .expect("5xx commit error must reconcile an already-committed Box file");
+        assert_eq!(reconciled.id, "committed-5xx-1");
     }
 }

@@ -790,9 +790,7 @@ pub async fn run_auth_test_command(
                 if args.manual_code {
                     native.interactive_manual_code_login().await?;
                 } else {
-                    let has_display = !headless_mode
-                        && (std::env::var_os("WAYLAND_DISPLAY").is_some()
-                            || std::env::var_os("DISPLAY").is_some());
+                    let has_display = openboxsync_core::paths::has_graphical_display(headless_mode);
                     native.interactive_login(has_display).await?;
                 }
             }

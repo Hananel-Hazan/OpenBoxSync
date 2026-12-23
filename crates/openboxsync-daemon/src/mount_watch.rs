@@ -217,8 +217,8 @@ fn run_windows_devicechange_loop(
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetWindowLongPtrW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW, TranslateMessage,
-        GWLP_USERDATA, MSG, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WNDCLASSW,
+        GetWindowLongPtrW, IsWindow, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
+        TranslateMessage, GWLP_USERDATA, MSG, WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WNDCLASSW,
     };
 
     const DBT_DEVICEARRIVAL: usize = 0x8000;
@@ -256,6 +256,7 @@ fn run_windows_devicechange_loop(
                 0
             }
             WM_DESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
                 0
             }
@@ -329,8 +330,10 @@ fn run_windows_devicechange_loop(
 
     hwnd_slot.store(0, Ordering::SeqCst);
     unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        DestroyWindow(hwnd);
+        if IsWindow(hwnd) != 0 {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(hwnd);
+        }
         drop(Box::from_raw(state_ptr));
     }
 }

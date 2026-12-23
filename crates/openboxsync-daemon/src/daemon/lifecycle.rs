@@ -1455,31 +1455,36 @@ impl DaemonController {
                 "mount_manager.unmount_root returned error; verifying mount table"
             );
         }
-        if let Ok(mt) = MountTable::from_proc_mountinfo() {
-            if mt.has_openboxsync_fuse_mount_at(mountpoint) {
-                if let Err(err) = unmount_fuse_mountpoint(mountpoint) {
-                    return Err((
-                        "unmount_failed",
-                        format!(
-                            "Failed to detach FUSE mount at '{}': {err}",
-                            mountpoint.display()
-                        ),
-                    ));
-                }
-                if MountTable::from_proc_mountinfo()
-                    .is_ok_and(|mt2| mt2.has_openboxsync_fuse_mount_at(mountpoint))
-                {
-                    return Err((
-                        "unmount_failed",
-                        format!(
-                            "FUSE mount at '{}' is still active after unmount; close open files and retry",
-                            mountpoint.display()
-                        ),
-                    ));
+        let mp_owned = mountpoint.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<(), (&'static str, String)> {
+            if let Ok(mt) = MountTable::from_proc_mountinfo() {
+                if mt.has_openboxsync_fuse_mount_at(&mp_owned) {
+                    if let Err(err) = unmount_fuse_mountpoint(&mp_owned) {
+                        return Err((
+                            "unmount_failed",
+                            format!(
+                                "Failed to detach FUSE mount at '{}': {err}",
+                                mp_owned.display()
+                            ),
+                        ));
+                    }
+                    if MountTable::from_proc_mountinfo()
+                        .is_ok_and(|mt2| mt2.has_openboxsync_fuse_mount_at(&mp_owned))
+                    {
+                        return Err((
+                            "unmount_failed",
+                            format!(
+                                "FUSE mount at '{}' is still active after unmount; close open files and retry",
+                                mp_owned.display()
+                            ),
+                        ));
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
+        .map_err(|e| ("unmount_failed", e.to_string()))?
     }
 
     pub(super) async fn current_auth(&self) -> Option<Arc<dyn AuthProvider>> {
@@ -1857,13 +1862,13 @@ impl DaemonController {
                 };
                 self.executor.pause();
                 self.mount_manager.unmount_all_temporary().await;
-                self.sync_watcher_from_store_async().await;
                 {
                     let mut st = self.state.lock().await;
                     st.recovery_issues = unmounted;
                     st.paused = true;
                     st.phase = DaemonPhase::WaitingForDrive;
                 }
+                self.sync_watcher_from_store_async().await;
                 self.refresh_tray().await;
                 tracing::info!(
                     mounts = ?mounts,
@@ -3010,8 +3015,11 @@ impl DaemonController {
                 // `reconcile_subtree_from_box` treats them as remote-only items to re-download
                 // without deleting anything on Box or overwriting surviving local files.
                 let mut restored_total = 0usize;
+                let mut cancelled = false;
+                let mut incomplete_prefix_deselected = false;
                 for (idx, prefix) in prefixes.iter().enumerate() {
                     if cancel.is_cancelled() {
+                        cancelled = true;
                         break;
                     }
                     progress(openboxsync_core::reconciler::SyncProgressUpdate {
@@ -3023,25 +3031,49 @@ impl DaemonController {
                         completed: Some(idx + 1),
                         total: Some(prefixes.len()),
                     });
-                    let target_disk = root_dir.join(prefix);
-                    if std::fs::symlink_metadata(&target_disk).is_err() {
-                        let _ = self.store.deselect_subtree(sync_root_id, prefix);
-                    } else {
-                        let tracked_under = self
-                            .store
-                            .list_tracked_items_under_prefix(sync_root_id, prefix)
-                            .unwrap_or_default();
-                        for t in tracked_under {
-                            if std::fs::symlink_metadata(root_dir.join(&t.rel_path)).is_err() {
-                                let _ = self.store.delete_tracked_item(&t.box_id);
+                    incomplete_prefix_deselected = true;
+                    let store_c = Arc::clone(&self.store);
+                    let rd_c = root_dir.clone();
+                    let pfx_c = prefix.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let target_disk = rd_c.join(&pfx_c);
+                        if std::fs::symlink_metadata(&target_disk).is_err() {
+                            let _ = store_c.deselect_subtree(sync_root_id, &pfx_c);
+                        } else {
+                            let tracked_under = store_c
+                                .list_tracked_items_under_prefix(sync_root_id, &pfx_c)
+                                .unwrap_or_default();
+                            for t in tracked_under {
+                                if std::fs::symlink_metadata(rd_c.join(&t.rel_path)).is_err() {
+                                    let _ = store_c.delete_tracked_item(&t.box_id);
+                                }
                             }
                         }
+                    })
+                    .await;
+                    if cancel.is_cancelled() {
+                        cancelled = true;
+                        break;
                     }
                     match engine.reconcile_subtree_from_box(&root, prefix, true).await {
                         Ok(SyncRunReport::Completed { downloads, .. }) => {
                             restored_total += downloads;
+                            if cancel.is_cancelled() {
+                                cancelled = true;
+                                break;
+                            }
+                            incomplete_prefix_deselected = false;
                         }
-                        Ok(SyncRunReport::CircuitBreakerTripped { .. }) => {}
+                        Ok(SyncRunReport::CircuitBreakerTripped { .. }) => {
+                            if cancel.is_cancelled() {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                        Err(ReconcileError::Cancelled) => {
+                            cancelled = true;
+                            break;
+                        }
                         Err(err) => {
                             {
                                 let mut st = self.state.lock().await;
@@ -3054,6 +3086,77 @@ impl DaemonController {
                             return Err(("restore_failed", err.to_string()));
                         }
                     }
+                }
+
+                if cancelled {
+                    // Never auto-clear this root's circuit breaker while any missing tracked file
+                    // still remains un-restored (even if remaining missing count <= limit, because
+                    // the user requested RESTORE, not Box deletion!). Only reconcile stale state
+                    // when zero missing tracked files remain for this root.
+                    let store_chk = Arc::clone(&self.store);
+                    let root_id_chk = root.id;
+                    let rd_chk = root_dir.clone();
+                    let pfxs_chk = prefixes.clone();
+                    let has_remaining_missing = tokio::task::spawn_blocking(move || {
+                        let Ok(base_ignore) =
+                            store_chk.load_root_ignore_filter(root_id_chk, &rd_chk)
+                        else {
+                            return true;
+                        };
+                        store_chk
+                            .count_missing_non_ignored_tracked_files_capped(
+                                root_id_chk,
+                                &rd_chk,
+                                &pfxs_chk,
+                                &base_ignore,
+                                1,
+                            )
+                            .map(|c| c > 0)
+                            .unwrap_or(true)
+                    })
+                    .await
+                    .unwrap_or(true);
+
+                    if !incomplete_prefix_deselected && !has_remaining_missing {
+                        if let Some(reason) = self.reconcile_circuit_breaker_state().await {
+                            return Ok(format!(
+                                "Restore from Box interrupted after resolving missing items ({reason}); syncing resumed."
+                            ));
+                        }
+                    }
+                    let active_ids: Vec<i64> = load_circuit_breaker_reports(&self.store)
+                        .into_iter()
+                        .map(|r| r.sync_root_id)
+                        .collect();
+                    let global_pause = super::alerts::should_globally_pause_for_circuit_breakers(
+                        &self.store,
+                        &active_ids,
+                    );
+                    {
+                        let mut st = self.state.lock().await;
+                        if global_pause {
+                            st.phase = DaemonPhase::Error;
+                            st.paused = true;
+                            if let Some(cb) =
+                                load_circuit_breaker_report_for_root(&self.store, sync_root_id)
+                            {
+                                st.last_error = Some(format!(
+                                    "Mass deletion circuit breaker tripped ({} deletes > limit {})",
+                                    cb.detected_file_deletes, cb.limit
+                                ));
+                            }
+                        } else {
+                            st.phase = compute_active_phase(&st.auth_health, true, false);
+                        }
+                    }
+                    if global_pause {
+                        self.executor.pause();
+                    }
+                    self.refresh_tray().await;
+                    return Err((
+                        "cancelled",
+                        "Restore from Box was interrupted before completion".to_string(),
+                    ));
                 }
 
                 let _ = clear_circuit_breaker_report_for_root(&self.store, sync_root_id);
@@ -3069,12 +3172,36 @@ impl DaemonController {
                     ),
                     details_json: None,
                 });
+                let remaining_ids: Vec<i64> = load_circuit_breaker_reports(&self.store)
+                    .into_iter()
+                    .map(|r| r.sync_root_id)
+                    .collect();
+                let still_global_pause = super::alerts::should_globally_pause_for_circuit_breakers(
+                    &self.store,
+                    &remaining_ids,
+                );
                 {
                     let now_ts = format_utc(Utc::now());
                     let _ = self.store.set_persisted_last_sync_at(&now_ts);
                     let mut st = self.state.lock().await;
                     st.last_sync_at = Some(now_ts);
-                    st.phase = compute_active_phase(&st.auth_health, true, false);
+                    if still_global_pause {
+                        st.paused = true;
+                        st.phase = DaemonPhase::Error;
+                        if let Some(first_cb) =
+                            load_circuit_breaker_reports(&self.store).into_iter().next()
+                        {
+                            st.last_error = Some(format!(
+                                "Mass deletion circuit breaker tripped ({} deletes > limit {})",
+                                first_cb.detected_file_deletes, first_cb.limit
+                            ));
+                        }
+                    } else if !st.paused {
+                        st.phase = compute_active_phase(&st.auth_health, true, false);
+                    }
+                }
+                if still_global_pause {
+                    self.executor.pause();
                 }
                 for prefix in &prefixes {
                     self.sync_watcher_root_watch_subtree_async(sync_root_id, prefix)
@@ -3082,7 +3209,9 @@ impl DaemonController {
                 }
                 let _ = self.sync_online_only_mounts().await;
                 self.reconcile_alert_incidents().await;
-                self.ops.wake();
+                if !still_global_pause {
+                    self.ops.wake();
+                }
                 self.refresh_tray().await;
                 return Ok(format!(
                     "Restored {restored_total} missing file(s) from Box; nothing was deleted on Box."

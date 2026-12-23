@@ -199,6 +199,14 @@ pub enum UiEvent {
         outcome: Box<ActionJobOutcome>,
     },
     ActionFeedback(Result<(String, Option<DaemonStatus>), String>),
+    RecoveryActionFinished {
+        sync_root_id: Option<i64>,
+        result: Result<(String, Option<DaemonStatus>), String>,
+    },
+    MoveCopyActionFinished {
+        entry_id: i64,
+        result: Result<(String, Option<DaemonStatus>), String>,
+    },
     SyncNowFinished(Result<(String, Option<DaemonStatus>), String>),
     ScanFinished(Result<(String, Option<DaemonStatus>), String>),
     ConflictResolved {
@@ -1309,7 +1317,10 @@ impl IpcBridge {
         self.spawn_ipc_with_timeout(
             IpcRequest::CopyRejectedMoveTarget { activity_id },
             LONG_IPC_TIMEOUT,
-            map_ack_feedback,
+            move |res| UiEvent::MoveCopyActionFinished {
+                entry_id: activity_id,
+                result: extract_ack_payload(res),
+            },
         );
     }
 
@@ -1421,20 +1432,24 @@ impl IpcBridge {
             },
             other => other,
         };
-        let is_long = matches!(
-            action,
-            RecoveryAction::ApproveCircuitBreakerDeletes { .. }
-                | RecoveryAction::RestoreCircuitBreakerFiles { .. }
-                | RecoveryAction::SkipCircuitBreakerPaths { .. }
-        );
-        if is_long {
+        let cb_root_id = match &action {
+            RecoveryAction::ApproveCircuitBreakerDeletes { sync_root_id }
+            | RecoveryAction::RestoreCircuitBreakerFiles { sync_root_id }
+            | RecoveryAction::SkipCircuitBreakerPaths { sync_root_id } => Some(*sync_root_id),
+            _ => None,
+        };
+        let map_recovery = move |res| UiEvent::RecoveryActionFinished {
+            sync_root_id: cb_root_id,
+            result: extract_ack_payload(res),
+        };
+        if cb_root_id.is_some() {
             self.spawn_ipc_with_timeout(
                 IpcRequest::ApplyRecovery { action },
                 LONG_IPC_TIMEOUT,
-                map_ack_feedback,
+                map_recovery,
             );
         } else {
-            self.spawn_ipc(IpcRequest::ApplyRecovery { action }, map_ack_feedback);
+            self.spawn_ipc(IpcRequest::ApplyRecovery { action }, map_recovery);
         }
     }
 
@@ -3095,11 +3110,17 @@ async fn send_status_action_once(sock: &Path, spec: &StatusActionSpec) -> Action
     }
 }
 
-fn map_ack_feedback(res: Result<IpcPayload, String>) -> UiEvent {
-    UiEvent::ActionFeedback(res.and_then(|p| match p {
+fn extract_ack_payload(
+    res: Result<IpcPayload, String>,
+) -> Result<(String, Option<DaemonStatus>), String> {
+    res.and_then(|p| match p {
         IpcPayload::Ack { message, status } => Ok((message, Some(status))),
         other => Err(format!("unexpected ack payload: {other:?}")),
-    }))
+    })
+}
+
+fn map_ack_feedback(res: Result<IpcPayload, String>) -> UiEvent {
+    UiEvent::ActionFeedback(extract_ack_payload(res))
 }
 
 async fn reload_or_probe_daemon(

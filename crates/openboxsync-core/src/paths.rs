@@ -101,6 +101,41 @@ pub fn is_headless_environment(explicit_flag: bool) -> bool {
     }
 }
 
+/// Pure, deterministic check for graphical desktop display availability given explicit display
+/// environment values (used on Unix; on Windows `!headless_mode` determines availability).
+pub fn has_graphical_display_with(
+    headless_mode: bool,
+    display: Option<&OsStr>,
+    wayland_display: Option<&OsStr>,
+) -> bool {
+    if headless_mode {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let _ = (display, wayland_display);
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        display.is_some_and(|v| !v.is_empty()) || wayland_display.is_some_and(|v| !v.is_empty())
+    }
+}
+
+/// Returns `true` when a graphical desktop session is available and `headless_mode` is `false`.
+pub fn has_graphical_display(headless_mode: bool) -> bool {
+    #[cfg(windows)]
+    {
+        !headless_mode
+    }
+    #[cfg(not(windows))]
+    {
+        let display = env::var_os("DISPLAY");
+        let wayland = env::var_os("WAYLAND_DISPLAY");
+        has_graphical_display_with(headless_mode, display.as_deref(), wayland.as_deref())
+    }
+}
+
 /// Pure check for `--system` multi-user backup profile (`--system` or `OPENBOXSYNC_SYSTEM=1`).
 pub fn is_system_mode_enabled_with(explicit_flag: bool, system_env: Option<&str>) -> bool {
     explicit_flag || parse_env_truthy(system_env) == Some(true)
@@ -1834,5 +1869,51 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn test_has_graphical_display_respects_headless_and_platform() {
+        assert!(!has_graphical_display(true));
+        assert!(!has_graphical_display_with(
+            true,
+            Some(OsStr::new(":0")),
+            Some(OsStr::new("wayland-0")),
+        ));
+
+        #[cfg(windows)]
+        {
+            assert!(has_graphical_display(false));
+            assert!(has_graphical_display_with(false, None, None));
+            assert!(has_graphical_display_with(
+                false,
+                Some(OsStr::new("")),
+                Some(OsStr::new("")),
+            ));
+        }
+
+        #[cfg(not(windows))]
+        {
+            assert!(!has_graphical_display_with(false, None, None));
+            assert!(!has_graphical_display_with(
+                false,
+                Some(OsStr::new("")),
+                Some(OsStr::new("")),
+            ));
+            assert!(has_graphical_display_with(
+                false,
+                Some(OsStr::new(":0")),
+                None,
+            ));
+            assert!(has_graphical_display_with(
+                false,
+                None,
+                Some(OsStr::new("wayland-0")),
+            ));
+            assert!(has_graphical_display_with(
+                false,
+                Some(OsStr::new("")),
+                Some(OsStr::new("wayland-1")),
+            ));
+        }
     }
 }

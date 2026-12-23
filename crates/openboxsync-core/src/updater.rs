@@ -501,7 +501,36 @@ pub fn is_appimage_target_writable(appimage_path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         fs::metadata(appimage_path).is_ok_and(|m| !m.permissions().readonly())
-            && fs::metadata(parent_dir).is_ok_and(|m| !m.permissions().readonly())
+            && probe_dir_writable(parent_dir)
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn probe_dir_writable(dir: &Path) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe_path = dir.join(format!(
+        ".openboxsync-write-probe.{}.{}.{}",
+        std::process::id(),
+        nanos,
+        seq
+    ));
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe_path);
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -1311,13 +1340,15 @@ pub async fn download_verify_and_swap_binary(
 }
 
 fn run_binary_smoke_check(candidate_path: &Path, is_appimage: bool) -> Result<(), UpdateError> {
+    const MAX_SMOKE_STDERR_BYTES: usize = 64 * 1024;
+
     let mut cmd = Command::new(candidate_path);
     if let Ok(rh) = RealUserHome::resolve() {
         sanitize_host_command_env(&mut cmd, &rh, None);
     }
     cmd.arg("--smoke-check")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped());
     if is_appimage {
         cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
@@ -1330,29 +1361,36 @@ fn run_binary_smoke_check(candidate_path: &Path, is_appimage: bool) -> Result<()
         ))
     })?;
 
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(());
+    // Drain stderr concurrently on a bounded helper thread so verbose output can never fill
+    // the OS pipe buffer and deadlock `try_wait()`.
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if captured.len() < MAX_SMOKE_STDERR_BYTES {
+                            let take = (MAX_SMOKE_STDERR_BYTES - captured.len()).min(n);
+                            captured.extend_from_slice(&buf[..take]);
+                        }
+                    }
                 }
-                let mut stderr_buf = String::new();
-                if let Some(mut err_pipe) = child.stderr.take() {
-                    let _ = err_pipe.read_to_string(&mut stderr_buf);
-                }
-                let detail = summarize_release_notes(stderr_buf.trim(), 240);
-                return Err(UpdateError::SmokeCheckFailed(if detail.is_empty() {
-                    format!("exited with status {status}")
-                } else {
-                    format!("exited with status {status}: {detail}")
-                }));
             }
+            String::from_utf8_lossy(&captured).into_owned()
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let wait_res = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(UpdateError::SmokeCheckFailed(
+                    break Err(UpdateError::SmokeCheckFailed(
                         "timed out after 20s".to_string(),
                     ));
                 }
@@ -1361,10 +1399,25 @@ fn run_binary_smoke_check(candidate_path: &Path, is_appimage: bool) -> Result<()
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(UpdateError::SmokeCheckFailed(format!("wait error: {e}")));
+                break Err(UpdateError::SmokeCheckFailed(format!("wait error: {e}")));
             }
         }
+    };
+
+    let stderr_buf = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let status = wait_res?;
+    if status.success() {
+        return Ok(());
     }
+    let detail = summarize_release_notes(stderr_buf.trim(), 240);
+    Err(UpdateError::SmokeCheckFailed(if detail.is_empty() {
+        format!("exited with status {status}")
+    } else {
+        format!("exited with status {status}: {detail}")
+    }))
 }
 
 async fn resolve_expected_sha256(
@@ -1728,6 +1781,45 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  OpenBoxSync-aa
         assert_eq!(
             format_github_api_error_body(500, raw_500),
             "Internal Server Error"
+        );
+    }
+
+    #[test]
+    fn test_probe_dir_writable_succeeds_and_leaves_no_probe_files() {
+        let tmp = TempDir::new().unwrap();
+        assert!(probe_dir_writable(tmp.path()));
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "write probe must remove its temporary probe file immediately"
+        );
+        assert!(!probe_dir_writable(&tmp.path().join("does-not-exist")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_binary_smoke_check_drains_large_stdout_and_stderr_without_deadlock() {
+        let tmp = TempDir::new().unwrap();
+        let ok_script = tmp.path().join("smoke_ok.sh");
+        fs::write(
+            &ok_script,
+            "#!/bin/sh\ndd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'O'\ndd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'E' >&2\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o755)).unwrap();
+        run_binary_smoke_check(&ok_script, false).unwrap();
+
+        let fail_script = tmp.path().join("smoke_fail.sh");
+        fs::write(
+            &fail_script,
+            "#!/bin/sh\necho 'missing shared lib' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = run_binary_smoke_check(&fail_script, false).unwrap_err();
+        assert!(
+            err.to_string().contains("missing shared lib"),
+            "expected captured stderr in SmokeCheckFailed, got: {err}"
         );
     }
 }

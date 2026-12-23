@@ -240,13 +240,29 @@ fn replace_root_path_and_subpath(input: &str, root_path: &str, placeholder: &str
     let mut rest = input;
     while let Some(idx) = rest.find(root_path) {
         out.push_str(&rest[..idx]);
+        let open_quote = out
+            .as_bytes()
+            .last()
+            .copied()
+            .filter(|&b| b == b'"' || b == b'\'');
         let after = &rest[idx + root_path.len()..];
         if after.starts_with('/') || after.starts_with('\\') {
-            // Consume the entire trailing subpath/filename up to delimiter.
+            // Consume the entire trailing subpath/filename up to delimiter (or matching quote
+            // so space-containing filenames inside quotes are fully redacted).
             let bytes = after.as_bytes();
             let mut end = 1usize;
-            while end < bytes.len() && !is_path_delim(bytes[end]) {
-                end += 1;
+            if let Some(q) = open_quote {
+                while end < bytes.len()
+                    && bytes[end] != q
+                    && bytes[end] != b'\r'
+                    && bytes[end] != b'\n'
+                {
+                    end += 1;
+                }
+            } else {
+                while end < bytes.len() && !is_path_delim(bytes[end]) {
+                    end += 1;
+                }
             }
             out.push_str(placeholder);
             out.push_str("/[REDACTED_PATH]");
@@ -263,7 +279,11 @@ fn replace_root_path_and_subpath(input: &str, root_path: &str, placeholder: &str
 fn scrub_signed_urls(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+    while let Some(pos) = [rest.find("https://"), rest.find("http://")]
+        .into_iter()
+        .flatten()
+        .min()
+    {
         out.push_str(&rest[..pos]);
         let after = &rest[pos..];
         let end = after.bytes().position(is_path_delim).unwrap_or(after.len());
@@ -1017,5 +1037,44 @@ mod tests {
         assert!(cleaned.contains("<STATE_ROOT>/state.db"));
         assert!(cleaned.contains("[REDACTED_EMAIL]"));
         assert!(cleaned.contains("https://dl.boxcloud.com/[REDACTED_URL]"));
+    }
+
+    #[test]
+    fn test_scrub_diagnostic_text_redacts_http_before_https_and_quoted_paths_with_spaces() {
+        let ctx = DiagnosticRedactionContext {
+            sync_roots: vec![(
+                "/home/alice/Box/Taxes".to_string(),
+                "<SYNC_ROOT_1>".to_string(),
+            )],
+            state_root_variants: Vec::new(),
+            user_home_variants: vec!["/home/alice".to_string()],
+            known_emails: Vec::new(),
+            known_secrets: Vec::new(),
+        };
+
+        let raw = concat!(
+            "redirect from http://upload.box.com/api/2.0/files/content?token=SECRET_HTTP ",
+            "to https://dl.boxcloud.com/d/1/file?sig=SECRET_HTTPS ",
+            "path1=\"/home/alice/Box/Taxes/2026 Personal Folder/My Secret Return.pdf\" ",
+            "path2='/home/alice/Box/Taxes/Q4 Payroll/Executive Bonus Plan.xlsx'"
+        );
+        let cleaned = scrub_diagnostic_text(raw, &ctx);
+        for forbidden in [
+            "SECRET_HTTP",
+            "SECRET_HTTPS",
+            "Personal Folder",
+            "Secret Return.pdf",
+            "Q4 Payroll",
+            "Executive Bonus Plan.xlsx",
+        ] {
+            assert!(
+                !cleaned.contains(forbidden),
+                "scrubbed diagnostics leaked `{forbidden}`:\n{cleaned}"
+            );
+        }
+        assert!(cleaned.contains("http://upload.box.com/[REDACTED_URL]"));
+        assert!(cleaned.contains("https://dl.boxcloud.com/[REDACTED_URL]"));
+        assert!(cleaned.contains("path1=\"<SYNC_ROOT_1>/[REDACTED_PATH]\""));
+        assert!(cleaned.contains("path2='<SYNC_ROOT_1>/[REDACTED_PATH]'"));
     }
 }

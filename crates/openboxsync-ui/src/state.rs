@@ -2324,7 +2324,7 @@ impl PathValidationCache {
     }
 }
 
-fn compute_roots_validation_fingerprint(roots: &[RootStatusSummary]) -> u64 {
+pub(crate) fn compute_roots_validation_fingerprint(roots: &[RootStatusSummary]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     roots.len().hash(&mut hasher);
     for r in roots {
@@ -2334,6 +2334,68 @@ fn compute_roots_validation_fingerprint(roots: &[RootStatusSummary]) -> u64 {
         r.effective_path.hash(&mut hasher);
     }
     hasher.finish()
+}
+
+/// Cached top-level vs nested carved-out `OnlineOnly` root relationships keyed by the
+/// roots validation fingerprint so steady-state egui frames never invoke
+/// `/proc/self/mountinfo` or `fs::canonicalize()`.
+#[derive(Debug, Default, Clone)]
+pub struct RootNestingCache {
+    fingerprint: Option<u64>,
+    pub enclosing_disk_root_by_child_id: HashMap<i64, i64>,
+    pub top_level_root_ids: Vec<i64>,
+    pub child_online_only_ids_by_parent: HashMap<i64, Vec<i64>>,
+    #[cfg(test)]
+    pub recompute_count: usize,
+}
+
+impl RootNestingCache {
+    pub fn ensure_fresh(&mut self, roots: &[RootStatusSummary]) {
+        let fp = compute_roots_validation_fingerprint(roots);
+        if self.fingerprint == Some(fp) {
+            return;
+        }
+        self.fingerprint = Some(fp);
+        self.enclosing_disk_root_by_child_id.clear();
+        self.top_level_root_ids.clear();
+        self.child_online_only_ids_by_parent.clear();
+        #[cfg(test)]
+        {
+            self.recompute_count += 1;
+        }
+
+        let fuse_mounts_cell = OnceCell::new();
+        for root in roots {
+            if let Some(parent) =
+                find_enclosing_disk_root_summary_with_lazy_mounts(roots, root, &fuse_mounts_cell)
+            {
+                self.enclosing_disk_root_by_child_id
+                    .insert(root.id, parent.id);
+                self.child_online_only_ids_by_parent
+                    .entry(parent.id)
+                    .or_default()
+                    .push(root.id);
+            } else {
+                self.top_level_root_ids.push(root.id);
+            }
+        }
+
+        let by_id: HashMap<i64, &str> = roots
+            .iter()
+            .map(|r| (r.id, r.effective_path.as_str()))
+            .collect();
+        for children in self.child_online_only_ids_by_parent.values_mut() {
+            children.sort_by(|a, b| {
+                let pa = by_id.get(a).copied().unwrap_or_default();
+                let pb = by_id.get(b).copied().unwrap_or_default();
+                pa.cmp(pb)
+            });
+        }
+    }
+
+    fn matches_roots(&self, roots: &[RootStatusSummary]) -> bool {
+        self.fingerprint == Some(compute_roots_validation_fingerprint(roots))
+    }
 }
 
 pub struct UiAppState {
@@ -2378,8 +2440,9 @@ pub struct UiAppState {
     pub focused_target_path: Option<String>,
     pub dir_picker_modal: Option<DirPickerModalState>,
     pub action_queue: StatusActionQueue,
-    pub cb_confirm_delete_armed: bool,
-    pub cb_action_in_flight: bool,
+    pub cb_confirm_delete_armed: Option<(i64, usize)>,
+    pub cb_action_in_flight_roots: HashSet<i64>,
+    pub badges_action_in_flight: bool,
     pub update_check_in_flight: bool,
     pub self_update_in_flight: bool,
     pub sync_now_in_flight: bool,
@@ -2400,6 +2463,8 @@ pub struct UiAppState {
     pub dir_non_empty_cache: HashMap<PathBuf, (std::time::Instant, bool, bool)>,
     pub dir_non_empty_in_flight: HashSet<PathBuf>,
     pub path_validation_cache: PathValidationCache,
+    pub root_nesting_cache: RootNestingCache,
+    pub installed_appimage_path_cache: Option<Option<PathBuf>>,
     pub selected_activity_detail_id: Option<i64>,
     pub setup: SetupWizardState,
 }
@@ -2484,8 +2549,9 @@ impl UiAppState {
             focused_target_path: None,
             dir_picker_modal: None,
             action_queue: StatusActionQueue::default(),
-            cb_confirm_delete_armed: false,
-            cb_action_in_flight: false,
+            cb_confirm_delete_armed: None,
+            cb_action_in_flight_roots: HashSet::new(),
+            badges_action_in_flight: false,
             update_check_in_flight: false,
             self_update_in_flight: false,
             sync_now_in_flight: false,
@@ -2503,9 +2569,202 @@ impl UiAppState {
             dir_non_empty_cache: HashMap::new(),
             dir_non_empty_in_flight: HashSet::new(),
             path_validation_cache: PathValidationCache::default(),
+            root_nesting_cache: RootNestingCache::default(),
+            installed_appimage_path_cache: None,
             selected_activity_detail_id: None,
             setup,
         }
+    }
+
+    /// Returns `true` only when the user armed bulk-delete confirmation for this exact
+    /// `(sync_root_id, detected_file_deletes)` pair.
+    pub fn is_cb_delete_armed_for(&self, sync_root_id: i64, detected_file_deletes: usize) -> bool {
+        self.cb_confirm_delete_armed == Some((sync_root_id, detected_file_deletes))
+    }
+
+    /// Arms bulk-delete confirmation exclusively for `(sync_root_id, detected_file_deletes)`.
+    pub fn arm_cb_delete_for(&mut self, sync_root_id: i64, detected_file_deletes: usize) {
+        self.cb_confirm_delete_armed = Some((sync_root_id, detected_file_deletes));
+    }
+
+    /// Disarms bulk-delete confirmation if it is currently armed for `sync_root_id`.
+    pub fn disarm_cb_delete_for(&mut self, sync_root_id: i64) {
+        if self
+            .cb_confirm_delete_armed
+            .is_some_and(|(armed_root_id, _)| armed_root_id == sync_root_id)
+        {
+            self.cb_confirm_delete_armed = None;
+        }
+    }
+
+    /// Clears `cb_confirm_delete_armed` unless an active circuit breaker in `status` still
+    /// matches the exact `(sync_root_id, detected_file_deletes)` pair that was armed.
+    pub fn reconcile_cb_confirm_delete_armed(&mut self, status: &DaemonStatus) {
+        let Some((armed_root_id, armed_deletes)) = self.cb_confirm_delete_armed else {
+            return;
+        };
+        let still_matches = if !status.circuit_breakers.is_empty() {
+            status.circuit_breakers.iter().any(|cb| {
+                cb.sync_root_id == armed_root_id && cb.detected_file_deletes == armed_deletes
+            })
+        } else {
+            status.circuit_breaker.as_ref().is_some_and(|cb| {
+                cb.sync_root_id == armed_root_id && cb.detected_file_deletes == armed_deletes
+            })
+        };
+        if !still_matches {
+            self.cb_confirm_delete_armed = None;
+        }
+    }
+
+    fn apply_action_status_update(&mut self, status: DaemonStatus) {
+        self.folder_cache.sync_root_assignments(&status.roots);
+        self.sync_mount_point_tree_state(&status.roots);
+        self.setup.enable_autostart = status.autostart_enabled;
+        self.setup.enable_desktop_shortcut = status.desktop_shortcut_enabled;
+        self.reconcile_cb_confirm_delete_armed(&status);
+        self.daemon_status = Some(status);
+    }
+
+    /// Applies generic `UiEvent::ActionFeedback` without disturbing per-root circuit-breaker,
+    /// move-copy, or file-manager badge in-flight guards. Returns `true` when conflicts/activity
+    /// should be refreshed.
+    pub fn handle_action_feedback(
+        &mut self,
+        res: Result<(String, Option<DaemonStatus>), String>,
+    ) -> bool {
+        match res {
+            Ok((msg, status_opt)) => {
+                if let Some(status) = status_opt {
+                    self.apply_action_status_update(status);
+                }
+                self.banner = Some((false, msg));
+                true
+            }
+            Err(err) => {
+                self.banner = Some((true, err));
+                false
+            }
+        }
+    }
+
+    /// Applies `UiEvent::RecoveryActionFinished`, clearing ONLY the completed circuit-breaker
+    /// `sync_root_id` (if any) from `cb_action_in_flight_roots`.
+    pub fn handle_recovery_action_finished(
+        &mut self,
+        sync_root_id: Option<i64>,
+        res: Result<(String, Option<DaemonStatus>), String>,
+    ) -> bool {
+        if let Some(root_id) = sync_root_id {
+            self.cb_action_in_flight_roots.remove(&root_id);
+        }
+        self.handle_action_feedback(res)
+    }
+
+    /// Applies `UiEvent::MoveCopyActionFinished`, clearing ONLY `entry_id` from
+    /// `move_copy_in_flight_ids`.
+    pub fn handle_move_copy_action_finished(
+        &mut self,
+        entry_id: i64,
+        res: Result<(String, Option<DaemonStatus>), String>,
+    ) -> bool {
+        self.move_copy_in_flight_ids.remove(&entry_id);
+        self.handle_action_feedback(res)
+    }
+
+    /// Applies `UiEvent::BadgesToggled`, clearing `badges_action_in_flight`. Returns `true` when
+    /// daemon status should be refreshed.
+    pub fn handle_badges_toggled(&mut self, res: Result<(bool, BadgesStatusDto), String>) -> bool {
+        self.badges_action_in_flight = false;
+        match res {
+            Ok((enabled, dto)) => {
+                let msg = if enabled {
+                    "Installed file manager badges & context menus."
+                } else {
+                    "Removed file manager badges & context menus cleanly."
+                };
+                self.badges_status = Some(dto);
+                self.banner = Some((false, msg.to_string()));
+                true
+            }
+            Err(err) => {
+                self.banner = Some((true, format!("File manager badges update failed: {err}")));
+                false
+            }
+        }
+    }
+
+    /// Resolves and caches the installed AppImage path at most once per UI session so render
+    /// frames never repeat `is_file()` + `canonicalize()` when a daemon upgrade is detected.
+    pub fn installed_appimage_path_cached(&mut self) -> Option<PathBuf> {
+        if let Some(ref cached) = self.installed_appimage_path_cache {
+            return cached.clone();
+        }
+        let resolved = openboxsync_core::updater::resolve_installed_appimage_path(None);
+        self.installed_appimage_path_cache = Some(resolved.clone());
+        resolved
+    }
+
+    /// Cached top-level mount points (recomputed only when `roots` fingerprint changes).
+    pub fn top_level_sync_roots_cached(
+        &mut self,
+        roots: &[RootStatusSummary],
+    ) -> Vec<RootStatusSummary> {
+        self.root_nesting_cache.ensure_fresh(roots);
+        let by_id: HashMap<i64, &RootStatusSummary> = roots.iter().map(|r| (r.id, r)).collect();
+        self.root_nesting_cache
+            .top_level_root_ids
+            .iter()
+            .filter_map(|id| by_id.get(id).copied().cloned())
+            .collect()
+    }
+
+    /// Cached carved-out `OnlineOnly` children of `parent_id` (recomputed only when `roots`
+    /// fingerprint changes).
+    pub fn child_online_only_roots_cached(
+        &mut self,
+        roots: &[RootStatusSummary],
+        parent_id: i64,
+    ) -> Vec<RootStatusSummary> {
+        self.root_nesting_cache.ensure_fresh(roots);
+        let Some(child_ids) = self
+            .root_nesting_cache
+            .child_online_only_ids_by_parent
+            .get(&parent_id)
+        else {
+            return Vec::new();
+        };
+        let by_id: HashMap<i64, &RootStatusSummary> = roots.iter().map(|r| (r.id, r)).collect();
+        child_ids
+            .iter()
+            .filter_map(|id| by_id.get(id).copied().cloned())
+            .collect()
+    }
+
+    /// Cached enclosing local disk root ID for a carved-out `OnlineOnly` root, if any.
+    pub fn enclosing_disk_root_id_cached(&mut self, child_id: i64) -> Option<i64> {
+        let roots = self
+            .daemon_status
+            .as_ref()
+            .map(|s| s.roots.as_slice())
+            .unwrap_or(&[]);
+        self.root_nesting_cache.ensure_fresh(roots);
+        self.root_nesting_cache
+            .enclosing_disk_root_by_child_id
+            .get(&child_id)
+            .copied()
+    }
+
+    /// Cached enclosing local disk root summary `(id, box_folder_id)` for a carved-out
+    /// `OnlineOnly` root, if any.
+    pub fn enclosing_disk_root_target_cached(&mut self, child_id: i64) -> Option<(i64, String)> {
+        let parent_id = self.enclosing_disk_root_id_cached(child_id)?;
+        self.daemon_status
+            .as_ref()?
+            .roots
+            .iter()
+            .find(|r| r.id == parent_id)
+            .map(|r| (r.id, r.box_folder_id.clone()))
     }
 
     /// Memoized per-frame validation for the hydration cache directory (zero `/proc/self/mountinfo`
@@ -2766,6 +3025,7 @@ impl UiAppState {
     /// Auto-expands the first top-level mount point once roots load so My Folders opens straight
     /// into the mount point's live folder tree, and prunes state for removed roots.
     pub fn sync_mount_point_tree_state(&mut self, roots: &[RootStatusSummary]) {
+        self.root_nesting_cache.ensure_fresh(roots);
         let valid_ids: HashSet<i64> = roots.iter().map(|r| r.id).collect();
         self.expanded_mount_points
             .retain(|id| valid_ids.contains(id));
@@ -2775,11 +3035,14 @@ impl UiAppState {
             .retain(|id, _| valid_ids.contains(id));
 
         if !self.mount_points_auto_expanded {
-            if let Some(first_top) = top_level_sync_roots(roots).into_iter().next() {
-                self.expanded_mount_points.insert(first_top.id);
-                self.expanded_folders
-                    .insert(first_top.box_folder_id.clone());
-                self.mount_points_auto_expanded = true;
+            if let Some(first_top_id) = self.root_nesting_cache.top_level_root_ids.first().copied()
+            {
+                if let Some(first_top) = roots.iter().find(|r| r.id == first_top_id) {
+                    self.expanded_mount_points.insert(first_top.id);
+                    self.expanded_folders
+                        .insert(first_top.box_folder_id.clone());
+                    self.mount_points_auto_expanded = true;
+                }
             }
         }
     }
@@ -2800,7 +3063,7 @@ impl UiAppState {
 
         if let Some(target_raw) = self.pending_focus_target_path.take() {
             let target_p = Path::new(&target_raw);
-            let top_roots = top_level_sync_roots(&roots);
+            let top_roots = self.top_level_sync_roots_cached(&roots);
             // Match the deepest top-level mount point enclosing `target_p`.
             let matched_top = top_roots
                 .iter()
@@ -2809,7 +3072,7 @@ impl UiAppState {
                     target_p == rp || is_strict_subpath(target_p, rp)
                 })
                 .max_by_key(|r| r.effective_path.len())
-                .copied();
+                .cloned();
 
             if let Some(top) = matched_top {
                 self.active_tab = ActiveTab::Folders;
@@ -2841,10 +3104,10 @@ impl UiAppState {
 
         if let Some(cloud_raw) = self.pending_cloud_here_path.take() {
             let dir_to_query = if cloud_raw.trim().is_empty() {
-                top_level_sync_roots(&roots)
+                self.top_level_sync_roots_cached(&roots)
                     .into_iter()
                     .next()
-                    .map(|r| r.effective_path.clone())
+                    .map(|r| r.effective_path)
                     .unwrap_or_else(|| self.effective_default_sync_root())
             } else {
                 cloud_raw
@@ -2959,7 +3222,17 @@ impl UiAppState {
         );
 
         // Also walk every expanded top-level mount point whose Box folder ID is not `"0"`.
-        for root in top_level_sync_roots(&status.roots) {
+        let top_roots: Vec<&RootStatusSummary> =
+            if self.root_nesting_cache.matches_roots(&status.roots) {
+                self.root_nesting_cache
+                    .top_level_root_ids
+                    .iter()
+                    .filter_map(|id| status.roots.iter().find(|r| r.id == *id))
+                    .collect()
+            } else {
+                top_level_sync_roots(&status.roots)
+            };
+        for root in top_roots {
             if root.box_folder_id != "0" && self.expanded_mount_points.contains(&root.id) {
                 self.collect_visible_under_folder(
                     &root.box_folder_id,
@@ -3012,12 +3285,18 @@ impl UiAppState {
         }
     }
 
-    pub fn open_fallback_dir_picker(&mut self, target: DirPickTarget, initial_dir: &Path) {
+    pub fn open_fallback_dir_picker(
+        &mut self,
+        target: DirPickTarget,
+        initial_dir: &Path,
+        ctx: Option<egui::Context>,
+    ) {
         let fallback_home = self.real_user_home_path();
         self.dir_picker_modal = Some(DirPickerModalState::open_async(
             target,
             initial_dir,
             fallback_home.as_deref(),
+            ctx,
         ));
     }
 
@@ -3336,6 +3615,7 @@ fn find_enclosing_disk_root_summary_with_lazy_mounts<'a>(
 
 /// Finds the enclosing local disk root (`ActiveTwoWay` or `LowFreqClone`) for a carved-out
 /// `OnlineOnly` root summary, if any.
+#[cfg(test)]
 pub fn find_enclosing_disk_root_summary<'a>(
     roots: &'a [RootStatusSummary],
     child: &RootStatusSummary,
@@ -3358,6 +3638,7 @@ pub fn top_level_sync_roots(roots: &[RootStatusSummary]) -> Vec<&RootStatusSumma
 
 /// Returns all nested carved-out `OnlineOnly` subfolders whose immediate enclosing local disk root
 /// is `parent`, sorted cleanly by their relative path inside `parent`.
+#[cfg(test)]
 pub fn child_online_only_roots<'a>(
     roots: &'a [RootStatusSummary],
     parent: &RootStatusSummary,
@@ -3751,7 +4032,11 @@ mod tests {
             Some("/mnt/usb/Recovered")
         );
 
-        app.open_fallback_dir_picker(DirPickTarget::SetupDefaultRoot, Path::new("/nonexistent"));
+        app.open_fallback_dir_picker(
+            DirPickTarget::SetupDefaultRoot,
+            Path::new("/nonexistent"),
+            None,
+        );
         assert!(app.dir_picker_modal.is_some());
     }
 
@@ -5741,5 +6026,229 @@ mod tests {
             "[update_failed] GitHub Releases API returned HTTP 403: GitHub API rate limit reached";
         let plain_rl = friendly_action_error(None, raw_rl, false);
         assert!(plain_rl.contains("rate-limited"));
+    }
+
+    #[test]
+    fn test_circuit_breaker_arming_is_scoped_and_unrelated_feedback_preserves_in_flight() {
+        use openboxsync_core::ipc::{CircuitBreakerReport, DaemonPhase};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_root = tmp.path().join("state");
+        let paths = AppPaths::from_root(&state_root);
+        let mut state = UiAppState::new(paths, ActiveTab::Recovery);
+
+        let make_cb = |root_id: i64, deletes: usize| CircuitBreakerReport {
+            sync_root_id: root_id,
+            root_name: format!("Root {root_id}"),
+            local_root_path: tmp.path().join(format!("r{root_id}")).display().to_string(),
+            detected_file_deletes: deletes,
+            already_deleted_before_trip: 0,
+            limit: 50,
+            total_bytes: (deletes as u64) * 1024,
+            topmost_missing_prefixes: Vec::new(),
+            folder_summaries: Vec::new(),
+            sample_paths: Vec::new(),
+            tripped_at: "2026-12-23T00:00:00Z".to_string(),
+        };
+
+        let make_status = |cbs: Vec<CircuitBreakerReport>| DaemonStatus {
+            version: Some(openboxsync_core::APP_VERSION.to_string()),
+            pid: 1,
+            uptime_secs: 10,
+            state_root: state_root.display().to_string(),
+            phase: DaemonPhase::PausedNeedsRecovery,
+            paused: false,
+            headless_mode: false,
+            system_mode: false,
+            auth_configured: true,
+            auth_health: openboxsync_core::startup::AuthHealth::Healthy,
+            autostart_enabled: false,
+            desktop_shortcut_enabled: false,
+            badges_enabled: false,
+            notification_mode: openboxsync_core::ipc::NotificationMode::default(),
+            default_shared_link_access: openboxsync_core::sharing::SharedLinkAccess::default(),
+            allowed_shared_link_access_levels: Vec::new(),
+            watched_roots_count: 2,
+            queue: openboxsync_core::ipc::QueueMetricsDto::default(),
+            pending_conflicts: 0,
+            rejected_uploads_count: 0,
+            warnings: Vec::new(),
+            recovery_issues: Vec::new(),
+            circuit_breaker: cbs.first().cloned(),
+            circuit_breakers: cbs,
+            move_rejections: Vec::new(),
+            update_status: None,
+            transfer_settings: None,
+            api_telemetry: None,
+            alert_email: None,
+            max_upload_size_bytes: None,
+            last_sync_at: None,
+            last_error: None,
+            active_transfers: Vec::new(),
+            recent_transfers: Vec::new(),
+            active_operation: None,
+            queued_operations: Vec::new(),
+            queued_operations_total: 0,
+            roots: Vec::new(),
+        };
+
+        // Arming Root 1 (60 deletes) must NOT arm Root 2 (even with the same 60 deletes).
+        state.arm_cb_delete_for(1, 60);
+        assert!(state.is_cb_delete_armed_for(1, 60));
+        assert!(!state.is_cb_delete_armed_for(2, 60));
+        assert!(!state.is_cb_delete_armed_for(1, 75));
+
+        // Status poll keeping Root 1 at 60 deletes preserves arming.
+        let status_same = make_status(vec![make_cb(1, 60), make_cb(2, 60)]);
+        state.reconcile_cb_confirm_delete_armed(&status_same);
+        assert!(state.is_cb_delete_armed_for(1, 60));
+
+        // Increasing detected_file_deletes on Root 1 to 75 MUST immediately disarm.
+        let status_changed_count = make_status(vec![make_cb(1, 75), make_cb(2, 60)]);
+        state.reconcile_cb_confirm_delete_armed(&status_changed_count);
+        assert_eq!(state.cb_confirm_delete_armed, None);
+
+        // Re-arm Root 1 at 75; removing Root 1 while Root 2 remains active must also disarm.
+        state.arm_cb_delete_for(1, 75);
+        let status_root1_cleared = make_status(vec![make_cb(2, 60)]);
+        state.reconcile_cb_confirm_delete_armed(&status_root1_cleared);
+        assert_eq!(state.cb_confirm_delete_armed, None);
+
+        // Unrelated ActionFeedback (e.g., Pause / Autostart / Dismiss) must NEVER clear
+        // cb_action_in_flight_roots, move_copy_in_flight_ids, or badges_action_in_flight.
+        state.cb_action_in_flight_roots.insert(1);
+        state.cb_action_in_flight_roots.insert(2);
+        state.move_copy_in_flight_ids.insert(101);
+        state.move_copy_in_flight_ids.insert(202);
+        state.badges_action_in_flight = true;
+
+        assert!(state.handle_action_feedback(Ok(("Paused syncing".to_string(), None))));
+        assert!(!state.handle_action_feedback(Err("transient warning".to_string())));
+        assert!(state.cb_action_in_flight_roots.contains(&1));
+        assert!(state.cb_action_in_flight_roots.contains(&2));
+        assert!(state.move_copy_in_flight_ids.contains(&101));
+        assert!(state.move_copy_in_flight_ids.contains(&202));
+        assert!(state.badges_action_in_flight);
+
+        // Non-CB recovery completion (e.g., Revalidate with sync_root_id=None) keeps CB roots in-flight.
+        state.handle_recovery_action_finished(None, Ok(("Revalidated".to_string(), None)));
+        assert_eq!(state.cb_action_in_flight_roots.len(), 2);
+
+        // Completing Root 1 recovery clears ONLY Root 1.
+        state.handle_recovery_action_finished(Some(1), Ok(("Restored".to_string(), None)));
+        assert!(!state.cb_action_in_flight_roots.contains(&1));
+        assert!(state.cb_action_in_flight_roots.contains(&2));
+
+        // Completing move-copy entry 101 clears ONLY entry 101.
+        state.handle_move_copy_action_finished(101, Err("failed".to_string()));
+        assert!(!state.move_copy_in_flight_ids.contains(&101));
+        assert!(state.move_copy_in_flight_ids.contains(&202));
+
+        // Completing badges toggle clears ONLY badges_action_in_flight.
+        assert!(!state.handle_badges_toggled(Err("cancelled".to_string())));
+        assert!(!state.badges_action_in_flight);
+        assert!(state.cb_action_in_flight_roots.contains(&2));
+        assert!(state.move_copy_in_flight_ids.contains(&202));
+    }
+
+    #[test]
+    fn test_root_nesting_cache_memoizes_and_invalidates_only_on_fingerprint_change() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_root = tmp.path().join("state");
+        let box_dir = tmp.path().join("Box");
+        let carved_dir = box_dir.join("Archive");
+        let standalone_dir = tmp.path().join("CloudOnly");
+        std::fs::create_dir_all(&carved_dir).unwrap();
+        std::fs::create_dir_all(&standalone_dir).unwrap();
+
+        let paths = AppPaths::from_root(&state_root);
+        let mut state = UiAppState::new(paths, ActiveTab::Folders);
+
+        let make_root = |id: i64, box_id: &str, mode: SyncMode, path: &Path| RootStatusSummary {
+            id,
+            box_folder_id: box_id.to_string(),
+            name: format!("Root {id}"),
+            sync_mode: mode,
+            effective_path: path.display().to_string(),
+            enabled: true,
+            watched_by_inotify: mode != SyncMode::OnlineOnly,
+            tracked_items: 0,
+            last_full_scan_at: None,
+            scan_priority: openboxsync_core::db::RootScanPriority::Normal,
+            backup_delete_policy: None,
+            oversized_file_policy: None,
+            incompatible_name_policy: None,
+            backup_progress: None,
+            excluded_rel_paths: Vec::new(),
+            excluded_box_ids: Vec::new(),
+        };
+
+        let roots = vec![
+            make_root(1, "0", SyncMode::ActiveTwoWay, &box_dir),
+            make_root(2, "200", SyncMode::OnlineOnly, &carved_dir),
+            make_root(3, "300", SyncMode::OnlineOnly, &standalone_dir),
+        ];
+
+        let top1 = state.top_level_sync_roots_cached(&roots);
+        assert_eq!(top1.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(state.root_nesting_cache.recompute_count, 1);
+
+        // Repeated calls with identical roots must reuse cached nesting (zero recomputations).
+        let children = state.child_online_only_roots_cached(&roots, 1);
+        assert_eq!(children.iter().map(|r| r.id).collect::<Vec<_>>(), vec![2]);
+        let _ = state.top_level_sync_roots_cached(&roots);
+        assert_eq!(state.root_nesting_cache.recompute_count, 1);
+        assert_eq!(
+            state
+                .root_nesting_cache
+                .enclosing_disk_root_by_child_id
+                .get(&2),
+            Some(&1)
+        );
+        assert_eq!(
+            state
+                .root_nesting_cache
+                .enclosing_disk_root_by_child_id
+                .get(&3),
+            None
+        );
+
+        // Changing roots invalidates the fingerprint and recomputes exactly once.
+        let mut updated_roots = roots;
+        updated_roots.pop();
+        let top2 = state.top_level_sync_roots_cached(&updated_roots);
+        assert_eq!(top2.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(state.root_nesting_cache.recompute_count, 2);
+    }
+
+    #[test]
+    fn test_zero_60fps_animated_progress_bars_in_ui_views() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src_dir];
+        let mut offenders = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let code_part = text.split("#[cfg(test)]").next().unwrap_or(&text);
+                    for (idx, line) in code_part.lines().enumerate() {
+                        let trimmed = line.trim();
+                        if trimmed.starts_with("//") {
+                            continue;
+                        }
+                        if trimmed.contains(".animate(true)") {
+                            offenders.push(format!("{}:{}", p.display(), idx + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "found unthrottled 60-FPS `.animate(true)` ProgressBar(s) in UI render code: {offenders:?}"
+        );
     }
 }

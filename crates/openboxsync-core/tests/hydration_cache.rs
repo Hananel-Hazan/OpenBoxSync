@@ -1485,3 +1485,240 @@ async fn test_clean_read_cache_blocks_persist_across_restarts_and_enforce_expiry
         assert_eq!(mgr3.clean_blocks_disk_bytes().await.unwrap(), 0);
     }
 }
+
+#[tokio::test]
+async fn test_concurrent_cow_save_blocks_duplicate_upload_for_same_rel_and_box_id() {
+    use std::sync::Mutex as StdMutex;
+
+    let tmp = TempDir::new().unwrap();
+    let (app_paths, store, root, _mount_dir) = setup_env(&tmp);
+    let server = MockServer::start().await;
+
+    let orig = b"version-1-content".to_vec();
+    let v2 = b"version-2-from-save-1".to_vec();
+    let v3 = b"version-3-from-rapid-cow-save-2".to_vec();
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-cow/content"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"1\"")
+                .set_body_bytes(orig.clone()),
+        )
+        .mount(&server)
+        .await;
+
+    let in_flight_uploads = Arc::new(AtomicUsize::new(0));
+    let max_concurrent_uploads = Arc::new(AtomicUsize::new(0));
+    let seen_if_match: Arc<StdMutex<Vec<Option<String>>>> = Arc::new(StdMutex::new(Vec::new()));
+    let upload_seq = Arc::new(AtomicUsize::new(0));
+
+    struct SerializedUploadResponder {
+        in_flight: Arc<AtomicUsize>,
+        max_concurrent: Arc<AtomicUsize>,
+        seen_if_match: Arc<StdMutex<Vec<Option<String>>>>,
+        upload_seq: Arc<AtomicUsize>,
+    }
+    impl Respond for SerializedUploadResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
+            let if_match = request
+                .headers
+                .get("if-match")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            self.seen_if_match.lock().unwrap().push(if_match);
+            let seq = self.upload_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let next_etag = (seq + 1).to_string();
+            let resp = ResponseTemplate::new(201)
+                .set_delay(Duration::from_millis(220))
+                .set_body_json(serde_json::json!({
+                    "entries": [{
+                        "type": "file",
+                        "id": "f-cow",
+                        "name": "doc.txt",
+                        "etag": next_etag,
+                        "size": 24,
+                        "sha1": "0000000000000000000000000000000000000000",
+                        "parent": { "id": "1000", "type": "folder" }
+                    }]
+                }));
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            resp
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/f-cow/content"))
+        .respond_with(SerializedUploadResponder {
+            in_flight: Arc::clone(&in_flight_uploads),
+            max_concurrent: Arc::clone(&max_concurrent_uploads),
+            seen_if_match: Arc::clone(&seen_if_match),
+            upload_seq: Arc::clone(&upload_seq),
+        })
+        .mount(&server)
+        .await;
+
+    let mgr = HydrationCacheManager::open(
+        app_paths,
+        Arc::clone(&store),
+        make_client(&server),
+        HydrationConfig::default(),
+    )
+    .unwrap();
+
+    let spec = RemoteFileSpec {
+        sync_root_id: root.id,
+        box_file_id: "f-cow".to_string(),
+        parent_box_id: root.box_folder_id.clone(),
+        rel_path: "doc.txt".to_string(),
+        size: orig.len() as u64,
+        sha1: Some(sha1_hex(&orig)),
+        etag: Some("1".to_string()),
+        content_modified_at: None,
+    };
+
+    // Save 1 stages v2 and begins uploading with If-Match: "1".
+    let w1 = mgr.open_writable_existing(&spec, true).await.unwrap();
+    w1.write_at(0, &v2).unwrap();
+    w1.sync_and_close().unwrap();
+
+    let mgr_u1 = Arc::clone(&mgr);
+    let upload1_task =
+        tokio::spawn(async move { mgr_u1.flush_dirty_file(root.id, "doc.txt").await });
+
+    // Wait briefly so Upload 1 enters HTTP flight.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Rapid COW atomic save 2 replaces `doc.txt` with a NEW `.stg` path while Upload 1 is still in flight!
+    let scr2 = mgr.create_scratch_file(root.id).await.unwrap();
+    fs::write(&scr2, &v3).unwrap();
+    mgr.adopt_scratch_into_dirty_staging(
+        root.id,
+        &root.box_folder_id,
+        "doc.txt",
+        &scr2,
+        Some(&spec),
+    )
+    .await
+    .unwrap();
+
+    // A second flush invoked right away MUST skip (not launch a duplicate concurrent upload with stale If-Match)!
+    let mid_outcome = mgr.flush_dirty_file(root.id, "doc.txt").await.unwrap();
+    assert!(
+        matches!(mid_outcome, DirtyFlushOutcome::SkippedOpenHandle),
+        "rapid COW save during active upload must defer instead of racing with stale If-Match, got {mid_outcome:?}"
+    );
+
+    let up1_res = upload1_task.await.unwrap().unwrap();
+    assert!(matches!(up1_res, DirtyFlushOutcome::Uploaded { .. }));
+
+    // Now Upload 2 flushes cleanly on top of the updated ETag `"2"`!
+    let up2_res = mgr.flush_dirty_file(root.id, "doc.txt").await.unwrap();
+    assert!(matches!(up2_res, DirtyFlushOutcome::Uploaded { .. }));
+
+    let seen = seen_if_match.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].as_deref(), Some("1"));
+    assert_eq!(seen[1].as_deref(), Some("2"));
+    assert_eq!(max_concurrent_uploads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_pin_file_offline_drops_migration_lock_during_download_and_cleans_cancelled_tmp() {
+    let tmp = TempDir::new().unwrap();
+    let (app_paths, store, root, _mount_dir) = setup_env(&tmp);
+    let server = MockServer::start().await;
+
+    let payload = deterministic_payload(32 * 1024, 9);
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-slow-pin/content"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(350))
+                .insert_header("ETag", "\"7\"")
+                .set_body_bytes(payload.clone()),
+        )
+        .mount(&server)
+        .await;
+
+    let mgr = HydrationCacheManager::open(
+        app_paths,
+        Arc::clone(&store),
+        make_client(&server),
+        HydrationConfig::default(),
+    )
+    .unwrap();
+
+    let spec = RemoteFileSpec {
+        sync_root_id: root.id,
+        box_file_id: "f-slow-pin".to_string(),
+        parent_box_id: root.box_folder_id.clone(),
+        rel_path: "slow_pin.bin".to_string(),
+        size: payload.len() as u64,
+        sha1: Some(sha1_hex(&payload)),
+        etag: Some("7".to_string()),
+        content_modified_at: None,
+    };
+
+    // 1. Start slow `pin_file_offline` and verify `move_cache_dir` does NOT block on the download.
+    let mgr_pin = Arc::clone(&mgr);
+    let spec_c = spec.clone();
+    let pin_task = tokio::spawn(async move { mgr_pin.pin_file_offline(&spec_c).await });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let moved_cache_dir = tmp.path().join("RelocatedCache");
+    let move_start = std::time::Instant::now();
+    mgr.move_cache_dir(&moved_cache_dir).await.unwrap();
+    let move_elapsed = move_start.elapsed();
+    assert!(
+        move_elapsed < Duration::from_millis(220),
+        "move_cache_dir must not block on pin_file_offline network download (took {move_elapsed:?})"
+    );
+
+    let pinned = pin_task.await.unwrap().unwrap();
+    let pin_path = PathBuf::from(pinned.pinned_path.expect("pinned_path populated"));
+    assert!(
+        pin_path.starts_with(&moved_cache_dir),
+        "completed pin should land inside relocated cache dir: {}",
+        pin_path.display()
+    );
+    assert_eq!(fs::read(&pin_path).unwrap(), payload);
+
+    // 2. Cancel another slow `pin_file_offline` mid-download and verify zero `.tmp.` / `.dl.pin` files leak.
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-cancel-pin/content"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(5))
+                .insert_header("ETag", "\"1\"")
+                .set_body_bytes(payload.clone()),
+        )
+        .mount(&server)
+        .await;
+    let cancel_spec = RemoteFileSpec {
+        box_file_id: "f-cancel-pin".to_string(),
+        rel_path: "cancel_pin.bin".to_string(),
+        etag: Some("1".to_string()),
+        ..spec
+    };
+    let cancel_res = tokio::time::timeout(
+        Duration::from_millis(80),
+        mgr.pin_file_offline(&cancel_spec),
+    )
+    .await;
+    assert!(cancel_res.is_err(), "expected timeout cancellation");
+
+    let pin_dir = moved_cache_dir.join("pinned");
+    let leftovers: Vec<String> = fs::read_dir(&pin_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp.") || name.ends_with(".dl.pin"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "cancelled pin download must not leak temp files, found: {leftovers:?}"
+    );
+}

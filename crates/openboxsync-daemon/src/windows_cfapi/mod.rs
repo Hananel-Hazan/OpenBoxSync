@@ -84,11 +84,36 @@ pub struct OnlineOnlyMountHandle {
     root_id: i64,
     mountpoint: PathBuf,
     connection_key: CF_CONNECTION_KEY,
-    /// Owned `Arc::into_raw` address kept alive until strictly AFTER `CfDisconnectSyncRoot` returns.
+    /// Owned `Arc::into_raw` address kept alive until strictly AFTER `CfDisconnectSyncRoot` succeeds.
     callback_ctx_addr: usize,
     provider: Arc<CfApiSyncRootProvider>,
     shutdown_tx: watch::Sender<bool>,
-    sweeper_task: JoinHandle<()>,
+    sweeper_task: Option<JoinHandle<()>>,
+    disconnected: bool,
+}
+
+impl Drop for OnlineOnlyMountHandle {
+    fn drop(&mut self) {
+        if self.disconnected {
+            return;
+        }
+        self.disconnected = true;
+        let _ = self.shutdown_tx.send(true);
+        self.provider.active_fetches.cancel_all();
+        self.provider.core.progress.cancel_all();
+        if let Some(task) = self.sweeper_task.take() {
+            task.abort();
+        }
+        let conn_key = self.connection_key;
+        let ctx_addr = self.callback_ctx_addr;
+        if ffi::disconnect_sync_root(conn_key).is_ok() {
+            // SAFETY: `CfDisconnectSyncRoot` succeeded and guarantees all active callbacks have
+            // exited before returning, so releasing the callback context `Arc` now is sound.
+            unsafe {
+                drop(Arc::from_raw(ctx_addr as *const CfApiSyncRootProvider));
+            }
+        }
+    }
 }
 
 impl OnlineOnlyMountHandle {
@@ -125,37 +150,69 @@ impl OnlineOnlyMountHandle {
             rt_handle,
         );
 
-        let ctx_ptr = Arc::into_raw(Arc::clone(&provider));
-        let ctx_addr = ctx_ptr as usize;
         let mp_for_connect = mountpoint.clone();
+        let provider_for_connect = Arc::clone(&provider);
 
-        let connect_res = tokio::task::spawn_blocking(move || -> io::Result<CF_CONNECTION_KEY> {
-            ffi::register_sync_root(&mp_for_connect, root_id, &box_folder_id)?;
-            let callbacks = CfApiSyncRootProvider::callback_table();
-            // SAFETY: `ctx_addr` comes from `Arc::into_raw(provider)` and is only freed strictly
-            // after `disconnect_sync_root` returns (or immediately on connect error below).
-            unsafe {
-                ffi::connect_sync_root(&mp_for_connect, &callbacks, ctx_addr as *const c_void)
-            }
-        })
-        .await
-        .map_err(|e| FuseMountError::MountFailed {
-            mountpoint: mountpoint.display().to_string(),
-            reason: e.to_string(),
-        })?;
-
-        let connection_key = match connect_res {
-            Ok(key) => key,
-            Err(err) => {
-                // Balance `Arc::into_raw` cleanly when `CfConnectSyncRoot` fails.
-                unsafe {
-                    drop(Arc::from_raw(ctx_addr as *const CfApiSyncRootProvider));
+        let connect_res =
+            tokio::task::spawn_blocking(move || -> io::Result<(CF_CONNECTION_KEY, usize)> {
+                ffi::register_sync_root(&mp_for_connect, root_id, &box_folder_id)?;
+                let callbacks = CfApiSyncRootProvider::callback_table();
+                let ctx_addr = Arc::into_raw(provider_for_connect) as usize;
+                // SAFETY: `ctx_addr` comes from `Arc::into_raw` and is only freed strictly
+                // after `disconnect_sync_root` succeeds (or immediately on connect error below).
+                match unsafe {
+                    ffi::connect_sync_root(&mp_for_connect, &callbacks, ctx_addr as *const c_void)
+                } {
+                    Ok(key) => Ok((key, ctx_addr)),
+                    Err(err) => {
+                        unsafe {
+                            drop(Arc::from_raw(ctx_addr as *const CfApiSyncRootProvider));
+                        }
+                        Err(err)
+                    }
                 }
+            })
+            .await
+            .map_err(|e| FuseMountError::MountFailed {
+                mountpoint: mountpoint.display().to_string(),
+                reason: e.to_string(),
+            })?;
+
+        let (connection_key, ctx_addr) = match connect_res {
+            Ok(pair) => pair,
+            Err(err) => {
                 return Err(FuseMountError::MountFailed {
                     mountpoint: mountpoint.display().to_string(),
                     reason: err.to_string(),
                 });
             }
+        };
+
+        // Guard against cancellation or panic between `CfConnectSyncRoot` and returning `Self`
+        // so a connected callback context can never leak.
+        struct ConnectRollbackGuard {
+            connection_key: Option<CF_CONNECTION_KEY>,
+            ctx_addr: usize,
+        }
+        impl ConnectRollbackGuard {
+            fn disarm(&mut self) {
+                self.connection_key = None;
+            }
+        }
+        impl Drop for ConnectRollbackGuard {
+            fn drop(&mut self) {
+                if let Some(conn_key) = self.connection_key.take() {
+                    if ffi::disconnect_sync_root(conn_key).is_ok() {
+                        unsafe {
+                            drop(Arc::from_raw(self.ctx_addr as *const CfApiSyncRootProvider));
+                        }
+                    }
+                }
+            }
+        }
+        let mut connect_guard = ConnectRollbackGuard {
+            connection_key: Some(connection_key),
+            ctx_addr,
         };
 
         // Reconcile unclean-reboot placeholders first (never dehydrating dirty edits), then
@@ -190,6 +247,7 @@ impl OnlineOnlyMountHandle {
             "connected native Windows CfApi OnlineOnly sync root"
         );
 
+        connect_guard.disarm();
         Ok(Self {
             root_id,
             mountpoint,
@@ -197,7 +255,8 @@ impl OnlineOnlyMountHandle {
             callback_ctx_addr: ctx_addr,
             provider,
             shutdown_tx,
-            sweeper_task,
+            sweeper_task: Some(sweeper_task),
+            disconnected: false,
         })
     }
 
@@ -244,22 +303,33 @@ impl OnlineOnlyMountHandle {
         self.provider.cached_inode_count().await
     }
 
-    pub async fn disconnect(self, also_unregister: bool) -> io::Result<()> {
+    pub async fn disconnect(mut self, also_unregister: bool) -> io::Result<()> {
         let _ = self.shutdown_tx.send(true);
         self.provider.active_fetches.cancel_all();
         self.provider.core.progress.cancel_all();
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.sweeper_task).await;
+        if let Some(task) = self.sweeper_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        }
 
+        self.disconnected = true;
         let conn_key = self.connection_key;
         let ctx_addr = self.callback_ctx_addr;
         let mp = self.mountpoint.clone();
 
         tokio::task::spawn_blocking(move || {
             let disc_res = ffi::disconnect_sync_root(conn_key);
-            // SAFETY: `CfDisconnectSyncRoot` guarantees all active callbacks have exited before
-            // returning, so releasing the callback context `Arc` now is strictly sound.
-            unsafe {
-                drop(Arc::from_raw(ctx_addr as *const CfApiSyncRootProvider));
+            if disc_res.is_ok() {
+                // SAFETY: `CfDisconnectSyncRoot` succeeded and guarantees all active callbacks
+                // have exited before returning, so releasing the callback context `Arc` is sound.
+                unsafe {
+                    drop(Arc::from_raw(ctx_addr as *const CfApiSyncRootProvider));
+                }
+            } else {
+                tracing::warn!(
+                    connection_key = conn_key,
+                    error = ?disc_res,
+                    "CfDisconnectSyncRoot failed; retaining callback context Arc to avoid UAF"
+                );
             }
             if also_unregister {
                 let unreg_res = ffi::unregister_sync_root(&mp);
@@ -324,11 +394,11 @@ impl OnlineOnlyMountManager {
     }
 
     pub async fn cached_inode_count(&self, root_id: i64) -> Option<usize> {
-        let guard = self.mounts.lock().await;
-        match guard.get(&root_id) {
-            Some(h) => Some(h.cached_inode_count().await),
-            None => None,
-        }
+        let provider = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.provider))
+        }?;
+        Some(provider.cached_inode_count().await)
     }
 
     pub async fn sync_mounts(
@@ -389,13 +459,16 @@ impl OnlineOnlyMountManager {
         let per_mount_meta_budget =
             effective_per_mount_metadata_budget(self.config.max_metadata_entries, total_desired);
 
-        let already_mounted: HashSet<i64> = {
+        let (already_mounted, existing_providers): (HashSet<i64>, Vec<Arc<CfApiSyncRootProvider>>) = {
             let guard = self.mounts.lock().await;
-            for h in guard.values() {
-                h.update_max_metadata_entries(per_mount_meta_budget).await;
-            }
-            guard.keys().copied().collect()
+            (
+                guard.keys().copied().collect(),
+                guard.values().map(|h| Arc::clone(&h.provider)).collect(),
+            )
         };
+        for p in existing_providers {
+            p.update_max_metadata_entries(per_mount_meta_budget).await;
+        }
 
         let mut by_depth: BTreeMap<usize, Vec<(i64, SyncRoot)>> = BTreeMap::new();
         for (rid, root) in desired {
@@ -496,17 +569,29 @@ impl OnlineOnlyMountManager {
     }
 
     pub async fn invalidate_root(&self, root_id: i64) {
-        let guard = self.mounts.lock().await;
-        if let Some(h) = guard.get(&root_id) {
-            h.invalidate_all_metadata().await;
+        let provider_opt = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.provider))
+        };
+        if let Some(provider) = provider_opt {
+            provider.apply_box_events(&[], true).await;
         }
     }
 
     pub async fn refresh_all_overlays(&self) {
-        let guard = self.mounts.lock().await;
-        for h in guard.values() {
-            h.refresh_overlay();
+        let providers: Vec<Arc<CfApiSyncRootProvider>> = {
+            let guard = self.mounts.lock().await;
+            guard.values().map(|h| Arc::clone(&h.provider)).collect()
+        };
+        if providers.is_empty() {
+            return;
         }
+        let _ = tokio::task::spawn_blocking(move || {
+            for p in providers {
+                p.refresh_overlay();
+            }
+        })
+        .await;
     }
 
     pub async fn invalidate_for_ignore_change(&self, target_root_id: Option<i64>) {
@@ -515,26 +600,37 @@ impl OnlineOnlyMountManager {
             tokio::task::spawn_blocking(move || compile_shared_global_ignore(&store_c))
                 .await
                 .unwrap_or(None);
-        let guard = self.mounts.lock().await;
-        for (&rid, h) in guard.iter() {
-            if target_root_id.is_none_or(|tid| tid == rid) {
-                h.invalidate_for_ignore_change_with_shared(shared_global_ignore.clone())
-                    .await;
-            }
+        let providers: Vec<Arc<CfApiSyncRootProvider>> = {
+            let guard = self.mounts.lock().await;
+            guard
+                .iter()
+                .filter(|(&rid, _)| target_root_id.is_none_or(|tid| tid == rid))
+                .map(|(_, h)| Arc::clone(&h.provider))
+                .collect()
+        };
+        for p in providers {
+            p.invalidate_for_ignore_change_with_shared(shared_global_ignore.clone())
+                .await;
         }
     }
 
     pub async fn apply_remote_events(&self, events: &[BoxEvent], full_invalidation: bool) {
-        let guard = self.mounts.lock().await;
-        for h in guard.values() {
-            h.apply_box_events(events, full_invalidation).await;
+        let providers: Vec<Arc<CfApiSyncRootProvider>> = {
+            let guard = self.mounts.lock().await;
+            guard.values().map(|h| Arc::clone(&h.provider)).collect()
+        };
+        for p in providers {
+            p.apply_box_events(events, full_invalidation).await;
         }
     }
 
     pub async fn cancel_hydration(&self, root_id: i64, box_file_id: &str) -> bool {
-        let guard = self.mounts.lock().await;
-        if let Some(h) = guard.get(&root_id) {
-            h.cancel_hydration(box_file_id).await
+        let provider_opt = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.provider))
+        };
+        if let Some(provider) = provider_opt {
+            provider.cancel_hydration(box_file_id).await
         } else {
             false
         }
@@ -577,8 +673,12 @@ impl OnlineOnlyMountManager {
         Some(provider.resolve_box_item_for_rel_path(rel_path).await)
     }
 
-    pub async fn flush_dirty_rel_path(&self, _root_id: i64, _rel_path: &str) -> Option<bool> {
-        None
+    pub async fn flush_dirty_rel_path(&self, root_id: i64, rel_path: &str) -> Option<bool> {
+        let provider = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.provider))
+        }?;
+        Some(provider.flush_dirty_rel_path(rel_path).await)
     }
 }
 

@@ -341,131 +341,177 @@ where
             unreadable: Vec<String>,
         }
 
-        let worker_outputs: Vec<ParallelWorkerOutput> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
-                let q_ref = &queue_lock;
-                let cv_ref = &queue_cv;
-                let err_ref = &fatal_err;
-                let dirs_ref = &shared_dirs;
-                let entries_ref = &shared_entries;
-                let bytes_ref = &shared_bytes;
-                let prog_ref = &progress_lock;
-                handles.push(scope.spawn(move || {
-                    let mut out = ParallelWorkerOutput {
-                        entries: Vec::new(),
-                        collisions: Vec::new(),
-                        invalid_names: Vec::new(),
-                        unreadable: Vec::new(),
-                    };
-                    loop {
-                        let work = {
-                            let mut q = q_ref.lock().unwrap_or_else(|e| e.into_inner());
-                            loop {
-                                if q.aborted || cancel.is_some_and(CancelSignal::is_cancelled) {
+        struct ActiveWorkerGuard<'a> {
+            queue: &'a std::sync::Mutex<ParallelScanQueue>,
+            cv: &'a std::sync::Condvar,
+            armed: bool,
+        }
+
+        impl Drop for ActiveWorkerGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    q.active_workers = q.active_workers.saturating_sub(1);
+                    if std::thread::panicking() {
+                        q.aborted = true;
+                    }
+                    self.cv.notify_all();
+                }
+            }
+        }
+
+        let worker_results: Result<Vec<ParallelWorkerOutput>, ReconcileError> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    let q_ref = &queue_lock;
+                    let cv_ref = &queue_cv;
+                    let err_ref = &fatal_err;
+                    let dirs_ref = &shared_dirs;
+                    let entries_ref = &shared_entries;
+                    let bytes_ref = &shared_bytes;
+                    let prog_ref = &progress_lock;
+                    handles.push(scope.spawn(move || {
+                        let mut out = ParallelWorkerOutput {
+                            entries: Vec::new(),
+                            collisions: Vec::new(),
+                            invalid_names: Vec::new(),
+                            unreadable: Vec::new(),
+                        };
+                        loop {
+                            let work = {
+                                let mut q = q_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if q.aborted || cancel.is_some_and(CancelSignal::is_cancelled) {
+                                        q.aborted = true;
+                                        cv_ref.notify_all();
+                                        return out;
+                                    }
+                                    if let Some(item) = q.pending.pop_front() {
+                                        q.active_workers += 1;
+                                        break Some(item);
+                                    }
+                                    if q.active_workers == 0 {
+                                        cv_ref.notify_all();
+                                        break None;
+                                    }
+                                    q = cv_ref.wait(q).unwrap_or_else(|e| e.into_inner());
+                                }
+                            };
+                            let Some((dir_path, dir_rel, dir_ignore)) = work else {
+                                break;
+                            };
+                            let mut active_guard = ActiveWorkerGuard {
+                                queue: q_ref,
+                                cv: cv_ref,
+                                armed: true,
+                            };
+                            let scan_res =
+                                read_and_filter_dir_children_with_boxignore_policy_lookup(
+                                    &dir_path,
+                                    &dir_rel,
+                                    dir_ignore,
+                                    is_tracked,
+                                    existing_remote_name,
+                                    name_cfg,
+                                    trust_posix_inodes,
+                                );
+                            match scan_res {
+                                Ok((eff_ignore, batch)) => {
+                                    out.collisions.extend(batch.collisions);
+                                    out.invalid_names.extend(batch.invalid_names);
+                                    out.unreadable.extend(batch.unreadable);
+                                    let mut new_dirs = Vec::new();
+                                    let mut added_entries = 0usize;
+                                    let mut added_bytes = 0u64;
+                                    for (full_path, snap) in batch.kept {
+                                        let is_dir = snap.item_type == ItemType::Folder;
+                                        if !is_dir {
+                                            added_bytes = added_bytes.saturating_add(snap.size);
+                                        }
+                                        if is_dir {
+                                            let rel_path = snap.rel_path.clone();
+                                            out.entries.push(snap);
+                                            new_dirs.push((
+                                                full_path,
+                                                rel_path,
+                                                Arc::clone(&eff_ignore),
+                                            ));
+                                        } else {
+                                            out.entries.push(snap);
+                                        }
+                                        added_entries += 1;
+                                    }
+                                    {
+                                        let mut q = q_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                        q.active_workers = q.active_workers.saturating_sub(1);
+                                        active_guard.armed = false;
+                                        if !new_dirs.is_empty() && !q.aborted {
+                                            q.pending.extend(new_dirs);
+                                            cv_ref.notify_all();
+                                        } else if q.pending.is_empty() && q.active_workers == 0 {
+                                            cv_ref.notify_all();
+                                        }
+                                    }
+                                    let d_now = dirs_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let e_now = entries_ref
+                                        .fetch_add(added_entries, Ordering::Relaxed)
+                                        + added_entries;
+                                    let b_now = bytes_ref.fetch_add(added_bytes, Ordering::Relaxed)
+                                        + added_bytes;
+                                    if d_now.is_multiple_of(250) {
+                                        if let Ok(mut cb) = prog_ref.try_lock() {
+                                            (*cb)(LocalScanProgress {
+                                                dirs_scanned: d_now,
+                                                entries_found: e_now,
+                                                total_bytes: b_now,
+                                                current_path: (!dir_rel.is_empty())
+                                                    .then_some(dir_rel),
+                                            });
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    {
+                                        let mut guard =
+                                            err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                        if guard.is_none() {
+                                            *guard = Some(err);
+                                        }
+                                    }
+                                    let mut q = q_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                    q.active_workers = q.active_workers.saturating_sub(1);
+                                    active_guard.armed = false;
                                     q.aborted = true;
                                     cv_ref.notify_all();
                                     return out;
                                 }
-                                if let Some(item) = q.pending.pop_front() {
-                                    q.active_workers += 1;
-                                    break Some(item);
-                                }
-                                if q.active_workers == 0 {
-                                    cv_ref.notify_all();
-                                    break None;
-                                }
-                                q = cv_ref.wait(q).unwrap_or_else(|e| e.into_inner());
                             }
-                        };
-                        let Some((dir_path, dir_rel, dir_ignore)) = work else {
-                            break;
-                        };
-                        let scan_res = read_and_filter_dir_children_with_boxignore_policy_lookup(
-                            &dir_path,
-                            &dir_rel,
-                            dir_ignore,
-                            is_tracked,
-                            existing_remote_name,
-                            name_cfg,
-                            trust_posix_inodes,
-                        );
-                        match scan_res {
-                            Ok((eff_ignore, batch)) => {
-                                out.collisions.extend(batch.collisions);
-                                out.invalid_names.extend(batch.invalid_names);
-                                out.unreadable.extend(batch.unreadable);
-                                let mut new_dirs = Vec::new();
-                                let mut added_entries = 0usize;
-                                let mut added_bytes = 0u64;
-                                for (full_path, snap) in batch.kept {
-                                    let is_dir = snap.item_type == ItemType::Folder;
-                                    if !is_dir {
-                                        added_bytes = added_bytes.saturating_add(snap.size);
-                                    }
-                                    if is_dir {
-                                        let rel_path = snap.rel_path.clone();
-                                        out.entries.push(snap);
-                                        new_dirs.push((
-                                            full_path,
-                                            rel_path,
-                                            Arc::clone(&eff_ignore),
-                                        ));
-                                    } else {
-                                        out.entries.push(snap);
-                                    }
-                                    added_entries += 1;
-                                }
-                                {
-                                    let mut q = q_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                    q.active_workers = q.active_workers.saturating_sub(1);
-                                    if !new_dirs.is_empty() && !q.aborted {
-                                        q.pending.extend(new_dirs);
-                                        cv_ref.notify_all();
-                                    } else if q.pending.is_empty() && q.active_workers == 0 {
-                                        cv_ref.notify_all();
-                                    }
-                                }
-                                let d_now = dirs_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                                let e_now = entries_ref.fetch_add(added_entries, Ordering::Relaxed)
-                                    + added_entries;
-                                let b_now = bytes_ref.fetch_add(added_bytes, Ordering::Relaxed)
-                                    + added_bytes;
-                                if d_now.is_multiple_of(250) {
-                                    if let Ok(mut cb) = prog_ref.try_lock() {
-                                        (*cb)(LocalScanProgress {
-                                            dirs_scanned: d_now,
-                                            entries_found: e_now,
-                                            total_bytes: b_now,
-                                            current_path: (!dir_rel.is_empty()).then_some(dir_rel),
-                                        });
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                {
-                                    let mut guard =
-                                        err_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                    if guard.is_none() {
-                                        *guard = Some(err);
-                                    }
-                                }
-                                let mut q = q_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                q.active_workers = q.active_workers.saturating_sub(1);
-                                q.aborted = true;
-                                cv_ref.notify_all();
-                                return out;
+                        }
+                        out
+                    }));
+                }
+                let mut outputs = Vec::with_capacity(handles.len());
+                let mut panic_err: Option<ReconcileError> = None;
+                for h in handles {
+                    match h.join() {
+                        Ok(out) => outputs.push(out),
+                        Err(_) => {
+                            if panic_err.is_none() {
+                                panic_err = Some(ReconcileError::Io(io::Error::other(
+                                    "local scan worker thread panicked",
+                                )));
                             }
                         }
                     }
-                    out
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("local scan worker thread panicked"))
-                .collect()
-        });
+                }
+                if let Some(err) = panic_err {
+                    Err(err)
+                } else {
+                    Ok(outputs)
+                }
+            });
+        let worker_outputs = worker_results?;
 
         if let Some(err) = fatal_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(err);
@@ -2048,7 +2094,7 @@ pub(super) fn should_fallback_for_scoped_deletes(
 
     if !trust_inodes {
         for (box_id, rel_path) in &deletes {
-            if fs::symlink_metadata(root_dir.join(rel_path)).is_ok() {
+            if fs::symlink_metadata(rel_path_to_local_path(root_dir, rel_path)).is_ok() {
                 return true;
             }
             let Some(base) = base_by_id.get(box_id) else {
@@ -2067,7 +2113,7 @@ pub(super) fn should_fallback_for_scoped_deletes(
 
     for (box_id, rel_path) in deletes {
         // 1. Re-stat last known path: if it still exists on disk, do not delete remotely.
-        if fs::symlink_metadata(root_dir.join(rel_path)).is_ok() {
+        if fs::symlink_metadata(rel_path_to_local_path(root_dir, rel_path)).is_ok() {
             return true;
         }
         // 2. Collect recorded `(dev, ino)` to check whether it moved outside the scanned prefixes.
@@ -2085,6 +2131,58 @@ pub(super) fn should_fallback_for_scoped_deletes(
     any_inode_present_in_root(root_dir, base_ignore, &missing_inodes)
 }
 
+/// Async wrapper around [`should_fallback_for_scoped_deletes`] that short-circuits with zero
+/// thread hops when no `DeleteRemote` actions exist and offloads the disk/inode walk to
+/// `tokio::task::spawn_blocking` otherwise.
+pub(super) async fn should_fallback_for_scoped_deletes_async(
+    root_dir: &Path,
+    base_ignore: &IgnoreFilter,
+    baseline: &[TrackedItem],
+    actions: &[SyncAction],
+    trust_inodes: bool,
+) -> bool {
+    let delete_targets: Vec<(String, String)> = actions
+        .iter()
+        .filter_map(|a| match a {
+            SyncAction::DeleteRemote {
+                box_id, rel_path, ..
+            } => Some((box_id.clone(), rel_path.clone())),
+            _ => None,
+        })
+        .collect();
+    if delete_targets.is_empty() {
+        return false;
+    }
+    let needed_ids: HashSet<&str> = delete_targets.iter().map(|(id, _)| id.as_str()).collect();
+    let needed_baseline: Vec<TrackedItem> = baseline
+        .iter()
+        .filter(|b| needed_ids.contains(b.box_id.as_str()))
+        .cloned()
+        .collect();
+    let delete_actions: Vec<SyncAction> = delete_targets
+        .into_iter()
+        .map(|(box_id, rel_path)| SyncAction::DeleteRemote {
+            box_id,
+            rel_path,
+            item_type: ItemType::File,
+            etag: None,
+        })
+        .collect();
+    let root_dir_owned = root_dir.to_path_buf();
+    let ignore_owned = base_ignore.clone();
+    tokio::task::spawn_blocking(move || {
+        should_fallback_for_scoped_deletes(
+            &root_dir_owned,
+            &ignore_owned,
+            &needed_baseline,
+            &delete_actions,
+            trust_inodes,
+        )
+    })
+    .await
+    .unwrap_or(true)
+}
+
 /// Metadata-only walk (zero hashing, zero Box API calls) checking whether any `(dev, ino)`
 /// in `needles` still exists anywhere inside `root_dir`.
 pub(super) fn any_inode_present_in_root(
@@ -2099,11 +2197,13 @@ pub(super) fn any_inode_present_in_root(
         vec![(root_dir.to_path_buf(), String::new(), base_ignore.clone())];
     while let Some((dir_path, dir_rel, mut dir_ignore)) = stack.pop() {
         if !dir_rel.is_empty() {
-            if let Ok(content) = fs::read_to_string(dir_path.join(BOXIGNORE_FILENAME)) {
+            if let Ok(content) =
+                fs::read_to_string(to_os_fs_path(&dir_path.join(BOXIGNORE_FILENAME)))
+            {
                 dir_ignore.add_boxignore_file(&dir_rel, &content);
             }
         }
-        let Ok(rd) = fs::read_dir(&dir_path) else {
+        let Ok(rd) = fs::read_dir(to_os_fs_path(&dir_path)) else {
             continue;
         };
         for child_res in rd {
@@ -2114,8 +2214,19 @@ pub(super) fn any_inode_present_in_root(
             let Some(name) = file_name_os.to_str() else {
                 continue;
             };
+            let rel_path = if dir_rel.is_empty() {
+                name.to_string()
+            } else {
+                format!("{dir_rel}/{name}")
+            };
+            // Check built-in/DB exclusion rules lexically BEFORE `symlink_metadata` so excluded
+            // subtrees and nested `OnlineOnly` FUSE mounts never trigger VFS `lstat`.
+            if dir_ignore.matches_builtin_or_db_exclusion_local(&rel_path) {
+                continue;
+            }
             let full_path = child.path();
-            let Ok(meta) = fs::symlink_metadata(&full_path) else {
+            let os_full = to_os_fs_path(&full_path);
+            let Ok(meta) = fs::symlink_metadata(&os_full) else {
                 continue;
             };
             if meta.file_type().is_symlink() {
@@ -2125,19 +2236,14 @@ pub(super) fn any_inode_present_in_root(
             if !is_dir && !meta.is_file() {
                 continue;
             }
-            let rel_path = if dir_rel.is_empty() {
-                name.to_string()
-            } else {
-                format!("{dir_rel}/{name}")
-            };
             if if is_dir {
-                dir_ignore.should_ignore_local_dir_on_disk(&rel_path, &full_path)
+                dir_ignore.should_ignore_local_dir_on_disk(&rel_path, &os_full)
             } else {
                 dir_ignore.should_ignore_local(&rel_path, false)
             } {
                 continue;
             }
-            if let Some(id) = file_identity_for_path(&full_path, Some(&meta)) {
+            if let Some(id) = file_identity_for_path(&os_full, Some(&meta)) {
                 if needles.contains(&(id.dev, id.ino)) {
                     return true;
                 }
@@ -2148,6 +2254,13 @@ pub(super) fn any_inode_present_in_root(
         }
     }
     false
+}
+
+pub(crate) async fn compute_sha1_hex_async(path: &Path) -> io::Result<String> {
+    let os_path = to_os_fs_path(path);
+    tokio::task::spawn_blocking(move || compute_sha1_hex_sync(&os_path))
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?
 }
 
 pub(crate) fn compute_sha1_hex_sync(path: &Path) -> io::Result<String> {
@@ -2168,7 +2281,8 @@ where
     C: Fn() -> bool,
     F: FnMut(u64),
 {
-    let mut file = File::open(path)?;
+    let os_path = to_os_fs_path(path);
+    let mut file = File::open(&os_path)?;
     advise_std_file_sequential(&file);
     let mut hasher = FastSha1::new();
     let mut buf = vec![0u8; DEFAULT_HASH_BUFFER_BYTES];
@@ -2468,5 +2582,94 @@ mod safe_namemap_scanner_tests {
         assert!(!by_rel.contains_key("new\\bad.txt"));
         assert_eq!(out.invalid_names.len(), 1);
         assert_eq!(out.invalid_names[0].skipped_rel_path, "new\\bad.txt");
+    }
+}
+
+#[cfg(test)]
+mod worker_safety_tests {
+    use super::*;
+    use crate::db::{ExclusionRule, ExclusionRuleType};
+    use crate::ignore::GlobalIgnoreConfig;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_parallel_scan_worker_panic_unblocks_siblings_and_returns_io_error() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        // Create enough top-level directories (>= PARALLEL_LOCAL_SCAN_MIN_TOP_DIRS) to engage
+        // the parallel Condvar worker pool.
+        for i in 0..8usize {
+            let sub = root.join(format!("dir_{i:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("file.txt"), b"hello").unwrap();
+        }
+
+        let ignore = IgnoreFilter::empty();
+        let panic_once = std::sync::atomic::AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root_owned = root.to_path_buf();
+
+        std::thread::spawn(move || {
+            let res = scan_local_subtree_checked_with_policy_and_lookup_and_progress(
+                &root_owned,
+                "",
+                &ignore,
+                &|_| false,
+                &|rel| {
+                    if rel == "dir_03/file.txt"
+                        && !panic_once.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        panic!("simulated local scan worker panic");
+                    }
+                    None
+                },
+                LocalScanNameConfig {
+                    policy: IncompatibleNamePolicy::Skip,
+                    preserve_tracked_invalid_names: true,
+                },
+                true,
+                None,
+                |_| {},
+            );
+            let _ = tx.send(res);
+        });
+
+        let res = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("parallel local scan must not deadlock when a worker thread panics");
+        assert!(
+            matches!(res, Err(ReconcileError::Io(_))),
+            "worker thread panic must return ReconcileError::Io, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn test_any_inode_present_in_root_skips_excluded_relpath_lexically() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("OnlineOnlyCarveOut")).unwrap();
+        let carved_file = root.join("OnlineOnlyCarveOut/remote.bin");
+        fs::write(&carved_file, b"carved-out-data").unwrap();
+        let meta = fs::symlink_metadata(&carved_file).unwrap();
+        let Some(id) = file_identity_for_path(&carved_file, Some(&meta)) else {
+            return;
+        };
+
+        let ignore = IgnoreFilter::from_global_and_exclusion_rules(
+            &GlobalIgnoreConfig::default(),
+            &[ExclusionRule {
+                id: 1,
+                sync_root_id: 1,
+                rule_type: ExclusionRuleType::RelPath,
+                pattern: "OnlineOnlyCarveOut".to_string(),
+                created_at: String::new(),
+            }],
+        );
+        let mut needles = HashSet::new();
+        needles.insert((id.dev, id.ino));
+        assert!(
+            !any_inode_present_in_root(root, &ignore, &needles),
+            "excluded/OnlineOnly carve-out prefix must be skipped lexically before touching children"
+        );
     }
 }

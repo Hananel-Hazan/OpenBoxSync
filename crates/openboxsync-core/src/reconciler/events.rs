@@ -1,6 +1,7 @@
 use super::planner::{is_equal_or_under_any_prefix, parent_rel_of};
 use super::scanner::{
-    ignore_for_rel_prefix, scan_local_direct_children_checked, should_fallback_for_scoped_deletes,
+    ignore_for_rel_prefix, scan_local_direct_children_checked,
+    should_fallback_for_scoped_deletes_async,
 };
 use super::*;
 
@@ -686,6 +687,7 @@ impl SyncEngine {
         let mut remote_by_id: HashMap<String, RemoteSnapshotEntry> = HashMap::new();
         let mut local_by_rel: HashMap<String, LocalSnapshotEntry> = HashMap::new();
         let mut direct_collisions: HashMap<String, CaseCollisionWarning> = HashMap::new();
+        let mut direct_invalid_names: HashMap<String, InvalidNameWarning> = HashMap::new();
         let mut direct_existing_rejected: HashMap<String, RejectedUpload> = HashMap::new();
         let mut unreadable_prefixes: Vec<String> = Vec::new();
 
@@ -830,18 +832,29 @@ impl SyncEngine {
 
             // 3. Direct local children (only for ActiveTwoWay).
             if scan_local {
-                let direct_scan = scan_local_direct_children_checked(
-                    &root_dir,
-                    &norm_folder_rel,
-                    &base_ignore,
-                    Some(&direct_tracked_rels),
-                    trust_inodes,
-                )?;
+                let root_dir_scan = root_dir.clone();
+                let norm_folder_rel_scan = norm_folder_rel.clone();
+                let base_ignore_scan = base_ignore.clone();
+                let direct_tracked_rels_scan = direct_tracked_rels.clone();
+                let direct_scan = tokio::task::spawn_blocking(move || {
+                    scan_local_direct_children_checked(
+                        &root_dir_scan,
+                        &norm_folder_rel_scan,
+                        &base_ignore_scan,
+                        Some(&direct_tracked_rels_scan),
+                        trust_inodes,
+                    )
+                })
+                .await
+                .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
                 for l in direct_scan.entries {
                     local_by_rel.insert(l.rel_path.clone(), l);
                 }
                 for col in direct_scan.case_collisions {
                     direct_collisions.insert(col.skipped_rel_path.clone(), col);
+                }
+                for inv in direct_scan.invalid_names {
+                    direct_invalid_names.insert(inv.skipped_rel_path.clone(), inv);
                 }
                 unreadable_prefixes.extend(direct_scan.unreadable_prefixes);
                 for rej in self.store.list_rejected_uploads_for_root(root.id)? {
@@ -856,7 +869,8 @@ impl SyncEngine {
             let existing_vec: Vec<RejectedUpload> =
                 direct_existing_rejected.into_values().collect();
             let col_vec: Vec<CaseCollisionWarning> = direct_collisions.into_values().collect();
-            self.sync_scan_warnings(root.id, &existing_vec, &col_vec, &[])?
+            let inv_vec: Vec<InvalidNameWarning> = direct_invalid_names.into_values().collect();
+            self.sync_scan_warnings(root.id, &existing_vec, &col_vec, &inv_vec)?
         } else {
             0
         };
@@ -915,16 +929,17 @@ impl SyncEngine {
             )),
             ReconcileOutcome::Planned { actions } => {
                 if scan_local
-                    && should_fallback_for_scoped_deletes(
+                    && should_fallback_for_scoped_deletes_async(
                         &root_dir,
                         &base_ignore,
                         &baseline,
                         &actions,
                         trust_inodes,
                     )
+                    .await
                 {
                     return self
-                        .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
+                        .reconcile_and_sync_root_with_hooks(root, scan_local, cancel, progress)
                         .await;
                 }
                 let filtered_actions = if let Some(ref local_entries) = local_opt {

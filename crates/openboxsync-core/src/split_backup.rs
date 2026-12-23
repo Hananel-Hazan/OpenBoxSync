@@ -932,6 +932,35 @@ async fn upload_or_update_split_sidecar_file(
     }
 }
 
+async fn run_cancellable_range_upload<F>(
+    cancel: Option<&CancelSignal>,
+    fut: F,
+) -> Result<Result<(RangeUploadOutcome, Option<RingDigestContext>), TransferError>, SplitBackupError>
+where
+    F: std::future::Future<
+        Output = Result<(RangeUploadOutcome, Option<RingDigestContext>), TransferError>,
+    >,
+{
+    if let Some(sig) = cancel {
+        if sig.is_cancelled() {
+            return Err(SplitBackupError::Cancelled);
+        }
+        tokio::select! {
+            biased;
+            _ = sig.cancelled() => Err(SplitBackupError::Cancelled),
+            res = fut => match res {
+                Err(TransferError::Api(BoxApiError::Cancelled)) => Err(SplitBackupError::Cancelled),
+                other => Ok(other),
+            },
+        }
+    } else {
+        match fut.await {
+            Err(TransferError::Api(BoxApiError::Cancelled)) => Err(SplitBackupError::Cancelled),
+            other => Ok(other),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upload_single_split_part(
     client: &BoxApiClient,
@@ -947,6 +976,7 @@ async fn upload_single_split_part(
     whole_sha256_ctx: Option<RingDigestContext>,
     whole_sha1_ctx: Option<RingDigestContext>,
 ) -> Result<(RangeUploadOutcome, Option<RingDigestContext>), SplitBackupError> {
+    check_split_cancelled(req.cancel)?;
     let session_rel_path = format!("{}#split:{part_name}", req.rel_path);
     let base_req = RangeUploadRequest {
         sync_root_id: req.sync_root_id,
@@ -971,16 +1001,19 @@ async fn upload_single_split_part(
             if_match_etag: old_etag.as_deref(),
             ..base_req
         };
-        match upload_file_range_smart_with_hashers(
-            client,
-            store.as_ref(),
-            Some(store),
-            &first_req,
-            transfer_cfg,
-            whole_sha256_ctx.clone(),
-            whole_sha1_ctx.clone(),
+        match run_cancellable_range_upload(
+            req.cancel,
+            upload_file_range_smart_with_hashers(
+                client,
+                store.as_ref(),
+                Some(store),
+                &first_req,
+                transfer_cfg,
+                whole_sha256_ctx.clone(),
+                whole_sha1_ctx.clone(),
+            ),
         )
-        .await
+        .await?
         {
             Ok(res) => return Ok(res),
             Err(TransferError::Api(BoxApiError::PreconditionFailed { .. }))
@@ -991,16 +1024,19 @@ async fn upload_single_split_part(
                     if_match_etag: None,
                     ..base_req
                 };
-                match upload_file_range_smart_with_hashers(
-                    client,
-                    store.as_ref(),
-                    Some(store),
-                    &retry_req,
-                    transfer_cfg,
-                    whole_sha256_ctx.clone(),
-                    whole_sha1_ctx.clone(),
+                match run_cancellable_range_upload(
+                    req.cancel,
+                    upload_file_range_smart_with_hashers(
+                        client,
+                        store.as_ref(),
+                        Some(store),
+                        &retry_req,
+                        transfer_cfg,
+                        whole_sha256_ctx.clone(),
+                        whole_sha1_ctx.clone(),
+                    ),
                 )
-                .await
+                .await?
                 {
                     Ok(res) => return Ok(res),
                     Err(TransferError::Api(BoxApiError::NotFound(_))) => {
@@ -1024,16 +1060,19 @@ async fn upload_single_split_part(
         }
     }
 
-    match upload_file_range_smart_with_hashers(
-        client,
-        store.as_ref(),
-        Some(store),
-        &base_req,
-        transfer_cfg,
-        whole_sha256_ctx.clone(),
-        whole_sha1_ctx.clone(),
+    match run_cancellable_range_upload(
+        req.cancel,
+        upload_file_range_smart_with_hashers(
+            client,
+            store.as_ref(),
+            Some(store),
+            &base_req,
+            transfer_cfg,
+            whole_sha256_ctx.clone(),
+            whole_sha1_ctx.clone(),
+        ),
     )
-    .await
+    .await?
     {
         Ok(res) => Ok(res),
         Err(TransferError::Api(api_err @ BoxApiError::FileSizeLimitExceeded { .. })) => {
@@ -1074,16 +1113,19 @@ async fn upload_single_split_part(
                 if_match_etag: None,
                 ..base_req
             };
-            upload_file_range_smart_with_hashers(
-                client,
-                store.as_ref(),
-                Some(store),
-                &update_req,
-                transfer_cfg,
-                whole_sha256_ctx,
-                whole_sha1_ctx,
+            run_cancellable_range_upload(
+                req.cancel,
+                upload_file_range_smart_with_hashers(
+                    client,
+                    store.as_ref(),
+                    Some(store),
+                    &update_req,
+                    transfer_cfg,
+                    whole_sha256_ctx,
+                    whole_sha1_ctx,
+                ),
             )
-            .await
+            .await?
             .map_err(|err| match err {
                 TransferError::Api(api_err @ BoxApiError::FileSizeLimitExceeded { .. }) => {
                     SplitBackupError::Api(api_err)
@@ -1639,31 +1681,21 @@ pub async fn upload_split_backup(
             )
             .await?;
             (w256, Some(w1))
-        } else if !needs_resume_verify {
-            if let Some(w256_ctx) = whole_sha256_ctx {
-                check_local_path_unchanged_before_commit(
-                    &to_os_fs_path(req.local_path),
-                    req.rel_path,
-                    pre_snap,
-                )
-                .await?;
-                let w256 = hex::encode(w256_ctx.finish().as_ref());
-                let w1 = whole_sha1_ctx.map(|c| hex::encode(c.finish().as_ref()));
-                (w256, w1)
-            } else {
-                let computed = compute_file_split_hashes_streaming(
-                    req.local_path,
-                    req.rel_path,
-                    pre_snap,
-                    current_part_size,
-                    req.cancel,
-                )
-                .await?;
-                (computed.whole_sha256, Some(computed.whole_sha1))
-            }
+        } else if let (false, Some(w256_ctx)) = (needs_resume_verify, whole_sha256_ctx) {
+            check_local_path_unchanged_before_commit(
+                &to_os_fs_path(req.local_path),
+                req.rel_path,
+                pre_snap,
+            )
+            .await?;
+            let w256 = hex::encode(w256_ctx.finish().as_ref());
+            let w1 = whole_sha1_ctx.map(|c| hex::encode(c.finish().as_ref()));
+            (w256, w1)
         } else {
-            // Resumed upload: compute authoritative whole-file digests and verify every resumed
-            // part still matches the local file bytes before committing `MANIFEST.json`.
+            // Resumed upload OR streaming whole-file digest context unavailable: compute
+            // authoritative whole-file & per-part digests and verify EVERY part in
+            // `completed_by_index` still matches the local file bytes before committing
+            // `MANIFEST.json`.
             let computed = compute_file_split_hashes_streaming(
                 req.local_path,
                 req.rel_path,
@@ -1700,7 +1732,7 @@ pub async fn upload_split_backup(
                             TransferError::LocalFileChangedDuringTransfer {
                                 rel_path: req.rel_path.to_string(),
                                 detail: format!(
-                                    "part {} bytes changed during resumed split verification re-upload",
+                                    "part {} bytes changed during split verification re-upload",
                                     cp.index
                                 ),
                             },
@@ -2134,7 +2166,7 @@ async fn check_existing_output_file(
     }
 }
 
-fn resolve_restore_output_path(
+async fn resolve_restore_output_path(
     output_opt: Option<&Path>,
     manifest: &SplitBackupManifest,
     verify_only: bool,
@@ -2149,7 +2181,7 @@ fn resolve_restore_output_path(
         )));
     };
     let os_out = to_os_fs_path(raw_out);
-    match fs::symlink_metadata(&os_out) {
+    match tokio::fs::symlink_metadata(&os_out).await {
         Ok(meta) if meta.file_type().is_symlink() => Err(SplitBackupError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -2168,7 +2200,7 @@ fn resolve_restore_output_path(
                 warnings.push(w);
             }
             let joined = raw_out.join(safe_name);
-            if let Ok(child_meta) = fs::symlink_metadata(to_os_fs_path(&joined)) {
+            if let Ok(child_meta) = tokio::fs::symlink_metadata(to_os_fs_path(&joined)).await {
                 if child_meta.file_type().is_symlink() {
                     return Err(SplitBackupError::Io(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -2272,7 +2304,8 @@ async fn restore_split_backup_local(
         .map_err(|e| SplitBackupError::Io(io::Error::other(e.to_string())))??;
 
     let (resolved_out, warnings) =
-        resolve_restore_output_path(opts.output_path.as_deref(), &manifest, opts.verify_only)?;
+        resolve_restore_output_path(opts.output_path.as_deref(), &manifest, opts.verify_only)
+            .await?;
     let out_display = resolved_out
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
@@ -2583,7 +2616,8 @@ async fn restore_split_backup_box(
         download_and_parse_box_split_manifest(client, manifest_entry, opts.cancel.as_ref()).await?;
 
     let (resolved_out, warnings) =
-        resolve_restore_output_path(opts.output_path.as_deref(), &manifest, opts.verify_only)?;
+        resolve_restore_output_path(opts.output_path.as_deref(), &manifest, opts.verify_only)
+            .await?;
     let out_display = resolved_out
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());

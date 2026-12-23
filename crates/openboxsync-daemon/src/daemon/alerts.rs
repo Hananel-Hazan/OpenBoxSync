@@ -86,27 +86,37 @@ impl DaemonController {
         }
 
         let root_dir = effective_sync_root_path(root).to_path_buf();
-        let src_path = root_dir.join(&notice.from_rel_path);
-        if !src_path.is_file() {
-            return Err((
-                "source_missing",
-                format!(
-                    "Original file '{}' is no longer present on disk.",
-                    src_path.display()
-                ),
-            ));
-        }
+        let root_id = root.id;
+        let from_rel = notice.from_rel_path.clone();
+        let to_rel = notice.to_rel_path.clone();
+        let watcher = Arc::clone(&self.watcher);
+        let chosen_rel =
+            tokio::task::spawn_blocking(move || -> Result<String, (&'static str, String)> {
+                let src_path = root_dir.join(&from_rel);
+                if !src_path.is_file() {
+                    return Err((
+                        "source_missing",
+                        format!(
+                            "Original file '{}' is no longer present on disk.",
+                            src_path.display()
+                        ),
+                    ));
+                }
 
-        let chosen_rel = pick_non_colliding_copy_rel_path(&root_dir, &notice.to_rel_path);
-        let dst_path = root_dir.join(&chosen_rel);
-        {
-            let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-            guard.suppress_root(root.id, Duration::from_millis(600));
-        }
-        if let Some(parent) = dst_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| ("io_error", e.to_string()))?;
-        }
-        std::fs::copy(&src_path, &dst_path).map_err(|e| ("io_error", e.to_string()))?;
+                let chosen_rel = pick_non_colliding_copy_rel_path(&root_dir, &to_rel);
+                let dst_path = root_dir.join(&chosen_rel);
+                {
+                    let guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.suppress_root(root_id, Duration::from_millis(600));
+                }
+                if let Some(parent) = dst_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| ("io_error", e.to_string()))?;
+                }
+                std::fs::copy(&src_path, &dst_path).map_err(|e| ("io_error", e.to_string()))?;
+                Ok(chosen_rel)
+            })
+            .await
+            .map_err(|e| ("internal_error", e.to_string()))??;
 
         let _ = dismiss_move_rejection(&self.store, Some(activity_id));
         let _ = self.ops.enqueue_local_watch_sync(
@@ -958,6 +968,18 @@ fn reconcile_alert_incidents_sync(
                     .map(|r| format!("{}:{}", r.reason.as_str(), r.rel_path))
                     .collect();
                 let fingerprint = compute_alert_fingerprint(&fp_parts);
+                let mut reason_counts: std::collections::BTreeMap<&'static str, usize> =
+                    std::collections::BTreeMap::new();
+                for r in &rejs {
+                    *reason_counts.entry(r.display_short_label()).or_insert(0) += 1;
+                }
+                let mut reason_pairs: Vec<(&'static str, usize)> =
+                    reason_counts.into_iter().collect();
+                reason_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                let reason_breakdown: Vec<String> = reason_pairs
+                    .into_iter()
+                    .map(|(label, count)| format!("{label} ({count})"))
+                    .collect();
                 let samples: Vec<String> = rejs
                     .iter()
                     .take(5)
@@ -978,7 +1000,11 @@ fn reconcile_alert_incidents_sync(
                         rejs.len(),
                         sanitize_single_line_display(&root.name)
                     ),
-                    format!("Examples: {}", samples.join("; ")),
+                    format!(
+                        "Reasons: {} | Examples: {}",
+                        reason_breakdown.join(", "),
+                        samples.join("; ")
+                    ),
                 )
                 .with_fingerprint(fingerprint);
                 if store.upsert_open_alert_incident(&update, now).is_ok() {
@@ -1961,7 +1987,9 @@ mod tests {
         };
         let msg =
             compose_alert_email_message_with_mode(&cfg, "lab-server", &open, false, None, true, t0);
-        assert!(msg.body_text.contains("\nDetails:     Examples:"));
+        assert!(msg
+            .body_text
+            .contains("\nDetails:     Reasons: Case Collision (2) | Examples:"));
         assert!(!msg.body_text.contains("\n   Details:"));
         assert!(msg
             .body_text

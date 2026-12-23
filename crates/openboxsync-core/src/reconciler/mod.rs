@@ -18,8 +18,9 @@ pub(crate) use self::executor::{
 };
 pub use self::planner::{reconcile_three_way, reconcile_three_way_with_inode_policy};
 pub(crate) use self::scanner::{
-    compute_sha1_hex_cancellable, compute_sha1_hex_sync, fetch_remote_subtree,
-    fetch_remote_subtrees_concurrent, fetch_remote_subtrees_concurrent_with_folder_filter,
+    compute_sha1_hex_async, compute_sha1_hex_cancellable, compute_sha1_hex_sync,
+    fetch_remote_subtree, fetch_remote_subtrees_concurrent,
+    fetch_remote_subtrees_concurrent_with_folder_filter,
     fetch_remote_subtrees_concurrent_with_local_boxignores,
     scan_local_subtree_checked_with_progress, snapshot_single_local_with_inodes,
 };
@@ -867,7 +868,8 @@ pub fn unique_conflict_rel_path(
             Some(parent) => format!("{parent}/{candidate_name}"),
             None => candidate_name,
         };
-        let exists_on_disk = fs::symlink_metadata(root_dir.join(&candidate_rel)).is_ok();
+        let exists_on_disk =
+            fs::symlink_metadata(rel_path_to_local_path(root_dir, &candidate_rel)).is_ok();
         let exists_in_db = store
             .get_tracked_item_by_rel_path(sync_root_id, &candidate_rel)
             .ok()
@@ -922,7 +924,7 @@ pub fn unique_readonly_copy_rel_path(
             Some(parent) => format!("{parent}/{candidate_name}"),
             None => candidate_name,
         };
-        if fs::symlink_metadata(root_dir.join(&candidate_rel)).is_err() {
+        if fs::symlink_metadata(rel_path_to_local_path(root_dir, &candidate_rel)).is_err() {
             return candidate_rel;
         }
     }
@@ -1222,7 +1224,17 @@ pub(super) fn detect_hostname() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "linux".to_string())
+        .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| {
+            #[cfg(windows)]
+            {
+                "windows".to_string()
+            }
+            #[cfg(not(windows))]
+            {
+                "linux".to_string()
+            }
+        })
 }
 
 #[cfg(test)]

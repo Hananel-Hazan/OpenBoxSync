@@ -2036,3 +2036,194 @@ async fn test_manual_sync_now_syncs_low_freq_clone_and_early_shutdown_signal_cle
         .expect("early external shutdown signal must exit start_daemon + wait() promptly");
     assert!(!early_sock.exists(), "early shutdown must remove run.sock");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_online_only_list_unsynced_folders_and_read_only_ipc_and_trailing_space_badge() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/box-online-root/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 2,
+            "entries": [
+                {
+                    "type": "file",
+                    "id": "f-onl-1",
+                    "name": "doc.pdf",
+                    "etag": "1",
+                    "size": 100,
+                    "parent": { "type": "folder", "id": "box-online-root" }
+                },
+                {
+                    "type": "folder",
+                    "id": "fld-skipped-1",
+                    "name": "SkippedCloudFolder",
+                    "etag": "2",
+                    "parent": { "type": "folder", "id": "box-online-root" }
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let online_dir = tmp.path().join("OnlineCloud");
+    fs::create_dir_all(&online_dir).unwrap();
+    let disk_dir = tmp.path().join("LocalDisk");
+    fs::create_dir_all(&disk_dir).unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("m-online-unsynced").unwrap();
+    let mounts = MountTable::from_mount_points(["/"]);
+    let online_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "box-online-root",
+        "OnlineCloud",
+        SyncMode::OnlineOnly,
+        &online_dir,
+        None,
+    )
+    .unwrap();
+    store
+        .add_exclusion_rule(
+            online_root.id,
+            openboxsync_core::db::ExclusionRuleType::RelPath,
+            "SkippedCloudFolder",
+        )
+        .unwrap();
+
+    let disk_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "box-disk-root",
+        "LocalDisk",
+        SyncMode::ActiveTwoWay,
+        &disk_dir,
+        None,
+    )
+    .unwrap();
+
+    #[cfg(not(windows))]
+    {
+        let spaced_name = "report trailing .txt ";
+        let spaced_file = disk_dir.join(spaced_name);
+        fs::write(&spaced_file, b"ok").unwrap();
+        let meta = fs::symlink_metadata(&spaced_file).unwrap();
+        let now_s = openboxsync_core::db::format_utc(Utc::now());
+        store
+            .upsert_tracked_item(&openboxsync_core::db::TrackedItem {
+                box_id: "f-spaced-1".to_string(),
+                sync_root_id: disk_root.id,
+                parent_box_id: Some("box-disk-root".to_string()),
+                item_type: openboxsync_core::db::ItemType::File,
+                rel_path: spaced_name.to_string(),
+                name: spaced_name.to_string(),
+                size: 2,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: openboxsync_core::transfers::metadata_mtime_ns(&meta),
+                local_dev: None,
+                local_ino: None,
+                sync_state: openboxsync_core::db::SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s,
+                remote_name: None,
+            })
+            .unwrap();
+    }
+    #[cfg(windows)]
+    let _ = disk_root;
+    drop(store);
+
+    let env = make_test_env(paths.clone(), real_home, "m-online-unsynced");
+    let mut cfg = DaemonConfig::new(paths, env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.spawn_ui_on_startup = false;
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = daemon.socket_path.clone();
+
+    // 1. Passing a file path inside an `OnlineOnly` root steps up to the parent folder purely via
+    //    Box/FUSE metadata (zero VFS `symlink_metadata` calls on the FUSE mountpoint).
+    let resp = IpcClient::send(
+        &sock,
+        &IpcRequest::ListUnsyncedRemoteFolders {
+            path: online_dir.join("doc.pdf").to_string_lossy().into_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok(IpcPayload::UnsyncedRemoteFolders(dto)) = resp else {
+        panic!("expected UnsyncedRemoteFolders, got {resp:?}");
+    };
+    assert_eq!(dto.sync_root_id, online_root.id);
+    assert_eq!(dto.box_folder_id, "box-online-root");
+    assert_eq!(dto.unsynced_folders.len(), 1);
+    assert_eq!(dto.unsynced_folders[0].name, "SkippedCloudFolder");
+
+    // 2. Read-only cancel-safe IPC endpoints respond cleanly.
+    for req in [
+        IpcRequest::GetTransferSettings,
+        IpcRequest::GetShareSettings,
+        IpcRequest::GetAlertEmailStatus,
+        IpcRequest::ListAlertIncidents {
+            include_resolved: true,
+            limit: 50,
+        },
+        IpcRequest::GetBackupReport,
+        IpcRequest::ExportConfigSnapshot,
+        IpcRequest::QueryActivityHistory {
+            filter: openboxsync_core::ipc::ActivityHistoryFilter::All,
+            search: None,
+            limit: 10,
+        },
+    ] {
+        let r = IpcClient::send(&sock, &req).await.unwrap();
+        assert!(
+            matches!(r, IpcResponse::Ok(_)),
+            "expected Ok response for read-only IPC request {req:?}, got {r:?}"
+        );
+    }
+
+    // 3. On Unix, filenames with trailing spaces keep exact paths in badge queries without trimming.
+    #[cfg(not(windows))]
+    {
+        let spaced_path = disk_dir
+            .join("report trailing .txt ")
+            .to_string_lossy()
+            .into_owned();
+        let badge_resp = IpcClient::send(
+            &sock,
+            &IpcRequest::QueryPathBadges {
+                paths: vec![spaced_path.clone()],
+            },
+        )
+        .await
+        .unwrap();
+        let IpcResponse::Ok(IpcPayload::PathBadges(entries)) = badge_resp else {
+            panic!("expected PathBadges, got {badge_resp:?}");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, spaced_path);
+        assert_eq!(
+            entries[0].status,
+            openboxsync_core::ipc::PathBadgeStatus::Offline
+        );
+    }
+
+    let _ = IpcClient::send(&sock, &IpcRequest::Quit).await;
+    daemon.wait().await;
+}

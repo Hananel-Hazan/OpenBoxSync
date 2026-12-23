@@ -1319,8 +1319,7 @@ async fn run_daemon_entrypoint(
     headless_mode: bool,
     log_format: LogFormat,
 ) -> Result<()> {
-    let has_graphical_display = !headless_mode
-        && (std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some());
+    let has_graphical_display = openboxsync_core::paths::has_graphical_display(headless_mode);
 
     // Deterministic activation: if the user launches the AppImage / `openboxsync` directly in a
     // desktop session while the background daemon is already active, open the UI window connected
@@ -1696,9 +1695,21 @@ fn print_status(status: &DaemonStatus) {
         };
         for cb in active_cbs {
             println!(
-                "  Circuit Breaker:  '{}' (id={}) paused ({} missing file(s) > limit {}){scope_note}",
-                cb.root_name, cb.sync_root_id, cb.detected_file_deletes, cb.limit
+                "  Circuit Breaker:  '{}' (id={}) paused ({} missing file(s), {}, limit={}){scope_note}",
+                cb.root_name,
+                cb.sync_root_id,
+                cb.detected_file_deletes,
+                format_human_bytes(cb.total_bytes),
+                cb.limit
             );
+            for grp in cb.folder_summaries.iter().take(10) {
+                println!(
+                    "    - {} ({} file(s), {})",
+                    grp.folder_path,
+                    grp.file_count,
+                    format_human_bytes(grp.total_bytes)
+                );
+            }
         }
     }
     if !status.move_rejections.is_empty() {
@@ -1728,24 +1739,6 @@ fn print_status(status: &DaemonStatus) {
         println!("  Recovery Issues:");
         for issue in &status.recovery_issues {
             println!("    - {issue:?}");
-        }
-    }
-    if let Some(ref cb) = status.circuit_breaker {
-        println!(
-            "  Circuit Breaker:  {} missing file(s) ({}) in '{}' (root_id={}, limit={})",
-            cb.detected_file_deletes,
-            format_human_bytes(cb.total_bytes),
-            cb.root_name,
-            cb.sync_root_id,
-            cb.limit
-        );
-        for grp in cb.folder_summaries.iter().take(10) {
-            println!(
-                "    - {} ({} file(s), {})",
-                grp.folder_path,
-                grp.file_count,
-                format_human_bytes(grp.total_bytes)
-            );
         }
     }
     if !status.active_transfers.is_empty() {

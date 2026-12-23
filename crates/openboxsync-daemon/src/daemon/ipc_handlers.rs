@@ -1722,9 +1722,16 @@ impl DaemonController {
                         .to_string(),
                 ))?;
                 // Pre-check zero dirty local files BEFORE detaching watches or modifying disk.
-                let dirty_paths = engine
-                    .find_dirty_local_paths_for_root(&existing)
-                    .map_err(|e| ("mode_switch_failed", e.to_string()))?;
+                let dirty_paths = {
+                    let engine_c = Arc::clone(&engine);
+                    let existing_c = existing.clone();
+                    tokio::task::spawn_blocking(move || {
+                        engine_c.find_dirty_local_paths_for_root(&existing_c)
+                    })
+                    .await
+                    .map_err(|e| ("mode_switch_failed", e.to_string()))?
+                    .map_err(|e| ("mode_switch_failed", e.to_string()))?
+                };
                 if !dirty_paths.is_empty() {
                     return Err((
                         "dirty_local_edits",
@@ -1772,24 +1779,45 @@ impl DaemonController {
                     }
                 }
 
-                // Detach `inotify` watch on this root before dehydrating local disk.
-                if let Ok(all_roots) = self.store.list_sync_roots() {
-                    let filtered: Vec<SyncRoot> = all_roots
-                        .into_iter()
-                        .filter(|r| r.id != existing.id)
-                        .collect();
-                    let ex_map = load_exclusions_by_root(&self.store, &filtered);
-                    let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = w_guard.sync_roots_with_exclusions(&filtered, &ex_map);
+                // Detach `inotify` watch on this root before dehydrating local disk while
+                // preserving global ignore rules on all other watched roots.
+                {
+                    let store_w = Arc::clone(&self.store);
+                    let watcher_w = Arc::clone(&self.watcher);
+                    let skip_id = existing.id;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(all_roots) = store_w.list_sync_roots() {
+                            let filtered: Vec<SyncRoot> =
+                                all_roots.into_iter().filter(|r| r.id != skip_id).collect();
+                            let global_ignore =
+                                store_w.load_global_ignore_config().unwrap_or_default();
+                            let ex_map = load_exclusions_by_root(&store_w, &filtered);
+                            let mut w_guard = watcher_w.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = w_guard.sync_roots_with_global_and_exclusions(
+                                &filtered,
+                                &global_ignore,
+                                &ex_map,
+                            );
+                        }
+                    })
+                    .await;
                 }
 
                 // Unmount & remove now-redundant nested carved-out OnlineOnly children deepest-first.
                 let parent_eff = effective_sync_root_path(&existing).to_path_buf();
                 for child in &nested_children {
-                    self.ensure_unmounted_root(child.id, effective_sync_root_path(child))
-                        .await?;
-                    self.cleanup_pinned_disk_files_for_root(child.id, None);
-                    self.cleanup_staging_disk_files_for_root(child.id, None);
+                    if let Err(err) = self
+                        .ensure_unmounted_root(child.id, effective_sync_root_path(child))
+                        .await
+                    {
+                        self.sync_watcher_from_store_async().await;
+                        let _ = self.sync_online_only_mounts().await;
+                        return Err(err);
+                    }
+                    self.cleanup_pinned_disk_files_for_root(child.id, None)
+                        .await;
+                    self.cleanup_staging_disk_files_for_root(child.id, None)
+                        .await;
                     if let Some(rel) =
                         relative_subpath_str(&parent_eff, effective_sync_root_path(child))
                     {
@@ -1807,9 +1835,21 @@ impl DaemonController {
                     let _ = self.store.deselect_sync_root(child.id);
                 }
 
-                engine
-                    .dehydrate_clean_root_for_online_only(&existing)
-                    .map_err(|e| ("mode_switch_failed", e.to_string()))?;
+                let dehydrate_res = {
+                    let engine_c = Arc::clone(&engine);
+                    let existing_c = existing.clone();
+                    tokio::task::spawn_blocking(move || {
+                        engine_c.dehydrate_clean_root_for_online_only(&existing_c)
+                    })
+                    .await
+                    .map_err(|e| ("mode_switch_failed", e.to_string()))
+                    .and_then(|r| r.map_err(|e| ("mode_switch_failed", e.to_string())))
+                };
+                if let Err(err) = dehydrate_res {
+                    self.sync_watcher_from_store_async().await;
+                    let _ = self.sync_online_only_mounts().await;
+                    return Err(err);
+                }
             }
 
             // Transition B: `OnlineOnly` -> `ActiveTwoWay` / `LowFreqClone` (verify 0 dirty staging files, unmount FUSE, hydrate)
@@ -1845,7 +1885,8 @@ impl DaemonController {
 
                 self.ensure_unmounted_root(existing.id, effective_sync_root_path(&existing))
                     .await?;
-                self.cleanup_pinned_disk_files_for_root(existing.id, None);
+                self.cleanup_pinned_disk_files_for_root(existing.id, None)
+                    .await;
                 let _ = self.store.delete_pinned_items_by_prefix(existing.id, "");
                 let _ = self.store.reclaim_space();
                 hydrate_after_switch_to_disk = true;
@@ -1927,20 +1968,34 @@ impl DaemonController {
                 clear_backup_scan_checkpoint(&self.store, updated_mode.id);
             }
             if path_changed {
-                match move_sync_root_local_dir(
-                    &self.store,
-                    &mount_table,
-                    &self.paths,
-                    updated_mode.id,
-                    Path::new(new_eff),
-                    local_override_path.is_some(),
+                let store_m = Arc::clone(&self.store);
+                let mt_m = mount_table.clone();
+                let paths_m = self.paths.clone();
+                let root_id_m = updated_mode.id;
+                let new_eff_owned = PathBuf::from(new_eff);
+                let as_override = local_override_path.is_some();
+                let move_files =
                     !matches!(old_mode, SyncMode::OnlineOnly | SyncMode::BackupUploadOnly)
-                        && sync_mode != SyncMode::BackupUploadOnly,
-                ) {
+                        && sync_mode != SyncMode::BackupUploadOnly;
+                let move_res = tokio::task::spawn_blocking(move || {
+                    move_sync_root_local_dir(
+                        &store_m,
+                        &mt_m,
+                        &paths_m,
+                        root_id_m,
+                        &new_eff_owned,
+                        as_override,
+                        move_files,
+                    )
+                })
+                .await
+                .map_err(|e| ("root_update_failed", e.to_string()))
+                .and_then(|r| r.map_err(|e| ("root_update_failed", e.to_string())));
+                match move_res {
                     Ok(moved) => moved,
                     Err(e) => {
                         let _ = self.sync_online_only_mounts().await;
-                        return Err(("root_update_failed", e.to_string()));
+                        return Err(e);
                     }
                 }
             } else {
@@ -2115,20 +2170,31 @@ impl DaemonController {
         }
 
         let mount_table = self.current_mount_table();
-        let updated = match move_sync_root_local_dir(
-            &self.store,
-            &mount_table,
-            &self.paths,
-            root_id,
-            Path::new(trimmed),
-            as_override,
-            move_existing_files,
-        ) {
-            Ok(updated) => updated,
-            Err(e) => {
-                // Rollback: re-mount any OnlineOnly mounts at their original paths on failure.
-                let _ = self.sync_online_only_mounts().await;
-                return Err(("move_root_failed", e.to_string()));
+        let updated = {
+            let store_m = Arc::clone(&self.store);
+            let paths_m = self.paths.clone();
+            let target_m = PathBuf::from(trimmed);
+            let move_res = tokio::task::spawn_blocking(move || {
+                move_sync_root_local_dir(
+                    &store_m,
+                    &mount_table,
+                    &paths_m,
+                    root_id,
+                    &target_m,
+                    as_override,
+                    move_existing_files,
+                )
+            })
+            .await
+            .map_err(|e| ("move_root_failed", e.to_string()))
+            .and_then(|r| r.map_err(|e| ("move_root_failed", e.to_string())));
+            match move_res {
+                Ok(updated) => updated,
+                Err(e) => {
+                    // Rollback: re-mount any OnlineOnly mounts at their original paths on failure.
+                    let _ = self.sync_online_only_mounts().await;
+                    return Err(e);
+                }
             }
         };
 
@@ -2175,18 +2241,25 @@ impl DaemonController {
             }
             self.ensure_unmounted_root(root_id, effective_sync_root_path(&root))
                 .await?;
-            self.cleanup_pinned_disk_files_for_root(root_id, None);
-            self.cleanup_staging_disk_files_for_root(root_id, None);
+            self.cleanup_pinned_disk_files_for_root(root_id, None).await;
+            self.cleanup_staging_disk_files_for_root(root_id, None)
+                .await;
 
             if delete_local_files {
-                let root_dir = effective_sync_root_path(&root);
-                if root_dir.is_dir() {
-                    if let Ok(meta) = std::fs::symlink_metadata(root_dir) {
-                        if !meta.file_type().is_symlink() {
-                            unlink_local_path(root_dir).map_err(|e| ("io_error", e.to_string()))?;
+                let root_dir = effective_sync_root_path(&root).to_path_buf();
+                tokio::task::spawn_blocking(move || -> Result<(), (&'static str, String)> {
+                    if root_dir.is_dir() {
+                        if let Ok(meta) = std::fs::symlink_metadata(&root_dir) {
+                            if !meta.file_type().is_symlink() {
+                                unlink_local_path(&root_dir)
+                                    .map_err(|e| ("io_error", e.to_string()))?;
+                            }
                         }
                     }
-                }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| ("io_error", e.to_string()))??;
             }
             let report = self
                 .store
@@ -2234,9 +2307,14 @@ impl DaemonController {
         // tearing down nested OnlineOnly child mounts so an abort leaves children intact.
         if delete_local_files && dirty_policy == DeselectDirtyPolicy::AbortIfDirty {
             if let Some(engine) = self.current_engine().await {
-                let dirty_parent = engine
-                    .find_dirty_local_paths_for_deselect_root(&root)
-                    .map_err(|e| ("deselect_failed", e.to_string()))?;
+                let engine_c = Arc::clone(&engine);
+                let root_c = root.clone();
+                let dirty_parent = tokio::task::spawn_blocking(move || {
+                    engine_c.find_dirty_local_paths_for_deselect_root(&root_c)
+                })
+                .await
+                .map_err(|e| ("deselect_failed", e.to_string()))?
+                .map_err(|e| ("deselect_failed", e.to_string()))?;
                 if !dirty_parent.is_empty() {
                     return Ok(DeselectIpcOutcome::DirtyBlocked {
                         rel_path_prefix: root.name.clone(),
@@ -2282,16 +2360,23 @@ impl DaemonController {
             }
         } else {
             if delete_local_files {
-                let root_dir = effective_sync_root_path(&root);
-                if root_dir.is_dir() {
-                    if let Ok(meta) = std::fs::symlink_metadata(root_dir) {
-                        if !meta.file_type().is_symlink() {
-                            if let Err(e) = unlink_local_path(root_dir) {
-                                let _ = self.sync_online_only_mounts().await;
-                                return Err(("io_error", e.to_string()));
+                let root_dir = effective_sync_root_path(&root).to_path_buf();
+                let unlink_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    if root_dir.is_dir() {
+                        if let Ok(meta) = std::fs::symlink_metadata(&root_dir) {
+                            if !meta.file_type().is_symlink() {
+                                unlink_local_path(&root_dir).map_err(|e| e.to_string())?;
                             }
                         }
                     }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                if let Err(e) = unlink_res {
+                    let _ = self.sync_online_only_mounts().await;
+                    return Err(("io_error", e));
                 }
             }
             match self.store.deselect_sync_root(root_id) {
@@ -2305,8 +2390,10 @@ impl DaemonController {
 
         // Now that the parent root deselect succeeded, remove nested child SQLite rows & cache files.
         for child in &nested_children {
-            self.cleanup_pinned_disk_files_for_root(child.id, None);
-            self.cleanup_staging_disk_files_for_root(child.id, None);
+            self.cleanup_pinned_disk_files_for_root(child.id, None)
+                .await;
+            self.cleanup_staging_disk_files_for_root(child.id, None)
+                .await;
             let _ = self.store.deselect_sync_root(child.id);
         }
 
@@ -2350,8 +2437,10 @@ impl DaemonController {
             {
                 return Ok(outcome);
             }
-            self.cleanup_pinned_disk_files_for_root(root.id, Some(trimmed));
-            self.cleanup_staging_disk_files_for_root(root.id, Some(trimmed));
+            self.cleanup_pinned_disk_files_for_root(root.id, Some(trimmed))
+                .await;
+            self.cleanup_staging_disk_files_for_root(root.id, Some(trimmed))
+                .await;
             if let Some(engine) = self.current_engine().await {
                 if let Ok((entry, _)) =
                     resolve_remote_entry_by_rel_path(&engine.client, &root.box_folder_id, trimmed)
@@ -2438,9 +2527,15 @@ impl DaemonController {
                     }
                 }
                 if dirty_policy == DeselectDirtyPolicy::AbortIfDirty {
-                    let dirty_sub = engine
-                        .find_dirty_local_paths_for_deselect_subtree(&root, &trimmed)
-                        .map_err(|e| ("deselect_failed", e.to_string()))?;
+                    let engine_c = Arc::clone(&engine);
+                    let root_c = root.clone();
+                    let trimmed_c = trimmed.clone();
+                    let dirty_sub = tokio::task::spawn_blocking(move || {
+                        engine_c.find_dirty_local_paths_for_deselect_subtree(&root_c, &trimmed_c)
+                    })
+                    .await
+                    .map_err(|e| ("deselect_failed", e.to_string()))?
+                    .map_err(|e| ("deselect_failed", e.to_string()))?;
                     if !dirty_sub.is_empty() {
                         return Ok(DeselectIpcOutcome::DirtyBlocked {
                             rel_path_prefix: trimmed,
@@ -2474,8 +2569,10 @@ impl DaemonController {
             Ok(rep) => {
                 // Clean up nested child OnlineOnly SQLite rows, cache files, and stale child exclusions.
                 for child in &nested_under_subtree {
-                    self.cleanup_pinned_disk_files_for_root(child.id, None);
-                    self.cleanup_staging_disk_files_for_root(child.id, None);
+                    self.cleanup_pinned_disk_files_for_root(child.id, None)
+                        .await;
+                    self.cleanup_staging_disk_files_for_root(child.id, None)
+                        .await;
                     if let Some(child_rel) =
                         relative_subpath_str(&parent_eff, effective_sync_root_path(child))
                     {
@@ -2782,39 +2879,57 @@ impl DaemonController {
         }
     }
 
-    pub(super) fn cleanup_pinned_disk_files_for_root(&self, root_id: i64, prefix: Option<&str>) {
-        let Ok(pins) = self.store.list_pinned_items_for_root(root_id) else {
-            return;
-        };
-        for pin in pins {
-            let matches = match prefix {
-                None => true,
-                Some(pfx) => {
-                    pin.rel_path == pfx
-                        || pin
-                            .rel_path
-                            .strip_prefix(pfx)
-                            .is_some_and(|rest| rest.starts_with('/'))
-                }
+    pub(super) async fn cleanup_pinned_disk_files_for_root(
+        &self,
+        root_id: i64,
+        prefix: Option<&str>,
+    ) {
+        let store = Arc::clone(&self.store);
+        let prefix_owned = prefix.map(str::to_string);
+        let _ = tokio::task::spawn_blocking(move || {
+            let Ok(pins) = store.list_pinned_items_for_root(root_id) else {
+                return;
             };
-            if matches {
-                if let Some(ref p_str) = pin.pinned_path {
-                    let _ = std::fs::remove_file(p_str);
+            for pin in pins {
+                let matches = match prefix_owned.as_deref() {
+                    None => true,
+                    Some(pfx) => {
+                        pin.rel_path == pfx
+                            || pin
+                                .rel_path
+                                .strip_prefix(pfx)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    }
+                };
+                if matches {
+                    if let Some(ref p_str) = pin.pinned_path {
+                        let _ = std::fs::remove_file(p_str);
+                    }
                 }
             }
-        }
+        })
+        .await;
     }
 
-    pub(super) fn cleanup_staging_disk_files_for_root(&self, root_id: i64, prefix: Option<&str>) {
-        let rows = match prefix {
-            Some(pfx) => self.store.list_dirty_staging_by_prefix(root_id, pfx),
-            None => self.store.list_dirty_staging_for_root(root_id),
-        };
-        if let Ok(list) = rows {
-            for r in list {
-                let _ = std::fs::remove_file(&r.staging_path);
+    pub(super) async fn cleanup_staging_disk_files_for_root(
+        &self,
+        root_id: i64,
+        prefix: Option<&str>,
+    ) {
+        let store = Arc::clone(&self.store);
+        let prefix_owned = prefix.map(str::to_string);
+        let _ = tokio::task::spawn_blocking(move || {
+            let rows = match prefix_owned.as_deref() {
+                Some(pfx) => store.list_dirty_staging_by_prefix(root_id, pfx),
+                None => store.list_dirty_staging_for_root(root_id),
+            };
+            if let Ok(list) = rows {
+                for r in list {
+                    let _ = std::fs::remove_file(&r.staging_path);
+                }
             }
-        }
+        })
+        .await;
     }
 
     pub(super) async fn resolve_conflict(
@@ -3308,6 +3423,20 @@ impl DaemonController {
             return Err(("invalid_path", "At least one path is required".to_string()));
         }
 
+        // Preempt any lower-priority background sync and serialize against `sync_lock` so
+        // concurrent reconcilers cannot race while local copies are unlinked or roots deselected.
+        self.ops.preempt_if_lower_priority_active(
+            OP_PRIORITY_INTERACTIVE,
+            PreemptReason::HigherPriority,
+        );
+        let _sync_guard = tokio::select! {
+            biased;
+            _ = self.shutdown_cancel.cancelled() => {
+                return Err(("daemon_shutting_down", "Daemon is shutting down".to_string()));
+            }
+            guard = self.sync_lock.lock() => guard,
+        };
+
         let mut results = Vec::with_capacity(raw_paths.len());
         let mut touched_paths = Vec::with_capacity(raw_paths.len());
 
@@ -3382,8 +3511,9 @@ impl DaemonController {
                             guard.suppress_root(parent_root.id, Duration::from_secs(3));
                         }
                         self.ensure_unmounted_root(root.id, &root_eff).await?;
-                        self.cleanup_pinned_disk_files_for_root(root.id, None);
-                        self.cleanup_staging_disk_files_for_root(root.id, None);
+                        self.cleanup_pinned_disk_files_for_root(root.id, None).await;
+                        self.cleanup_staging_disk_files_for_root(root.id, None)
+                            .await;
                         let _ = self.store.add_exclusion_rule(
                             parent_root.id,
                             ExclusionRuleType::BoxItemId,
@@ -3394,9 +3524,14 @@ impl DaemonController {
                             ExclusionRuleType::RelPath,
                             &normalize_rel_path(&rel_in_parent),
                         );
-                        let _ = std::fs::remove_file(root_eff.join(ROOT_MARKER_FILENAME));
-                        let _ = std::fs::remove_file(root_eff.join(LEGACY_ROOT_MARKER_FILENAME));
-                        let _ = std::fs::remove_dir(&root_eff);
+                        let root_eff_rm = root_eff.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = std::fs::remove_file(root_eff_rm.join(ROOT_MARKER_FILENAME));
+                            let _ =
+                                std::fs::remove_file(root_eff_rm.join(LEGACY_ROOT_MARKER_FILENAME));
+                            let _ = std::fs::remove_dir(&root_eff_rm);
+                        })
+                        .await;
                         self.store
                             .deselect_sync_root(root.id)
                             .map_err(|e| ("db_error", e.to_string()))?;
@@ -3513,28 +3648,122 @@ impl DaemonController {
         ))?;
 
         let input_path = Path::new(raw_path);
-        let target_dir = match std::fs::symlink_metadata(input_path) {
-            Ok(m) if !m.is_dir() => input_path.parent().unwrap_or(input_path).to_path_buf(),
-            _ => input_path.to_path_buf(),
-        };
-
         let all_roots = self
             .store
             .list_sync_roots()
             .map_err(|e| ("db_error", e.to_string()))?;
-        let Some((root, rel_path)) = match_path_to_sync_root(&target_dir, &all_roots) else {
+
+        // Match `input_path` lexically BEFORE any `std::fs` call so we NEVER issue VFS syscalls
+        // into our own mounted `/dev/fuse` Online-Only tree from a Tokio worker thread.
+        let Some((matched_root, matched_rel)) = match_path_to_sync_root(input_path, &all_roots)
+        else {
             return Err((
                 "not_in_sync_root",
                 format!(
                     "Directory '{}' is not inside any configured OpenBoxSync folder",
-                    target_dir.display()
+                    input_path.display()
                 ),
             ));
         };
 
-        let norm_rel = rel_path.trim_matches('/').to_string();
+        let (root, mut target_dir, mut norm_rel) = if matched_root.sync_mode == SyncMode::OnlineOnly
+        {
+            (
+                matched_root,
+                input_path.to_path_buf(),
+                matched_rel.trim_matches('/').to_string(),
+            )
+        } else {
+            let input_owned = input_path.to_path_buf();
+            let is_non_dir = tokio::task::spawn_blocking(move || {
+                std::fs::symlink_metadata(&input_owned).is_ok_and(|m| !m.is_dir())
+            })
+            .await
+            .unwrap_or(false);
+            if is_non_dir {
+                let parent_dir = input_path.parent().unwrap_or(input_path).to_path_buf();
+                let Some((r, rel)) = match_path_to_sync_root(&parent_dir, &all_roots) else {
+                    return Err((
+                        "not_in_sync_root",
+                        format!(
+                            "Directory '{}' is not inside any configured OpenBoxSync folder",
+                            parent_dir.display()
+                        ),
+                    ));
+                };
+                (r, parent_dir, rel.trim_matches('/').to_string())
+            } else {
+                (
+                    matched_root,
+                    input_path.to_path_buf(),
+                    matched_rel.trim_matches('/').to_string(),
+                )
+            }
+        };
+
         let box_folder_id = if norm_rel.is_empty() {
             root.box_folder_id.clone()
+        } else if root.sync_mode == SyncMode::OnlineOnly {
+            // Resolve purely via in-memory FUSE metadata cache or Box API (zero VFS syscalls).
+            if let Some(Ok(item)) = self
+                .mount_manager
+                .resolve_rel_path_box_item(root.id, &norm_rel)
+                .await
+            {
+                if item.is_dir && !item.box_id.is_empty() {
+                    item.box_id
+                } else if !item.is_dir {
+                    if let Some(pid) = item.parent_box_id.filter(|s| !s.is_empty()) {
+                        target_dir = target_dir.parent().unwrap_or(&target_dir).to_path_buf();
+                        norm_rel = norm_rel
+                            .rsplit_once('/')
+                            .map(|(p, _)| p.to_string())
+                            .unwrap_or_default();
+                        pid
+                    } else {
+                        return Err((
+                            "not_a_directory",
+                            format!("'{}' is a file, not a folder", target_dir.display()),
+                        ));
+                    }
+                } else {
+                    let (entry, parent_id) = resolve_remote_entry_by_rel_path(
+                        &engine.client,
+                        &root.box_folder_id,
+                        &norm_rel,
+                    )
+                    .await
+                    .map_err(|e| ("not_found", e))?;
+                    if entry.item_type == "folder" {
+                        entry.id
+                    } else {
+                        target_dir = target_dir.parent().unwrap_or(&target_dir).to_path_buf();
+                        norm_rel = norm_rel
+                            .rsplit_once('/')
+                            .map(|(p, _)| p.to_string())
+                            .unwrap_or_default();
+                        parent_id
+                    }
+                }
+            } else {
+                let (entry, parent_id) = resolve_remote_entry_by_rel_path(
+                    &engine.client,
+                    &root.box_folder_id,
+                    &norm_rel,
+                )
+                .await
+                .map_err(|e| ("not_found", e))?;
+                if entry.item_type == "folder" {
+                    entry.id
+                } else {
+                    target_dir = target_dir.parent().unwrap_or(&target_dir).to_path_buf();
+                    norm_rel = norm_rel
+                        .rsplit_once('/')
+                        .map(|(p, _)| p.to_string())
+                        .unwrap_or_default();
+                    parent_id
+                }
+            }
         } else if let Ok(Some(tracked)) =
             self.store.get_tracked_item_by_rel_path(root.id, &norm_rel)
         {
@@ -3571,9 +3800,10 @@ impl DaemonController {
             .map(|r| r.box_folder_id.as_str())
             .collect();
         let ignore = self.load_root_ignore_filter(&root);
-        let root_eff = effective_sync_root_path(&root);
+        let root_eff = effective_sync_root_path(&root).to_path_buf();
 
-        let mut unsynced_folders = Vec::new();
+        let mut candidates: Vec<(openboxsync_core::box_api::BoxEntry, String, bool)> = Vec::new();
+        let mut disk_probe_rels: Vec<String> = Vec::new();
         for item in remote_entries {
             if item.item_type != "folder" {
                 continue;
@@ -3589,9 +3819,28 @@ impl DaemonController {
             let norm_child_rel = normalize_rel_path(&child_rel);
             let excluded_by_ignore =
                 ignore.should_ignore_remote(&item.id, "folder", &norm_child_rel, &item.name);
-            let missing_on_disk =
-                root.sync_mode != SyncMode::OnlineOnly && !root_eff.join(&norm_child_rel).exists();
+            if root.sync_mode != SyncMode::OnlineOnly && !excluded_by_ignore {
+                disk_probe_rels.push(norm_child_rel.clone());
+            }
+            candidates.push((item, norm_child_rel, excluded_by_ignore));
+        }
 
+        let missing_on_disk_set: std::collections::HashSet<String> = if disk_probe_rels.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            tokio::task::spawn_blocking(move || {
+                disk_probe_rels
+                    .into_iter()
+                    .filter(|rel| !root_eff.join(rel).exists())
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        };
+
+        let mut unsynced_folders = Vec::new();
+        for (item, norm_child_rel, excluded_by_ignore) in candidates {
+            let missing_on_disk = missing_on_disk_set.contains(&norm_child_rel);
             if excluded_by_ignore || missing_on_disk {
                 let modified_at = item.effective_modified_at().map(str::to_string);
                 unsynced_folders.push(UnsyncedRemoteFolderEntryDto {
@@ -3628,6 +3877,21 @@ impl DaemonController {
         if raw_paths.is_empty() {
             return Err(("invalid_path", "At least one path is required".to_string()));
         }
+
+        // Preempt any lower-priority background sync and serialize against `sync_lock` so
+        // concurrent reconcilers cannot race on `/2.0/events` cursor advancement or `tracked_items`.
+        self.ops.preempt_if_lower_priority_active(
+            OP_PRIORITY_INTERACTIVE,
+            PreemptReason::HigherPriority,
+        );
+        let _sync_guard = tokio::select! {
+            biased;
+            _ = self.shutdown_cancel.cancelled() => {
+                return Err(("daemon_shutting_down", "Daemon is shutting down".to_string()));
+            }
+            guard = self.sync_lock.lock() => guard,
+        };
+
         let engine = self.ensure_sync_allowed().await?;
         let all_roots = self
             .store
@@ -3712,16 +3976,21 @@ impl DaemonController {
                         let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
                         guard.suppress_root(root.id, Duration::from_secs(2));
                     }
-                    let rep = if norm_rel.is_empty() {
+                    let rep_res = if norm_rel.is_empty() {
                         engine
                             .reconcile_and_sync_root(&root, root.sync_mode.uses_inotify())
                             .await
-                            .map_err(|e| ("sync_failed", e.to_string()))?
                     } else {
                         engine
                             .reconcile_subtree_from_box(&root, &norm_rel, true)
                             .await
-                            .map_err(|e| ("sync_failed", e.to_string()))?
+                    };
+                    let rep = match rep_res {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.clear_syncing_phase_without_error().await;
+                            return Err(("sync_failed", e.to_string()));
+                        }
                     };
                     total_actions += self.process_sync_report(root.id, rep).await;
                     if norm_rel.is_empty() {
@@ -3732,17 +4001,22 @@ impl DaemonController {
                     }
                 }
                 SyncMode::BackupUploadOnly => {
-                    let rep = if norm_rel.is_empty() {
+                    let rep_res = if norm_rel.is_empty() {
                         engine
                             .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
                             .await
-                            .map_err(|e| ("sync_failed", e.to_string()))?
                     } else {
                         let prefixes = vec![norm_rel.clone()];
                         engine
                             .reconcile_local_subtrees_with_hooks(&root, &prefixes, None, None)
                             .await
-                            .map_err(|e| ("sync_failed", e.to_string()))?
+                    };
+                    let rep = match rep_res {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.clear_syncing_phase_without_error().await;
+                            return Err(("sync_failed", e.to_string()));
+                        }
                     };
                     total_actions += self.process_sync_report(root.id, rep).await;
                 }
@@ -4758,12 +5032,6 @@ impl DaemonController {
                 ),
             ));
         }
-        if !probe_fuse_available() {
-            return Err((
-                "fuse_unavailable",
-                openboxsync_core::startup::online_only_unavailable_message().to_string(),
-            ));
-        }
         if parent_root.sync_mode == SyncMode::OnlineOnly {
             if rel_path.is_empty() {
                 return Err((
@@ -5168,10 +5436,16 @@ impl DaemonController {
             .await?;
 
         // 3. Clean up child's pinned disk copies and remove child's `.openboxsync-root` marker.
-        self.cleanup_pinned_disk_files_for_root(child_root.id, None);
-        self.cleanup_staging_disk_files_for_root(child_root.id, None);
-        let _ = std::fs::remove_file(child_eff.join(ROOT_MARKER_FILENAME));
-        let _ = std::fs::remove_file(child_eff.join(LEGACY_ROOT_MARKER_FILENAME));
+        self.cleanup_pinned_disk_files_for_root(child_root.id, None)
+            .await;
+        self.cleanup_staging_disk_files_for_root(child_root.id, None)
+            .await;
+        let child_eff_rm = child_eff.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_file(child_eff_rm.join(ROOT_MARKER_FILENAME));
+            let _ = std::fs::remove_file(child_eff_rm.join(LEGACY_ROOT_MARKER_FILENAME));
+        })
+        .await;
 
         // 4. Remove carved-out child `SyncRoot` row + remove parent `ExclusionRule`s.
         self.store

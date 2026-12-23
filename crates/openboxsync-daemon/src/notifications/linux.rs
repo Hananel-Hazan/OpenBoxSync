@@ -3,7 +3,7 @@
 
 use super::policy::{NotificationSpec, NotificationUrgency};
 use notify_rust::{Hint, Notification, Timeout, Urgency};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -67,21 +67,38 @@ impl PlatformDesktopBackend {
     }
 }
 
+fn push_coalesced_notification(pending: &mut VecDeque<NotificationSpec>, spec: NotificationSpec) {
+    if let Some(ref slot) = spec.slot_key {
+        if let Some(existing) = pending
+            .iter_mut()
+            .find(|item| item.slot_key.as_deref() == Some(slot.as_str()))
+        {
+            *existing = spec;
+            return;
+        }
+    }
+    pending.push_back(spec);
+}
+
 async fn run_unix_notification_worker(mut rx: mpsc::Receiver<NotificationSpec>) {
     let mut slot_ids: HashMap<String, u32> = HashMap::new();
+    let mut pending: VecDeque<NotificationSpec> = VecDeque::new();
 
-    while let Some(mut spec) = rx.recv().await {
-        // Coalesce queued replaceable updates targeting the same `slot_key` while D-Bus was busy.
-        if spec.slot_key.is_some() {
-            while let Ok(next) = rx.try_recv() {
-                if next.slot_key == spec.slot_key {
-                    spec = next;
-                } else {
-                    dispatch_one_unix(&next, &mut slot_ids).await;
-                }
-            }
+    loop {
+        if pending.is_empty() {
+            let Some(first) = rx.recv().await else {
+                break;
+            };
+            push_coalesced_notification(&mut pending, first);
         }
-        dispatch_one_unix(&spec, &mut slot_ids).await;
+        // Drain queued notifications into `pending`, coalescing duplicate `slot_key` entries
+        // in-place without reordering or awaiting D-Bus inside `try_recv`.
+        while let Ok(next) = rx.try_recv() {
+            push_coalesced_notification(&mut pending, next);
+        }
+        if let Some(spec) = pending.pop_front() {
+            dispatch_one_unix(&spec, &mut slot_ids).await;
+        }
     }
 }
 
@@ -131,5 +148,60 @@ async fn dispatch_one_unix(spec: &NotificationSpec, slot_ids: &mut HashMap<Strin
                 "timed out waiting for desktop notification server over D-Bus"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unix_notification_queue_coalesces_slots_in_place_without_reordering() {
+        let mut pending = VecDeque::new();
+        push_coalesced_notification(
+            &mut pending,
+            NotificationSpec::replaceable(
+                "sync:status",
+                "Sync 1",
+                "10%",
+                NotificationUrgency::Low,
+                true,
+                None,
+            ),
+        );
+        push_coalesced_notification(
+            &mut pending,
+            NotificationSpec::basic("Alert A", "important", NotificationUrgency::Normal),
+        );
+        push_coalesced_notification(
+            &mut pending,
+            NotificationSpec::replaceable(
+                "hydration:active",
+                "Hydrating 1",
+                "file.bin",
+                NotificationUrgency::Low,
+                true,
+                None,
+            ),
+        );
+        push_coalesced_notification(
+            &mut pending,
+            NotificationSpec::replaceable(
+                "sync:status",
+                "Sync 2",
+                "90%",
+                NotificationUrgency::Low,
+                true,
+                None,
+            ),
+        );
+        push_coalesced_notification(
+            &mut pending,
+            NotificationSpec::basic("Alert B", "second", NotificationUrgency::Normal),
+        );
+
+        let titles: Vec<&str> = pending.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, vec!["Sync 2", "Alert A", "Hydrating 1", "Alert B"]);
+        assert_eq!(pending[0].body, "90%");
     }
 }

@@ -58,10 +58,10 @@ impl SmtpTransport {
     }
 
     async fn connect_tcp(&self) -> Result<TcpStream, AlertDeliveryError> {
-        let host = self.config.host.trim();
+        let host = normalize_smtp_host(&self.config.host);
         let port = self.config.port;
-        let addr = format!("{host}:{port}");
-        let res = tokio::time::timeout(self.connect_timeout, TcpStream::connect(&addr)).await;
+        let res =
+            tokio::time::timeout(self.connect_timeout, TcpStream::connect((host, port))).await;
         match res {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
@@ -83,7 +83,8 @@ impl SmtpTransport {
         &self,
         stream: TcpStream,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, AlertDeliveryError> {
-        let host = self.config.host.trim().to_string();
+        let host = normalize_smtp_host(&self.config.host).to_string();
+        let addr_display = format_host_port(&host, self.config.port);
         let server_name = ServerName::try_from(host.clone()).map_err(|_| {
             AlertDeliveryError::new(
                 AlertDeliveryErrorKind::ConfigurationInvalid,
@@ -97,14 +98,14 @@ impl SmtpTransport {
             .map_err(|_| {
                 AlertDeliveryError::new(
                     AlertDeliveryErrorKind::TlsError,
-                    format!("TLS handshake with {host}:{} timed out", self.config.port),
+                    format!("TLS handshake with {addr_display} timed out"),
                     Some("Check the SMTP port and security mode (465 for SMTPS, 587 for STARTTLS).".to_string()),
                 )
             })?
             .map_err(|err| {
                 AlertDeliveryError::new(
                     AlertDeliveryErrorKind::TlsError,
-                    format!("TLS handshake with {host}:{} failed: {err}", self.config.port),
+                    format!("TLS handshake with {addr_display} failed: {err}"),
                     Some("Verify the server hostname, certificate, and security mode (465 = SMTPS, 587 = STARTTLS).".to_string()),
                 )
             })
@@ -511,14 +512,14 @@ where
             ));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.len() < 3 {
+        let Some(code_str) = trimmed.get(..3) else {
             return Err(AlertDeliveryError::new(
                 AlertDeliveryErrorKind::SoftBounceOrTransient,
                 format!("malformed short SMTP reply during {stage}: `{trimmed}`"),
                 None,
             ));
-        }
-        let code: u16 = trimmed[..3].parse().map_err(|_| {
+        };
+        let code: u16 = code_str.parse().map_err(|_| {
             AlertDeliveryError::new(
                 AlertDeliveryErrorKind::SoftBounceOrTransient,
                 format!("non-numeric SMTP status code during {stage}: `{trimmed}`"),
@@ -526,10 +527,16 @@ where
             )
         })?;
         let sep = trimmed.as_bytes().get(3).copied();
-        let text = if trimmed.len() > 4 {
-            trimmed[4..].to_string()
-        } else {
-            String::new()
+        let text = match sep {
+            None => String::new(),
+            Some(b' ' | b'-') => trimmed.get(4..).unwrap_or("").to_string(),
+            Some(_) => {
+                return Err(AlertDeliveryError::new(
+                    AlertDeliveryErrorKind::SoftBounceOrTransient,
+                    format!("malformed SMTP reply separator during {stage}: `{trimmed}`"),
+                    None,
+                ));
+            }
         };
         lines.push(text);
         last_code = Some(code);
@@ -556,19 +563,38 @@ fn map_smtp_read_io_err(stage: &str, err: io::Error) -> AlertDeliveryError {
     )
 }
 
+fn normalize_smtp_host(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let clean = normalize_smtp_host(host);
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
 fn classify_connect_error(host: &str, port: u16, detail: &str) -> AlertDeliveryError {
+    let addr_display = format_host_port(host, port);
     let smtp_port_hint = if matches!(port, 25 | 465 | 587) {
         Some(format!(
             "Outbound SMTP port {port} appears blocked or unreachable from this network/server. Many cloud VMs, HPC clusters, and campus networks block ports 25/465/587 — switch to an HTTPS Email API (Resend, Mailgun, Postmark, SendGrid, Brevo, or webhook over port 443) instead."
         ))
     } else {
         Some(format!(
-            "Verify that {host}:{port} is reachable from this machine, or switch to an HTTPS Email API over port 443."
+            "Verify that {addr_display} is reachable from this machine, or switch to an HTTPS Email API over port 443."
         ))
     };
     AlertDeliveryError::new(
         AlertDeliveryErrorKind::PortBlockedOrUnreachable,
-        format!("Failed to connect to SMTP server {host}:{port}: {detail}"),
+        format!("Failed to connect to SMTP server {addr_display}: {detail}"),
         smtp_port_hint,
     )
 }
@@ -710,5 +736,65 @@ mod tests {
         let err = classify_connect_error("smtp.gmail.com", 587, "connection timed out");
         assert_eq!(err.kind, AlertDeliveryErrorKind::PortBlockedOrUnreachable);
         assert!(err.hint.as_deref().is_some_and(|h| h.contains("port 443")));
+    }
+
+    #[tokio::test]
+    async fn test_read_smtp_reply_handles_multibyte_utf8_without_panicking() {
+        for bad_line in ["😀\r\n", "250é\r\n", "250—ok\r\n", "ab\r\n"] {
+            let (mut server, client) = tokio::io::duplex(256);
+            server.write_all(bad_line.as_bytes()).await.unwrap();
+            drop(server);
+            let mut reader = BufReader::new(client);
+            let res = read_smtp_reply(&mut reader, Duration::from_secs(2), "TEST").await;
+            assert!(
+                res.is_err(),
+                "malformed UTF-8 SMTP reply `{bad_line:?}` must return Err without panicking"
+            );
+        }
+
+        // Valid multi-line & UTF-8 text after ASCII space/hyphen separator succeeds.
+        let (mut server, client) = tokio::io::duplex(256);
+        server
+            .write_all("250-hello 😀\r\n250 OK\r\n".as_bytes())
+            .await
+            .unwrap();
+        drop(server);
+        let mut reader = BufReader::new(client);
+        let reply = read_smtp_reply(&mut reader, Duration::from_secs(2), "EHLO")
+            .await
+            .unwrap();
+        assert_eq!(reply.code, 250);
+        assert_eq!(reply.lines, vec!["hello 😀", "OK"]);
+
+        // Bare 3-digit reply code with no separator succeeds cleanly.
+        let (mut server2, client2) = tokio::io::duplex(64);
+        server2.write_all(b"250\r\n").await.unwrap();
+        drop(server2);
+        let mut reader2 = BufReader::new(client2);
+        let bare = read_smtp_reply(&mut reader2, Duration::from_secs(2), "NOOP")
+            .await
+            .unwrap();
+        assert_eq!(bare.code, 250);
+        assert_eq!(bare.lines, vec![""]);
+    }
+
+    #[test]
+    fn test_smtp_ipv6_host_formatting_and_normalization() {
+        assert_eq!(normalize_smtp_host("::1"), "::1");
+        assert_eq!(normalize_smtp_host("[::1]"), "::1");
+        assert_eq!(normalize_smtp_host(" [2001:db8::5] "), "2001:db8::5");
+        assert_eq!(format_host_port("::1", 587), "[::1]:587");
+        assert_eq!(format_host_port("[::1]", 587), "[::1]:587");
+        assert_eq!(
+            format_host_port("smtp.example.com", 465),
+            "smtp.example.com:465"
+        );
+
+        let err = classify_connect_error("::1", 587, "connection refused");
+        assert!(
+            err.message.contains("[::1]:587"),
+            "expected bracketed IPv6 host:port in error message, got: {}",
+            err.message
+        );
     }
 }

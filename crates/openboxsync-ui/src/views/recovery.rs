@@ -340,7 +340,7 @@ fn render_circuit_breaker_panel(
             );
             let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
             egui::ScrollArea::vertical()
-                .id_salt("cb_folder_summaries_scroll")
+                .id_salt(("cb_folder_summaries_scroll", cb.sync_root_id))
                 .max_height(150.0)
                 .auto_shrink([false, true])
                 .show_rows(ui, row_h, cb.folder_summaries.len(), |ui, row_range| {
@@ -377,12 +377,12 @@ fn render_circuit_breaker_panel(
                 format!("Missing files ({})", cb.sample_paths.len())
             };
             egui::CollapsingHeader::new(header)
-                .id_salt("cb_sample_files_header")
+                .id_salt(("cb_sample_files_header", cb.sync_root_id))
                 .default_open(false)
                 .show(ui, |ui| {
                     let sample_row_h = ui.text_style_height(&egui::TextStyle::Small) + 4.0;
                     egui::ScrollArea::vertical()
-                        .id_salt("cb_sample_files_scroll")
+                        .id_salt(("cb_sample_files_scroll", cb.sync_root_id))
                         .max_height(180.0)
                         .auto_shrink([false, true])
                         .show_rows(ui, sample_row_h, cb.sample_paths.len(), |ui, row_range| {
@@ -408,7 +408,7 @@ fn render_circuit_breaker_panel(
         );
         ui.add_space(4.0);
 
-        if state.cb_action_in_flight {
+        if state.cb_action_in_flight_roots.contains(&cb.sync_root_id) {
             ui.horizontal(|ui| {
                 throttled_activity_indicator(ui, palette);
                 ui.label(
@@ -422,7 +422,7 @@ fn render_circuit_breaker_panel(
 
         // Option 1: Confirm & Delete from Box Too (2-step confirmation)
         ui.horizontal_wrapped(|ui| {
-            if state.cb_confirm_delete_armed {
+            if state.is_cb_delete_armed_for(cb.sync_root_id, cb.detected_file_deletes) {
                 let confirm_btn = egui::Button::new(
                     egui::RichText::new(format!(
                         "Yes, Delete All {} Files on Box",
@@ -433,14 +433,14 @@ fn render_circuit_breaker_panel(
                 )
                 .fill(palette.danger);
                 if ui.add(confirm_btn).clicked() {
-                    state.cb_confirm_delete_armed = false;
-                    state.cb_action_in_flight = true;
+                    state.disarm_cb_delete_for(cb.sync_root_id);
+                    state.cb_action_in_flight_roots.insert(cb.sync_root_id);
                     bridge.apply_recovery(RecoveryAction::ApproveCircuitBreakerDeletes {
                         sync_root_id: cb.sync_root_id,
                     });
                 }
                 if ui.button("Cancel").clicked() {
-                    state.cb_confirm_delete_armed = false;
+                    state.disarm_cb_delete_for(cb.sync_root_id);
                 }
             } else {
                 let arm_btn = egui::Button::new(
@@ -449,7 +449,7 @@ fn render_circuit_breaker_panel(
                         .strong(),
                 );
                 if ui.add(arm_btn).clicked() {
-                    state.cb_confirm_delete_armed = true;
+                    state.arm_cb_delete_for(cb.sync_root_id, cb.detected_file_deletes);
                 }
             }
             ui.label(
@@ -468,8 +468,8 @@ fn render_circuit_breaker_panel(
                 .add(primary_button(palette, "⬇ Restore Missing Files from Box"))
                 .clicked()
             {
-                state.cb_confirm_delete_armed = false;
-                state.cb_action_in_flight = true;
+                state.disarm_cb_delete_for(cb.sync_root_id);
+                state.cb_action_in_flight_roots.insert(cb.sync_root_id);
                 bridge.apply_recovery(RecoveryAction::RestoreCircuitBreakerFiles {
                     sync_root_id: cb.sync_root_id,
                 });
@@ -487,8 +487,8 @@ fn render_circuit_breaker_panel(
         // Option 3: Keep on Box (Skip Locally)
         ui.horizontal_wrapped(|ui| {
             if ui.button("⊘ Keep on Box (Skip on This PC)").clicked() {
-                state.cb_confirm_delete_armed = false;
-                state.cb_action_in_flight = true;
+                state.disarm_cb_delete_for(cb.sync_root_id);
+                state.cb_action_in_flight_roots.insert(cb.sync_root_id);
                 bridge.apply_recovery(RecoveryAction::SkipCircuitBreakerPaths {
                     sync_root_id: cb.sync_root_id,
                 });

@@ -790,8 +790,8 @@ impl StateStore {
         now: DateTime<Utc>,
         reopen_cooldown_secs: u64,
     ) -> Result<AlertIncident, DbError> {
-        let _guard = self.may_have_open_alert_incidents.begin_write_guard();
         let conn = self.lock_conn();
+        let _guard = self.may_have_open_alert_incidents.begin_write_guard();
         let now_str = format_utc(now);
         let coalesce_due = now + Duration::seconds(update.effective_coalesce_secs() as i64);
         let initial_due_str = format_utc(coalesce_due);
@@ -1072,11 +1072,13 @@ impl StateStore {
         now: DateTime<Utc>,
     ) -> Result<bool, DbError> {
         let conn = self.lock_conn();
+        let write_guard = self.may_have_open_alert_incidents.begin_write_guard();
         let now_str = format_utc(now);
         let changed = conn.execute(
             "UPDATE alert_incidents
              SET status = 'resolved',
                  resolved_at = ?2,
+                 retry_count = 0,
                  next_notify_at = NULL,
                  snoozed_until = NULL,
                  updated_at = ?2
@@ -1085,6 +1087,7 @@ impl StateStore {
         )?;
         if changed > 0 {
             prune_resolved_alert_incidents_conn(&conn)?;
+            drop(write_guard);
             refresh_alert_hint_under_writer_lock(&conn, &self.may_have_open_alert_incidents);
         }
         Ok(changed > 0)
@@ -1101,6 +1104,7 @@ impl StateStore {
             return Ok(0);
         }
         let conn = self.lock_conn();
+        let write_guard = self.may_have_open_alert_incidents.begin_write_guard();
         let mut stmt =
             conn.prepare_cached("SELECT incident_key FROM alert_incidents WHERE status = 'open';")?;
         let mut rows = stmt.query([])?;
@@ -1115,6 +1119,7 @@ impl StateStore {
         drop(stmt);
 
         if to_resolve.is_empty() {
+            drop(write_guard);
             return Ok(0);
         }
         let now_str = format_utc(now);
@@ -1124,6 +1129,7 @@ impl StateStore {
                 "UPDATE alert_incidents
                  SET status = 'resolved',
                      resolved_at = ?2,
+                     retry_count = 0,
                      next_notify_at = NULL,
                      snoozed_until = NULL,
                      updated_at = ?2
@@ -1134,6 +1140,7 @@ impl StateStore {
         }
         if resolved > 0 {
             prune_resolved_alert_incidents_conn(&conn)?;
+            drop(write_guard);
             refresh_alert_hint_under_writer_lock(&conn, &self.may_have_open_alert_incidents);
         }
         Ok(resolved)
@@ -1170,36 +1177,49 @@ impl StateStore {
             return Ok(Vec::new());
         }
         let token = self.may_have_open_alert_incidents.begin_read();
-        let conn = self.lock_read_conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT incident_key, kind, severity, status, sync_root_id, summary, details,
-                    occurrence_count, first_opened_at, last_seen_at, initial_notified_at,
-                    last_notified_at, next_notify_at, retry_count, last_delivery_error,
-                    snoozed_until, resolved_at, resolved_notified_at, updated_at,
-                    fingerprint, auto_quiet_after_initial
-             FROM alert_incidents
-             WHERE status = 'resolved'
-               AND initial_notified_at IS NOT NULL
-               AND resolved_notified_at IS NULL
-             ORDER BY resolved_at ASC;",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(row_to_alert_incident(row)??);
-        }
+        let mut conn = self.lock_read_conn();
+        // Run both the pending-resolved query and the empty-table check inside a single
+        // DEFERRED read snapshot so a concurrent open -> resolved transition cannot split across
+        // two WAL snapshots and clear the hint while a "Resolved / All Clear" notice is pending.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let out = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT incident_key, kind, severity, status, sync_root_id, summary, details,
+                        occurrence_count, first_opened_at, last_seen_at, initial_notified_at,
+                        last_notified_at, next_notify_at, retry_count, last_delivery_error,
+                        snoozed_until, resolved_at, resolved_notified_at, updated_at,
+                        fingerprint, auto_quiet_after_initial
+                 FROM alert_incidents
+                 WHERE status = 'resolved'
+                   AND initial_notified_at IS NOT NULL
+                   AND resolved_notified_at IS NULL
+                 ORDER BY resolved_at ASC;",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(row_to_alert_incident(row)??);
+            }
+            out
+        };
         if out.is_empty() {
-            let has_open: bool = conn
+            let still_pending: bool = tx
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM alert_incidents WHERE status = 'open' LIMIT 1);",
+                    "SELECT EXISTS(
+                        SELECT 1 FROM alert_incidents
+                        WHERE status = 'open'
+                           OR (status = 'resolved' AND initial_notified_at IS NOT NULL AND resolved_notified_at IS NULL)
+                        LIMIT 1
+                    );",
                     [],
                     |r| r.get(0),
                 )
                 .unwrap_or(true);
-            if !has_open {
+            if !still_pending {
                 self.may_have_open_alert_incidents.clear_if_unchanged(token);
             }
         }
+        tx.finish()?;
         Ok(out)
     }
 
@@ -1419,7 +1439,11 @@ impl StateStore {
                      next_notify_at = ?2,
                      last_delivery_error = ?3,
                      updated_at = ?4
-                 WHERE incident_key = ?1 AND status = 'open';",
+                 WHERE incident_key = ?1
+                   AND (
+                       status = 'open'
+                       OR (status = 'resolved' AND initial_notified_at IS NOT NULL AND resolved_notified_at IS NULL)
+                   );",
                 params![key, next_retry_str, safe_err, now_str],
             )?;
         }
@@ -1443,6 +1467,8 @@ impl StateStore {
             let mut stmt = tx.prepare_cached(
                 "UPDATE alert_incidents
                  SET resolved_notified_at = ?2,
+                     next_notify_at = NULL,
+                     last_delivery_error = NULL,
                      updated_at = ?2
                  WHERE incident_key = ?1;",
             )?;
@@ -1721,13 +1747,16 @@ impl StateStore {
             "tracked_items",
             "transfer_sessions",
             "exclusion_rules",
-            "ignore_rules",
+            "global_ignore_rules",
+            "global_ignore_presets",
             "activity_log",
             "rejected_uploads",
             "alert_incidents",
             "alert_delivery_log",
             "pinned_items",
             "dirty_staging_files",
+            "pending_operations",
+            "split_backups",
         ] {
             let sql = format!("SELECT COUNT(*) FROM {table};");
             if let Ok(cnt) = conn.query_row(&sql, [], |r| r.get::<_, i64>(0)) {

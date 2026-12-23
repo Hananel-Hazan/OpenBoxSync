@@ -146,8 +146,178 @@ pub fn scrub_git_remote_url(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// Scrubs URL credentials (`scheme://user:pass@host` / `scheme://token@host`), YAML
+/// `proxy_servers` values/credentials, and Anaconda `/t/<TOKEN>/` URL tokens from exported
+/// `.condarc`, `conda env export`, and `pip freeze` text while preserving non-secret structure.
+pub fn scrub_recipe_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut proxy_block_indent: Option<usize> = None;
+
+    for raw_line in input.split_inclusive('\n') {
+        let (line, eol) = if let Some(s) = raw_line.strip_suffix("\r\n") {
+            (s, "\r\n")
+        } else if let Some(s) = raw_line.strip_suffix('\n') {
+            (s, "\n")
+        } else {
+            (raw_line, "")
+        };
+
+        let trimmed_start = line.trim_start();
+        let leading = &line[..line.len() - trimmed_start.len()];
+        let indent = leading.len();
+
+        if let Some(base_indent) = proxy_block_indent {
+            if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+                out.push_str(line);
+                out.push_str(eol);
+                continue;
+            }
+            if indent > base_indent {
+                if let Some((key, _val)) = trimmed_start.split_once(':') {
+                    out.push_str(leading);
+                    out.push_str(key);
+                    out.push_str(": [REDACTED]");
+                    out.push_str(eol);
+                } else if trimmed_start.starts_with('-') {
+                    out.push_str(leading);
+                    out.push_str("- [REDACTED]");
+                    out.push_str(eol);
+                } else {
+                    out.push_str(leading);
+                    out.push_str("[REDACTED]");
+                    out.push_str(eol);
+                }
+                continue;
+            }
+            proxy_block_indent = None;
+        }
+
+        let proxy_key_rest = trimmed_start
+            .strip_prefix("proxy_servers:")
+            .or_else(|| trimmed_start.strip_prefix("\"proxy_servers\":"))
+            .or_else(|| trimmed_start.strip_prefix("'proxy_servers':"));
+        if let Some(after_key) = proxy_key_rest {
+            let val_trimmed = after_key.trim();
+            if val_trimmed.is_empty() || val_trimmed.starts_with('#') {
+                proxy_block_indent = Some(indent);
+                out.push_str(line);
+                out.push_str(eol);
+            } else {
+                let key_len = trimmed_start.len() - after_key.len();
+                out.push_str(leading);
+                out.push_str(&trimmed_start[..key_len]);
+                out.push_str(" [REDACTED]");
+                out.push_str(eol);
+            }
+            continue;
+        }
+
+        out.push_str(&scrub_urls_in_line(line));
+        out.push_str(eol);
+    }
+
+    out
+}
+
+fn is_recipe_url_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t'
+            | b'\r'
+            | b'\n'
+            | b'"'
+            | b'\''
+            | b','
+            | b';'
+            | b')'
+            | b']'
+            | b'}'
+            | b'>'
+            | b'`'
+    )
+}
+
+fn scrub_single_recipe_url(url: &str) -> String {
+    let Some(sep_idx) = url.find("://") else {
+        return url.to_string();
+    };
+    let after_sep = sep_idx + 3;
+    let body = &url[after_sep..];
+    let auth_end = body.find(['/', '?', '#']).unwrap_or(body.len());
+    let authority = &body[..auth_end];
+    let rest = &body[auth_end..];
+
+    let clean_authority = match authority.rsplit_once('@') {
+        Some((_, host_port)) => host_port,
+        None => authority,
+    };
+
+    // Scrub Anaconda private-channel tokens of the form `/t/<TOKEN>/...` or trailing `/t/<TOKEN>`.
+    let mut clean_rest = String::with_capacity(rest.len());
+    let mut cursor = rest;
+    while let Some(tok_pos) = cursor.find("/t/") {
+        let token_start = tok_pos + 3;
+        let token_tail = &cursor[token_start..];
+        let token_len = token_tail.find(['/', '?', '#']).unwrap_or(token_tail.len());
+        if token_len == 0 {
+            clean_rest.push_str(&cursor[..token_start]);
+            cursor = token_tail;
+            continue;
+        }
+        clean_rest.push_str(&cursor[..token_start]);
+        clean_rest.push_str("[REDACTED]");
+        cursor = &token_tail[token_len..];
+    }
+    clean_rest.push_str(cursor);
+
+    let mut out = String::with_capacity(url.len());
+    out.push_str(&url[..after_sep]);
+    out.push_str(clean_authority);
+    out.push_str(&clean_rest);
+    out
+}
+
+fn scrub_urls_in_line(line: &str) -> String {
+    if !line.contains("://") {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(sep_idx) = rest.find("://") {
+        let bytes = rest.as_bytes();
+        let mut scheme_start = sep_idx;
+        while scheme_start > 0 {
+            let b = bytes[scheme_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let valid_scheme = scheme_start < sep_idx && bytes[scheme_start].is_ascii_alphabetic();
+        if !valid_scheme {
+            out.push_str(&rest[..sep_idx + 3]);
+            rest = &rest[sep_idx + 3..];
+            continue;
+        }
+        out.push_str(&rest[..scheme_start]);
+        let after_scheme = &rest[scheme_start..];
+        let url_end = after_scheme
+            .bytes()
+            .position(is_recipe_url_delim)
+            .unwrap_or(after_scheme.len());
+        let url = &after_scheme[..url_end];
+        out.push_str(&scrub_single_recipe_url(url));
+        rest = &after_scheme[url_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Rejects output directories located inside any configured `BackupUploadOnly` sync root so
 /// OpenBoxSync never violates its zero-local-writes guarantee on read-only backup volumes.
+/// Resolves relative paths against `current_dir()` and canonicalizes existing ancestor prefixes
+/// so relative-path and symlink escapes into a read-only backup root are always blocked.
 pub fn validate_recipe_output_dir(
     output_dir: &Path,
     read_only_backup_roots: &[PathBuf],
@@ -157,10 +327,27 @@ pub fn validate_recipe_output_dir(
             "Recipe output directory cannot be empty".to_string(),
         ));
     }
-    let norm_out = normalize_lexical_path(output_dir);
+    let cwd = std::env::current_dir()?;
+    let abs_out = if output_dir.is_absolute() {
+        output_dir.to_path_buf()
+    } else {
+        cwd.join(output_dir)
+    };
+    let lex_out = normalize_lexical_path(&abs_out);
+    let res_out = crate::startup::resolve_existing_prefix(&abs_out);
     for ro_root in read_only_backup_roots {
-        let norm_root = normalize_lexical_path(ro_root);
-        if norm_out == norm_root || norm_out.starts_with(&norm_root) {
+        let abs_root = if ro_root.is_absolute() {
+            ro_root.clone()
+        } else {
+            cwd.join(ro_root)
+        };
+        let lex_root = normalize_lexical_path(&abs_root);
+        let res_root = crate::startup::resolve_existing_prefix(&abs_root);
+        if lex_out == lex_root
+            || lex_out.starts_with(&lex_root)
+            || res_out == res_root
+            || res_out.starts_with(&res_root)
+        {
             return Err(RecipeError::Validation(format!(
                 "Refusing to write recipe files inside read-only BackupUploadOnly root '{}'. Choose an output directory outside read-only backup roots.",
                 ro_root.display()
@@ -230,11 +417,12 @@ pub fn export_machine_recipe(
         files: julia_files,
     });
 
-    // 3. Non-secret `~/.condarc` config (if present).
+    // 3. Non-secret `~/.condarc` config (if present, scrubbed of credentials/tokens/proxy creds).
     let condarc_path = options.user_home.join(".condarc");
     if let Ok(bytes) = fs::read(&condarc_path) {
         if bytes.len() <= 256 * 1024 {
-            staged_files.insert("conda/condarc.yml".to_string(), bytes);
+            let scrubbed = scrub_recipe_secrets(&String::from_utf8_lossy(&bytes));
+            staged_files.insert("conda/condarc.yml".to_string(), scrubbed.into_bytes());
         }
     }
 
@@ -487,8 +675,8 @@ fn collect_julia_environment_files(
 
 fn discover_conda_binary(user_home: &Path) -> Option<PathBuf> {
     for bin_name in ["mamba", "conda", "micromamba"] {
-        if find_on_path(bin_name).is_some() {
-            return Some(PathBuf::from(bin_name));
+        if let Some(found) = find_on_path(bin_name) {
+            return Some(found);
         }
     }
     #[cfg(windows)]
@@ -597,7 +785,7 @@ fn collect_conda_recipes(
         .filter(|s| !s.trim().is_empty())
         .map(|s| {
             let rel = format!("conda/{clean_name}.from-history.yml");
-            staged.insert(rel.clone(), s.into_bytes());
+            staged.insert(rel.clone(), scrub_recipe_secrets(&s).into_bytes());
             files.push(rel.clone());
             rel
         });
@@ -612,7 +800,7 @@ fn collect_conda_recipes(
         .filter(|s| !s.trim().is_empty())
         .map(|s| {
             let rel = format!("conda/{clean_name}.yml");
-            staged.insert(rel.clone(), s.into_bytes());
+            staged.insert(rel.clone(), scrub_recipe_secrets(&s).into_bytes());
             files.push(rel.clone());
             rel
         });
@@ -654,7 +842,7 @@ fn collect_python_recipes(
     ) {
         if !out.trim().is_empty() {
             let rel = "python/pip-user-freeze.txt".to_string();
-            staged.insert(rel.clone(), out.into_bytes());
+            staged.insert(rel.clone(), scrub_recipe_secrets(&out).into_bytes());
             files.push(rel);
         }
     }
@@ -1486,5 +1674,118 @@ mod tests {
             assert!(!content.contains("ghp_NEVER_LEAK"), "leaked PAT in {rel}");
             assert!(!content.contains("DO_NOT_COPY"), "leaked .env in {rel}");
         }
+    }
+
+    #[test]
+    fn test_validate_recipe_output_dir_rejects_relative_and_symlink_escapes_into_backup_root() {
+        let cwd = std::env::current_dir().unwrap();
+
+        // 1. Relative output path resolving into a BackupUploadOnly root under cwd must be rejected.
+        let ro_under_cwd = cwd.join("__openboxsync_recipe_rel_backup_root");
+        let err_rel = validate_recipe_output_dir(
+            Path::new("__openboxsync_recipe_rel_backup_root/nested/out"),
+            &[ro_under_cwd],
+        )
+        .unwrap_err();
+        assert!(matches!(err_rel, RecipeError::Validation(_)));
+
+        // 2. Symlink pointing into a BackupUploadOnly root must be rejected via canonical resolution.
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let ro_backup = tmp.path().join("real_backup_root");
+            fs::create_dir_all(&ro_backup).unwrap();
+            let link_path = tmp.path().join("innocent_symlink");
+            std::os::unix::fs::symlink(&ro_backup, &link_path).unwrap();
+
+            let err_sym = validate_recipe_output_dir(
+                &link_path.join("subdir/recipe"),
+                std::slice::from_ref(&ro_backup),
+            )
+            .unwrap_err();
+            assert!(matches!(err_sym, RecipeError::Validation(_)));
+
+            let err_sym_exact = validate_recipe_output_dir(&link_path, &[ro_backup]).unwrap_err();
+            assert!(matches!(err_sym_exact, RecipeError::Validation(_)));
+        }
+    }
+
+    #[test]
+    fn test_scrub_recipe_secrets_redacts_condarc_conda_and_pip_credentials_and_tokens() {
+        let condarc = "\
+channels:
+  - https://conda.anaconda.org/t/an-secret-tok-999/private_channel
+  - https://alice:hunter2@repo.internal.org/conda
+  - conda-forge
+proxy_servers:
+  http: http://proxyuser:proxypass@proxy.corp:8080
+  https: https://proxyuser:proxypass@proxy.corp:8443
+ssl_verify: true
+";
+        let clean_condarc = scrub_recipe_secrets(condarc);
+        for secret in [
+            "an-secret-tok-999",
+            "alice:hunter2",
+            "proxyuser",
+            "proxypass",
+        ] {
+            assert!(
+                !clean_condarc.contains(secret),
+                "scrubbed .condarc leaked `{secret}`:\n{clean_condarc}"
+            );
+        }
+        assert!(clean_condarc.contains("https://conda.anaconda.org/t/[REDACTED]/private_channel"));
+        assert!(clean_condarc.contains("https://repo.internal.org/conda"));
+        assert!(clean_condarc.contains("http: [REDACTED]"));
+        assert!(clean_condarc.contains("https: [REDACTED]"));
+        assert!(clean_condarc.contains("ssl_verify: true"));
+
+        let inline_proxy =
+            "proxy_servers: {http: \"http://u:p@proxy:8080\"}\nchannels:\n  - defaults\n";
+        let clean_inline = scrub_recipe_secrets(inline_proxy);
+        assert!(!clean_inline.contains("u:p"));
+        assert!(clean_inline.contains("proxy_servers: [REDACTED]"));
+        assert!(clean_inline.contains("- defaults"));
+
+        let pip_freeze = "\
+numpy==2.1.0
+private-pkg @ https://bob:s3cr3t@pypi.corp.local/simple/private_pkg-1.0.whl
+git-pkg @ git+https://ghp_TopSecretPat@github.com/org/private.git@deadbeef
+anaconda-pkg @ https://repo.anaconda.cloud/t/tok_abc123/pkg.tar.gz
+";
+        let clean_pip = scrub_recipe_secrets(pip_freeze);
+        for secret in ["bob:s3cr3t", "ghp_TopSecretPat", "tok_abc123"] {
+            assert!(
+                !clean_pip.contains(secret),
+                "scrubbed pip freeze leaked `{secret}`:\n{clean_pip}"
+            );
+        }
+        assert!(clean_pip.contains("numpy==2.1.0"));
+        assert!(clean_pip.contains("https://pypi.corp.local/simple/private_pkg-1.0.whl"));
+        assert!(clean_pip.contains("git+https://github.com/org/private.git@deadbeef"));
+        assert!(clean_pip.contains("https://repo.anaconda.cloud/t/[REDACTED]/pkg.tar.gz"));
+
+        // Verify `export_machine_recipe` scrubs `~/.condarc` end-to-end when writing `conda/condarc.yml`.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let out_dir = tmp.path().join("out");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::write(fake_home.join(".condarc"), condarc).unwrap();
+        let _manifest = export_machine_recipe(&RecipeExportOptions {
+            output_dir: Some(out_dir.clone()),
+            user_home: fake_home,
+            state_root: None,
+            enabled_presets: Vec::new(),
+            git_scan_dirs: Vec::new(),
+            read_only_backup_roots: Vec::new(),
+            dry_run: false,
+            skip_external_probes: true,
+        })
+        .unwrap();
+        let exported_condarc = fs::read_to_string(out_dir.join("conda/condarc.yml")).unwrap();
+        assert!(!exported_condarc.contains("an-secret-tok-999"));
+        assert!(!exported_condarc.contains("hunter2"));
+        assert!(!exported_condarc.contains("proxypass"));
+        assert!(exported_condarc.contains("conda-forge"));
     }
 }

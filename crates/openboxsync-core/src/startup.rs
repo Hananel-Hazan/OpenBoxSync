@@ -161,32 +161,44 @@ pub fn remove_detached_backup_marker(state_root: &Path, uuid: &str) {
     let _ = fs::remove_file(path);
 }
 
-/// Reads and validates a root's identity marker:
-/// - For `ActiveTwoWay`, `LowFreqClone`, and `OnlineOnly` roots, reads `.openboxsync-root` inside `root_dir`.
-/// - For `BackupUploadOnly` roots, checks `.openboxsync-root` if already present, and otherwise
-///   validates `<state_root>/backup-markers/<uuid>.json` against `root_dir` with zero writes to `root_dir`.
-pub fn read_root_marker_for_root(
+/// Indicates whether a validated root identity marker came from an on-disk
+/// `.openboxsync-root` (or legacy `.boxsync-root`) file inside the sync root directory
+/// or from a host-side detached JSON record under `<state_root>/backup-markers/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootMarkerSource {
+    OnDisk,
+    Detached,
+}
+
+/// Reads and validates a root's identity marker along with its [`RootMarkerSource`]:
+/// - For `ActiveTwoWay`, `LowFreqClone`, and `OnlineOnly` roots, reads `.openboxsync-root` inside `root_dir` (`OnDisk`).
+/// - For `BackupUploadOnly` roots, checks `.openboxsync-root` if already present (`OnDisk`), and otherwise
+///   validates `<state_root>/backup-markers/<uuid>.json` against `root_dir` with zero writes to `root_dir` (`Detached`).
+pub fn read_root_marker_for_root_with_source(
     root: &SyncRoot,
     root_dir: &Path,
     state_root: Option<&Path>,
-) -> Result<RootMarker, MarkerError> {
+) -> Result<(RootMarker, RootMarkerSource), MarkerError> {
     if root.sync_mode != SyncMode::BackupUploadOnly {
-        return read_root_marker(root_dir);
+        return read_root_marker(root_dir).map(|m| (m, RootMarkerSource::OnDisk));
     }
 
     match read_root_marker(root_dir) {
-        Ok(m) => return Ok(m),
+        Ok(m) => return Ok((m, RootMarkerSource::OnDisk)),
         Err(MarkerError::Invalid(d)) => return Err(MarkerError::Invalid(d)),
         Err(MarkerError::Missing | MarkerError::Io(_)) => {}
     }
 
     let Some(sr) = state_root else {
-        return Ok(RootMarker {
-            version: 1,
-            uuid: root.root_marker_uuid.clone(),
-            box_folder_id: root.box_folder_id.clone(),
-            created_at: root.created_at.clone(),
-        });
+        return Ok((
+            RootMarker {
+                version: 1,
+                uuid: root.root_marker_uuid.clone(),
+                box_folder_id: root.box_folder_id.clone(),
+                created_at: root.created_at.clone(),
+            },
+            RootMarkerSource::Detached,
+        ));
     };
 
     let detached_path = detached_backup_marker_path(sr, &root.root_marker_uuid);
@@ -213,12 +225,27 @@ pub fn read_root_marker_for_root(
             root_dir.display()
         )));
     }
-    Ok(RootMarker {
-        version: detached.version,
-        uuid: detached.uuid,
-        box_folder_id: detached.box_folder_id,
-        created_at: detached.created_at,
-    })
+    Ok((
+        RootMarker {
+            version: detached.version,
+            uuid: detached.uuid,
+            box_folder_id: detached.box_folder_id,
+            created_at: detached.created_at,
+        },
+        RootMarkerSource::Detached,
+    ))
+}
+
+/// Reads and validates a root's identity marker:
+/// - For `ActiveTwoWay`, `LowFreqClone`, and `OnlineOnly` roots, reads `.openboxsync-root` inside `root_dir`.
+/// - For `BackupUploadOnly` roots, checks `.openboxsync-root` if already present, and otherwise
+///   validates `<state_root>/backup-markers/<uuid>.json` against `root_dir` with zero writes to `root_dir`.
+pub fn read_root_marker_for_root(
+    root: &SyncRoot,
+    root_dir: &Path,
+    state_root: Option<&Path>,
+) -> Result<RootMarker, MarkerError> {
+    read_root_marker_for_root_with_source(root, root_dir, state_root).map(|(m, _)| m)
 }
 
 /// Returns the effective on-disk directory for a `SyncRoot` (`local_override_path` if set, else `local_path`).
@@ -612,6 +639,33 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
         let dst_path = dst.join(entry.file_name());
         let meta = fs::symlink_metadata(&src_path)?;
         if meta.file_type().is_symlink() {
+            let target = fs::read_link(&src_path)?;
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, &dst_path)?;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileTypeExt;
+                let is_dir_link = meta.file_type().is_symlink_dir()
+                    || fs::metadata(&src_path).is_ok_and(|m| m.is_dir());
+                if is_dir_link {
+                    std::os::windows::fs::symlink_dir(&target, &dst_path)?;
+                } else {
+                    std::os::windows::fs::symlink_file(&target, &dst_path)?;
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = (&target, &dst_path);
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "symlink preservation is unsupported on this platform for {}",
+                        src_path.display()
+                    ),
+                ));
+            }
             continue;
         }
         if meta.is_dir() {
@@ -967,6 +1021,32 @@ pub fn move_sync_root_local_dir(
     as_override: bool,
     move_existing_files: bool,
 ) -> Result<SyncRoot, StartupError> {
+    move_sync_root_local_dir_with_rename(
+        store,
+        mount_table,
+        app_paths,
+        root_id,
+        new_dir,
+        as_override,
+        move_existing_files,
+        |src, dst| fs::rename(src, dst),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn move_sync_root_local_dir_with_rename<F>(
+    store: &StateStore,
+    mount_table: &MountTable,
+    app_paths: &AppPaths,
+    root_id: i64,
+    new_dir: &Path,
+    as_override: bool,
+    move_existing_files: bool,
+    rename_fn: F,
+) -> Result<SyncRoot, StartupError>
+where
+    F: FnOnce(&Path, &Path) -> io::Result<()>,
+{
     ensure_path_outside_state_root(new_dir, app_paths)?;
     ensure_path_outside_custom_cache_dir(new_dir, store)?;
 
@@ -1010,15 +1090,19 @@ pub fn move_sync_root_local_dir(
         }
     }
 
+    let new_dir_str = new_dir.to_string_lossy().into_owned();
+    let new_dir_lex = normalize_lexical_path(new_dir);
     if let Some(other) = all_roots.iter().find(|other| {
         other.id != root.id
             && !nested_child_ids.contains(&other.id)
-            && sync_root_paths_conflict(
+            && (sync_root_paths_conflict(
                 root.sync_mode,
                 new_dir,
                 other.sync_mode,
                 effective_sync_root_path(other),
-            )
+            ) || (!as_override
+                && (other.local_path == new_dir_str
+                    || normalize_lexical_path(Path::new(&other.local_path)) == new_dir_lex)))
     }) {
         return Err(StartupError::Io(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -1031,19 +1115,23 @@ pub fn move_sync_root_local_dir(
         )));
     }
     // Verify relocated nested OnlineOnly child destinations also remain outside cache/state and other roots.
-    for (_child, rel) in &nested_children {
+    for (child, rel) in &nested_children {
         let new_child_dir = new_dir.join(rel);
+        let new_child_str = new_child_dir.to_string_lossy().into_owned();
+        let new_child_lex = normalize_lexical_path(&new_child_dir);
         ensure_path_outside_state_root(&new_child_dir, app_paths)?;
         ensure_path_outside_custom_cache_dir(&new_child_dir, store)?;
         if let Some(other) = all_roots.iter().find(|other| {
             other.id != root.id
                 && !nested_child_ids.contains(&other.id)
-                && sync_root_paths_conflict(
+                && (sync_root_paths_conflict(
                     SyncMode::OnlineOnly,
                     &new_child_dir,
                     other.sync_mode,
                     effective_sync_root_path(other),
-                )
+                ) || (child.local_override_path.is_none()
+                    && (other.local_path == new_child_str
+                        || normalize_lexical_path(Path::new(&other.local_path)) == new_child_lex)))
         }) {
             return Err(StartupError::Io(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -1057,7 +1145,16 @@ pub fn move_sync_root_local_dir(
         }
     }
 
+    let cleanup_copied_new_dir = |dst: &Path, existed_empty: bool| {
+        let _ = fs::remove_dir_all(dst);
+        if existed_empty {
+            let _ = fs::create_dir_all(dst);
+        }
+    };
+
     let mut crossed_devices = false;
+    let mut new_dir_existed_empty = false;
+    let mut pending_old_dir_cleanup: Option<PathBuf> = None;
 
     if root.sync_mode == SyncMode::BackupUploadOnly {
         if !new_dir.is_dir() {
@@ -1077,7 +1174,7 @@ pub fn move_sync_root_local_dir(
         };
         write_detached_backup_marker(app_paths.root(), new_dir, &marker)?;
     } else {
-        if normalize_lexical_path(&old_dir) != normalize_lexical_path(new_dir) {
+        if normalize_lexical_path(&old_dir) != new_dir_lex {
             if is_path_inside(new_dir, &old_dir) {
                 return Err(StartupError::Io(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -1106,26 +1203,51 @@ pub fn move_sync_root_local_dir(
                             ),
                         )));
                     }
+                    new_dir_existed_empty = true;
                 } else if let Some(parent) = new_dir.parent() {
                     fs::create_dir_all(parent)?;
                 }
 
-                match fs::rename(&old_dir, new_dir) {
+                #[cfg(windows)]
+                if new_dir_existed_empty {
+                    // On Windows, `fs::rename` over an existing empty directory fails with
+                    // `AlreadyExists` / `PermissionDenied`; remove it first and restore on error.
+                    fs::remove_dir(new_dir)?;
+                }
+
+                match rename_fn(&old_dir, new_dir) {
                     Ok(()) => {}
                     Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
                         crossed_devices = true;
-                        copy_dir_recursive(&old_dir, new_dir)?;
-                        let copied_marker = read_root_marker(new_dir).map_err(|e| {
-                            io::Error::other(format!("copied root marker verification failed: {e}"))
-                        })?;
+                        if let Err(copy_err) = copy_dir_recursive(&old_dir, new_dir) {
+                            cleanup_copied_new_dir(new_dir, new_dir_existed_empty);
+                            return Err(StartupError::Io(copy_err));
+                        }
+                        let copied_marker = match read_root_marker(new_dir) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                cleanup_copied_new_dir(new_dir, new_dir_existed_empty);
+                                return Err(StartupError::Io(io::Error::other(format!(
+                                    "copied root marker verification failed: {e}"
+                                ))));
+                            }
+                        };
                         if copied_marker.uuid != root.root_marker_uuid {
+                            cleanup_copied_new_dir(new_dir, new_dir_existed_empty);
                             return Err(StartupError::Io(io::Error::other(
                                 "copied root marker UUID mismatch after cross-device move",
                             )));
                         }
-                        fs::remove_dir_all(&old_dir)?;
+                        // Defer removing `&old_dir` until SQLite path & inode updates commit.
+                        pending_old_dir_cleanup = Some(old_dir.clone());
                     }
-                    Err(err) => return Err(StartupError::Io(err)),
+                    Err(err) => {
+                        #[cfg(windows)]
+                        if new_dir_existed_empty {
+                            let _ = fs::create_dir_all(new_dir);
+                        }
+                        return Err(StartupError::Io(err));
+                    }
                 }
             } else {
                 fs::create_dir_all(new_dir)?;
@@ -1143,22 +1265,34 @@ pub fn move_sync_root_local_dir(
                     box_folder_id: root.box_folder_id.clone(),
                     created_at: format_utc(Utc::now()),
                 };
-                write_root_marker(new_dir, &marker)?;
+                if let Err(err) = write_root_marker(new_dir, &marker) {
+                    if pending_old_dir_cleanup.is_some() {
+                        cleanup_copied_new_dir(new_dir, new_dir_existed_empty);
+                    }
+                    return Err(StartupError::Io(err));
+                }
             }
         }
     }
 
     let (expected_mount_point, expected_device_id) =
-        capture_mount_and_device(mount_table, new_dir)?;
-    let new_dir_str = new_dir.to_string_lossy().into_owned();
-    let updated = if as_override {
+        match capture_mount_and_device(mount_table, new_dir) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if pending_old_dir_cleanup.is_some() {
+                    cleanup_copied_new_dir(new_dir, new_dir_existed_empty);
+                }
+                return Err(StartupError::Io(err));
+            }
+        };
+    let updated_res = if as_override {
         store.update_sync_root_paths(
             root.id,
             &root.local_path,
             Some(&new_dir_str),
             expected_mount_point.as_deref(),
             expected_device_id,
-        )?
+        )
     } else {
         store.update_sync_root_paths(
             root.id,
@@ -1166,9 +1300,34 @@ pub fn move_sync_root_local_dir(
             None,
             expected_mount_point.as_deref(),
             expected_device_id,
-        )?
+        )
     };
-    refresh_root_tracked_inodes(store, mount_table, updated.id, crossed_devices)?;
+    let updated = match updated_res {
+        Ok(u) => u,
+        Err(err) => {
+            if pending_old_dir_cleanup.is_some() {
+                cleanup_copied_new_dir(new_dir, new_dir_existed_empty);
+            }
+            return Err(StartupError::Db(err));
+        }
+    };
+    if let Err(err) = refresh_root_tracked_inodes(store, mount_table, updated.id, crossed_devices) {
+        if pending_old_dir_cleanup.is_some() {
+            let _ = store.update_sync_root_paths(
+                root.id,
+                &root.local_path,
+                root.local_override_path.as_deref(),
+                root.expected_mount_point.as_deref(),
+                root.expected_device_id,
+            );
+            cleanup_copied_new_dir(new_dir, new_dir_existed_empty);
+        }
+        return Err(err);
+    }
+
+    if let Some(old_to_remove) = pending_old_dir_cleanup {
+        fs::remove_dir_all(&old_to_remove)?;
+    }
 
     // If a carved-out OnlineOnly root was moved outside its old enclosing disk root, drop the
     // stale `RelPath` exclusion while keeping `BoxItemId` intact (Box parent did not change).
@@ -2873,18 +3032,23 @@ impl StartupValidator {
                 }
             }
 
-            let marker_res =
-                read_root_marker_for_root(&root, &effective_path, Some(env.app_paths.root()));
+            let marker_res = read_root_marker_for_root_with_source(
+                &root,
+                &effective_path,
+                Some(env.app_paths.root()),
+            );
             if dev_mismatch {
                 match marker_res {
-                    Ok(ref marker)
+                    Ok((ref marker, RootMarkerSource::OnDisk))
                         if marker.uuid == root.root_marker_uuid && machine_id_matched =>
                     {
                         // Encrypted/removable volumes (VeraCrypt, LUKS, dynamic USB block devices)
                         // frequently receive a new kernel `st_dev` across remounts even though the
-                        // volume is mounted on the same host with an intact cryptographic root
-                        // marker UUID. Refresh stored device & tracked `(local_dev, local_ino)`
+                        // volume is mounted on the same host with an intact on-disk cryptographic
+                        // root marker UUID. Refresh stored device & tracked `(local_dev, local_ino)`
                         // expectations seamlessly instead of wedging in `WaitingForDrive`.
+                        // Detached host-side backup markers NEVER prove the underlying volume is
+                        // mounted and therefore MUST NOT auto-heal across a device mismatch.
                         let (refreshed_mp, refreshed_dev) =
                             capture_mount_and_device(&env.mount_table, &effective_path)?;
                         store.update_sync_root_marker(
@@ -2895,7 +3059,7 @@ impl StartupValidator {
                         )?;
                         refresh_root_tracked_inodes(store, &env.mount_table, root.id, false)?;
                     }
-                    Ok(marker) if marker.uuid != root.root_marker_uuid => {
+                    Ok((marker, _)) if marker.uuid != root.root_marker_uuid => {
                         issues.push(RecoveryIssue::RootMarkerMismatch {
                             root_id: root.id,
                             path: effective_path,
@@ -2916,7 +3080,7 @@ impl StartupValidator {
             }
 
             match marker_res {
-                Ok(marker) if marker.uuid == root.root_marker_uuid => {
+                Ok((marker, _)) if marker.uuid == root.root_marker_uuid => {
                     healthy_roots.push(root.id);
                     if !matches!(
                         root.sync_mode,
@@ -2925,7 +3089,7 @@ impl StartupValidator {
                         healthy_root_dirs.push(effective_path);
                     }
                 }
-                Ok(marker) => {
+                Ok((marker, _)) => {
                     issues.push(RecoveryIssue::RootMarkerMismatch {
                         root_id: root.id,
                         path: effective_path,
@@ -2983,9 +3147,29 @@ impl StartupValidator {
         } else {
             store.quick_check()
         };
-        if let Err(DbError::IntegrityFailed(lines)) = integrity_res {
-            db_integrity_ok = false;
-            issues.push(RecoveryIssue::DbIntegrityFailed(lines));
+        match integrity_res {
+            Ok(()) => {}
+            Err(DbError::IntegrityFailed(lines)) => {
+                db_integrity_ok = false;
+                issues.push(RecoveryIssue::DbIntegrityFailed(lines));
+            }
+            Err(other) => {
+                db_integrity_ok = false;
+                issues.push(RecoveryIssue::DbIntegrityFailed(vec![other.to_string()]));
+            }
+        }
+        if !db_integrity_ok {
+            return Ok(StartupReport {
+                mode: StartupMode::PausedNeedsRecovery(issues),
+                db_integrity_ok,
+                previous_run_unclean,
+                deep_integrity_check_ran,
+                autostart: AutostartAction::DisabledNoOp,
+                desktop_shortcut: AutostartAction::DisabledNoOp,
+                auth_health: AuthHealth::NotChecked,
+                healthy_roots: Vec::new(),
+                sweep: SweepReport::default(),
+            });
         }
 
         if issues.is_empty() && !store.is_initialized()? {
@@ -4048,5 +4232,183 @@ mod tests {
         let v_mps = mt.virtual_fuse_mount_points();
         assert!(v_mps.contains(&PathBuf::from("/home/alice/Box/Archive")));
         assert!(!v_mps.contains(&PathBuf::from("/mnt/win")));
+    }
+
+    #[test]
+    fn test_cross_device_move_preserves_symlinks_commits_db_before_delete_and_guards_local_path() {
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join("state"));
+        app_paths.ensure_dirs().unwrap();
+        let mounts = MountTable::from_mount_points([tmp.path().to_path_buf()]);
+        let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+
+        let root_a_dir = tmp.path().join("RootA");
+        let root_a = initialize_sync_root(
+            &store,
+            &mounts,
+            "100",
+            "RootA",
+            SyncMode::ActiveTwoWay,
+            &root_a_dir,
+            None,
+        )
+        .unwrap();
+        fs::create_dir_all(root_a_dir.join("sub")).unwrap();
+        fs::write(root_a_dir.join("sub/data.txt"), b"important-payload").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("sub/data.txt", root_a_dir.join("data_link")).unwrap();
+            std::os::unix::fs::symlink("sub", root_a_dir.join("dir_link")).unwrap();
+        }
+
+        // 1. Cross-device move MUST preserve symlinks, commit DB, and remove old_dir only afterward.
+        let dest_empty = tmp.path().join("CrossDeviceDest");
+        fs::create_dir_all(&dest_empty).unwrap();
+        let moved = move_sync_root_local_dir_with_rename(
+            &store,
+            &mounts,
+            &app_paths,
+            root_a.id,
+            &dest_empty,
+            false,
+            true,
+            |_src, _dst| Err(io::Error::from(io::ErrorKind::CrossesDevices)),
+        )
+        .unwrap();
+        assert_eq!(effective_sync_root_path(&moved), dest_empty);
+        assert!(
+            !root_a_dir.exists(),
+            "old_dir should be removed after DB commit"
+        );
+        assert_eq!(
+            fs::read(dest_empty.join("sub/data.txt")).unwrap(),
+            b"important-payload"
+        );
+        assert_eq!(
+            read_root_marker(&dest_empty).unwrap().uuid,
+            root_a.root_marker_uuid
+        );
+        #[cfg(unix)]
+        {
+            let file_link_meta = fs::symlink_metadata(dest_empty.join("data_link")).unwrap();
+            assert!(file_link_meta.file_type().is_symlink());
+            assert_eq!(
+                fs::read_link(dest_empty.join("data_link")).unwrap(),
+                PathBuf::from("sub/data.txt")
+            );
+            let dir_link_meta = fs::symlink_metadata(dest_empty.join("dir_link")).unwrap();
+            assert!(dir_link_meta.file_type().is_symlink());
+            assert_eq!(
+                fs::read_link(dest_empty.join("dir_link")).unwrap(),
+                PathBuf::from("sub")
+            );
+        }
+
+        // 2. Upfront `other.local_path` uniqueness check rejects moving into another root's base
+        //    `local_path` even when that other root has an active `local_override_path`, without
+        //    touching files on disk.
+        let root_b_base = tmp.path().join("RootBBase");
+        let root_b_override = tmp.path().join("RootBOverride");
+        let root_b = initialize_sync_root(
+            &store,
+            &mounts,
+            "200",
+            "RootB",
+            SyncMode::ActiveTwoWay,
+            &root_b_base,
+            None,
+        )
+        .unwrap();
+        move_sync_root_local_dir(
+            &store,
+            &mounts,
+            &app_paths,
+            root_b.id,
+            &root_b_override,
+            true,
+            true,
+        )
+        .unwrap();
+        let collide_err = move_sync_root_local_dir(
+            &store,
+            &mounts,
+            &app_paths,
+            moved.id,
+            &root_b_base,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            collide_err,
+            StartupError::Io(ref e) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert!(
+            dest_empty.join("sub/data.txt").is_file(),
+            "rejected move must leave source directory intact"
+        );
+
+        // 3. If SQLite update fails mid cross-device move, copied destination is cleaned up and
+        //    source directory (with all files & symlinks) is preserved untouched.
+        let fail_db_dir = tmp.path().join("FailDbState");
+        let fail_paths = AppPaths::from_root(fail_db_dir);
+        fail_paths.ensure_dirs().unwrap();
+        let fail_store = StateStore::open_in_app_paths(&fail_paths).unwrap();
+        let src_dir = tmp.path().join("RollbackSrc");
+        let rollback_root = initialize_sync_root(
+            &fail_store,
+            &mounts,
+            "300",
+            "RollbackRoot",
+            SyncMode::ActiveTwoWay,
+            &src_dir,
+            None,
+        )
+        .unwrap();
+        fs::write(src_dir.join("precious.txt"), b"do-not-lose").unwrap();
+        // Install a SQLite trigger that forces `update_sync_root_paths` to fail cleanly.
+        {
+            let conn = rusqlite::Connection::open(fail_paths.db_path()).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_root_path_update BEFORE UPDATE ON sync_roots
+                 BEGIN SELECT RAISE(ABORT, 'simulated db failure'); END;",
+            )
+            .unwrap();
+        }
+        let aborted_dst = tmp.path().join("AbortedCrossDeviceDst");
+        let move_err = move_sync_root_local_dir_with_rename(
+            &fail_store,
+            &mounts,
+            &fail_paths,
+            rollback_root.id,
+            &aborted_dst,
+            false,
+            true,
+            |_src, _dst| Err(io::Error::from(io::ErrorKind::CrossesDevices)),
+        )
+        .unwrap_err();
+        assert!(matches!(move_err, StartupError::Db(_)));
+        assert!(
+            src_dir.join("precious.txt").is_file(),
+            "source directory must be preserved when DB commit fails on cross-device move"
+        );
+        assert!(
+            !aborted_dst.exists(),
+            "partially copied destination must be cleaned up when DB commit fails"
+        );
+
+        // 4. Same-device move into a pre-existing empty target directory succeeds cleanly.
+        let pre_empty = tmp.path().join("PreExistingEmptyTarget");
+        fs::create_dir_all(&pre_empty).unwrap();
+        let moved2 = move_sync_root_local_dir(
+            &store, &mounts, &app_paths, moved.id, &pre_empty, false, true,
+        )
+        .unwrap();
+        assert_eq!(effective_sync_root_path(&moved2), pre_empty);
+        assert_eq!(
+            fs::read(pre_empty.join("sub/data.txt")).unwrap(),
+            b"important-payload"
+        );
     }
 }

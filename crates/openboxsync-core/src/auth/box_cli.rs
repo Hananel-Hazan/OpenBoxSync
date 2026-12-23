@@ -201,6 +201,7 @@ struct BoxCliTokenCacheFile {
 pub struct BoxCliBridgeProvider {
     config: BoxCliConfig,
     cached: Arc<Mutex<Option<CachedCliToken>>>,
+    refresh_lock: Arc<Mutex<()>>,
     cli_proc_mutex: Arc<Mutex<()>>,
 }
 
@@ -209,6 +210,7 @@ impl BoxCliBridgeProvider {
         Self {
             config,
             cached: Arc::new(Mutex::new(None)),
+            refresh_lock: Arc::new(Mutex::new(())),
             cli_proc_mutex: Arc::new(Mutex::new(())),
         }
     }
@@ -404,14 +406,21 @@ impl BoxCliBridgeProvider {
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
         let read_fut = async {
-            let mut out_buf = Vec::new();
-            let mut err_buf = Vec::new();
-            if let Some(ref mut out) = stdout_pipe {
-                let _ = out.read_to_end(&mut out_buf).await;
-            }
-            if let Some(ref mut err) = stderr_pipe {
-                let _ = err.read_to_end(&mut err_buf).await;
-            }
+            let read_stdout = async {
+                let mut buf = Vec::new();
+                if let Some(ref mut out) = stdout_pipe {
+                    let _ = out.read_to_end(&mut buf).await;
+                }
+                buf
+            };
+            let read_stderr = async {
+                let mut buf = Vec::new();
+                if let Some(ref mut err) = stderr_pipe {
+                    let _ = err.read_to_end(&mut buf).await;
+                }
+                buf
+            };
+            let (out_buf, err_buf) = tokio::join!(read_stdout, read_stderr);
             let status = child.wait().await?;
             Ok::<std::process::Output, std::io::Error>(std::process::Output {
                 status,
@@ -994,6 +1003,21 @@ impl AuthProvider for BoxCliBridgeProvider {
             }
         }
 
+        let _refresh_guard = self.refresh_lock.lock().await;
+        {
+            let guard = self.cached.lock().await;
+            let now = Utc::now().timestamp();
+            if let Some(ref entry) = *guard {
+                if now
+                    < entry
+                        .obtained_at
+                        .saturating_add(self.config.refresh_interval_secs)
+                {
+                    return Ok(entry.token.clone());
+                }
+            }
+        }
+
         let token = self.fetch_token(false).await?;
         let mut guard = self.cached.lock().await;
         *guard = Some(CachedCliToken {
@@ -1004,6 +1028,7 @@ impl AuthProvider for BoxCliBridgeProvider {
     }
 
     async fn force_refresh(&self) -> Result<String, AuthError> {
+        let _refresh_guard = self.refresh_lock.lock().await;
         let token = self.fetch_token(true).await?;
         let mut guard = self.cached.lock().await;
         *guard = Some(CachedCliToken {
@@ -1028,7 +1053,30 @@ impl AuthProvider for BoxCliBridgeProvider {
                 }
             }
         }
-        self.force_refresh().await
+
+        let _refresh_guard = self.refresh_lock.lock().await;
+        {
+            let guard = self.cached.lock().await;
+            let now = Utc::now().timestamp();
+            if let Some(ref entry) = *guard {
+                if entry.token != failed_token
+                    && now
+                        < entry
+                            .obtained_at
+                            .saturating_add(self.config.refresh_interval_secs)
+                {
+                    return Ok(entry.token.clone());
+                }
+            }
+        }
+
+        let token = self.fetch_token(true).await?;
+        let mut guard = self.cached.lock().await;
+        *guard = Some(CachedCliToken {
+            token: token.clone(),
+            obtained_at: Utc::now().timestamp(),
+        });
+        Ok(token)
     }
 
     async fn is_authenticated(&self) -> bool {
@@ -2348,5 +2396,66 @@ fi
 
             let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_box_cli_concurrent_401_refresh_deduplicates_and_large_stderr_does_not_deadlock() {
+        let tmp = TempDir::new().unwrap();
+        let state_root = tmp.path().join("cli_dedup.home");
+        fs::create_dir_all(&state_root).unwrap();
+        let counter_file = tmp.path().join("invocations.log");
+        let mock_bin = tmp.path().join("mock-box-concurrent");
+
+        // Emits >100 KiB to stderr BEFORE writing the token to stdout, and sleeps briefly so
+        // concurrent 401 callers overlap while holding `refresh_lock`.
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "hit" >> "{}"
+python3 -c 'import sys; sys.stderr.write("E" * 110000); sys.stderr.flush()' 2>/dev/null || dd if=/dev/zero bs=1024 count=110 2>/dev/null | tr '\0' 'E' >&2
+sleep 0.08
+COUNT=$(wc -l < "{}" | tr -d ' ')
+echo "cli-token-$COUNT"
+"#,
+            counter_file.display(),
+            counter_file.display()
+        );
+        write_executable(&mock_bin, &script);
+
+        let provider = Arc::new(BoxCliBridgeProvider::new(BoxCliConfig {
+            bin_path: mock_bin,
+            state_root,
+            environment_name: "openboxsync".to_string(),
+            refresh_interval_secs: 3000,
+            exchange_scopes: None,
+        }));
+
+        // Initial token fetch drains >100 KiB stderr concurrently without deadlocking.
+        let first = tokio::time::timeout(Duration::from_secs(5), provider.access_token())
+            .await
+            .expect("large stderr output must not deadlock run_short_cli_command")
+            .unwrap();
+        assert_eq!(first, "cli-token-1");
+
+        // Four concurrent 401 workers calling `force_refresh_if_matches("cli-token-1")`
+        // must serialize on `refresh_lock` and spawn `@box/cli` strictly ONCE!
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let p = Arc::clone(&provider);
+            handles.push(tokio::spawn(async move {
+                p.force_refresh_if_matches("cli-token-1").await.unwrap()
+            }));
+        }
+        let mut tokens = Vec::new();
+        for h in handles {
+            tokens.push(h.await.unwrap());
+        }
+        assert!(tokens.iter().all(|t| t == "cli-token-2"));
+        let hits = fs::read_to_string(&counter_file).unwrap().lines().count();
+        assert_eq!(
+            hits, 2,
+            "initial fetch + 4 concurrent 401 refreshes must total exactly 2 CLI invocations"
+        );
     }
 }

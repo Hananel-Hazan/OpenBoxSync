@@ -333,34 +333,6 @@ def _notify_desktop(title: str, body: str, is_error: bool = False) -> None:
         pass
 
 
-def convert_subtree_mode(
-    socket_path: str,
-    path: str,
-    restore_local: bool,
-    timeout: float = 120.0,
-) -> Tuple[bool, str]:
-    op = "restore_subtree_local" if restore_local else "make_subtree_online_only"
-    resp, err_kind = send_ipc_request_detailed(
-        socket_path,
-        {"op": op, "path": os.path.normpath(path)},
-        timeout=timeout,
-    )
-    if not resp:
-        return False, _describe_ipc_failure(err_kind)
-    if resp.get("status") == "ok" and resp.get("kind") == "root_updated":
-        return True, "Restored folder to local sync" if restore_local else "Converted folder to Online-Only (0 B)"
-    if resp.get("status") == "ok" and resp.get("kind") == "dirty_files_blocked":
-        data = resp.get("data")
-        dirty = data.get("dirty_paths") if isinstance(data, dict) else None
-        if isinstance(dirty, list) and dirty:
-            return (
-                False,
-                f"Blocked by {len(dirty)} unsynced file(s) (including {dirty[0]}). Wait for sync to finish and try again.",
-            )
-        return False, "Blocked by unsynced local files. Wait for sync to finish and try again."
-    return False, str(resp.get("message") or "Operation failed")
-
-
 class BadgeCache:
     """Bounded LRU/TTL cache with negative caching so folder scrolling avoids repeat IPC."""
 
@@ -684,7 +656,9 @@ if _GOBJECT is not None and _FM is not None:
             ref_obj: object = weakref.ref(file_info)
         except TypeError:
             ref_obj = lambda: file_info
-        _SYNCING_REFS[norm_path] = (ref_obj, 0)
+        existing = _SYNCING_REFS.get(norm_path)
+        prev_polls = existing[1] if existing is not None else 0
+        _SYNCING_REFS[norm_path] = (ref_obj, prev_polls)
         if not _SYNCING_TIMER_ACTIVE:
             _SYNCING_TIMER_ACTIVE = True
             _GLIB.timeout_add_seconds(max(1, int(SYNCING_CACHE_TTL_SECS)), _poll_syncing_refs)

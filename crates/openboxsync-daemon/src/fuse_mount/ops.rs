@@ -46,10 +46,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
-use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::os::fd::{AsRawFd, RawFd};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::unix::AsyncFd;
 use tokio::sync::{watch, Mutex, Semaphore};
 
 const MAX_CONCURRENT_WARM_ROOT_PREFETCHES: usize = 4;
@@ -117,6 +119,9 @@ pub(crate) enum OpenFileHandle {
     ReadOnlyLocalDirty {
         ino: u64,
         rel_path: Arc<StdRwLock<String>>,
+        /// Open read-only handle on the local staging file so POSIX unlink-while-open readers keep
+        /// draining bytes even after `op_unlink` discards the SQLite `dirty_staging_files` row.
+        staging_file: Option<Arc<StdMutex<fs::File>>>,
     },
     WritableStaging {
         ino: u64,
@@ -184,7 +189,7 @@ pub(crate) struct OnlineOnlyFs {
     pub(crate) config: OnlineOnlyMountConfig,
     pub(crate) uid: u32,
     pub(crate) gid: u32,
-    pub(crate) fuse_fd: AtomicI32,
+    pub(crate) fuse_fd: StdRwLock<Option<Arc<AsyncFd<fs::File>>>>,
     pub(crate) root_marker_bytes: Arc<Vec<u8>>,
     pub(crate) initial_root_boxignore: Option<String>,
     pub(crate) cached_ignore: StdRwLock<Arc<IgnoreFilter>>,
@@ -237,7 +242,7 @@ impl OnlineOnlyFs {
             config,
             uid,
             gid,
-            fuse_fd: AtomicI32::new(-1),
+            fuse_fd: StdRwLock::new(None),
             root_marker_bytes: Arc::new(root_marker_bytes),
             initial_root_boxignore,
             cached_ignore: StdRwLock::new(initial_ignore),
@@ -256,12 +261,19 @@ impl OnlineOnlyFs {
         })
     }
 
-    pub(crate) fn set_fuse_fd(&self, fd: RawFd) {
-        self.fuse_fd.store(fd, Ordering::Release);
+    pub(crate) fn set_fuse_fd(&self, fd: Arc<AsyncFd<fs::File>>) {
+        *self.fuse_fd.write().unwrap_or_else(|e| e.into_inner()) = Some(fd);
     }
 
     pub(crate) fn clear_fuse_fd(&self) {
-        self.fuse_fd.store(-1, Ordering::Release);
+        *self.fuse_fd.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn clone_fuse_fd(&self) -> Option<Arc<AsyncFd<fs::File>>> {
+        self.fuse_fd
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Asynchronously pushes kernel dcache entry invalidations off-lock so `write(/dev/fuse)`
@@ -270,12 +282,12 @@ impl OnlineOnlyFs {
         if entries.is_empty() {
             return;
         }
-        let fd = self.fuse_fd.load(Ordering::Acquire);
-        if fd < 0 {
+        let Some(fd_keepalive) = self.clone_fuse_fd() else {
             return;
-        }
+        };
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn_blocking(move || {
+                let fd = fd_keepalive.get_ref().as_raw_fd();
                 for (parent_ino, name) in entries {
                     write_fuse_notify_inval_entry(fd, parent_ino, &name);
                 }
@@ -287,14 +299,14 @@ impl OnlineOnlyFs {
         if ino == 0 {
             return;
         }
-        let fd = self.fuse_fd.load(Ordering::Acquire);
-        if fd < 0 {
+        let Some(fd_keepalive) = self.clone_fuse_fd() else {
             return;
-        }
+        };
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             // `off = -1` tells Linux `fuse_reverse_inval_inode` to invalidate attributes ONLY
             // without discarding clean kernel page-cache pages.
             rt.spawn_blocking(move || {
+                let fd = fd_keepalive.get_ref().as_raw_fd();
                 write_fuse_notify_inval_inode(fd, ino, -1, 0);
             });
         }
@@ -304,12 +316,12 @@ impl OnlineOnlyFs {
         if ino == 0 {
             return;
         }
-        let fd = self.fuse_fd.load(Ordering::Acquire);
-        if fd < 0 {
+        let Some(fd_keepalive) = self.clone_fuse_fd() else {
             return;
-        }
+        };
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn_blocking(move || {
+                let fd = fd_keepalive.get_ref().as_raw_fd();
                 write_fuse_notify_inval_inode(fd, ino, 0, 0);
             });
         }
@@ -322,11 +334,11 @@ impl OnlineOnlyFs {
         if entries.is_empty() && inodes.is_empty() {
             return;
         }
-        let fd = self.fuse_fd.load(Ordering::Acquire);
-        if fd < 0 {
+        let Some(fd_keepalive) = self.clone_fuse_fd() else {
             return;
-        }
+        };
         let _ = tokio::task::spawn_blocking(move || {
+            let fd = fd_keepalive.get_ref().as_raw_fd();
             for (parent_ino, name) in entries {
                 write_fuse_notify_inval_entry(fd, parent_ino, &name);
             }
@@ -1066,8 +1078,10 @@ impl OnlineOnlyFs {
                                 stale_kernel_invals.push((folder_ino, entry.name.clone()));
                             }
                             seen_remote_ids.insert(entry.id);
-                            let child_ino =
-                                meta.upsert_node(folder_ino, entry.name, child_rel, backing);
+                            let (child_ino, ev_invals) = meta.upsert_node_with_invals(
+                                folder_ino, entry.name, child_rel, backing,
+                            );
+                            stale_kernel_invals.extend(ev_invals);
                             remote_child_inos.push(child_ino);
                         }
 
@@ -1103,6 +1117,7 @@ impl OnlineOnlyFs {
                                 fetched_at: Instant::now(),
                             },
                         );
+                        stale_kernel_invals.extend(meta.take_pending_eviction_invals());
                     }
 
                     if !stale_kernel_invals.is_empty() {
@@ -1118,22 +1133,29 @@ impl OnlineOnlyFs {
 
     async fn ensure_folder_loaded(self: &Arc<Self>, folder_ino: u64) -> Result<Vec<u64>, i32> {
         let (folder_rel_path, is_scratch) = self.ensure_folder_cached(folder_ino).await?;
-        let mut meta = self.meta.lock().await;
-        if is_scratch {
-            let children: Vec<u64> = meta
-                .children_by_parent
-                .get(&folder_ino)
-                .into_iter()
-                .flat_map(|set| set.iter().copied())
-                .filter(|&c| c != folder_ino && meta.get(c).is_some_and(|r| !r.unlinked))
-                .collect();
-            return Ok(children);
+        let (children, ev_invals) = {
+            let mut meta = self.meta.lock().await;
+            let list = if is_scratch {
+                meta.children_by_parent
+                    .get(&folder_ino)
+                    .into_iter()
+                    .flat_map(|set| set.iter().copied())
+                    .filter(|&c| c != folder_ino && meta.get(c).is_some_and(|r| !r.unlinked))
+                    .collect()
+            } else {
+                self.collect_folder_children_with_local_overlays(
+                    &mut meta,
+                    folder_ino,
+                    &folder_rel_path,
+                )
+            };
+            let pending = meta.take_pending_eviction_invals();
+            (list, pending)
+        };
+        if !ev_invals.is_empty() {
+            self.push_kernel_entry_invalidations(ev_invals);
         }
-        Ok(self.collect_folder_children_with_local_overlays(
-            &mut meta,
-            folder_ino,
-            &folder_rel_path,
-        ))
+        Ok(children)
     }
 
     fn collect_folder_children_with_local_overlays(
@@ -1243,9 +1265,25 @@ impl OnlineOnlyFs {
             }
             let child_rel = join_rel(&parent_rec.rel_path, name);
             if let Some(&ino) = meta.by_rel_path.get(&child_rel) {
+                let parent_dir_fresh = meta
+                    .dir_cache
+                    .get(&parent_ino)
+                    .is_some_and(|c| c.fetched_at.elapsed() < self.config.dir_cache_ttl);
                 let subdir_cnt = meta.count_direct_subdirs(ino);
-                if let Some(rec) = meta.get_mut(ino) {
-                    if !rec.unlinked && rec.parent_ino == parent_ino && rec.name == name {
+                let can_short_circuit = meta.get(ino).is_some_and(|rec| {
+                    let is_local_only = matches!(
+                        rec.backing,
+                        NodeBacking::LocalScratchFile { .. }
+                            | NodeBacking::LocalScratchFolder { .. }
+                            | NodeBacking::LocalDirtyOnlyFile { .. }
+                    );
+                    !rec.unlinked
+                        && rec.parent_ino == parent_ino
+                        && rec.name == name
+                        && (is_local_only || parent_dir_fresh)
+                });
+                if can_short_circuit {
+                    if let Some(rec) = meta.get_mut(ino) {
                         rec.nlookup = rec.nlookup.saturating_add(1);
                         let snap = rec.clone();
                         drop(meta);
@@ -1271,8 +1309,9 @@ impl OnlineOnlyFs {
 
         let (parent_rel, is_scratch) = self.ensure_folder_cached(parent_ino).await?;
         let child_rel = join_rel(&parent_rel, name);
-        let (snap, subdir_cnt) = {
+        let (snap, subdir_cnt, ev_invals) = {
             let mut meta = self.meta.lock().await;
+            let mut ev_invals = Vec::new();
             let found_ino = if let Some(&ino) = meta.by_rel_path.get(&child_rel) {
                 meta.get(ino)
                     .is_some_and(|r| !r.unlinked && r.parent_ino == parent_ino && r.name == name)
@@ -1288,14 +1327,16 @@ impl OnlineOnlyFs {
                         } else {
                             d.parent_box_id
                         };
-                        Some(meta.upsert_node(
+                        let (ino, invals) = meta.upsert_node_with_invals(
                             parent_ino,
                             name.to_string(),
                             d.rel_path,
                             NodeBacking::LocalDirtyOnlyFile {
                                 parent_box_id: p_box,
                             },
-                        ))
+                        );
+                        ev_invals.extend(invals);
+                        Some(ino)
                     } else {
                         None
                     }
@@ -1308,13 +1349,23 @@ impl OnlineOnlyFs {
 
             let Some(c_ino) = found_ino else {
                 meta.record_negative_lookup(parent_ino, name, neg_ttl);
+                let pending = meta.take_pending_eviction_invals();
+                drop(meta);
+                if !pending.is_empty() {
+                    self.push_kernel_entry_invalidations(pending);
+                }
                 return Ok(Self::make_negative_entry_out(neg_ttl));
             };
             let sub_cnt = meta.count_direct_subdirs(c_ino);
             let rec = meta.get_mut(c_ino).ok_or(libc::ENOENT)?;
             rec.nlookup = rec.nlookup.saturating_add(1);
-            (rec.clone(), sub_cnt)
+            let snap = rec.clone();
+            ev_invals.extend(meta.take_pending_eviction_invals());
+            (snap, sub_cnt, ev_invals)
         };
+        if !ev_invals.is_empty() {
+            self.push_kernel_entry_invalidations(ev_invals);
+        }
         let attr = self.build_attr_for_record(&snap, subdir_cnt);
         Ok(self.make_positive_entry_out(attr))
     }
@@ -1348,7 +1399,27 @@ impl OnlineOnlyFs {
             let r = meta.get_mut(ino).cloned().ok_or(libc::ENOENT)?;
             (r, sub)
         };
-        let attr = self.build_attr_for_record(&rec, sub_cnt);
+        let mut attr = self.build_attr_for_record(&rec, sub_cnt);
+        if rec.unlinked
+            && matches!(
+                rec.backing,
+                NodeBacking::LocalDirtyOnlyFile { .. } | NodeBacking::RemoteFile { .. }
+            )
+        {
+            if let Some((open_size, open_mtime_ns)) = self.open_fd_metadata_for_ino(ino).await {
+                attr.size = open_size;
+                attr.blocks = open_size.div_ceil(512);
+                if open_mtime_ns > 0 {
+                    let (sec, nsec) = split_ns(open_mtime_ns);
+                    attr.atime = sec;
+                    attr.mtime = sec;
+                    attr.ctime = sec;
+                    attr.atimensec = nsec;
+                    attr.mtimensec = nsec;
+                    attr.ctimensec = nsec;
+                }
+            }
+        }
         let (attr_s, attr_ns) = if rec.is_dir() {
             (dir_ttl_s, dir_ttl_ns)
         } else if attr.blocks == 0 {
@@ -1697,9 +1768,21 @@ impl OnlineOnlyFs {
                         is_new_unlinked_box_id: true,
                     }
                 } else {
+                    let staging_file = self
+                        .overlay
+                        .get_dirty_by_rel(&rec.rel_path)
+                        .or_else(|| {
+                            self.store
+                                .get_dirty_staging_by_rel_path(self.root.id, &rec.rel_path)
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|d| fs::File::open(&d.staging_path).ok())
+                        .map(|f| Arc::new(StdMutex::new(f)));
                     OpenFileHandle::ReadOnlyLocalDirty {
                         ino,
                         rel_path: Arc::new(StdRwLock::new(rec.rel_path.clone())),
+                        staging_file,
                     }
                 }
             }
@@ -1738,7 +1821,6 @@ impl OnlineOnlyFs {
                         )
                         .await
                         .map_err(hydration_err_to_errno)?;
-                    self.hydration.register_open_cloud_reader(&spec.box_file_id);
                     OpenFileHandle::LazyReadWriteCloud {
                         ino,
                         spec,
@@ -1756,21 +1838,36 @@ impl OnlineOnlyFs {
                         )
                         .await
                         .map_err(hydration_err_to_errno)?;
-                    self.hydration.register_open_cloud_reader(&spec.box_file_id);
                     OpenFileHandle::ReadOnlyCloud { ino, spec }
                 }
             }
             _ => return Err(libc::EISDIR),
         };
 
+        let cloud_reader_id = match &open_handle {
+            OpenFileHandle::ReadOnlyCloud { spec, .. }
+            | OpenFileHandle::LazyReadWriteCloud { spec, .. } => Some(spec.box_file_id.clone()),
+            _ => None,
+        };
+
         {
             let mut meta = self.meta.lock().await;
-            if let Some(r) = meta.get_mut(ino) {
-                r.open_handles += 1;
-            }
+            let Some(r) = meta.get_mut(ino) else {
+                drop(meta);
+                if let OpenFileHandle::WritableStaging { writer, .. } = open_handle {
+                    if let Some(w) = writer.lock().await.take() {
+                        w.close_discarded();
+                    }
+                }
+                return Err(libc::ENOENT);
+            };
+            r.open_handles += 1;
         }
         let fh = self.alloc_fh();
         self.file_handles.lock().await.insert(fh, open_handle);
+        if let Some(ref bid) = cloud_reader_id {
+            self.hydration.register_open_cloud_reader(bid);
+        }
         Ok(FuseOpenOut {
             fh,
             open_flags: 0,
@@ -1847,9 +1944,9 @@ impl OnlineOnlyFs {
             let file = opts.open(&scr_path).map_err(io_err_to_errno)?;
             let now_ns = current_unix_ns();
 
-            let (ino, attr) = {
+            let (ino, attr, ev_invals) = {
                 let mut meta = self.meta.lock().await;
-                let ino = meta.upsert_node(
+                let (ino, mut ev_invals) = meta.upsert_node_with_invals(
                     parent_ino,
                     name.to_string(),
                     child_rel,
@@ -1859,12 +1956,16 @@ impl OnlineOnlyFs {
                         modified_ns: now_ns,
                     },
                 );
-                let rec = meta.get_mut(ino).expect("inserted");
+                let rec = meta.get_mut(ino).ok_or(libc::EIO)?;
                 rec.nlookup = rec.nlookup.saturating_add(1);
                 rec.open_handles += 1;
                 let snap = rec.clone();
-                (ino, self.build_attr_for_record(&snap, 0))
+                ev_invals.extend(meta.take_pending_eviction_invals());
+                (ino, self.build_attr_for_record(&snap, 0), ev_invals)
             };
+            if !ev_invals.is_empty() {
+                self.push_kernel_entry_invalidations(ev_invals);
+            }
 
             let fh = self.alloc_fh();
             self.file_handles.lock().await.insert(
@@ -1919,15 +2020,20 @@ impl OnlineOnlyFs {
         };
         self.refresh_overlay();
 
-        let (ino, attr) = {
+        let (ino, attr, ev_invals) = {
             let mut meta = self.meta.lock().await;
-            let ino = meta.upsert_node(parent_ino, name.to_string(), child_rel, backing);
-            let rec = meta.get_mut(ino).expect("inserted");
+            let (ino, mut ev_invals) =
+                meta.upsert_node_with_invals(parent_ino, name.to_string(), child_rel, backing);
+            let rec = meta.get_mut(ino).ok_or(libc::EIO)?;
             rec.nlookup = rec.nlookup.saturating_add(1);
             rec.open_handles += 1;
             let snap = rec.clone();
-            (ino, self.build_attr_for_record(&snap, 0))
+            ev_invals.extend(meta.take_pending_eviction_invals());
+            (ino, self.build_attr_for_record(&snap, 0), ev_invals)
         };
+        if !ev_invals.is_empty() {
+            self.push_kernel_entry_invalidations(ev_invals);
+        }
 
         let fh = self.alloc_fh();
         self.file_handles.lock().await.insert(
@@ -1970,7 +2076,7 @@ impl OnlineOnlyFs {
 
         let already_hydrating = self
             .hydration_progress
-            .is_in_progress(&live_spec.box_file_id);
+            .has_open_session(&live_spec.box_file_id);
         let is_local_cache_hit = !already_hydrating
             && (self
                 .overlay
@@ -2059,7 +2165,32 @@ impl OnlineOnlyFs {
             res = download_fut => res,
         };
 
-        let n = read_res.map_err(hydration_err_to_errno)?;
+        let n = match read_res {
+            Ok(n) => n,
+            Err(err) => {
+                let is_etag_mismatch = matches!(
+                    &err,
+                    openboxsync_core::hydration::HydrationError::Io(io_err)
+                        if io_err.kind() == std::io::ErrorKind::InvalidData
+                );
+                if is_etag_mismatch {
+                    let mut invals = Vec::new();
+                    {
+                        let mut meta = self.meta.lock().await;
+                        if let Some(rec) = meta.get(ino).cloned() {
+                            let p_ino = rec.parent_ino;
+                            invals.extend(meta.invalidate_folder_by_ino(p_ino));
+                            if !rec.name.is_empty() {
+                                invals.push((p_ino, rec.name));
+                            }
+                        }
+                    }
+                    self.push_kernel_entry_invalidations(invals);
+                    self.push_kernel_inode_full_invalidation(ino);
+                }
+                return Err(hydration_err_to_errno(err));
+            }
+        };
         buf.truncate(n);
 
         if n > 0 {
@@ -2158,7 +2289,21 @@ impl OnlineOnlyFs {
                 )
                 .await
             }
-            OpenFileHandle::ReadOnlyLocalDirty { ino, rel_path } => {
+            OpenFileHandle::ReadOnlyLocalDirty {
+                ino,
+                rel_path,
+                staging_file,
+            } => {
+                let is_unlinked = {
+                    let meta = self.meta.lock().await;
+                    meta.get(ino).is_some_and(|r| r.unlinked)
+                };
+                if is_unlinked {
+                    if let Some(ref stg_f) = staging_file {
+                        return Self::read_std_file_slice(stg_f, offset, want);
+                    }
+                    return Ok(Vec::new());
+                }
                 let cur_rel = rel_path.read().unwrap_or_else(|e| e.into_inner()).clone();
                 let mut buf = vec![0u8; want];
                 match self
@@ -2192,6 +2337,8 @@ impl OnlineOnlyFs {
                                 req_cancel_rx,
                             )
                             .await
+                        } else if let Some(ref stg_f) = staging_file {
+                            Self::read_std_file_slice(stg_f, offset, want)
                         } else {
                             Ok(Vec::new())
                         }
@@ -2483,14 +2630,13 @@ impl OnlineOnlyFs {
                                     .and_then(|r| r.remote_file_spec(self.root.id))
                                     .unwrap_or(spec)
                             };
-                            if let Ok(opened) = self
+                            let opened = self
                                 .hydration
                                 .open_writable_existing(&live_spec, new_size == 0)
                                 .await
-                            {
-                                self.refresh_overlay();
-                                *guard = Some(opened);
-                            }
+                                .map_err(hydration_err_to_errno)?;
+                            self.refresh_overlay();
+                            *guard = Some(opened);
                         }
                         if let Some(ref w) = *guard {
                             w.set_len(new_size).map_err(hydration_err_to_errno)?;
@@ -2731,11 +2877,36 @@ impl OnlineOnlyFs {
                 }
             }
             OpenFileHandle::LazyReadWriteCloud {
-                promoted_writer, ..
+                ino,
+                promoted_writer,
+                ..
             } => {
-                let guard = promoted_writer.lock().await;
-                if let Some(ref w) = *guard {
-                    w.sync_data().map_err(hydration_err_to_errno)?;
+                let (open_cnt, is_unlinked) = {
+                    let meta = self.meta.lock().await;
+                    meta.get(ino)
+                        .map(|r| (r.open_handles, r.unlinked))
+                        .unwrap_or((0, true))
+                };
+                if open_cnt > 1 || is_unlinked {
+                    let guard = promoted_writer.lock().await;
+                    if let Some(ref w) = *guard {
+                        w.sync_data().map_err(hydration_err_to_errno)?;
+                    }
+                } else {
+                    let closed_rel = {
+                        let mut guard = promoted_writer.lock().await;
+                        if let Some(w) = guard.take() {
+                            Some(w.sync_and_close().map_err(hydration_err_to_errno)?.rel_path)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(rel) = closed_rel {
+                        self.refresh_overlay();
+                        let _ = self
+                            .run_flush_with_fast_budget(&rel, FAST_INLINE_FLUSH_BUDGET)
+                            .await;
+                    }
                 }
             }
             OpenFileHandle::LocalScratch { file, flushed, .. } => {
@@ -2748,48 +2919,54 @@ impl OnlineOnlyFs {
         Ok(())
     }
 
-    async fn finalize_closed_inode_if_unlinked(&self, ino: u64) {
-        let cleanup_action = {
+    async fn finalize_closed_inode_if_unlinked(&self, ino: u64) -> usize {
+        let (remaining_open, cleanup_action) = {
             let mut meta = self.meta.lock().await;
             let Some(rec) = meta.get_mut(ino) else {
-                return;
+                return 0;
             };
             rec.open_handles = rec.open_handles.saturating_sub(1);
-            if rec.open_handles > 0 || !rec.unlinked {
-                return;
+            let remaining = rec.open_handles;
+            if remaining > 0 || !rec.unlinked {
+                return remaining;
             }
             let backing = rec.backing.clone();
             let rel = rec.rel_path.clone();
             let nlookup = rec.nlookup;
             meta.clear_unlinked_ino_rel(ino, &rel);
             let rel_recreated = meta.by_rel_path.get(&rel).is_some_and(|&cur| cur != ino);
+            let box_id_rebound = match &backing {
+                NodeBacking::RemoteFile { box_id, .. } => {
+                    meta.by_box_id.get(box_id).is_some_and(|&cur| cur != ino)
+                }
+                _ => false,
+            };
             if nlookup == 0 {
                 meta.remove_inode_completely(ino);
             }
-            Some((backing, rel, rel_recreated))
+            (
+                remaining,
+                Some((backing, rel, rel_recreated, box_id_rebound)),
+            )
         };
 
-        if let Some((backing, rel, rel_recreated)) = cleanup_action {
+        if let Some((backing, rel, rel_recreated, box_id_rebound)) = cleanup_action {
             match backing {
                 NodeBacking::LocalScratchFile { scratch_path, .. } => {
                     let _ = fs::remove_file(scratch_path);
                 }
-                NodeBacking::LocalDirtyOnlyFile { .. } => {
-                    if !rel_recreated {
-                        let _ = self
-                            .hydration
-                            .discard_dirty_staging(self.root.id, &rel, None)
-                            .await;
-                        self.refresh_overlay();
-                    }
+                NodeBacking::LocalDirtyOnlyFile { .. } if !rel_recreated => {
+                    let _ = self
+                        .hydration
+                        .discard_dirty_staging(self.root.id, &rel, None)
+                        .await;
+                    self.refresh_overlay();
                 }
-                NodeBacking::RemoteFile { box_id, .. } => {
-                    if !rel_recreated {
-                        let _ = self
-                            .hydration
-                            .discard_dirty_staging(self.root.id, &rel, Some(&box_id))
-                            .await;
-                    }
+                NodeBacking::RemoteFile { box_id, .. } if !rel_recreated && !box_id_rebound => {
+                    let _ = self
+                        .hydration
+                        .discard_dirty_staging(self.root.id, &rel, Some(&box_id))
+                        .await;
                     self.hydration
                         .invalidate_file_blocks_except_etag(&box_id, None);
                     self.refresh_overlay();
@@ -2797,6 +2974,7 @@ impl OnlineOnlyFs {
                 _ => {}
             }
         }
+        remaining_open
     }
 
     async fn op_release(self: &Arc<Self>, fh: u64) -> Result<(), i32> {
@@ -2809,13 +2987,7 @@ impl OnlineOnlyFs {
             OpenFileHandle::ReadOnlyCloud { ino, spec } => {
                 self.hydration
                     .unregister_open_cloud_reader(&spec.box_file_id);
-                let remaining_open = {
-                    let meta = self.meta.lock().await;
-                    meta.get(ino)
-                        .map(|r| r.open_handles.saturating_sub(1))
-                        .unwrap_or(0)
-                };
-                self.finalize_closed_inode_if_unlinked(ino).await;
+                let remaining_open = self.finalize_closed_inode_if_unlinked(ino).await;
                 if remaining_open == 0 {
                     self.hydration_progress.remove(&spec.box_file_id);
                 }
@@ -2850,7 +3022,10 @@ impl OnlineOnlyFs {
                         None
                     }
                 };
-                self.finalize_closed_inode_if_unlinked(ino).await;
+                let remaining_open = self.finalize_closed_inode_if_unlinked(ino).await;
+                if remaining_open == 0 {
+                    self.hydration_progress.remove(&spec.box_file_id);
+                }
                 if let Some(rel) = closed_rel {
                     if !is_unlinked {
                         self.refresh_overlay();
@@ -2862,7 +3037,7 @@ impl OnlineOnlyFs {
             }
             OpenFileHandle::ReadOnlyLocalDirty { ino, .. }
             | OpenFileHandle::LocalScratch { ino, .. } => {
-                self.finalize_closed_inode_if_unlinked(ino).await;
+                let _ = self.finalize_closed_inode_if_unlinked(ino).await;
             }
             OpenFileHandle::WritableStaging {
                 ino,
@@ -2892,7 +3067,7 @@ impl OnlineOnlyFs {
                         None
                     }
                 };
-                self.finalize_closed_inode_if_unlinked(ino).await;
+                let _ = self.finalize_closed_inode_if_unlinked(ino).await;
                 if let Some(rel) = closed_rel {
                     if !is_unlinked {
                         self.refresh_overlay();
@@ -3044,7 +3219,7 @@ impl OnlineOnlyFs {
                                 .map(|d| d.as_nanos() as i64)
                                 .unwrap_or_else(current_unix_ns);
                             entry_invals.push((parent_ino, rem.name.clone()));
-                            meta.upsert_node(
+                            let (_, ev_invals) = meta.upsert_node_with_invals(
                                 parent_ino,
                                 rem.name.clone(),
                                 norm_rel.clone(),
@@ -3060,6 +3235,7 @@ impl OnlineOnlyFs {
                                     modified_ns: mod_ns,
                                 },
                             );
+                            entry_invals.extend(ev_invals);
                         }
                     }
                     let (parent_rel, ro_name) = split_parent_and_name(&preserved_rel_path);
@@ -3070,7 +3246,7 @@ impl OnlineOnlyFs {
                             Some(NodeBacking::RemoteFolder { box_id, .. }) => box_id.clone(),
                             _ => self.root.box_folder_id.clone(),
                         };
-                        meta.upsert_node(
+                        let (_, ev_invals) = meta.upsert_node_with_invals(
                             p_ino,
                             ro_name.to_string(),
                             preserved_rel_path.clone(),
@@ -3078,6 +3254,7 @@ impl OnlineOnlyFs {
                                 parent_box_id: p_box,
                             },
                         );
+                        entry_invals.extend(ev_invals);
                     }
                 }
                 self.push_kernel_entry_invalidations(entry_invals);
@@ -3118,7 +3295,7 @@ impl OnlineOnlyFs {
                                 .as_ref()
                                 .map(|p| p.id.clone())
                                 .unwrap_or_else(|| self.root.box_folder_id.clone());
-                            meta.upsert_node(
+                            let (_, ev_invals) = meta.upsert_node_with_invals(
                                 p_ino,
                                 conf.name.clone(),
                                 conf_rel,
@@ -3134,6 +3311,7 @@ impl OnlineOnlyFs {
                                     modified_ns: current_unix_ns(),
                                 },
                             );
+                            neg_invals.extend(ev_invals);
                         }
                     }
                 }
@@ -3201,7 +3379,7 @@ impl OnlineOnlyFs {
                                 }
                             })
                             .unwrap_or_else(|| self.root.box_folder_id.clone());
-                        let ino = meta.upsert_node(
+                        let (ino, ev_invals) = meta.upsert_node_with_invals(
                             existing_rec.parent_ino,
                             existing_rec.name,
                             existing_rec.rel_path,
@@ -3217,6 +3395,7 @@ impl OnlineOnlyFs {
                                 modified_ns: mod_ns,
                             },
                         );
+                        neg_invals.extend(ev_invals);
                         target_ino_opt = Some(ino);
                     }
                 }
@@ -3267,9 +3446,9 @@ impl OnlineOnlyFs {
                 let effective_rel = join_rel(&live_parent_rel, &child_name);
 
                 if !meta.by_rel_path.contains_key(&effective_rel) {
-                    neg_invals = meta.invalidate_folder_by_ino(parent_ino);
+                    neg_invals.extend(meta.invalidate_folder_by_ino(parent_ino));
                 } else {
-                    let ino = meta.upsert_node(
+                    let (ino, ev_invals) = meta.upsert_node_with_invals(
                         parent_ino,
                         child_name,
                         effective_rel,
@@ -3283,6 +3462,7 @@ impl OnlineOnlyFs {
                             modified_ns: mod_ns,
                         },
                     );
+                    neg_invals.extend(ev_invals);
                     target_ino_opt = Some(ino);
                 }
             }
@@ -3330,18 +3510,25 @@ impl OnlineOnlyFs {
         let child_rel = join_rel(&parent_rel, name);
         let ignore = self.current_ignore_filter();
         if parent_box_id.is_empty() || ignore.should_ignore_local(&child_rel, true) {
-            let mut meta = self.meta.lock().await;
-            let ino = meta.upsert_node(
-                parent_ino,
-                name.to_string(),
-                child_rel,
-                NodeBacking::LocalScratchFolder {
-                    modified_ns: current_unix_ns(),
-                },
-            );
-            let rec = meta.get_mut(ino).expect("inserted");
-            rec.nlookup = rec.nlookup.saturating_add(1);
-            let snap = rec.clone();
+            let (snap, ev_invals) = {
+                let mut meta = self.meta.lock().await;
+                let (ino, mut ev_invals) = meta.upsert_node_with_invals(
+                    parent_ino,
+                    name.to_string(),
+                    child_rel,
+                    NodeBacking::LocalScratchFolder {
+                        modified_ns: current_unix_ns(),
+                    },
+                );
+                let rec = meta.get_mut(ino).ok_or(libc::EIO)?;
+                rec.nlookup = rec.nlookup.saturating_add(1);
+                let snap = rec.clone();
+                ev_invals.extend(meta.take_pending_eviction_invals());
+                (snap, ev_invals)
+            };
+            if !ev_invals.is_empty() {
+                self.push_kernel_entry_invalidations(ev_invals);
+            }
             return Ok(self.make_positive_entry_out(self.build_attr_for_record(&snap, 0)));
         }
 
@@ -3357,20 +3544,27 @@ impl OnlineOnlyFs {
             .map(|d| d.as_nanos() as i64)
             .unwrap_or_else(current_unix_ns);
 
-        let mut meta = self.meta.lock().await;
-        let ino = meta.upsert_node(
-            parent_ino,
-            created.name,
-            child_rel,
-            NodeBacking::RemoteFolder {
-                box_id: created.id,
-                etag: created.etag,
-                modified_ns: mod_ns,
-            },
-        );
-        let rec = meta.get_mut(ino).expect("inserted");
-        rec.nlookup = rec.nlookup.saturating_add(1);
-        let snap = rec.clone();
+        let (snap, ev_invals) = {
+            let mut meta = self.meta.lock().await;
+            let (ino, mut ev_invals) = meta.upsert_node_with_invals(
+                parent_ino,
+                created.name,
+                child_rel,
+                NodeBacking::RemoteFolder {
+                    box_id: created.id,
+                    etag: created.etag,
+                    modified_ns: mod_ns,
+                },
+            );
+            let rec = meta.get_mut(ino).ok_or(libc::EIO)?;
+            rec.nlookup = rec.nlookup.saturating_add(1);
+            let snap = rec.clone();
+            ev_invals.extend(meta.take_pending_eviction_invals());
+            (snap, ev_invals)
+        };
+        if !ev_invals.is_empty() {
+            self.push_kernel_entry_invalidations(ev_invals);
+        }
         Ok(self.make_positive_entry_out(self.build_attr_for_record(&snap, 0)))
     }
 
@@ -3432,29 +3626,35 @@ impl OnlineOnlyFs {
             deferred
         };
 
-        if !deferred_while_open {
-            match &target_rec.backing {
-                NodeBacking::LocalScratchFile { scratch_path, .. } => {
+        // Discard SQLite dirty staging immediately even when open handles exist (both
+        // `ReadOnlyLocalDirty` and `WritableStaging` hold their own open OS file descriptors to
+        // preserve POSIX unlink-while-open I/O), ensuring periodic `flush_all_dirty_files` never
+        // uploads an already-unlinked file.
+        match &target_rec.backing {
+            NodeBacking::LocalScratchFile { scratch_path, .. } => {
+                if !deferred_while_open {
                     let _ = fs::remove_file(scratch_path);
                 }
-                NodeBacking::LocalDirtyOnlyFile { .. } => {
-                    let _ = self
-                        .hydration
-                        .discard_dirty_staging(self.root.id, &target_rec.rel_path, None)
-                        .await;
-                    self.refresh_overlay();
-                }
-                NodeBacking::RemoteFile { box_id, .. } => {
-                    let _ = self
-                        .hydration
-                        .discard_dirty_staging(self.root.id, &target_rec.rel_path, Some(box_id))
-                        .await;
+            }
+            NodeBacking::LocalDirtyOnlyFile { .. } => {
+                let _ = self
+                    .hydration
+                    .discard_dirty_staging(self.root.id, &target_rec.rel_path, None)
+                    .await;
+                self.refresh_overlay();
+            }
+            NodeBacking::RemoteFile { box_id, .. } => {
+                let _ = self
+                    .hydration
+                    .discard_dirty_staging(self.root.id, &target_rec.rel_path, Some(box_id))
+                    .await;
+                if !deferred_while_open {
                     self.hydration
                         .invalidate_file_blocks_except_etag(box_id, None);
-                    self.refresh_overlay();
                 }
-                _ => {}
+                self.refresh_overlay();
             }
+            _ => {}
         }
 
         Ok(())
@@ -3744,14 +3944,22 @@ impl OnlineOnlyFs {
                     .map_err(hydration_err_to_errno)?;
                 let src_for_copy = scratch_path.clone();
                 let dst_for_copy = copy_path.clone();
-                let _ = tokio::task::spawn_blocking(move || fs::copy(&src_for_copy, &dst_for_copy))
-                    .await;
+                let copy_res =
+                    tokio::task::spawn_blocking(move || fs::copy(&src_for_copy, &dst_for_copy))
+                        .await
+                        .map_err(|e| std::io::Error::other(e.to_string()))
+                        .and_then(|r| r);
+                if let Err(err) = copy_res {
+                    let rm_copy = copy_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || fs::remove_file(&rm_copy)).await;
+                    return Err(io_err_to_errno(err));
+                }
                 copy_path
             } else {
                 scratch_path.clone()
             };
 
-            let adopted = self
+            let adopted = match self
                 .hydration
                 .adopt_scratch_into_dirty_staging(
                     self.root.id,
@@ -3761,7 +3969,17 @@ impl OnlineOnlyFs {
                     dst_target_spec.as_ref(),
                 )
                 .await
-                .map_err(hydration_err_to_errno)?;
+            {
+                Ok(row) => row,
+                Err(err) => {
+                    if has_active_open_scratch {
+                        let rm_copy = adopt_src_path.clone();
+                        let _ =
+                            tokio::task::spawn_blocking(move || fs::remove_file(&rm_copy)).await;
+                    }
+                    return Err(hydration_err_to_errno(err));
+                }
+            };
             self.refresh_overlay();
 
             let (new_ino, prev_open) = {
@@ -3828,11 +4046,39 @@ impl OnlineOnlyFs {
                     .create_scratch_file(self.root.id)
                     .await
                     .map_err(hydration_err_to_errno)?;
-                if let Some(src_d) = self.overlay.get_dirty_by_rel(&src_rec.rel_path) {
-                    let src_staging = src_d.staging_path.clone();
-                    let dst_scr = scr_path.clone();
-                    let _ =
-                        tokio::task::spawn_blocking(move || fs::copy(&src_staging, &dst_scr)).await;
+                let src_d = self
+                    .overlay
+                    .get_dirty_by_rel(&src_rec.rel_path)
+                    .or_else(|| {
+                        self.store
+                            .get_dirty_staging_by_rel_path(self.root.id, &src_rec.rel_path)
+                            .ok()
+                            .flatten()
+                    });
+                let Some(src_d) = src_d else {
+                    let rm_scr = scr_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || fs::remove_file(&rm_scr)).await;
+                    return Err(libc::ENOENT);
+                };
+                let src_staging = src_d.staging_path.clone();
+                let dst_scr = scr_path.clone();
+                let copy_res =
+                    tokio::task::spawn_blocking(move || fs::copy(&src_staging, &dst_scr))
+                        .await
+                        .map_err(|e| std::io::Error::other(e.to_string()))
+                        .and_then(|r| r);
+                if let Err(err) = copy_res {
+                    let rm_scr = scr_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || fs::remove_file(&rm_scr)).await;
+                    return Err(io_err_to_errno(err));
+                }
+                if let Err(errno) = self
+                    .demote_open_handles_to_local_scratch(src_rec.ino, &scr_path)
+                    .await
+                {
+                    let rm_scr = scr_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || fs::remove_file(&rm_scr)).await;
+                    return Err(errno);
                 }
                 if let Ok(Some(discarded)) = self
                     .hydration
@@ -3948,28 +4194,68 @@ impl OnlineOnlyFs {
                 return Err(libc::EXDEV);
             }
             if let Some(ref target_spec) = dst_target_spec {
+                let dst_has_dirty = self.overlay.get_dirty_by_rel(&dst_rel).is_some()
+                    || self
+                        .store
+                        .get_dirty_staging_by_rel_path(self.root.id, &dst_rel)
+                        .ok()
+                        .flatten()
+                        .is_some();
+
                 let w = self
                     .hydration
                     .open_writable_existing(&src_spec, false)
                     .await
                     .map_err(hydration_err_to_errno)?;
-                let _ = w.sync_and_close().map_err(hydration_err_to_errno)?;
-                let _ = self
-                    .hydration
-                    .rebind_dirty_staging_target(
-                        self.root.id,
-                        &src_rec.rel_path,
-                        &dst_rel,
-                        &dst_parent_box_id,
-                        Some(target_spec),
+                let src_dirty = match w.sync_and_close() {
+                    Ok(d) => d,
+                    Err(err) => {
+                        let _ = self
+                            .hydration
+                            .discard_dirty_staging(
+                                self.root.id,
+                                &src_rec.rel_path,
+                                Some(&src_spec.box_file_id),
+                            )
+                            .await;
+                        self.refresh_overlay();
+                        return Err(hydration_err_to_errno(err));
+                    }
+                };
+
+                if dst_has_dirty {
+                    // Preserve `dst_rel`'s existing uncommitted dirty edits intact unless the
+                    // remote overwrite of `target_spec.box_file_id` actually succeeds on Box!
+                    let up_res = openboxsync_core::transfers::upload_file_smart(
+                        &self.client,
+                        &self.store,
+                        &openboxsync_core::transfers::UploadRequest {
+                            sync_root_id: self.root.id,
+                            rel_path: &dst_rel,
+                            parent_folder_id: &dst_parent_box_id,
+                            existing_file_id: Some(&target_spec.box_file_id),
+                            if_match_etag: target_spec.etag.as_deref(),
+                            local_path: Path::new(&src_dirty.staging_path),
+                            content_modified_at: src_dirty.content_modified_at.as_deref(),
+                        },
+                        &self.hydration.config().transfer_config,
                     )
-                    .await
-                    .map_err(hydration_err_to_errno)?;
-                self.refresh_overlay();
-                // Upload overwrite to `target_spec.box_file_id` and delete `src_spec` atomically;
-                // if offline, discard temporary staging on `dst` and return EIO instead of leaving
-                // duplicate `src` + `dst` files (`mv` -> `cp` corruption).
-                if !self.flush_and_sync_inode_metadata(&dst_rel).await {
+                    .await;
+                    let _ = self
+                        .hydration
+                        .discard_dirty_staging(
+                            self.root.id,
+                            &src_rec.rel_path,
+                            Some(&src_spec.box_file_id),
+                        )
+                        .await;
+                    let up = match up_res {
+                        Ok(up) => up,
+                        Err(_) => {
+                            self.refresh_overlay();
+                            return Err(libc::EIO);
+                        }
+                    };
                     let _ = self
                         .hydration
                         .discard_dirty_staging(
@@ -3978,8 +4264,50 @@ impl OnlineOnlyFs {
                             Some(&target_spec.box_file_id),
                         )
                         .await;
+                    self.hydration
+                        .invalidate_file_blocks_except_etag(&up.entry.id, up.entry.etag.as_deref());
+                    let _ = self.store.delete_rejected_upload(self.root.id, &dst_rel);
+                    self.update_inode_from_uploaded_entry(&dst_rel, &up.entry)
+                        .await;
+                } else {
+                    if let Err(err) = self
+                        .hydration
+                        .rebind_dirty_staging_target(
+                            self.root.id,
+                            &src_rec.rel_path,
+                            &dst_rel,
+                            &dst_parent_box_id,
+                            Some(target_spec),
+                        )
+                        .await
+                    {
+                        let _ = self
+                            .hydration
+                            .discard_dirty_staging(
+                                self.root.id,
+                                &src_rec.rel_path,
+                                Some(&src_spec.box_file_id),
+                            )
+                            .await;
+                        self.refresh_overlay();
+                        return Err(hydration_err_to_errno(err));
+                    }
                     self.refresh_overlay();
-                    return Err(libc::EIO);
+                    // Upload overwrite to `target_spec.box_file_id` and delete `src_spec` atomically;
+                    // if offline, discard temporary staging on `dst` and return EIO instead of leaving
+                    // duplicate `src` + `dst` files (`mv` -> `cp` corruption).
+                    if !self.flush_and_sync_inode_metadata(&dst_rel).await {
+                        let _ = self
+                            .hydration
+                            .discard_dirty_staging(
+                                self.root.id,
+                                &dst_rel,
+                                Some(&target_spec.box_file_id),
+                            )
+                            .await;
+                        self.refresh_overlay();
+                        return Err(libc::EIO);
+                    }
                 }
                 let _ = self
                     .client
@@ -4110,6 +4438,129 @@ impl OnlineOnlyFs {
         Err(libc::EINVAL)
     }
 
+    fn read_std_file_slice(
+        file: &Arc<StdMutex<fs::File>>,
+        offset: u64,
+        want: usize,
+    ) -> Result<Vec<u8>, i32> {
+        let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+        let len = f.metadata().map_err(io_err_to_errno)?.len();
+        if offset >= len {
+            return Ok(Vec::new());
+        }
+        f.seek(SeekFrom::Start(offset)).map_err(io_err_to_errno)?;
+        let mut buf = vec![0u8; want.min((len - offset) as usize)];
+        let mut total = 0usize;
+        while total < buf.len() {
+            let n = f.read(&mut buf[total..]).map_err(io_err_to_errno)?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        buf.truncate(total);
+        Ok(buf)
+    }
+
+    async fn open_fd_metadata_for_ino(&self, target_ino: u64) -> Option<(u64, i64)> {
+        let handles = self.file_handles.lock().await;
+        for handle in handles.values() {
+            match handle {
+                OpenFileHandle::ReadOnlyLocalDirty {
+                    ino,
+                    staging_file: Some(f),
+                    ..
+                } if *ino == target_ino => {
+                    let guard = f.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Ok(meta) = guard.metadata() {
+                        return Some((meta.len(), metadata_mtime_ns(&meta).unwrap_or(0)));
+                    }
+                }
+                OpenFileHandle::WritableStaging { ino, writer, .. }
+                | OpenFileHandle::LazyReadWriteCloud {
+                    ino,
+                    promoted_writer: writer,
+                    ..
+                } if *ino == target_ino => {
+                    let w_guard = writer.lock().await;
+                    if let Some(ref w) = *w_guard {
+                        if let Ok(meta) = w.metadata() {
+                            return Some((meta.len(), metadata_mtime_ns(&meta).unwrap_or(0)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    async fn demote_open_handles_to_local_scratch(
+        &self,
+        target_ino: u64,
+        scr_path: &Path,
+    ) -> Result<(), i32> {
+        let mut handles = self.file_handles.lock().await;
+        let matching: Vec<(u64, bool)> = handles
+            .iter()
+            .filter_map(|(&fh, h)| match h {
+                OpenFileHandle::WritableStaging { ino, .. }
+                | OpenFileHandle::LazyReadWriteCloud { ino, .. }
+                    if *ino == target_ino =>
+                {
+                    Some((fh, true))
+                }
+                OpenFileHandle::ReadOnlyLocalDirty { ino, .. } if *ino == target_ino => {
+                    Some((fh, false))
+                }
+                _ => None,
+            })
+            .collect();
+
+        if matching.is_empty() {
+            return Ok(());
+        }
+
+        let mut reopened: Vec<(u64, fs::File)> = Vec::with_capacity(matching.len());
+        for (fh, writable) in matching {
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(writable);
+            let f = opts.open(scr_path).map_err(io_err_to_errno)?;
+            reopened.push((fh, f));
+        }
+
+        for (fh, file) in reopened {
+            if let Some(handle) = handles.get_mut(&fh) {
+                match handle {
+                    OpenFileHandle::WritableStaging { writer, .. } => {
+                        if let Some(w) = writer.lock().await.take() {
+                            w.close_discarded();
+                        }
+                    }
+                    OpenFileHandle::LazyReadWriteCloud {
+                        spec,
+                        promoted_writer,
+                        ..
+                    } => {
+                        if let Some(w) = promoted_writer.lock().await.take() {
+                            w.close_discarded();
+                        }
+                        self.hydration
+                            .unregister_open_cloud_reader(&spec.box_file_id);
+                    }
+                    OpenFileHandle::ReadOnlyLocalDirty { .. } => {}
+                    _ => continue,
+                }
+                *handle = OpenFileHandle::LocalScratch {
+                    ino: target_ino,
+                    file: Arc::new(StdMutex::new(file)),
+                    flushed: Arc::new(AtomicBool::new(false)),
+                };
+            }
+        }
+        Ok(())
+    }
+
     async fn has_unflushed_open_scratch_handle(&self, target_ino: u64) -> bool {
         let handles = self.file_handles.lock().await;
         handles.values().any(|h| {
@@ -4220,7 +4671,7 @@ impl OnlineOnlyFs {
                 {
                     *ino = new_ino;
                 }
-                OpenFileHandle::ReadOnlyLocalDirty { ino, rel_path } => {
+                OpenFileHandle::ReadOnlyLocalDirty { ino, rel_path, .. } => {
                     if *ino == old_ino {
                         *ino = new_ino;
                     }
@@ -4876,10 +5327,7 @@ impl OnlineOnlyFs {
             },
             FUSE_OPEN => match try_read_pod::<FuseOpenIn>(body) {
                 Some(arg) => self
-                    .run_interruptible(
-                        header.unique,
-                        self.op_open(header.nodeid, arg.flags, header.pid),
-                    )
+                    .op_open(header.nodeid, arg.flags, header.pid)
                     .await
                     .map(|v| pod_to_bytes(&v)),
                 None => Err(libc::EINVAL),
@@ -4887,10 +5335,7 @@ impl OnlineOnlyFs {
             FUSE_CREATE => match try_read_pod::<FuseCreateIn>(body) {
                 Some(arg) => match parse_cstr(&body[size_of::<FuseCreateIn>()..]) {
                     Some((name, _)) => self
-                        .run_interruptible(
-                            header.unique,
-                            self.op_create(header.nodeid, name, arg.flags),
-                        )
+                        .op_create(header.nodeid, name, arg.flags)
                         .await
                         .map(|v| pod_to_bytes(&v)),
                     None => Err(libc::EINVAL),
@@ -4904,13 +5349,7 @@ impl OnlineOnlyFs {
                         Err(libc::EPERM)
                     } else if let Some((name, _)) = parse_cstr(&body[size_of::<FuseMknodIn>()..]) {
                         let mknod_flags = (libc::O_CREAT | libc::O_EXCL | libc::O_RDWR) as u32;
-                        match self
-                            .run_interruptible(
-                                header.unique,
-                                self.op_create(header.nodeid, name, mknod_flags),
-                            )
-                            .await
-                        {
+                        match self.op_create(header.nodeid, name, mknod_flags).await {
                             Ok(created) => {
                                 let _ = self.op_release(created.open.fh).await;
                                 Ok(pod_to_bytes(&created.entry))
@@ -4989,10 +5428,7 @@ impl OnlineOnlyFs {
                     let rest = &body[size_of::<FuseRenameIn>()..];
                     match parse_two_cstrs(rest) {
                         Some((old_name, new_name)) => self
-                            .run_interruptible(
-                                header.unique,
-                                self.op_rename(header.nodeid, old_name, arg.newdir, new_name, 0),
-                            )
+                            .op_rename(header.nodeid, old_name, arg.newdir, new_name, 0)
                             .await
                             .map(|()| Vec::new()),
                         None => Err(libc::EINVAL),
@@ -5005,16 +5441,7 @@ impl OnlineOnlyFs {
                     let rest = &body[size_of::<FuseRename2In>()..];
                     match parse_two_cstrs(rest) {
                         Some((old_name, new_name)) => self
-                            .run_interruptible(
-                                header.unique,
-                                self.op_rename(
-                                    header.nodeid,
-                                    old_name,
-                                    arg.newdir,
-                                    new_name,
-                                    arg.flags,
-                                ),
-                            )
+                            .op_rename(header.nodeid, old_name, arg.newdir, new_name, arg.flags)
                             .await
                             .map(|()| Vec::new()),
                         None => Err(libc::EINVAL),

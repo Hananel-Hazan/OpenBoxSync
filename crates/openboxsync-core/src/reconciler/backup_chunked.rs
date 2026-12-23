@@ -1,8 +1,8 @@
 use super::executor::{
-    execute_single_transfer_action, DeferredHeavySliceSink, DeferredHeavyUploadTask,
-    DirtyNameMapTracker, FolderMapScope, RejectedScope, TransferOutcomeKind,
-    UPLOAD_DB_BATCH_FLUSH_INTERVAL, UPLOAD_DB_BATCH_MAX_ITEMS, UPLOAD_HEARTBEAT_LOG_INTERVAL,
-    UPLOAD_HEARTBEAT_LOG_ITEMS,
+    execute_single_transfer_action, is_folder_not_empty_error, DeferredHeavySliceSink,
+    DeferredHeavyUploadTask, DirtyNameMapTracker, FolderMapScope, RejectedScope,
+    TransferOutcomeKind, UPLOAD_DB_BATCH_FLUSH_INTERVAL, UPLOAD_DB_BATCH_MAX_ITEMS,
+    UPLOAD_HEARTBEAT_LOG_INTERVAL, UPLOAD_HEARTBEAT_LOG_ITEMS,
 };
 use super::planner::{
     coalesce_rel_prefixes, is_equal_or_under_any_prefix, normalize_local_rel_path, parent_rel_of,
@@ -379,6 +379,7 @@ pub(super) struct BackupHeavyTransferPipeline {
     last_sync_meta_refresh: Option<std::time::Instant>,
     consecutive_outage_errors: usize,
     saw_external_cancel: bool,
+    db_flush_failed: bool,
     first_fatal_err: Option<ReconcileError>,
     completed_totals: SyncRunTotals,
     saw_rejected: bool,
@@ -472,6 +473,7 @@ impl BackupHeavyTransferPipeline {
             last_sync_meta_refresh: None,
             consecutive_outage_errors: 0,
             saw_external_cancel: false,
+            db_flush_failed: false,
             first_fatal_err: None,
             completed_totals: SyncRunTotals::default(),
             saw_rejected: false,
@@ -623,29 +625,35 @@ impl BackupHeavyTransferPipeline {
         }
     }
 
-    fn flush_pending_db(&mut self, engine: &SyncEngine) {
+    fn flush_pending_db(&mut self, engine: &SyncEngine) -> Result<(), DbError> {
         if !self.pending_upload_items.is_empty() || !self.pending_upload_activities.is_empty() {
             let should_refresh_last_sync = self
                 .last_sync_meta_refresh
                 .is_none_or(|t| t.elapsed() >= LAST_SYNC_CHECKPOINT_REFRESH_INTERVAL);
             let refresh_ts = should_refresh_last_sync
                 .then(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-            if let Err(db_err) = engine.store.bulk_record_uploaded_items_with_last_sync(
+            match engine.store.bulk_record_uploaded_items_with_last_sync(
                 &self.pending_upload_items,
                 &self.pending_upload_activities,
                 refresh_ts.as_deref(),
             ) {
-                if self.first_fatal_err.is_none() {
-                    self.first_fatal_err = Some(ReconcileError::Db(db_err));
+                Ok(()) => {
+                    if should_refresh_last_sync {
+                        self.actions_at_last_sync_refresh = self.total_actions_observed;
+                        self.last_sync_meta_refresh = Some(std::time::Instant::now());
+                    }
+                    self.pending_upload_items.clear();
+                    self.pending_upload_activities.clear();
+                    self.last_upload_flush = std::time::Instant::now();
                 }
-                self.pipeline_cancel.cancel();
-            } else if should_refresh_last_sync {
-                self.actions_at_last_sync_refresh = self.total_actions_observed;
-                self.last_sync_meta_refresh = Some(std::time::Instant::now());
+                Err(db_err) => {
+                    // Never clear `pending_upload_items` on DB failure, and prevent any
+                    // subsequent checkpoint advance or persistence past unflushed rows.
+                    self.db_flush_failed = true;
+                    self.pipeline_cancel.cancel();
+                    return Err(db_err);
+                }
             }
-            self.pending_upload_items.clear();
-            self.pending_upload_activities.clear();
-            self.last_upload_flush = std::time::Instant::now();
         }
         if !self.pending_clear_rejected.is_empty() {
             let _ = engine
@@ -653,6 +661,34 @@ impl BackupHeavyTransferPipeline {
                 .bulk_delete_rejected_uploads(self.root_id, &self.pending_clear_rejected);
             self.pending_clear_rejected.clear();
         }
+        Ok(())
+    }
+
+    fn handle_join_error(&mut self, join_err: tokio::task::JoinError) {
+        let err = if join_err.is_panic() {
+            tracing::error!(
+                root = %self.root_name,
+                error = %join_err,
+                "heavy backup transfer worker task panicked; aborting pipeline"
+            );
+            ReconcileError::Io(io::Error::other(format!(
+                "heavy backup transfer worker task panicked: {join_err}"
+            )))
+        } else {
+            tracing::warn!(
+                root = %self.root_name,
+                error = %join_err,
+                "heavy backup transfer worker task aborted unexpectedly; cancelling pipeline"
+            );
+            ReconcileError::Io(io::Error::other(format!(
+                "heavy backup transfer worker task aborted: {join_err}"
+            )))
+        };
+        if self.first_fatal_err.is_none() {
+            self.first_fatal_err = Some(err);
+        }
+        self.pipeline_cancel.cancel();
+        self.clear_unstarted_queued_heavy();
     }
 
     /// Releases recycled `8 MiB` chunk upload buffers and triggers cross-thread mimalloc purging
@@ -752,7 +788,11 @@ impl BackupHeavyTransferPipeline {
                         if self.pending_upload_items.len() >= UPLOAD_DB_BATCH_MAX_ITEMS
                             || self.last_upload_flush.elapsed() >= UPLOAD_DB_BATCH_FLUSH_INTERVAL
                         {
-                            self.flush_pending_db(engine);
+                            if let Err(db_err) = self.flush_pending_db(engine) {
+                                if self.first_fatal_err.is_none() {
+                                    self.first_fatal_err = Some(ReconcileError::Db(db_err));
+                                }
+                            }
                         }
                     }
                     TransferOutcomeKind::UploadRejected => {
@@ -826,6 +866,29 @@ impl BackupHeavyTransferPipeline {
         force_save: bool,
         ext_cancel: Option<&CancelSignal>,
     ) -> Result<(), ReconcileError> {
+        if self.db_flush_failed {
+            return Ok(());
+        }
+        let has_ready_slices = self
+            .pending_slices
+            .front()
+            .is_some_and(|front| front.remaining_heavy == 0);
+        let save_due = (self.ckpt_dirty || has_ready_slices)
+            && (force_save
+                || self.actions_since_ckpt >= BACKUP_CHECKPOINT_SAVE_ACTION_THRESHOLD
+                || self.last_ckpt_save.elapsed() >= BACKUP_CHECKPOINT_SAVE_INTERVAL);
+
+        // Flush pending `tracked_items` rows BEFORE advancing `durable_ckpt` or persisting any
+        // checkpoint so SQLite and the durable scan cursor can never drift on DB flush failure.
+        if force_save || save_due || (has_ready_slices && !self.pending_upload_items.is_empty()) {
+            if let Err(db_err) = self.flush_pending_db(engine) {
+                if self.first_fatal_err.is_none() {
+                    self.first_fatal_err = Some(ReconcileError::Db(db_err));
+                }
+                return Ok(());
+            }
+        }
+
         let mut advanced = false;
         while self
             .pending_slices
@@ -845,7 +908,6 @@ impl BackupHeavyTransferPipeline {
                 || self.actions_since_ckpt >= BACKUP_CHECKPOINT_SAVE_ACTION_THRESHOLD
                 || self.last_ckpt_save.elapsed() >= BACKUP_CHECKPOINT_SAVE_INTERVAL)
         {
-            self.flush_pending_db(engine);
             self.flush_dirty_namemap_parents_now(engine, ext_cancel)
                 .await?;
             engine.save_backup_checkpoint(ckpt_key, &self.durable_ckpt)?;
@@ -854,7 +916,6 @@ impl BackupHeavyTransferPipeline {
             self.actions_since_ckpt = 0;
             self.last_ckpt_save = std::time::Instant::now();
         } else if force_save {
-            self.flush_pending_db(engine);
             self.flush_dirty_namemap_parents_now(engine, ext_cancel)
                 .await?;
             self.maybe_refresh_persisted_last_sync(engine, true);
@@ -883,8 +944,13 @@ impl BackupHeavyTransferPipeline {
         ext_cancel: Option<&CancelSignal>,
     ) -> Result<(), ReconcileError> {
         while let Some(joined) = self.in_flight.try_join_next() {
-            if let Ok((slice_id, res)) = joined {
-                self.handle_joined_result(engine, slice_id, res, ext_cancel);
+            match joined {
+                Ok((slice_id, res)) => {
+                    self.handle_joined_result(engine, slice_id, res, ext_cancel);
+                }
+                Err(join_err) => {
+                    self.handle_join_error(join_err);
+                }
             }
         }
         self.advance_contiguous_cursor(engine, ckpt_key, false, ext_cancel)
@@ -908,15 +974,26 @@ impl BackupHeavyTransferPipeline {
         self.pipeline_cancel.cancel();
         self.clear_unstarted_queued_heavy();
         while let Some(joined) = self.in_flight.join_next().await {
-            if let Ok((slice_id, res)) = joined {
-                self.handle_joined_result(engine, slice_id, res, ext_cancel);
+            match joined {
+                Ok((slice_id, res)) => {
+                    self.handle_joined_result(engine, slice_id, res, ext_cancel);
+                }
+                Err(join_err) => {
+                    self.handle_join_error(join_err);
+                }
             }
         }
-        self.flush_pending_db(engine);
+        if let Err(db_err) = self.flush_pending_db(engine) {
+            if self.first_fatal_err.is_none() {
+                self.first_fatal_err = Some(ReconcileError::Db(db_err));
+            }
+        }
         self.persist_dirty_namemap_parents_best_effort(engine);
-        let _ = self
-            .advance_contiguous_cursor(engine, ckpt_key, true, ext_cancel)
-            .await;
+        if !self.db_flush_failed {
+            let _ = self
+                .advance_contiguous_cursor(engine, ckpt_key, true, ext_cancel)
+                .await;
+        }
         self.had_active_heavy_since_pool_trim = false;
         release_idle_transfer_pools_and_trim_heap();
         if self.saw_external_cancel || ext_cancel.is_some_and(CancelSignal::is_cancelled) {
@@ -977,8 +1054,13 @@ impl BackupHeavyTransferPipeline {
             let Some(joined) = self.in_flight.join_next().await else {
                 break;
             };
-            if let Ok((done_slice_id, res)) = joined {
-                self.handle_joined_result(engine, done_slice_id, res, ext_cancel);
+            match joined {
+                Ok((done_slice_id, res)) => {
+                    self.handle_joined_result(engine, done_slice_id, res, ext_cancel);
+                }
+                Err(join_err) => {
+                    self.handle_join_error(join_err);
+                }
             }
             self.advance_contiguous_cursor(engine, ckpt_key, false, ext_cancel)
                 .await?;
@@ -1013,15 +1095,26 @@ impl BackupHeavyTransferPipeline {
             let Some(joined) = self.in_flight.join_next().await else {
                 break;
             };
-            if let Ok((slice_id, res)) = joined {
-                self.handle_joined_result(engine, slice_id, res, ext_cancel);
+            match joined {
+                Ok((slice_id, res)) => {
+                    self.handle_joined_result(engine, slice_id, res, ext_cancel);
+                }
+                Err(join_err) => {
+                    self.handle_join_error(join_err);
+                }
             }
             self.advance_contiguous_cursor(engine, ckpt_key, false, ext_cancel)
                 .await?;
         }
-        self.flush_pending_db(engine);
-        self.advance_contiguous_cursor(engine, ckpt_key, true, ext_cancel)
-            .await?;
+        if let Err(db_err) = self.flush_pending_db(engine) {
+            if self.first_fatal_err.is_none() {
+                self.first_fatal_err = Some(ReconcileError::Db(db_err));
+            }
+        }
+        if !self.db_flush_failed {
+            self.advance_contiguous_cursor(engine, ckpt_key, true, ext_cancel)
+                .await?;
+        }
         self.had_active_heavy_since_pool_trim = false;
         release_idle_transfer_pools_and_trim_heap();
         if self.saw_external_cancel || ext_cancel.is_some_and(CancelSignal::is_cancelled) {
@@ -1049,23 +1142,37 @@ impl BackupHeavyTransferPipeline {
                 self.saw_external_cancel = true;
                 self.pipeline_cancel.cancel();
             }
-            if let Ok((slice_id, res)) = joined {
-                let prev_uploads = self.completed_totals.uploads;
-                self.handle_joined_result(engine, slice_id, res, ext_cancel);
-                drained_heavy_uploads += self.completed_totals.uploads.saturating_sub(prev_uploads);
+            match joined {
+                Ok((slice_id, res)) => {
+                    let prev_uploads = self.completed_totals.uploads;
+                    self.handle_joined_result(engine, slice_id, res, ext_cancel);
+                    drained_heavy_uploads +=
+                        self.completed_totals.uploads.saturating_sub(prev_uploads);
+                }
+                Err(join_err) => {
+                    self.handle_join_error(join_err);
+                }
             }
         }
-        self.flush_pending_db(engine);
-        self.advance_contiguous_cursor(engine, ckpt_key, true, ext_cancel)
-            .await?;
-        if drained_heavy_uploads > 0 {
-            self.durable_ckpt.active_unit_uploads = self
-                .durable_ckpt
-                .active_unit_uploads
-                .saturating_add(drained_heavy_uploads);
+        if let Err(db_err) = self.flush_pending_db(engine) {
+            if self.first_fatal_err.is_none() {
+                self.first_fatal_err = Some(ReconcileError::Db(db_err));
+            }
         }
-        engine.save_backup_checkpoint(ckpt_key, &self.durable_ckpt)?;
-        self.ckpt_dirty = false;
+        if !self.db_flush_failed {
+            self.advance_contiguous_cursor(engine, ckpt_key, true, ext_cancel)
+                .await?;
+            if !self.db_flush_failed {
+                if drained_heavy_uploads > 0 {
+                    self.durable_ckpt.active_unit_uploads = self
+                        .durable_ckpt
+                        .active_unit_uploads
+                        .saturating_add(drained_heavy_uploads);
+                }
+                engine.save_backup_checkpoint(ckpt_key, &self.durable_ckpt)?;
+                self.ckpt_dirty = false;
+            }
+        }
         self.had_active_heavy_since_pool_trim = false;
         release_idle_transfer_pools_and_trim_heap();
         if self.saw_external_cancel || ext_cancel.is_some_and(CancelSignal::is_cancelled) {
@@ -1086,15 +1193,26 @@ impl BackupHeavyTransferPipeline {
         self.pipeline_cancel.cancel();
         self.clear_unstarted_queued_heavy();
         while let Some(joined) = self.in_flight.join_next().await {
-            if let Ok((slice_id, res)) = joined {
-                self.handle_joined_result(engine, slice_id, res, ext_cancel);
+            match joined {
+                Ok((slice_id, res)) => {
+                    self.handle_joined_result(engine, slice_id, res, ext_cancel);
+                }
+                Err(join_err) => {
+                    self.handle_join_error(join_err);
+                }
             }
         }
-        self.flush_pending_db(engine);
+        if let Err(db_err) = self.flush_pending_db(engine) {
+            if self.first_fatal_err.is_none() {
+                self.first_fatal_err = Some(ReconcileError::Db(db_err));
+            }
+        }
         self.persist_dirty_namemap_parents_best_effort(engine);
-        let _ = self
-            .advance_contiguous_cursor(engine, ckpt_key, true, ext_cancel)
-            .await;
+        if !self.db_flush_failed {
+            let _ = self
+                .advance_contiguous_cursor(engine, ckpt_key, true, ext_cancel)
+                .await;
+        }
         self.had_active_heavy_since_pool_trim = false;
         release_idle_transfer_pools_and_trim_heap();
     }
@@ -1133,6 +1251,41 @@ impl SyncEngine {
         Ok(())
     }
 
+    async fn scan_backup_direct_children_async(
+        &self,
+        root_id: i64,
+        root_dir: &Path,
+        dir_rel: &str,
+        base_ignore: &IgnoreFilter,
+        name_cfg: super::scanner::LocalScanNameConfig,
+        trust_inodes: bool,
+    ) -> Result<(Arc<IgnoreFilter>, LocalScanOutput), ReconcileError> {
+        let store_for_lookup = Arc::clone(&self.store);
+        let mapped_rel_names = self.store.list_mapped_rel_paths_for_root(root_id)?;
+        let root_dir_owned = root_dir.to_path_buf();
+        let dir_rel_owned = dir_rel.to_string();
+        let base_ignore_owned = base_ignore.clone();
+        tokio::task::spawn_blocking(move || {
+            scan_local_direct_children_checked_with_policy_lookup(
+                &root_dir_owned,
+                &dir_rel_owned,
+                &base_ignore_owned,
+                &|rel| {
+                    store_for_lookup
+                        .get_tracked_item_by_rel_path(root_id, rel)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                },
+                &|rel| mapped_rel_names.get(rel).cloned(),
+                name_cfg,
+                trust_inodes,
+            )
+        })
+        .await
+        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))?
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn reconcile_backup_upload_only_chunked_with_hooks(
         &self,
@@ -1164,24 +1317,16 @@ impl SyncEngine {
         // Query ONLY direct top-level tracked folders (via `idx_tracked_items_root_folders`) so
         // roots with 1M+ loose files at root level never preload all root files into RAM.
         let direct_tracked_folders = self.store.list_direct_tracked_subfolders(root.id, "")?;
-        let store_for_lookup = Arc::clone(&self.store);
-        let mapped_rel_names = self.store.list_mapped_rel_paths_for_root(root.id)?;
-        let root_id_for_lookup = root.id;
-        let (_, direct_scan) = scan_local_direct_children_checked_with_policy_lookup(
-            root_dir,
-            "",
-            base_ignore,
-            &|rel| {
-                store_for_lookup
-                    .get_tracked_item_by_rel_path(root_id_for_lookup, rel)
-                    .ok()
-                    .flatten()
-                    .is_some()
-            },
-            &|rel| mapped_rel_names.get(rel).cloned(),
-            name_cfg,
-            trust_inodes,
-        )?;
+        let (_, direct_scan) = self
+            .scan_backup_direct_children_async(
+                root.id,
+                root_dir,
+                "",
+                base_ignore,
+                name_cfg,
+                trust_inodes,
+            )
+            .await?;
         let root_existing_rejected: Vec<RejectedUpload> = self
             .store
             .list_rejected_uploads_for_root(root.id)?
@@ -1643,24 +1788,16 @@ impl SyncEngine {
             // while earlier subtrees were uploading before finalizing the pass.
             check_cancelled(cancel)?;
             let refresh_name_cfg = self.backup_scan_name_config(root);
-            let store_for_lookup = Arc::clone(&self.store);
-            let refresh_mapped_rel_names = self.store.list_mapped_rel_paths_for_root(root.id)?;
-            let root_id_for_lookup = root.id;
-            let (_, refreshed) = scan_local_direct_children_checked_with_policy_lookup(
-                root_dir,
-                "",
-                base_ignore,
-                &|rel| {
-                    store_for_lookup
-                        .get_tracked_item_by_rel_path(root_id_for_lookup, rel)
-                        .ok()
-                        .flatten()
-                        .is_some()
-                },
-                &|rel| refresh_mapped_rel_names.get(rel).cloned(),
-                refresh_name_cfg,
-                trust_inodes,
-            )?;
+            let (_, refreshed) = self
+                .scan_backup_direct_children_async(
+                    root.id,
+                    root_dir,
+                    "",
+                    base_ignore,
+                    refresh_name_cfg,
+                    trust_inodes,
+                )
+                .await?;
             let mut newly_appeared: Vec<String> = Vec::new();
             for entry in refreshed.entries {
                 if entry.item_type == ItemType::Folder && !completed_set.contains(&entry.rel_path) {
@@ -2213,26 +2350,16 @@ impl SyncEngine {
                             remote_name: None,
                         }
                     } else {
-                        let store_for_lookup = Arc::clone(&self.store);
-                        let mapped_rel_names =
-                            self.store.list_mapped_rel_paths_for_root(root.id)?;
-                        let root_id_for_lookup = root.id;
-                        let (_, parent_scan) =
-                            scan_local_direct_children_checked_with_policy_lookup(
+                        let (_, parent_scan) = self
+                            .scan_backup_direct_children_async(
+                                root.id,
                                 &root_dir,
                                 parent_rel,
                                 &base_ignore,
-                                &|rel| {
-                                    store_for_lookup
-                                        .get_tracked_item_by_rel_path(root_id_for_lookup, rel)
-                                        .ok()
-                                        .flatten()
-                                        .is_some()
-                                },
-                                &|rel| mapped_rel_names.get(rel).cloned(),
                                 name_cfg,
                                 trust_inodes,
-                            )?;
+                            )
+                            .await?;
                         if let Some(found) = parent_scan
                             .entries
                             .into_iter()
@@ -2354,27 +2481,15 @@ impl SyncEngine {
                 top_dir_remote_name
             } else {
                 let parent_rel = parent_rel_of(top_dir);
-                let store_for_lookup = Arc::clone(&self.store);
-                let mapped_rel_names = self
-                    .store
-                    .list_mapped_rel_paths_for_root(root.id)
-                    .unwrap_or_default();
-                let root_id_for_lookup = root.id;
-                scan_local_direct_children_checked_with_policy_lookup(
+                self.scan_backup_direct_children_async(
+                    root.id,
                     root_dir,
                     parent_rel,
                     base_ignore,
-                    &|rel| {
-                        store_for_lookup
-                            .get_tracked_item_by_rel_path(root_id_for_lookup, rel)
-                            .ok()
-                            .flatten()
-                            .is_some()
-                    },
-                    &|rel| mapped_rel_names.get(rel).cloned(),
                     name_cfg,
                     trust_inodes,
                 )
+                .await
                 .ok()
                 .and_then(|(_, scan)| {
                     scan.entries
@@ -3432,24 +3547,16 @@ impl SyncEngine {
                 None
             } else {
                 let parent_rel = parent_rel_of(dir_rel);
-                let store_for_lookup = Arc::clone(&self.store);
-                let mapped_rel_names = self.store.list_mapped_rel_paths_for_root(root.id)?;
-                let root_id_for_lookup = root.id;
-                let (_, parent_scan) = scan_local_direct_children_checked_with_policy_lookup(
-                    root_dir,
-                    parent_rel,
-                    base_ignore,
-                    &|rel| {
-                        store_for_lookup
-                            .get_tracked_item_by_rel_path(root_id_for_lookup, rel)
-                            .ok()
-                            .flatten()
-                            .is_some()
-                    },
-                    &|rel| mapped_rel_names.get(rel).cloned(),
-                    name_cfg,
-                    trust_inodes,
-                )?;
+                let (_, parent_scan) = self
+                    .scan_backup_direct_children_async(
+                        root.id,
+                        root_dir,
+                        parent_rel,
+                        base_ignore,
+                        name_cfg,
+                        trust_inodes,
+                    )
+                    .await?;
                 let Some(found) = parent_scan
                     .entries
                     .into_iter()
@@ -3743,8 +3850,144 @@ impl SyncEngine {
                         sample_paths,
                     ));
                 }
-                // Within delete budget (or user explicitly confirmed bulk delete): recursively
-                // trash the single Box folder and clean SQLite in one indexed transaction.
+                // Verify protected exclusions (`RelPath`, `BoxItemId`, `Glob`, nested Online-Only)
+                // BEFORE allowing recursive deletion of the missing folder.
+                let protected_delete_rules = self.collect_protected_delete_rules(root, root_dir)?;
+                if protected_delete_rules
+                    .blocks_recursive_delete_for(dir_rel, &tracked_folder.box_id)
+                {
+                    let mut tracked_items =
+                        self.store.list_tracked_items_by_prefix(root.id, dir_rel)?;
+                    tracked_items.sort_by(|a, b| {
+                        path_depth(&b.rel_path)
+                            .cmp(&path_depth(&a.rel_path))
+                            .then_with(|| b.rel_path.cmp(&a.rel_path))
+                    });
+                    let mut actions_executed = 0usize;
+                    let mut remote_deletes = 0usize;
+                    let mut uploads_rejected = 0usize;
+                    let mut deleted_files_budget: Vec<(String, u64)> = Vec::new();
+                    let mut dirty_namemaps: BTreeMap<String, String> = BTreeMap::new();
+                    let has_mapped_names = root.sync_mode == SyncMode::BackupUploadOnly
+                        && self
+                            .store
+                            .has_mapped_names_for_root(root.id)
+                            .unwrap_or(false);
+                    for item in tracked_items {
+                        check_cancelled(cancel)?;
+                        if item.item_type == ItemType::Folder
+                            && protected_delete_rules
+                                .encloses_or_matches(&item.rel_path, &item.box_id)
+                        {
+                            self.store.delete_tracked_item(&item.box_id)?;
+                            tracing::info!(
+                                root = %root.name,
+                                rel_path = %item.rel_path,
+                                box_id = %item.box_id,
+                                "preserved Box folder enclosing excluded or Online-Only items; untracked locally"
+                            );
+                            actions_executed += 1;
+                            continue;
+                        }
+                        let del_res = if let Some(sig) = cancel {
+                            tokio::select! {
+                                biased;
+                                _ = sig.cancelled() => return Err(ReconcileError::Cancelled),
+                                res = self.delete_remote_item_or_split_backup(
+                                    root,
+                                    &item.box_id,
+                                    item.item_type,
+                                    item.etag.as_deref(),
+                                ) => res?,
+                            }
+                        } else {
+                            self.delete_remote_item_or_split_backup(
+                                root,
+                                &item.box_id,
+                                item.item_type,
+                                item.etag.as_deref(),
+                            )
+                            .await?
+                        };
+                        match del_res {
+                            Ok(()) | Err(BoxApiError::NotFound(_)) => {
+                                if has_mapped_names && item.remote_name.is_some() {
+                                    let pid = item
+                                        .parent_box_id
+                                        .clone()
+                                        .unwrap_or_else(|| root.box_folder_id.clone());
+                                    dirty_namemaps
+                                        .insert(pid, parent_rel_of(&item.rel_path).to_string());
+                                }
+                                if item.item_type == ItemType::Folder {
+                                    dirty_namemaps.remove(&item.box_id);
+                                } else {
+                                    deleted_files_budget
+                                        .push((item.rel_path.clone(), item.size.max(0) as u64));
+                                }
+                                self.store.delete_tracked_item(&item.box_id)?;
+                                remote_deletes += 1;
+                                actions_executed += 1;
+                            }
+                            Err(ref err)
+                                if item.item_type == ItemType::Folder
+                                    && is_folder_not_empty_error(err) =>
+                            {
+                                self.store.delete_tracked_item(&item.box_id)?;
+                                tracing::info!(
+                                    root = %root.name,
+                                    rel_path = %item.rel_path,
+                                    box_id = %item.box_id,
+                                    "Box folder still contains excluded or remote-only items (400 folder_not_empty); untracked locally and preserved on Box"
+                                );
+                                actions_executed += 1;
+                            }
+                            Err(BoxApiError::Forbidden { message, .. }) => {
+                                self.store.delete_tracked_item(&item.box_id)?;
+                                let _ = self.store.log_activity(&NewActivityEntry {
+                                    level: ActivityLevel::Warn,
+                                    category: "upload_rejected".to_string(),
+                                    sync_root_id: Some(root.id),
+                                    box_id: Some(item.box_id),
+                                    rel_path: Some(item.rel_path.clone()),
+                                    message: format!(
+                                        "Cannot delete '{}' in read-only Box folder (HTTP 403: {message}); local backup directory left untouched",
+                                        item.rel_path
+                                    ),
+                                    details_json: None,
+                                });
+                                uploads_rejected += 1;
+                            }
+                            Err(api_err) => return Err(ReconcileError::Api(api_err)),
+                        }
+                    }
+                    remaining_delete_budget.record_deleted_files(&deleted_files_budget);
+                    let namemap_rejections = if !dirty_namemaps.is_empty() {
+                        self.flush_dirty_namemap_parents(root.id, root_dir, dirty_namemaps, cancel)
+                            .await?
+                    } else {
+                        0
+                    };
+                    return Ok(SyncRunReport::Completed {
+                        actions_executed,
+                        uploads: 0,
+                        downloads: 0,
+                        remote_moves: 0,
+                        local_moves: 0,
+                        remote_deletes,
+                        local_deletes: 0,
+                        small_conflicts_resolved: 0,
+                        large_conflicts_flagged: 0,
+                        read_only_preserved: 0,
+                        read_only_restored: 0,
+                        uploads_rejected: uploads_rejected + namemap_rejections,
+                        case_collisions_skipped: 0,
+                    });
+                }
+
+                // Within delete budget (or user explicitly confirmed bulk delete) with zero
+                // exclusions under this subtree: recursively trash the single Box folder and clean
+                // SQLite in one indexed transaction.
                 match await_cancellable_api(
                     cancel,
                     self.client
@@ -3811,6 +4054,37 @@ impl SyncEngine {
                             read_only_preserved: 0,
                             read_only_restored: 0,
                             uploads_rejected: namemap_rejections,
+                            case_collisions_skipped: 0,
+                        })
+                    }
+                    Err(ReconcileError::Api(BoxApiError::Forbidden { message, .. })) => {
+                        let _ = self
+                            .store
+                            .delete_tracked_items_by_prefix(root.id, dir_rel)?;
+                        let _ = self.store.log_activity(&NewActivityEntry {
+                            level: ActivityLevel::Warn,
+                            category: "upload_rejected".to_string(),
+                            sync_root_id: Some(root.id),
+                            box_id: Some(tracked_folder.box_id),
+                            rel_path: Some(dir_rel.to_string()),
+                            message: format!(
+                                "Cannot delete '{dir_rel}' in read-only Box folder (HTTP 403: {message}); local backup directory left untouched"
+                            ),
+                            details_json: None,
+                        });
+                        Ok(SyncRunReport::Completed {
+                            actions_executed: 0,
+                            uploads: 0,
+                            downloads: 0,
+                            remote_moves: 0,
+                            local_moves: 0,
+                            remote_deletes: 0,
+                            local_deletes: 0,
+                            small_conflicts_resolved: 0,
+                            large_conflicts_flagged: 0,
+                            read_only_preserved: 0,
+                            read_only_restored: 0,
+                            uploads_rejected: 1,
                             case_collisions_skipped: 0,
                         })
                     }
@@ -4770,5 +5044,258 @@ mod tests {
         let (u_bytes, u_summaries) = unlim.merge_into_trip_summary(0, Vec::new());
         assert_eq!(u_bytes, 0);
         assert!(u_summaries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_backup_heavy_pipeline_db_flush_failure_never_advances_or_saves_checkpoint() {
+        use crate::auth::{AuthError, AuthProvider};
+        use crate::box_api::BoxApiConfig;
+        use crate::db::NewSyncRoot;
+        use crate::queue::QueueConfig;
+        use async_trait::async_trait;
+        use tempfile::TempDir;
+
+        struct NoopAuth;
+        #[async_trait]
+        impl AuthProvider for NoopAuth {
+            fn provider_name(&self) -> &'static str {
+                "Noop"
+            }
+            async fn access_token(&self) -> Result<String, AuthError> {
+                Ok("tok".to_string())
+            }
+            async fn force_refresh(&self) -> Result<String, AuthError> {
+                Ok("tok".to_string())
+            }
+            async fn is_authenticated(&self) -> bool {
+                true
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.sqlite");
+        let root_dir = tmp.path().join("backup_src");
+        fs::create_dir_all(&root_dir).unwrap();
+        let store = Arc::new(StateStore::open(&db_path).unwrap());
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "0".to_string(),
+                name: "Backup".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: root_dir.to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-ckpt-flush".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        let client = BoxApiClient::new(Arc::new(NoopAuth), BoxApiConfig::default()).unwrap();
+        let engine = SyncEngine::new(
+            client,
+            Arc::clone(&store),
+            TwoLaneExecutor::new(QueueConfig::default()),
+            TransferConfig::default(),
+            ReconcilePolicy::default(),
+        );
+
+        let initial_ckpt = BackupScanCheckpoint {
+            completed_units: vec!["alpha".to_string()],
+            started_at: "2026-12-01T00:00:00Z".to_string(),
+            ..Default::default()
+        };
+        let ckpt_key = backup_checkpoint_meta_key(root.id);
+        engine
+            .save_backup_checkpoint(Some(&ckpt_key), &initial_ckpt)
+            .unwrap();
+
+        // Inject a SQLite trigger that fails INSERT into `tracked_items` while keeping `meta`
+        // fully writable — proving `save_backup_checkpoint` is genuinely skipped on DB flush error.
+        {
+            let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+            raw_conn
+                .execute_batch(
+                    "CREATE TRIGGER fail_tracked_insert BEFORE INSERT ON tracked_items \
+                     BEGIN SELECT RAISE(ABORT, 'injected tracked_items flush error'); END;",
+                )
+                .unwrap();
+        }
+
+        let mut pipeline = BackupHeavyTransferPipeline::new(
+            &engine,
+            &root,
+            &root_dir,
+            true,
+            initial_ckpt.clone(),
+            None,
+            None,
+        );
+        let advanced_ckpt = BackupScanCheckpoint {
+            completed_units: vec!["alpha".to_string(), "beta".to_string()],
+            started_at: "2026-12-01T00:00:00Z".to_string(),
+            ..Default::default()
+        };
+        pipeline.pending_slices.push_back(PendingCheckpointSlice {
+            slice_id: 1,
+            cursor_after: advanced_ckpt,
+            remaining_heavy: 1,
+        });
+        let tracked = TrackedItem {
+            box_id: "file-unflushed-1".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::File,
+            rel_path: "beta/big.bin".to_string(),
+            name: "big.bin".to_string(),
+            size: 1024,
+            sha1: Some("a".repeat(40)),
+            etag: Some("0".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: Some(123),
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some("2026-12-01T00:00:01Z".to_string()),
+            updated_at: "2026-12-01T00:00:01Z".to_string(),
+            remote_name: None,
+        };
+        let activity = NewActivityEntry {
+            level: ActivityLevel::Info,
+            category: "file_uploaded".to_string(),
+            sync_root_id: Some(root.id),
+            box_id: Some("file-unflushed-1".to_string()),
+            rel_path: Some("beta/big.bin".to_string()),
+            message: "Uploaded beta/big.bin".to_string(),
+            details_json: None,
+        };
+        pipeline.handle_joined_result(
+            &engine,
+            1,
+            Ok(TransferOutcomeKind::UploadedBatched {
+                tracked: Box::new(tracked),
+                activity: Box::new(activity),
+                clear_rejected_rel: None,
+                namemap_dirty_parent: None,
+            }),
+            None,
+        );
+
+        let drain_err = pipeline
+            .drain_all(&engine, Some(&ckpt_key), None, None)
+            .await
+            .expect_err("DB flush failure must return Err from drain_all");
+        assert!(matches!(drain_err, ReconcileError::Db(_)));
+        assert!(
+            !pipeline.pending_upload_items.is_empty(),
+            "pending_upload_items must NOT be cleared after a failed SQLite flush"
+        );
+        assert_eq!(
+            pipeline.durable_ckpt().completed_units,
+            vec!["alpha".to_string()],
+            "durable_ckpt must NOT advance past a slice whose tracked_items failed to flush"
+        );
+        let persisted_raw = store.get_meta(&ckpt_key).unwrap().unwrap();
+        let persisted: BackupScanCheckpoint = serde_json::from_str(&persisted_raw).unwrap();
+        assert_eq!(
+            persisted.completed_units,
+            vec!["alpha".to_string()],
+            "meta checkpoint must NOT be overwritten past a failed tracked_items flush"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_heavy_pipeline_worker_panic_records_fatal_error_without_hanging() {
+        use crate::auth::{AuthError, AuthProvider};
+        use crate::box_api::BoxApiConfig;
+        use crate::db::NewSyncRoot;
+        use crate::queue::QueueConfig;
+        use async_trait::async_trait;
+        use tempfile::TempDir;
+
+        struct NoopAuth;
+        #[async_trait]
+        impl AuthProvider for NoopAuth {
+            fn provider_name(&self) -> &'static str {
+                "Noop"
+            }
+            async fn access_token(&self) -> Result<String, AuthError> {
+                Ok("tok".to_string())
+            }
+            async fn force_refresh(&self) -> Result<String, AuthError> {
+                Ok("tok".to_string())
+            }
+            async fn is_authenticated(&self) -> bool {
+                true
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let root_dir = tmp.path().join("backup_src");
+        fs::create_dir_all(&root_dir).unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "0".to_string(),
+                name: "Backup".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: root_dir.to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-heavy-panic".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        let client = BoxApiClient::new(Arc::new(NoopAuth), BoxApiConfig::default()).unwrap();
+        let engine = SyncEngine::new(
+            client,
+            Arc::clone(&store),
+            TwoLaneExecutor::new(QueueConfig::default()),
+            TransferConfig::default(),
+            ReconcilePolicy::default(),
+        );
+
+        let initial_ckpt = BackupScanCheckpoint {
+            completed_units: vec!["alpha".to_string()],
+            started_at: "2026-12-01T00:00:00Z".to_string(),
+            ..Default::default()
+        };
+        let mut pipeline = BackupHeavyTransferPipeline::new(
+            &engine,
+            &root,
+            &root_dir,
+            true,
+            initial_ckpt.clone(),
+            None,
+            None,
+        );
+        pipeline.pending_slices.push_back(PendingCheckpointSlice {
+            slice_id: 1,
+            cursor_after: BackupScanCheckpoint {
+                completed_units: vec!["alpha".to_string(), "beta".to_string()],
+                started_at: "2026-12-01T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            remaining_heavy: 1,
+        });
+        pipeline.in_flight.spawn(async move {
+            panic!("simulated heavy upload worker panic");
+        });
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            pipeline.drain_all(&engine, None, None, None),
+        )
+        .await
+        .expect("panicking heavy worker must not hang drain_all")
+        .expect_err("panicking heavy worker must return Err");
+        assert!(matches!(err, ReconcileError::Io(_)));
+        assert_eq!(
+            pipeline.durable_ckpt().completed_units,
+            vec!["alpha".to_string()],
+            "durable_ckpt must NOT advance past a panicked heavy slice"
+        );
     }
 }

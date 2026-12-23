@@ -1,8 +1,7 @@
 use crate::fonts::{bidi_cached, bidi_display};
 use crate::ipc_bridge::{DirPickTarget, IpcBridge, StatusActionSpec};
 use crate::state::{
-    box_action_key, child_online_only_roots, find_enclosing_disk_root_summary, format_bytes,
-    path_action_key, relative_display_in_parent, top_level_sync_roots, ActiveTab,
+    box_action_key, format_bytes, path_action_key, relative_display_in_parent, ActiveTab,
     AdoptionModalState, ConfirmStopSyncModal, CustomSelectModal, FolderChildrenState,
     MountTreeFilter, MoveRootModal, RenameOnlineOnlyModal, StatusActionState, UiAppState,
 };
@@ -375,10 +374,7 @@ pub fn render_my_folders(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &Ipc
                 .as_ref()
                 .map(|s| s.roots.clone())
                 .unwrap_or_default();
-            let top_roots: Vec<RootStatusSummary> = top_level_sync_roots(&roots)
-                .into_iter()
-                .cloned()
-                .collect();
+            let top_roots = state.top_level_sync_roots_cached(&roots);
 
             if top_roots.is_empty() {
                 card_frame(palette, density).show(ui, |ui| {
@@ -460,10 +456,7 @@ fn render_mount_point_card(
     let badge_opt = state.badge_for_path(&root.effective_path).cloned();
     let is_online = root.sync_mode == SyncMode::OnlineOnly;
     let root_key = path_action_key(&root.effective_path);
-    let child_online: Vec<RootStatusSummary> = child_online_only_roots(all_roots, root)
-        .into_iter()
-        .cloned()
-        .collect();
+    let child_online = state.child_online_only_roots_cached(all_roots, root.id);
     let is_mount_expanded = state.expanded_mount_points.contains(&root.id);
 
     card_frame(palette, density).show(ui, |ui| {
@@ -2313,11 +2306,11 @@ fn render_child_folder_row(
                     }
 
                     let is_carved_out = mode == SyncMode::OnlineOnly
-                        && matched_selected_root.as_ref().is_some_and(|sel_root| {
-                            state.daemon_status.as_ref().is_some_and(|st| {
-                                find_enclosing_disk_root_summary(&st.roots, sel_root).is_some()
-                            })
-                        });
+                        && matched_selected_root
+                            .as_ref()
+                            .is_some_and(|sel_root| {
+                                state.enclosing_disk_root_id_cached(sel_root.id).is_some()
+                            });
 
                     if mode == SyncMode::OnlineOnly {
                         if let Some(ref dir_path) = folder_local_path {
@@ -2387,12 +2380,7 @@ fn render_child_folder_row(
                                 && ui.button("📁 Show in My Folders").clicked()
                             {
                                 let (target_id, target_box_id) = state
-                                    .daemon_status
-                                    .as_ref()
-                                    .and_then(|st| {
-                                        find_enclosing_disk_root_summary(&st.roots, sel_root)
-                                            .map(|parent| (parent.id, parent.box_folder_id.clone()))
-                                    })
+                                    .enclosing_disk_root_target_cached(sel_root.id)
                                     .unwrap_or_else(|| {
                                         (sel_root.id, sel_root.box_folder_id.clone())
                                     });

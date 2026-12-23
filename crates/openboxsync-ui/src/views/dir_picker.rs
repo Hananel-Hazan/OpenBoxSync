@@ -13,6 +13,47 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 type AsyncDirListSlot = Arc<StdMutex<Option<(u64, PathBuf, Result<Vec<PathBuf>, String>, bool)>>>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirPickerValidationKey {
+    current_dir: PathBuf,
+    path_input: String,
+    roots_fingerprint: u64,
+    state_root: PathBuf,
+}
+
+#[cfg(any(windows, test))]
+fn windows_drive_root_from_env(system_drive: Option<&str>) -> PathBuf {
+    let drive = system_drive
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("C:");
+    let trimmed = drive.trim_end_matches(['\\', '/']);
+    if trimmed.ends_with(':') {
+        PathBuf::from(format!(r"{trimmed}\"))
+    } else if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic() {
+        PathBuf::from(format!(r"{trimmed}:\"))
+    } else {
+        PathBuf::from(r"C:\")
+    }
+}
+
+#[cfg(windows)]
+fn windows_default_drive_root() -> PathBuf {
+    let env_drive = std::env::var("SystemDrive").ok();
+    windows_drive_root_from_env(env_drive.as_deref())
+}
+
+fn platform_default_root_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        windows_default_drive_root()
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/")
+    }
+}
+
 /// Pure-Rust, zero-dependency fallback directory picker state used when neither
 /// `kdialog` nor `zenity` is available on the host desktop.
 #[derive(Debug, Clone)]
@@ -27,6 +68,9 @@ pub struct DirPickerModalState {
     pub loading: bool,
     load_gen: u64,
     async_result: AsyncDirListSlot,
+    validation_cache: Option<(DirPickerValidationKey, Result<PathBuf, String>)>,
+    #[cfg(test)]
+    validation_compute_count: usize,
 }
 
 fn read_directory_entries_sync(dir: &Path, show_hidden: bool) -> Result<Vec<PathBuf>, String> {
@@ -75,6 +119,9 @@ impl DirPickerModalState {
             loading: false,
             load_gen: 0,
             async_result: Arc::new(StdMutex::new(None)),
+            validation_cache: None,
+            #[cfg(test)]
+            validation_compute_count: 0,
         };
         state.refresh_entries();
         state
@@ -86,10 +133,11 @@ impl DirPickerModalState {
         target: DirPickTarget,
         initial_dir: &Path,
         fallback_home: Option<&Path>,
+        ctx: Option<egui::Context>,
     ) -> Self {
         let fallback_owned = fallback_home.map(Path::to_path_buf);
         let start = if initial_dir.as_os_str().is_empty() {
-            fallback_owned.unwrap_or_else(|| PathBuf::from("/"))
+            fallback_owned.unwrap_or_else(platform_default_root_dir)
         } else {
             PathBuf::from(expand_tilde_ui_path_default(
                 &initial_dir.display().to_string(),
@@ -106,8 +154,11 @@ impl DirPickerModalState {
             loading: false,
             load_gen: 0,
             async_result: Arc::new(StdMutex::new(None)),
+            validation_cache: None,
+            #[cfg(test)]
+            validation_compute_count: 0,
         };
-        state.spawn_resolve_and_refresh_async(start, fallback_home.map(Path::to_path_buf), None);
+        state.spawn_resolve_and_refresh_async(start, fallback_home.map(Path::to_path_buf), ctx);
         state
     }
 
@@ -394,6 +445,31 @@ impl DirPickerModalState {
         Ok(PathBuf::from(candidate))
     }
 
+    pub fn selected_path_with_roots_cached(
+        &mut self,
+        state_root: &Path,
+        roots: &[RootStatusSummary],
+    ) -> Result<PathBuf, String> {
+        let key = DirPickerValidationKey {
+            current_dir: self.current_dir.clone(),
+            path_input: self.path_input.clone(),
+            roots_fingerprint: crate::state::compute_roots_validation_fingerprint(roots),
+            state_root: state_root.to_path_buf(),
+        };
+        if let Some((ref cached_key, ref cached_res)) = self.validation_cache {
+            if *cached_key == key {
+                return cached_res.clone();
+            }
+        }
+        #[cfg(test)]
+        {
+            self.validation_compute_count += 1;
+        }
+        let computed = self.selected_path_with_roots(state_root, roots);
+        self.validation_cache = Some((key, computed.clone()));
+        computed
+    }
+
     fn validate_candidate_for_target(
         &self,
         candidate: &str,
@@ -410,12 +486,16 @@ impl DirPickerModalState {
 }
 
 fn resolve_existing_directory(initial: &Path, fallback_home: Option<&Path>) -> PathBuf {
-    if initial == Path::new("/") {
-        return PathBuf::from("/");
+    let default_root = platform_default_root_dir();
+    if initial == default_root {
+        return default_root;
+    }
+    if initial.parent().is_none() && !initial.as_os_str().is_empty() && initial.is_dir() {
+        return initial.to_path_buf();
     }
     let mut cur = Some(initial);
     while let Some(p) = cur {
-        if p == Path::new("/") || p.as_os_str().is_empty() {
+        if p.as_os_str().is_empty() || p.parent().is_none() {
             break;
         }
         if p.is_dir() {
@@ -426,7 +506,7 @@ fn resolve_existing_directory(initial: &Path, fallback_home: Option<&Path>) -> P
     if let Some(home) = fallback_home.filter(|h| h.is_dir()) {
         return home.to_path_buf();
     }
-    PathBuf::from("/")
+    default_root
 }
 
 pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
@@ -467,11 +547,13 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
                         modal.navigate_to_async(home, ctx.clone());
                     }
                 }
+                let root_dir = platform_default_root_dir();
+                let root_label = root_dir.display().to_string();
                 if ui
-                    .add_enabled(!modal.loading, egui::Button::new("/"))
+                    .add_enabled(!modal.loading, egui::Button::new(root_label))
                     .clicked()
                 {
-                    modal.navigate_to_async(Path::new("/"), ctx.clone());
+                    modal.navigate_to_async(&root_dir, ctx.clone());
                 }
                 if ui
                     .add_enabled(!modal.loading, egui::Button::new("↻ Refresh"))
@@ -551,7 +633,8 @@ pub fn render(ctx: &egui::Context, state: &mut UiAppState) {
                 }
             });
 
-            let selection_check = modal.selected_path_with_roots(&state_root, &roots_snapshot);
+            let selection_check =
+                modal.selected_path_with_roots_cached(&state_root, &roots_snapshot);
             if let Some(ref err) = modal.last_error {
                 ui.colored_label(palette.danger, err);
             } else if let Err(ref err) = selection_check {
@@ -717,5 +800,69 @@ mod tests {
         assert!(picker
             .selected_path_with_roots(&state_root, &roots)
             .is_err());
+    }
+
+    #[test]
+    fn test_dir_picker_validation_cache_reuses_result_and_invalidates_on_change() {
+        let tmp = TempDir::new().unwrap();
+        let state_root = tmp.path().join("state");
+        let dir_a = tmp.path().join("dir_a");
+        let dir_b = tmp.path().join("dir_b");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let mut picker =
+            DirPickerModalState::open(DirPickTarget::SetupDefaultRoot, &dir_a, Some(&dir_a));
+        assert_eq!(
+            picker
+                .selected_path_with_roots_cached(&state_root, &[])
+                .unwrap(),
+            dir_a
+        );
+        assert_eq!(picker.validation_compute_count, 1);
+
+        // Same key: zero recomputation.
+        assert_eq!(
+            picker
+                .selected_path_with_roots_cached(&state_root, &[])
+                .unwrap(),
+            dir_a
+        );
+        assert_eq!(picker.validation_compute_count, 1);
+
+        // Changing path_input invalidates cache.
+        picker.path_input = dir_b.display().to_string();
+        assert_eq!(
+            picker
+                .selected_path_with_roots_cached(&state_root, &[])
+                .unwrap(),
+            dir_b
+        );
+        assert_eq!(picker.validation_compute_count, 2);
+
+        // Changing state_root invalidates cache.
+        let other_state = tmp.path().join("other_state");
+        fs::create_dir_all(&other_state).unwrap();
+        let _ = picker.selected_path_with_roots_cached(&other_state, &[]);
+        assert_eq!(picker.validation_compute_count, 3);
+    }
+
+    #[test]
+    fn test_windows_drive_root_from_env_formats_valid_absolute_drive_roots() {
+        assert_eq!(
+            windows_drive_root_from_env(Some("C:")),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            windows_drive_root_from_env(Some("D:\\")),
+            PathBuf::from(r"D:\")
+        );
+        assert_eq!(
+            windows_drive_root_from_env(Some("E")),
+            PathBuf::from(r"E:\")
+        );
+        assert_eq!(windows_drive_root_from_env(None), PathBuf::from(r"C:\"));
+        assert_eq!(windows_drive_root_from_env(Some("")), PathBuf::from(r"C:\"));
     }
 }

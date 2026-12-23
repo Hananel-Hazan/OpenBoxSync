@@ -1605,3 +1605,187 @@ async fn test_offline_retry_failed_parity_and_path_free_max_upload_size_status()
         handle.wait().await;
     }
 }
+
+#[tokio::test]
+async fn test_rejected_uploads_alert_includes_all_reasons_and_manual_sync_clears_persistent_failure(
+) {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("rej_reasons.home"));
+    paths.ensure_dirs().unwrap();
+    let root_dir = tmp.path().join("MixedRejectsRoot");
+    fs::create_dir_all(&root_dir).unwrap();
+
+    let t0 = Utc::now();
+    let alert_cfg = make_verified_alert_cfg(t0, true);
+    save_alert_email_config(&paths, &alert_cfg).unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-rej-reasons").unwrap();
+    let mounts = MountTable::from_mount_points(std::iter::empty::<PathBuf>());
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "box-mixed-1",
+        "MixedRejectsRoot",
+        SyncMode::ActiveTwoWay,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    // Create 7 real files on disk across 3 different rejection reasons so the stale-rejection
+    // sweeper keeps all 7 rows active and the 5-item `Examples:` cap would otherwise hide
+    // reasons #2 and #3 without the per-reason breakdown line.
+    for i in 1..=5 {
+        let rel = format!("big_{i}.bin");
+        fs::write(root_dir.join(&rel), b"oversized").unwrap();
+        let meta = fs::symlink_metadata(root_dir.join(&rel)).unwrap();
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root.id,
+                rel_path: rel,
+                item_type: ItemType::File,
+                size: meta.len(),
+                mtime_ns: metadata_mtime_ns(&meta).unwrap_or(1),
+                reason: UploadRejectionReason::FileSizeLimitExceeded,
+                message: "exceeds Box max_upload_size".to_string(),
+            })
+            .unwrap();
+    }
+    for (rel, reason, msg) in [
+        (
+            "blocked.exe",
+            UploadRejectionReason::Forbidden,
+            "Box upload security filter blocked this file",
+        ),
+        (
+            "quota_full.bin",
+            UploadRejectionReason::StorageQuotaExceeded,
+            "Box storage quota exceeded",
+        ),
+    ] {
+        fs::write(root_dir.join(rel), b"x").unwrap();
+        let meta = fs::symlink_metadata(root_dir.join(rel)).unwrap();
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root.id,
+                rel_path: rel.to_string(),
+                item_type: ItemType::File,
+                size: meta.len(),
+                mtime_ns: metadata_mtime_ns(&meta).unwrap_or(1),
+                reason,
+                message: msg.to_string(),
+            })
+            .unwrap();
+    }
+
+    // Also seed a stale open `SyncFailurePersistent` alert incident for `root.id` to verify that
+    // a clean manual `SyncNow` resolves it promptly.
+    let persistent_key = AlertIncidentKind::SyncFailurePersistent.root_key(root.id);
+    store
+        .upsert_open_alert_incident(
+            &AlertIncidentUpdate::new(
+                persistent_key.clone(),
+                AlertIncidentKind::SyncFailurePersistent,
+                Some(root.id),
+                "Sync operation failed 3 consecutive time(s)",
+                "transient Box 503",
+            ),
+            t0,
+        )
+        .unwrap();
+    drop(store);
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/box-mixed-1/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "entries": [] })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "next_stream_position": "100",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+
+    let transport = Arc::new(RecordingTransport::default());
+    let dcfg = make_isolated_daemon_cfg(
+        paths.clone(),
+        "machine-rej-reasons",
+        &server.uri(),
+        Some(transport),
+    );
+    let handle = start_daemon(dcfg).await.unwrap();
+    let sock = handle.socket_path.clone();
+
+    // Run manual `SyncNow` targeting `root.id`.
+    let sync_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::SyncNow {
+            root_id: Some(root.id),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(sync_resp, IpcResponse::Ok(IpcPayload::Ack { .. })),
+        "expected manual SyncNow Ack, got {sync_resp:?}"
+    );
+
+    let inc_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::ListAlertIncidents {
+            include_resolved: false,
+            limit: 50,
+        },
+    )
+    .await
+    .unwrap();
+    let IpcResponse::Ok(IpcPayload::AlertIncidents(incidents)) = inc_resp else {
+        panic!("expected AlertIncidents, got {inc_resp:?}");
+    };
+
+    assert!(
+        !incidents.iter().any(|i| i.incident_key == persistent_key),
+        "manual SyncNow must clear stale SyncFailurePersistent incident for the synced root"
+    );
+
+    let rej_key = AlertIncidentKind::RejectedUploads.root_key(root.id);
+    let rej_inc = incidents
+        .iter()
+        .find(|i| i.incident_key == rej_key)
+        .expect("expected RejectedUploads open incident");
+    let reasons_idx = rej_inc
+        .details
+        .find("Reasons: ")
+        .expect("RejectedUploads details must begin with Reasons breakdown");
+    let examples_idx = rej_inc
+        .details
+        .find("Examples: ")
+        .expect("RejectedUploads details must include Examples list");
+    assert!(
+        reasons_idx < examples_idx,
+        "Reasons breakdown must precede Examples list: {}",
+        rej_inc.details
+    );
+    let reasons_section = &rej_inc.details[reasons_idx..examples_idx];
+    assert!(
+        reasons_section.contains("413 File Size Limit (5)"),
+        "expected File Size Limit count in {reasons_section}"
+    );
+    assert!(
+        reasons_section.contains("403 Security Filter (1)"),
+        "expected Security Filter count in {reasons_section}"
+    );
+    assert!(
+        reasons_section.contains("507 Quota Full (1)"),
+        "expected Quota Full count in {reasons_section}"
+    );
+
+    handle.shutdown();
+    handle.wait().await;
+}

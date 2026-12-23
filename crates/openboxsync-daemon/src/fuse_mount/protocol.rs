@@ -51,7 +51,6 @@ pub(crate) const FUSE_CREATE: u32 = 35;
 pub(crate) const FUSE_INTERRUPT: u32 = 36;
 pub(crate) const FUSE_DESTROY: u32 = 38;
 pub(crate) const FUSE_BATCH_FORGET: u32 = 42;
-#[allow(dead_code)]
 pub(crate) const FUSE_READDIRPLUS: u32 = 44;
 pub(crate) const FUSE_RENAME2: u32 = 45;
 pub(crate) const FUSE_SYNCFS: u32 = 50;
@@ -61,19 +60,12 @@ pub(crate) const FUSE_ASYNC_READ: u32 = 1 << 0;
 pub(crate) const FUSE_ATOMIC_O_TRUNC: u32 = 1 << 3;
 pub(crate) const FUSE_BIG_WRITES: u32 = 1 << 5;
 pub(crate) const FUSE_AUTO_INVAL_DATA: u32 = 1 << 12;
-#[allow(dead_code)]
 pub(crate) const FUSE_DO_READDIRPLUS: u32 = 1 << 13;
-#[allow(dead_code)]
 pub(crate) const FUSE_READDIRPLUS_AUTO: u32 = 1 << 14;
 pub(crate) const FUSE_PARALLEL_DIROPS: u32 = 1 << 18;
 pub(crate) const FUSE_MAX_PAGES: u32 = 1 << 22;
 
 // FUSE OPEN / OPENDIR reply flags
-#[allow(dead_code)]
-pub(crate) const FOPEN_DIRECT_IO: u32 = 1 << 0;
-#[allow(dead_code)]
-pub(crate) const FOPEN_KEEP_CACHE: u32 = 1 << 1;
-#[allow(dead_code)]
 pub(crate) const FOPEN_CACHE_DIR: u32 = 1 << 3;
 
 // FUSE kernel asynchronous notification codes (`FuseOutHeader.unique = 0`, `error = FUSE_NOTIFY_*`)
@@ -342,7 +334,6 @@ pub(crate) struct FuseInterruptIn {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub(crate) struct FuseAccessIn {
     pub mask: u32,
     pub padding: u32,
@@ -408,7 +399,6 @@ pub(crate) struct FuseDirentHeader {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub(crate) struct FuseDirentPlusHeader {
     pub entry_out: FuseEntryOut,
     pub dirent: FuseDirentHeader,
@@ -416,7 +406,6 @@ pub(crate) struct FuseDirentPlusHeader {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub(crate) struct FuseNotifyInvalInodeOut {
     pub ino: u64,
     pub off: i64,
@@ -425,7 +414,6 @@ pub(crate) struct FuseNotifyInvalInodeOut {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub(crate) struct FuseNotifyInvalEntryOut {
     pub parent: u64,
     pub namelen: u32,
@@ -504,7 +492,6 @@ pub(crate) fn write_fuse_error(fuse_fd: RawFd, unique: u64, pos_errno: i32) {
 
 /// Sends a kernel dcache entry invalidation (`FUSE_NOTIFY_INVAL_ENTRY`, `unique = 0`) for
 /// `(parent_ino, name)` without blocking callers.
-#[allow(dead_code)]
 pub(crate) fn write_fuse_notify_inval_entry(fuse_fd: RawFd, parent_ino: u64, name: &str) {
     if fuse_fd < 0 || name.is_empty() {
         return;
@@ -553,7 +540,6 @@ pub(crate) fn write_fuse_notify_inval_entry(fuse_fd: RawFd, parent_ino: u64, nam
 }
 
 /// Sends a kernel inode attribute/page-cache invalidation (`FUSE_NOTIFY_INVAL_INODE`, `unique = 0`).
-#[allow(dead_code)]
 pub(crate) fn write_fuse_notify_inval_inode(fuse_fd: RawFd, ino: u64, off: i64, len: i64) {
     if fuse_fd < 0 || ino == 0 {
         return;
@@ -616,7 +602,6 @@ pub(crate) fn append_fuse_dirent(
 
 /// Appends an 8-byte-aligned `fuse_direntplus` record (`FuseEntryOut` + `FuseDirentHeader` + `name`)
 /// into `out` if it fits within `max_cap`.
-#[allow(dead_code)]
 pub(crate) fn append_fuse_dirent_plus(
     out: &mut Vec<u8>,
     max_cap: usize,

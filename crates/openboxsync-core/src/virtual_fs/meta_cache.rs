@@ -119,6 +119,9 @@ pub struct MetadataTable {
     /// deferred staging cleanup, preventing lookups or directory listings from resurrecting an
     /// unlinked `LocalDirtyOnlyFile` while a reader handle is still draining.
     pub unlinked_inos_by_rel: HashMap<String, HashSet<u64>>,
+    /// Queued `(parent_ino, name)` kernel dcache invalidations emitted by LRU eviction during
+    /// `upsert_node` calls so callers can drain and push them off-lock.
+    pub pending_eviction_invals: Vec<(u64, String)>,
 }
 
 impl MetadataTable {
@@ -160,7 +163,12 @@ impl MetadataTable {
             dir_cache: HashMap::new(),
             negative_cache: HashMap::new(),
             unlinked_inos_by_rel: HashMap::new(),
+            pending_eviction_invals: Vec::new(),
         }
+    }
+
+    pub fn take_pending_eviction_invals(&mut self) -> Vec<(u64, String)> {
+        std::mem::take(&mut self.pending_eviction_invals)
     }
 
     pub fn touch_seq(&mut self) -> u64 {
@@ -211,6 +219,22 @@ impl MetadataTable {
         rel_path: String,
         backing: NodeBacking,
     ) -> u64 {
+        let (ino, invals) = self.upsert_node_with_invals(parent_ino, name, rel_path, backing);
+        if !invals.is_empty() {
+            self.pending_eviction_invals.extend(invals);
+        }
+        ino
+    }
+
+    /// Inserts or updates a node while protecting the newly-inserted inode from immediate LRU
+    /// eviction, returning `(ino, kernel_invals)` for any older `nlookup > 0` entries evicted.
+    pub fn upsert_node_with_invals(
+        &mut self,
+        parent_ino: u64,
+        name: String,
+        rel_path: String,
+        backing: NodeBacking,
+    ) -> (u64, Vec<(u64, String)>) {
         self.negative_cache.remove(&(parent_ino, name.clone()));
         let norm_rel = normalize_rel(&rel_path);
         let new_box_id = match &backing {
@@ -274,7 +298,7 @@ impl MetadataTable {
                 rec.backing = backing;
                 rec.last_used_seq = seq;
             }
-            return ino;
+            return (ino, Vec::new());
         }
 
         let ino = self.next_ino;
@@ -303,8 +327,8 @@ impl MetadataTable {
             },
         );
 
-        let _ = self.evict_excess_if_needed();
-        ino
+        let invals = self.evict_excess_if_needed_excluding(Some(ino));
+        (ino, invals)
     }
 
     /// Rebinds `src_ino` in-place to `(new_parent_ino, new_name, dst_rel, new_backing)` so
@@ -536,6 +560,9 @@ impl MetadataTable {
             .inodes
             .values()
             .filter_map(|rec| {
+                if rec.unlinked {
+                    return None;
+                }
                 let tail = rec.rel_path.strip_prefix(&old_slash)?;
                 let updated = if new_norm.is_empty() {
                     tail.to_string()
@@ -606,6 +633,13 @@ impl MetadataTable {
     }
 
     pub fn evict_excess_if_needed(&mut self) -> Vec<(u64, String)> {
+        self.evict_excess_if_needed_excluding(None)
+    }
+
+    pub fn evict_excess_if_needed_excluding(
+        &mut self,
+        protect_ino: Option<u64>,
+    ) -> Vec<(u64, String)> {
         if self.inodes.len() <= self.max_entries {
             return Vec::new();
         }
@@ -617,6 +651,7 @@ impl MetadataTable {
             .values()
             .filter(|r| {
                 r.ino != VIRTUAL_ROOT_NODE_ID
+                    && protect_ino != Some(r.ino)
                     && r.open_handles == 0
                     && !parent_inos_in_use.contains(&r.ino)
                     && matches!(
@@ -871,5 +906,126 @@ pub fn eval_dir_rollup_in_meta(
         PathBadgeStatus::PartialOffline
     } else {
         PathBadgeStatus::OnlineOnly
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_remote_file(box_id: &str) -> NodeBacking {
+        NodeBacking::RemoteFile {
+            box_id: box_id.to_string(),
+            parent_box_id: "0".to_string(),
+            size: 128,
+            sha1: None,
+            etag: Some("1".to_string()),
+            content_modified_at: None,
+            modified_ns: 1,
+        }
+    }
+
+    #[test]
+    fn test_upsert_node_preserves_newly_inserted_inode_when_full_of_looked_up_entries() {
+        // Fill table to `max_entries` (16, including root) where every existing entry has `nlookup >= 1`.
+        let mut table = MetadataTable::new("0", 16);
+        let mut first_ino = 0u64;
+        for i in 0..15 {
+            let ino = table.upsert_node(
+                VIRTUAL_ROOT_NODE_ID,
+                format!("old_{i}.txt"),
+                format!("old_{i}.txt"),
+                make_remote_file(&format!("old_{i}")),
+            );
+            if i == 0 {
+                first_ino = ino;
+            }
+            table.get_mut(ino).unwrap().nlookup = 1;
+        }
+        assert_eq!(table.inodes.len(), 16);
+        assert!(table.take_pending_eviction_invals().is_empty());
+
+        // Inserting one more node must keep the new node (even with `nlookup == 0`),
+        // evict the oldest existing entry instead, and emit its kernel dcache invalidation.
+        let new_ino = table.upsert_node(
+            VIRTUAL_ROOT_NODE_ID,
+            "fresh.txt".to_string(),
+            "fresh.txt".to_string(),
+            make_remote_file("fresh_box_id"),
+        );
+        assert!(
+            table.get(new_ino).is_some(),
+            "newly inserted inode must never be evicted by its own upsert_node call"
+        );
+        assert!(
+            table.get(first_ino).is_none(),
+            "oldest looked-up entry should be evicted instead"
+        );
+        assert_eq!(table.inodes.len(), 16);
+        let pending = table.take_pending_eviction_invals();
+        assert_eq!(
+            pending,
+            vec![(VIRTUAL_ROOT_NODE_ID, "old_0.txt".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_rewrite_descendant_paths_never_resurrects_unlinked_inodes() {
+        let mut table = MetadataTable::new("0", 32);
+        let dir_ino = table.upsert_node(
+            VIRTUAL_ROOT_NODE_ID,
+            "src_dir".to_string(),
+            "src_dir".to_string(),
+            NodeBacking::RemoteFolder {
+                box_id: "dir_1".to_string(),
+                etag: Some("1".to_string()),
+                modified_ns: 1,
+            },
+        );
+        let live_ino = table.upsert_node(
+            dir_ino,
+            "live.txt".to_string(),
+            "src_dir/live.txt".to_string(),
+            make_remote_file("f_live"),
+        );
+        let unlinked_ino = table.upsert_node(
+            dir_ino,
+            "gone.txt".to_string(),
+            "src_dir/gone.txt".to_string(),
+            make_remote_file("f_gone"),
+        );
+
+        // Simulate open-while-unlinked on `src_dir/gone.txt`, then rename `src_dir` -> `dst_dir`.
+        table.get_mut(unlinked_ino).unwrap().open_handles = 1;
+        table.mark_inode_unlinked_while_open(unlinked_ino);
+        assert!(table.has_pending_unlinked_rel("src_dir/gone.txt"));
+        assert!(!table.by_rel_path.contains_key("src_dir/gone.txt"));
+
+        table.rewrite_descendant_paths("src_dir", "dst_dir");
+
+        // Live child moves cleanly to `dst_dir/live.txt`.
+        assert_eq!(table.by_rel_path.get("dst_dir/live.txt"), Some(&live_ino));
+        assert_eq!(table.get(live_ino).unwrap().rel_path, "dst_dir/live.txt");
+        assert!(!table.by_rel_path.contains_key("src_dir/live.txt"));
+
+        // Unlinked child MUST NOT be resurrected in `by_rel_path` or desynced from `unlinked_inos_by_rel`.
+        assert!(
+            !table.by_rel_path.contains_key("dst_dir/gone.txt"),
+            "unlinked inode must never be reinserted into by_rel_path"
+        );
+        assert!(!table.by_rel_path.contains_key("src_dir/gone.txt"));
+        assert_eq!(
+            table.get(unlinked_ino).unwrap().rel_path,
+            "src_dir/gone.txt"
+        );
+        assert!(table.has_pending_unlinked_rel("src_dir/gone.txt"));
+        assert!(!table.has_pending_unlinked_rel("dst_dir/gone.txt"));
+
+        // Closing the unlinked inode cleans `unlinked_inos_by_rel` cleanly with zero orphan entries.
+        table.clear_unlinked_ino_rel(
+            unlinked_ino,
+            &table.get(unlinked_ino).unwrap().rel_path.clone(),
+        );
+        assert!(!table.has_pending_unlinked_rel("src_dir/gone.txt"));
     }
 }

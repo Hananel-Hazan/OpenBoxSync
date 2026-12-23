@@ -230,12 +230,16 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
 
         if (epochChanged) {
             QMutexLocker locker(&m_cacheMutex);
+            int eagerAdded = 0;
             for (auto it = m_cache.begin(); it != m_cache.end(); ++it) {
                 if (it->inSyncRoot) {
                     it->expiresAtMs = 0;
-                    if (!it->urls.isEmpty() && !urlsByPath.contains(it.key())) {
+                    if (eagerAdded < kMaxLiveWatchPaths
+                        && !it->urls.isEmpty()
+                        && !urlsByPath.contains(it.key())) {
                         uniquePaths.append(it.key());
                         urlsByPath.insert(it.key(), it->urls);
+                        ++eagerAdded;
                     }
                 }
             }

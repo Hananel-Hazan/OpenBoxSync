@@ -90,9 +90,14 @@ pub fn is_ui_instance_running(state_root: &Path) -> bool {
 
 /// Atomically delivers a [`UiActivationSignal`] to any running `openboxsync-ui` instance in `state_root`.
 pub fn send_ui_activation_signal(state_root: &Path, sig: &UiActivationSignal) -> io::Result<()> {
+    static ACTIVATE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let json_bytes =
         serde_json::to_vec(sig).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let tmp_path = state_root.join(format!("{UI_ACTIVATE_FILENAME}.tmp.{}", std::process::id()));
+    let seq = ACTIVATE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = state_root.join(format!(
+        "{UI_ACTIVATE_FILENAME}.tmp.{}.{seq}",
+        std::process::id()
+    ));
     let dst_path = state_root.join(UI_ACTIVATE_FILENAME);
     std::fs::write(&tmp_path, &json_bytes)?;
     if let Err(err) = std::fs::rename(&tmp_path, &dst_path) {

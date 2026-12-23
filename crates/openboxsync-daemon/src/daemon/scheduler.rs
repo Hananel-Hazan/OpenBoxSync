@@ -2,6 +2,9 @@ use super::events::root_needs_remote_events;
 use super::ipc_handlers::{DeselectIpcOutcome, SubtreeRootOutcome};
 use super::*;
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+
 /// Number of consecutive backup time-slices (`3 × 45m = 2h15m`) a higher-priority backup tier may
 /// run while a strictly lower-priority backup root is queued before granting `1` fairness slice
 /// (`45m`) to the waiting lower-priority tier (`3:1` weighted fairness).
@@ -1037,10 +1040,44 @@ impl DaemonController {
                 CoordinatedOutcome::InteractiveAck(message) => {
                     let _ = self.store.complete_pending_operation(op.id);
                     let _ = self.ops.finish_active(op.id);
-                    if self.ops.has_live_waiter(op.id) {
+                    if matches!(op.op_kind.as_str(), "sync_now" | "scan_local_now") {
+                        let affected_ids: Vec<i64> = if let Some(rid) = op.sync_root_id {
+                            vec![rid]
+                        } else {
+                            let cb_paused: std::collections::HashSet<i64> =
+                                load_circuit_breaker_reports(&self.store)
+                                    .into_iter()
+                                    .map(|r| r.sync_root_id)
+                                    .collect();
+                            self.store
+                                .list_sync_roots()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|r| r.enabled && !cb_paused.contains(&r.id))
+                                .map(|r| r.id)
+                                .collect()
+                        };
+                        {
+                            let mut guard = self
+                                .consecutive_root_failures
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            for rid in &affected_ids {
+                                guard.remove(rid);
+                            }
+                        }
+                        if op.sync_root_id.is_none() {
+                            self.clear_persistent_sync_failure(None).await;
+                        }
+                        for rid in affected_ids {
+                            self.clear_persistent_sync_failure(Some(rid)).await;
+                        }
+                        self.reconcile_alert_incidents().await;
+                    }
+                    if self.ops.has_live_waiter(&op.dedup_key) {
                         let status = self.build_status().await;
                         self.ops.resolve_waiter(
-                            op.id,
+                            &op.dedup_key,
                             IpcResponse::Ok(IpcPayload::Ack { message, status }),
                         );
                     }
@@ -1048,10 +1085,10 @@ impl DaemonController {
                 CoordinatedOutcome::InteractiveRootUpdated(root) => {
                     let _ = self.store.complete_pending_operation(op.id);
                     let _ = self.ops.finish_active(op.id);
-                    if self.ops.has_live_waiter(op.id) {
+                    if self.ops.has_live_waiter(&op.dedup_key) {
                         let status = self.build_status().await;
                         self.ops.resolve_waiter(
-                            op.id,
+                            &op.dedup_key,
                             IpcResponse::Ok(IpcPayload::RootUpdated { root, status }),
                         );
                     }
@@ -1062,9 +1099,9 @@ impl DaemonController {
                 } => {
                     let _ = self.store.complete_pending_operation(op.id);
                     let _ = self.ops.finish_active(op.id);
-                    if self.ops.has_live_waiter(op.id) {
+                    if self.ops.has_live_waiter(&op.dedup_key) {
                         self.ops.resolve_waiter(
-                            op.id,
+                            &op.dedup_key,
                             IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
                                 rel_path_prefix,
                                 dirty_paths,
@@ -1089,9 +1126,9 @@ impl DaemonController {
                 CoordinatedOutcome::InteractivePathPinUpdated { entry, message } => {
                     let _ = self.store.complete_pending_operation(op.id);
                     let _ = self.ops.finish_active(op.id);
-                    if self.ops.has_live_waiter(op.id) {
+                    if self.ops.has_live_waiter(&op.dedup_key) {
                         self.ops.resolve_waiter(
-                            op.id,
+                            &op.dedup_key,
                             IpcResponse::Ok(IpcPayload::PathPinUpdated { entry, message }),
                         );
                     }
@@ -1099,9 +1136,9 @@ impl DaemonController {
                 CoordinatedOutcome::InteractiveIgnoreRulesUpdated(dto) => {
                     let _ = self.store.complete_pending_operation(op.id);
                     let _ = self.ops.finish_active(op.id);
-                    if self.ops.has_live_waiter(op.id) {
+                    if self.ops.has_live_waiter(&op.dedup_key) {
                         self.ops.resolve_waiter(
-                            op.id,
+                            &op.dedup_key,
                             IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(dto)),
                         );
                     }
@@ -1109,9 +1146,9 @@ impl DaemonController {
                 CoordinatedOutcome::InteractiveError { code, message } => {
                     let _ = self.store.complete_pending_operation(op.id);
                     let _ = self.ops.finish_active(op.id);
-                    if self.ops.has_live_waiter(op.id) {
+                    if self.ops.has_live_waiter(&op.dedup_key) {
                         self.ops
-                            .resolve_waiter(op.id, IpcResponse::Error { code, message });
+                            .resolve_waiter(&op.dedup_key, IpcResponse::Error { code, message });
                     } else {
                         tracing::warn!(
                             op_id = op.id,
@@ -1203,10 +1240,10 @@ impl DaemonController {
                         let _ = self.store.mark_pending_operation_preempted(op.id);
                         break;
                     } else if reason == Some(PreemptReason::Paused) {
-                        if self.ops.has_live_waiter(op.id) {
+                        if self.ops.has_live_waiter(&op.dedup_key) {
                             let _ = self.store.complete_pending_operation(op.id);
                             self.ops.resolve_waiter(
-                                op.id,
+                                &op.dedup_key,
                                 IpcResponse::Error {
                                     code: "sync_paused".to_string(),
                                     message: "Sync was paused before completion".to_string(),
@@ -1403,7 +1440,7 @@ impl DaemonController {
                     Ok(msg) => CoordinatedOutcome::InteractiveAck(msg),
                     Err(SyncOpError::Cancelled) => CoordinatedOutcome::PreemptedOrCancelled,
                     Err(SyncOpError::User(code, message)) => {
-                        if self.ops.has_live_waiter(op.id) {
+                        if self.ops.has_live_waiter(&op.dedup_key) {
                             CoordinatedOutcome::InteractiveError {
                                 code: code.to_string(),
                                 message,
@@ -1722,15 +1759,70 @@ impl DaemonController {
 pub(super) const QUICK_ROOT_PROBE_ENTRY_CAP: usize = 10_000;
 pub(super) const QUICK_ROOT_PROBE_TIME_CAP: Duration = Duration::from_millis(150);
 
-/// Walks at most `entry_cap` entries or `time_cap` inside `root_dir` (non-recursively skipping
-/// symlinks and unreadable entries) and returns `(hit_cap, counted_entries)`.
+fn compute_nested_root_skip_paths(root: &SyncRoot, all_roots: &[SyncRoot]) -> Vec<PathBuf> {
+    let raw_dir = effective_sync_root_path(root);
+    let norm_raw = normalize_lexical_path(raw_dir);
+    let canon_dir = std::fs::canonicalize(raw_dir)
+        .map(|p| openboxsync_core::platform::strip_windows_extended_prefix_path(&p))
+        .unwrap_or_else(|_| norm_raw.clone());
+    let mut skip_paths: Vec<PathBuf> = Vec::new();
+    for other in all_roots {
+        if other.id == root.id {
+            continue;
+        }
+        let other_eff = effective_sync_root_path(other);
+        if openboxsync_core::startup::is_strict_subpath(other_eff, raw_dir)
+            || openboxsync_core::startup::is_strict_subpath(other_eff, &canon_dir)
+        {
+            let norm_other = normalize_lexical_path(other_eff);
+            if !skip_paths.contains(&norm_other) {
+                skip_paths.push(norm_other);
+            }
+            if let Some(rel) = relative_subpath_str(raw_dir, other_eff) {
+                let mapped = normalize_lexical_path(&canon_dir.join(&rel));
+                if !skip_paths.contains(&mapped) {
+                    skip_paths.push(mapped);
+                }
+            }
+        }
+    }
+    skip_paths
+}
+
+/// Walks at most `entry_cap` entries or `time_cap` inside `root_dir` (skipping symlinks,
+/// unreadable entries, nested sync roots in `skip_paths`, and virtual/FUSE mount boundaries)
+/// and returns `(hit_cap, counted_entries)`.
 pub(super) fn quick_estimate_root_entries(
     root_dir: &Path,
     entry_cap: usize,
     time_cap: Duration,
+    live_mounts: Option<&MountTable>,
+    skip_paths: &[PathBuf],
 ) -> (bool, usize) {
     let started = std::time::Instant::now();
-    let mut stack = vec![root_dir.to_path_buf()];
+    let norm_root = normalize_lexical_path(root_dir);
+    if live_mounts.is_some_and(|mt| {
+        mt.is_under_virtual_fuse_mount_lexical(&norm_root)
+            || mt
+                .fstype_for(&norm_root)
+                .is_some_and(openboxsync_core::startup::is_virtual_fuse_fstype)
+    }) {
+        return (false, 0);
+    }
+
+    #[cfg(unix)]
+    let root_dev = std::fs::symlink_metadata(&norm_root).ok().map(|m| m.dev());
+    #[cfg(not(unix))]
+    let root_dev: Option<u64> = None;
+    #[cfg(not(unix))]
+    let _ = root_dev;
+
+    let norm_skips: Vec<PathBuf> = skip_paths
+        .iter()
+        .map(|p| normalize_lexical_path(p))
+        .collect();
+
+    let mut stack = vec![norm_root];
     let mut count = 0usize;
 
     while let Some(dir) = stack.pop() {
@@ -1741,13 +1833,50 @@ pub(super) fn quick_estimate_root_entries(
             continue;
         };
         for entry in rd.flatten() {
+            let child_path = normalize_lexical_path(&entry.path());
+            // Zero-syscall lexical checks BEFORE `entry.file_type()` or `symlink_metadata` so we
+            // never crawl nested sync roots (such as carved-out OnlineOnly mounts) or FUSE mounts.
+            if norm_skips
+                .iter()
+                .any(|sk| child_path == *sk || child_path.starts_with(sk))
+            {
+                continue;
+            }
+            if live_mounts.is_some_and(|mt| mt.is_under_virtual_fuse_mount_lexical(&child_path)) {
+                continue;
+            }
             count += 1;
             if count >= entry_cap || started.elapsed() >= time_cap {
                 return (true, count);
             }
             if let Ok(ft) = entry.file_type() {
                 if ft.is_dir() && !ft.is_symlink() {
-                    stack.push(entry.path());
+                    #[cfg(unix)]
+                    if let Some(expected_dev) = root_dev {
+                        let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            continue;
+                        }
+                        if meta.dev() != expected_dev {
+                            let fresh_mt = MountTable::from_proc_mountinfo().ok();
+                            let mt_ref = fresh_mt.as_ref().or(live_mounts);
+                            let is_fuse_or_unknown = match mt_ref {
+                                Some(mt) => {
+                                    mt.is_under_virtual_fuse_mount_lexical(&child_path)
+                                        || mt.fstype_for(&child_path).is_none_or(
+                                            openboxsync_core::startup::is_virtual_fuse_fstype,
+                                        )
+                                }
+                                None => true,
+                            };
+                            if is_fuse_or_unknown {
+                                continue;
+                            }
+                        }
+                    }
+                    stack.push(child_path);
                 }
             }
         }
@@ -1786,6 +1915,9 @@ pub(crate) fn order_due_low_freq_roots_for_enqueue_with_caps(
         last_scan_sort: String,
     }
 
+    let all_roots = store.list_sync_roots().unwrap_or_default();
+    let live_mounts = MountTable::from_proc_mountinfo().ok();
+
     let mut ranked = Vec::with_capacity(roots.len());
     for root in roots {
         let user_prio = store
@@ -1795,7 +1927,14 @@ pub(crate) fn order_due_low_freq_roots_for_enqueue_with_caps(
         let uncompleted = root.last_full_scan_at.is_none();
         let (hit_cap, estimated_entries) = if uncompleted {
             let eff_path = effective_sync_root_path(&root);
-            quick_estimate_root_entries(eff_path, entry_cap, time_cap)
+            let skip_paths = compute_nested_root_skip_paths(&root, &all_roots);
+            quick_estimate_root_entries(
+                eff_path,
+                entry_cap,
+                time_cap,
+                live_mounts.as_ref(),
+                &skip_paths,
+            )
         } else {
             (true, usize::MAX)
         };
@@ -2237,5 +2376,87 @@ mod fast_root_priority_tests {
             .expect("expected direct lower-tier claim");
         assert_eq!(direct_low.sync_root_id, Some(r_low.id));
         assert!(fair.active_op_is_fair_turn);
+    }
+
+    #[test]
+    fn test_quick_estimate_root_entries_skips_nested_roots_and_fuse_mounts() {
+        let tmp = TempDir::new().unwrap();
+        let root_dir = tmp.path().join("ParentRoot");
+        let regular_sub = root_dir.join("docs");
+        let nested_online = root_dir.join("OnlineCarveOut");
+        let fuse_sub = root_dir.join("MountedFuse");
+        std::fs::create_dir_all(&regular_sub).unwrap();
+        std::fs::create_dir_all(&nested_online).unwrap();
+        std::fs::create_dir_all(&fuse_sub).unwrap();
+
+        for i in 0..3usize {
+            std::fs::write(regular_sub.join(format!("doc_{i}.txt")), b"ok").unwrap();
+        }
+        // Populate nested root and virtual FUSE mount with many entries that MUST NOT be crawled.
+        for i in 0..200usize {
+            std::fs::write(nested_online.join(format!("cloud_{i}.bin")), b"c").unwrap();
+            std::fs::write(fuse_sub.join(format!("fuse_{i}.bin")), b"f").unwrap();
+        }
+
+        let synthetic_mounts = MountTable::from_entries([(
+            normalize_lexical_path(&fuse_sub),
+            Some("fuse.openboxsync"),
+        )]);
+        let (hit_cap, count) = quick_estimate_root_entries(
+            &root_dir,
+            50,
+            Duration::from_secs(5),
+            Some(&synthetic_mounts),
+            std::slice::from_ref(&nested_online),
+        );
+        assert!(
+            !hit_cap,
+            "nested sync roots and virtual FUSE mounts must be skipped before counting"
+        );
+        // Only `docs` directory + 3 files inside `docs` = 4 entries.
+        assert_eq!(count, 4);
+
+        // Also verify `order_due_low_freq_roots_for_enqueue_with_caps` automatically skips nested
+        // sync roots recorded in SQLite so a small parent root isn't misclassified as large.
+        let store = StateStore::open_in_memory().unwrap();
+        let parent_root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "b-parent".to_string(),
+                name: "ParentRoot".to_string(),
+                sync_mode: SyncMode::LowFreqClone,
+                local_path: root_dir.to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "u-parent".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let _child_root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "b-child".to_string(),
+                name: "OnlineCarveOut".to_string(),
+                sync_mode: SyncMode::OnlineOnly,
+                local_path: nested_online.to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "u-child".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        // Remove the synthetic non-root `fuse_sub` files for the store-driven check.
+        std::fs::remove_dir_all(&fuse_sub).unwrap();
+        let ranked = order_due_low_freq_roots_for_enqueue_with_caps(
+            &store,
+            vec![parent_root],
+            50,
+            Duration::from_secs(5),
+        );
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(
+            ranked[0].1, OP_PRIORITY_HEAVY_BACKGROUND,
+            "small parent root with large nested OnlineOnly child must stay prioritized as small"
+        );
     }
 }

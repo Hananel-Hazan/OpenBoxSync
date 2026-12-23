@@ -136,7 +136,13 @@ impl OnlineOnlyMountHandle {
         let root_marker_bytes = serde_json::to_vec_pretty(&marker).unwrap_or_default();
         let initial_root_boxignore = fs::read_to_string(mountpoint.join(BOXIGNORE_FILENAME)).ok();
 
-        let fuse_fd = mount_via_fusermount(&mountpoint, &app_paths)?;
+        let mp_for_mount = mountpoint.clone();
+        let app_paths_for_mount = app_paths.clone();
+        let fuse_fd = tokio::task::spawn_blocking(move || {
+            mount_via_fusermount(&mp_for_mount, &app_paths_for_mount)
+        })
+        .await
+        .map_err(|e| FuseMountError::Io(io::Error::other(e.to_string())))??;
         let fuse_file = fs::File::from(fuse_fd);
         // SAFETY: `fuse_file` owns the `/dev/fuse` descriptor exclusively for the entire
         // lifetime of `AsyncFd` and is never closed before `AsyncFd` is dropped.
@@ -158,12 +164,19 @@ impl OnlineOnlyMountHandle {
             shared_global_ignore,
             shutdown_rx.clone(),
         );
-        fs.set_fuse_fd(async_fd.get_ref().as_raw_fd());
+        fs.set_fuse_fd(Arc::clone(&async_fd));
         let (init_tx, init_rx) = oneshot::channel::<()>();
 
         let fs_for_loop = Arc::clone(&fs);
         let fd_for_loop = Arc::clone(&async_fd);
         let loop_task = tokio::spawn(async move {
+            struct ClearFuseFdGuard(Arc<OnlineOnlyFs>);
+            impl Drop for ClearFuseFdGuard {
+                fn drop(&mut self) {
+                    self.0.clear_fuse_fd();
+                }
+            }
+            let _clear_fd_guard = ClearFuseFdGuard(Arc::clone(&fs_for_loop));
             let mut init_tx_opt = Some(init_tx);
 
             loop {
@@ -267,7 +280,7 @@ impl OnlineOnlyMountHandle {
             .await;
     }
 
-    pub(crate) async fn update_max_metadata_entries(&self, max_entries: usize) {
+    pub async fn update_max_metadata_entries(&self, max_entries: usize) {
         self.fs.update_max_metadata_entries(max_entries).await;
     }
 
@@ -384,11 +397,12 @@ impl OnlineOnlyMountManager {
     }
 
     pub async fn cached_inode_count(&self, root_id: i64) -> Option<usize> {
-        let guard = self.mounts.lock().await;
-        match guard.get(&root_id) {
-            Some(m) => Some(m.cached_inode_count().await),
-            None => None,
-        }
+        let fs = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.fs))
+        }?;
+        let count = fs.meta.lock().await.inodes.len();
+        Some(count)
     }
 
     /// Reconciles active FUSE mounts against `roots`: unmounts removed/disabled/mode-switched/moved
@@ -453,13 +467,16 @@ impl OnlineOnlyMountManager {
             total_desired_mounts,
         );
 
-        let already_mounted: HashSet<i64> = {
+        let (already_mounted, existing_fs_list): (HashSet<i64>, Vec<Arc<OnlineOnlyFs>>) = {
             let guard = self.mounts.lock().await;
-            for h in guard.values() {
-                h.update_max_metadata_entries(per_mount_meta_budget).await;
-            }
-            guard.keys().copied().collect()
+            (
+                guard.keys().copied().collect(),
+                guard.values().map(|h| Arc::clone(&h.fs)).collect(),
+            )
         };
+        for fs in existing_fs_list {
+            fs.update_max_metadata_entries(per_mount_meta_budget).await;
+        }
         let mut by_depth: std::collections::BTreeMap<usize, Vec<(i64, SyncRoot)>> =
             std::collections::BTreeMap::new();
         for (rid, root) in desired {
@@ -594,17 +611,29 @@ impl OnlineOnlyMountManager {
     }
 
     pub async fn invalidate_root(&self, root_id: i64) {
-        let guard = self.mounts.lock().await;
-        if let Some(h) = guard.get(&root_id) {
-            h.invalidate_all_metadata().await;
+        let fs_opt = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.fs))
+        };
+        if let Some(fs) = fs_opt {
+            fs.apply_box_events(&[], true).await;
         }
     }
 
     pub async fn refresh_all_overlays(&self) {
-        let guard = self.mounts.lock().await;
-        for h in guard.values() {
-            h.refresh_overlay();
+        let fs_list: Vec<Arc<OnlineOnlyFs>> = {
+            let guard = self.mounts.lock().await;
+            guard.values().map(|h| Arc::clone(&h.fs)).collect()
+        };
+        if fs_list.is_empty() {
+            return;
         }
+        let _ = tokio::task::spawn_blocking(move || {
+            for fs in fs_list {
+                fs.refresh_overlay();
+            }
+        })
+        .await;
     }
 
     pub async fn invalidate_for_ignore_change(&self, target_root_id: Option<i64>) {
@@ -613,26 +642,37 @@ impl OnlineOnlyMountManager {
             tokio::task::spawn_blocking(move || compile_shared_global_ignore(&store_c))
                 .await
                 .unwrap_or(None);
-        let guard = self.mounts.lock().await;
-        for (&rid, h) in guard.iter() {
-            if target_root_id.is_none_or(|tid| tid == rid) {
-                h.invalidate_for_ignore_change_with_shared(shared_global_ignore.clone())
-                    .await;
-            }
+        let targets: Vec<Arc<OnlineOnlyFs>> = {
+            let guard = self.mounts.lock().await;
+            guard
+                .iter()
+                .filter(|(&rid, _)| target_root_id.is_none_or(|tid| tid == rid))
+                .map(|(_, h)| Arc::clone(&h.fs))
+                .collect()
+        };
+        for fs in targets {
+            fs.invalidate_for_ignore_change_and_notify_with_shared(shared_global_ignore.clone())
+                .await;
         }
     }
 
     pub async fn apply_remote_events(&self, events: &[BoxEvent], full_invalidation: bool) {
-        let guard = self.mounts.lock().await;
-        for h in guard.values() {
-            h.apply_box_events(events, full_invalidation).await;
+        let fs_list: Vec<Arc<OnlineOnlyFs>> = {
+            let guard = self.mounts.lock().await;
+            guard.values().map(|h| Arc::clone(&h.fs)).collect()
+        };
+        for fs in fs_list {
+            fs.apply_box_events(events, full_invalidation).await;
         }
     }
 
     pub async fn cancel_hydration(&self, root_id: i64, box_file_id: &str) -> bool {
-        let guard = self.mounts.lock().await;
-        if let Some(h) = guard.get(&root_id) {
-            h.cancel_hydration(box_file_id).await
+        let fs_opt = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.fs))
+        };
+        if let Some(fs) = fs_opt {
+            fs.cancel_hydration(box_file_id).await
         } else {
             false
         }
@@ -722,15 +762,33 @@ fn mount_via_fusermount(
     let real_home = RealUserHome::resolve()?;
 
     let mut sv = [-1i32; 2];
-    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
+    if unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+            sv.as_mut_ptr(),
+        )
+    } != 0
+    {
         return Err(FuseMountError::Io(io::Error::last_os_error()));
     }
     let parent_sock = unsafe { OwnedFd::from_raw_fd(sv[0]) };
     let child_sock = unsafe { OwnedFd::from_raw_fd(sv[1]) };
 
-    unsafe {
-        libc::fcntl(parent_sock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-    }
+    let rcv_timeout = libc::timeval {
+        tv_sec: 15,
+        tv_usec: 0,
+    };
+    let _ = unsafe {
+        libc::setsockopt(
+            parent_sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&rcv_timeout as *const libc::timeval).cast(),
+            size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
 
     let child_raw_fd = child_sock.as_raw_fd();
     let mount_opts = if is_fuse3 {
@@ -758,13 +816,19 @@ fn mount_via_fusermount(
         });
     }
 
-    let child = cmd.spawn().map_err(|e| FuseMountError::MountFailed {
+    let mut child = cmd.spawn().map_err(|e| FuseMountError::MountFailed {
         mountpoint: mountpoint.display().to_string(),
         reason: format!("failed spawning {}: {e}", fusermount_bin.display()),
     })?;
     drop(child_sock);
 
     let recv_res = recv_fd_from_socket(parent_sock.as_raw_fd());
+    if matches!(
+        &recv_res,
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+    ) {
+        let _ = child.kill();
+    }
     let output = child
         .wait_with_output()
         .map_err(|e| FuseMountError::MountFailed {
@@ -818,7 +882,7 @@ fn recv_fd_from_socket(sock_fd: RawFd) -> io::Result<OwnedFd> {
     };
 
     let cmsg_space = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as usize;
-    let mut cmsg_buf = vec![0u8; cmsg_space];
+    let mut cmsg_buf = vec![0usize; cmsg_space.div_ceil(size_of::<usize>())];
 
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
@@ -844,14 +908,23 @@ fn recv_fd_from_socket(sock_fd: RawFd) -> io::Result<OwnedFd> {
         break;
     }
 
+    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+        return Err(io::Error::other(
+            "control message truncated on _FUSE_COMMFD",
+        ));
+    }
     let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
     if cmsg.is_null() {
         return Err(io::Error::other("missing SCM_RIGHTS control header"));
     }
     let hdr = unsafe { *cmsg };
-    if hdr.cmsg_level != libc::SOL_SOCKET || hdr.cmsg_type != libc::SCM_RIGHTS {
+    let min_cmsg_len = unsafe { libc::CMSG_LEN(size_of::<RawFd>() as u32) } as usize;
+    if hdr.cmsg_level != libc::SOL_SOCKET
+        || hdr.cmsg_type != libc::SCM_RIGHTS
+        || (hdr.cmsg_len as usize) < min_cmsg_len
+    {
         return Err(io::Error::other(
-            "unexpected control message on _FUSE_COMMFD",
+            "unexpected or truncated control message on _FUSE_COMMFD",
         ));
     }
 

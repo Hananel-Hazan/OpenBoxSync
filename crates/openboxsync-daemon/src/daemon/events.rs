@@ -422,58 +422,78 @@ impl DaemonController {
         }
 
         // 2. Rename/move local mountpoint directory (2-step safe on case-only renames).
-        let rename_res: Result<(), (&'static str, String)> = (|| {
-            if normalize_lexical_path(&old_dir) != normalize_lexical_path(new_dir) {
-                if let Some(parent) = new_dir.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| ("io_error", e.to_string()))?;
-                }
-                let is_case_only_same_parent = old_dir.parent() == new_dir.parent()
-                    && old_dir
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .zip(new_dir.file_name().and_then(|n| n.to_str()))
-                        .is_some_and(|(a, b)| a != b && a.to_lowercase() == b.to_lowercase());
+        let old_dir_for_move = old_dir.clone();
+        let new_dir_for_move = new_dir.to_path_buf();
+        let marker_uuid = root.root_marker_uuid.clone();
+        let marker_box_folder_id = root.box_folder_id.clone();
+        let rename_res: Result<(), (&'static str, String)> =
+            tokio::task::spawn_blocking(move || {
+                if normalize_lexical_path(&old_dir_for_move)
+                    != normalize_lexical_path(&new_dir_for_move)
+                {
+                    if let Some(parent) = new_dir_for_move.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| ("io_error", e.to_string()))?;
+                    }
+                    let is_case_only_same_parent = old_dir_for_move.parent()
+                        == new_dir_for_move.parent()
+                        && old_dir_for_move
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .zip(new_dir_for_move.file_name().and_then(|n| n.to_str()))
+                            .is_some_and(|(a, b)| a != b && a.to_lowercase() == b.to_lowercase());
 
-                if old_dir.is_dir() {
-                    if is_case_only_same_parent {
-                        let parent = old_dir.parent().unwrap();
-                        let old_base = old_dir.file_name().and_then(|n| n.to_str()).unwrap();
-                        let new_base = new_dir.file_name().and_then(|n| n.to_str()).unwrap();
-                        rename_case_two_step(parent, old_base, new_base)
-                            .map_err(|e| ("io_error", e.to_string()))?;
-                    } else {
-                        match std::fs::rename(&old_dir, new_dir) {
-                            Ok(()) => {}
-                            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
-                                std::fs::create_dir_all(new_dir)
-                                    .map_err(|e| ("io_error", e.to_string()))?;
-                                let _ = unlink_local_path(&old_dir);
+                    if old_dir_for_move.is_dir() {
+                        if is_case_only_same_parent {
+                            let parent = old_dir_for_move.parent().unwrap();
+                            let old_base = old_dir_for_move
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap();
+                            let new_base = new_dir_for_move
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap();
+                            rename_case_two_step(parent, old_base, new_base)
+                                .map_err(|e| ("io_error", e.to_string()))?;
+                        } else {
+                            match std::fs::rename(&old_dir_for_move, &new_dir_for_move) {
+                                Ok(()) => {}
+                                Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+                                    std::fs::create_dir_all(&new_dir_for_move)
+                                        .map_err(|e| ("io_error", e.to_string()))?;
+                                    let _ = unlink_local_path(&old_dir_for_move);
+                                }
+                                Err(err) => return Err(("io_error", err.to_string())),
                             }
-                            Err(err) => return Err(("io_error", err.to_string())),
                         }
+                    } else {
+                        std::fs::create_dir_all(&new_dir_for_move)
+                            .map_err(|e| ("io_error", e.to_string()))?;
                     }
                 } else {
-                    std::fs::create_dir_all(new_dir).map_err(|e| ("io_error", e.to_string()))?;
+                    std::fs::create_dir_all(&new_dir_for_move)
+                        .map_err(|e| ("io_error", e.to_string()))?;
                 }
-            } else {
-                std::fs::create_dir_all(new_dir).map_err(|e| ("io_error", e.to_string()))?;
-            }
 
-            // Preserve `.openboxsync-root` UUID marker in `new_dir`.
-            match read_root_marker(new_dir) {
-                Ok(m) if m.uuid == root.root_marker_uuid => {}
-                _ => {
-                    let marker = RootMarker {
-                        version: 1,
-                        uuid: root.root_marker_uuid.clone(),
-                        box_folder_id: root.box_folder_id.clone(),
-                        created_at: format_utc(Utc::now()),
-                    };
-                    write_root_marker(new_dir, &marker).map_err(|e| ("io_error", e.to_string()))?;
+                // Preserve `.openboxsync-root` UUID marker in `new_dir`.
+                match read_root_marker(&new_dir_for_move) {
+                    Ok(m) if m.uuid == marker_uuid => {}
+                    _ => {
+                        let marker = RootMarker {
+                            version: 1,
+                            uuid: marker_uuid,
+                            box_folder_id: marker_box_folder_id,
+                            created_at: format_utc(Utc::now()),
+                        };
+                        write_root_marker(&new_dir_for_move, &marker)
+                            .map_err(|e| ("io_error", e.to_string()))?;
+                    }
                 }
-            }
-            Ok(())
-        })();
+                Ok(())
+            })
+            .await
+            .map_err(|e| ("io_error", e.to_string()))
+            .and_then(|r| r);
         if let Err(err) = rename_res {
             if let Some(new_p) = new_parent_root {
                 if added_new_parent_rel {
@@ -614,8 +634,10 @@ impl DaemonController {
             return false;
         }
 
-        self.cleanup_pinned_disk_files_for_root(online_root.id, None);
-        self.cleanup_staging_disk_files_for_root(online_root.id, None);
+        self.cleanup_pinned_disk_files_for_root(online_root.id, None)
+            .await;
+        self.cleanup_staging_disk_files_for_root(online_root.id, None)
+            .await;
 
         if let Some(parent) = old_parent_root {
             if let Some(old_rel) = relative_subpath_str(effective_sync_root_path(parent), &old_dir)
@@ -631,9 +653,13 @@ impl DaemonController {
                 ExclusionRuleType::BoxItemId,
                 &online_root.box_folder_id,
             );
-            let _ = std::fs::remove_file(old_dir.join(ROOT_MARKER_FILENAME));
-            let _ = std::fs::remove_file(old_dir.join(LEGACY_ROOT_MARKER_FILENAME));
-            let _ = std::fs::remove_dir(&old_dir);
+            let old_dir_rm = old_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_file(old_dir_rm.join(ROOT_MARKER_FILENAME));
+                let _ = std::fs::remove_file(old_dir_rm.join(LEGACY_ROOT_MARKER_FILENAME));
+                let _ = std::fs::remove_dir(&old_dir_rm);
+            })
+            .await;
             let _ = self.store.deselect_sync_root(online_root.id);
         } else {
             let _ = self.store.set_sync_root_enabled(online_root.id, false);
@@ -948,11 +974,17 @@ impl DaemonController {
                         );
                         continue;
                     }
-                    if MountTable::from_proc_mountinfo()
-                        .is_ok_and(|mt| mt.has_openboxsync_fuse_mount_at(&desired_dir))
-                    {
-                        let _ = openboxsync_core::startup::unmount_fuse_mountpoint(&desired_dir);
-                    }
+                    let desired_for_unmount = desired_dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if MountTable::from_proc_mountinfo()
+                            .is_ok_and(|mt| mt.has_openboxsync_fuse_mount_at(&desired_for_unmount))
+                        {
+                            let _ = openboxsync_core::startup::unmount_fuse_mountpoint(
+                                &desired_for_unmount,
+                            );
+                        }
+                    })
+                    .await;
                     if self
                         .relocate_unmounted_online_only_root(
                             online_root,

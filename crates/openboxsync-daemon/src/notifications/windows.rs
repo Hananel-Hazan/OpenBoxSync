@@ -1,10 +1,12 @@
 //! Non-blocking Windows Toast notification backend via a dedicated background worker queue.
 
 use super::policy::NotificationSpec;
-use openboxsync_core::desktop_args::xml_escape;
+use openboxsync_core::platform::fs_safety::build_windows_toast_command_parts;
+use std::collections::VecDeque;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Mutex, Once};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
 };
@@ -12,6 +14,8 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const WORKER_QUEUE_CAPACITY: usize = 64;
 const WINDOWS_TOAST_APP_ID: &str = "OpenBoxSync.Desktop";
+const WINDOWS_TOAST_TIMEOUT: Duration = Duration::from_secs(10);
+const WINDOWS_TOAST_POLL_INTERVAL: Duration = Duration::from_millis(25);
 static REGISTER_AUMID_ONCE: Once = Once::new();
 
 fn ensure_windows_toast_aumid_registered() {
@@ -78,8 +82,20 @@ impl PlatformDesktopBackend {
         let _ = std::thread::Builder::new()
             .name("obs-win-toast".to_string())
             .spawn(move || {
-                while let Ok(spec) = rx.recv() {
-                    send_windows_toast(&spec);
+                let mut pending: VecDeque<NotificationSpec> = VecDeque::new();
+                loop {
+                    if pending.is_empty() {
+                        let Ok(first) = rx.recv() else {
+                            break;
+                        };
+                        push_coalesced_notification(&mut pending, first);
+                    }
+                    while let Ok(next) = rx.try_recv() {
+                        push_coalesced_notification(&mut pending, next);
+                    }
+                    if let Some(spec) = pending.pop_front() {
+                        send_windows_toast(&spec);
+                    }
                 }
             });
         *guard = Some(tx.clone());
@@ -97,61 +113,106 @@ impl PlatformDesktopBackend {
     }
 }
 
-fn sanitize_toast_tag(raw: &str) -> String {
-    let mut out = String::with_capacity(16);
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-        if out.len() >= 16 {
-            break;
+fn push_coalesced_notification(pending: &mut VecDeque<NotificationSpec>, spec: NotificationSpec) {
+    if let Some(ref slot) = spec.slot_key {
+        if let Some(existing) = pending
+            .iter_mut()
+            .find(|item| item.slot_key.as_deref() == Some(slot.as_str()))
+        {
+            *existing = spec;
+            return;
         }
     }
-    if out.is_empty() {
-        "obs".to_string()
-    } else {
-        out
-    }
+    pending.push_back(spec);
 }
 
 fn send_windows_toast(spec: &NotificationSpec) {
     ensure_windows_toast_aumid_registered();
-    let safe_title = xml_escape(&spec.title).replace('\'', "''");
-    let safe_body = xml_escape(&spec.body).replace('\'', "''");
-    let tag_assign = match spec.slot_key.as_deref() {
-        Some(slot) => {
-            let tag = sanitize_toast_tag(slot);
-            format!("$toast.Tag = '{tag}'; $toast.Group = 'obs'; ")
-        }
-        None => String::new(),
-    };
-    let suppress_popup = if spec.transient {
-        "$toast.SuppressPopup = $false; "
-    } else {
-        ""
-    };
-
-    let script = format!(
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
-         [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
-         $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-         $xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{safe_title}</text><text>{safe_body}</text></binding></visual></toast>'); \
-         $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-         {tag_assign}{suppress_popup}\
-         try {{ [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{WINDOWS_TOAST_APP_ID}').Show($toast) }} \
-         catch {{ [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast) }}"
+    let (script, env_vars) = build_windows_toast_command_parts(
+        &spec.title,
+        &spec.body,
+        spec.slot_key.as_deref(),
+        WINDOWS_TOAST_APP_ID,
     );
 
-    if let Err(err) = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+    let mut child = match Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .envs(env_vars)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
     {
-        tracing::debug!(title = %spec.title, error = %err, "failed to dispatch Windows toast notification");
+        Ok(child) => child,
+        Err(err) => {
+            tracing::debug!(title = %spec.title, error = %err, "failed to dispatch Windows toast notification");
+            return;
+        }
+    };
+
+    let deadline = Instant::now() + WINDOWS_TOAST_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    tracing::debug!(
+                        title = %spec.title,
+                        "timed out waiting for Windows toast notification PowerShell helper"
+                    );
+                    return;
+                }
+                std::thread::sleep(WINDOWS_TOAST_POLL_INTERVAL);
+            }
+            Err(err) => {
+                tracing::debug!(title = %spec.title, error = %err, "failed to poll Windows toast helper");
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notifications::policy::NotificationUrgency;
+
+    #[test]
+    fn test_windows_toast_queue_coalesces_duplicate_slots_in_place() {
+        let mut pending = VecDeque::new();
+        push_coalesced_notification(
+            &mut pending,
+            NotificationSpec::replaceable(
+                "sync:status",
+                "Sync 1",
+                "first",
+                NotificationUrgency::Low,
+                true,
+                None,
+            ),
+        );
+        push_coalesced_notification(
+            &mut pending,
+            NotificationSpec::basic("Standalone", "msg", NotificationUrgency::Normal),
+        );
+        push_coalesced_notification(
+            &mut pending,
+            NotificationSpec::replaceable(
+                "sync:status",
+                "Sync 2",
+                "updated",
+                NotificationUrgency::Low,
+                true,
+                None,
+            ),
+        );
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].title, "Sync 2");
+        assert_eq!(pending[1].title, "Standalone");
     }
 }

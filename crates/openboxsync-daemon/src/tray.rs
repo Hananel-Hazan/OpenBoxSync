@@ -819,7 +819,7 @@ impl TrayHandle {
         }
         #[cfg(windows)]
         {
-            self.inner.shutdown();
+            let _ = tokio::task::spawn_blocking(move || self.inner.shutdown()).await;
         }
     }
 }
@@ -1216,6 +1216,7 @@ fn dist_to_segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
 mod windows_tray {
     use super::{render_tray_icon_argb32, TrayCommand, TraySnapshot, TrayVisualState};
     use openboxsync_core::ipc::DaemonPhase;
+    use std::cell::Cell;
     use std::ffi::OsStr;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
@@ -1236,11 +1237,11 @@ mod windows_tray {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, ICONINFO,
-        MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
-        WM_RBUTTONUP, WNDCLASSW,
+        GetWindowLongPtrW, IsWindow, PostMessageW, PostQuitMessage, RegisterClassW,
+        SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
+        HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY,
+        WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -1318,7 +1319,10 @@ mod windows_tray {
             dst[2] = src[1]; // R
             dst[3] = src[0]; // A
         }
-        let mask_bmp: HBITMAP = unsafe { CreateBitmap(size, size, 1, 1, ptr::null()) };
+        let mask_stride = (size as usize).div_ceil(16) * 2;
+        let mask_bits = vec![0u8; (size as usize) * mask_stride];
+        let mask_bmp: HBITMAP =
+            unsafe { CreateBitmap(size, size, 1, 1, mask_bits.as_ptr().cast()) };
         let icon_info = ICONINFO {
             fIcon: 1,
             xHotspot: 0,
@@ -1339,14 +1343,15 @@ mod windows_tray {
     struct TrayWindowState {
         snapshot: Arc<Mutex<TraySnapshot>>,
         cmd_tx: mpsc::UnboundedSender<TrayCommand>,
-        current_icon: HICON,
-        current_visual_state: TrayVisualState,
+        current_icon: Cell<HICON>,
+        current_visual_state: Cell<TrayVisualState>,
     }
 
     #[derive(Clone)]
     pub struct Win32TrayHandle {
         hwnd_raw: Arc<AtomicIsize>,
         snapshot: Arc<Mutex<TraySnapshot>>,
+        thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     }
 
     impl Win32TrayHandle {
@@ -1369,11 +1374,21 @@ mod windows_tray {
                     PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
                 }
             }
+            if let Ok(mut guard) = self.thread.lock() {
+                if let Some(handle) = guard.take() {
+                    if handle.thread().id() != std::thread::current().id() {
+                        let _ = handle.join();
+                    }
+                }
+            }
         }
     }
 
-    unsafe fn show_context_menu(hwnd: HWND, state: &TrayWindowState) {
-        let snap = state.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
+    unsafe fn show_context_menu(
+        hwnd: HWND,
+        snap: &TraySnapshot,
+        cmd_tx: &mpsc::UnboundedSender<TrayCommand>,
+    ) {
         let hmenu = CreatePopupMenu();
         if hmenu.is_null() {
             return;
@@ -1445,6 +1460,8 @@ mod windows_tray {
             hwnd,
             ptr::null(),
         ) as usize;
+        // KB135788: force a task switch after TrackPopupMenu so subsequent clicks outside dismiss reliably.
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(hmenu);
 
         let cmd = match chosen {
@@ -1459,7 +1476,7 @@ mod windows_tray {
             _ => None,
         };
         if let Some(c) = cmd {
-            let _ = state.cmd_tx.send(c);
+            let _ = cmd_tx.send(c);
         }
     }
 
@@ -1469,24 +1486,31 @@ mod windows_tray {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let user_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWindowState;
+        let user_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayWindowState;
         match msg {
             WM_TRAY_CALLBACK if !user_ptr.is_null() => {
                 let event = (lparam as u32) & 0xFFFF;
-                let state = &*user_ptr;
                 if event == WM_RBUTTONUP {
-                    show_context_menu(hwnd, state);
+                    let (snap, cmd_tx) = {
+                        let state = &*user_ptr;
+                        let snap = state.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
+                        (snap, state.cmd_tx.clone())
+                    };
+                    show_context_menu(hwnd, &snap, &cmd_tx);
                 } else if event == WM_LBUTTONDBLCLK {
+                    let state = &*user_ptr;
                     let _ = state.cmd_tx.send(TrayCommand::OpenUi("--folders"));
                 }
                 0
             }
             WM_TRAY_REFRESH if !user_ptr.is_null() => {
-                let state = &mut *user_ptr;
+                let state = &*user_ptr;
                 let snap = state.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
                 let next_visual = snap.visual_state();
                 let mut new_icon: HICON = ptr::null_mut();
-                if next_visual != state.current_visual_state || state.current_icon.is_null() {
+                if next_visual != state.current_visual_state.get()
+                    || state.current_icon.get().is_null()
+                {
                     new_icon = create_hicon_from_state(next_visual);
                 }
                 let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -1503,11 +1527,11 @@ mod windows_tray {
                 );
                 Shell_NotifyIconW(NIM_MODIFY, &nid);
                 if !new_icon.is_null() {
-                    if !state.current_icon.is_null() {
-                        DestroyIcon(state.current_icon);
+                    let old_icon = state.current_icon.replace(new_icon);
+                    state.current_visual_state.set(next_visual);
+                    if !old_icon.is_null() {
+                        DestroyIcon(old_icon);
                     }
-                    state.current_icon = new_icon;
-                    state.current_visual_state = next_visual;
                 }
                 0
             }
@@ -1540,7 +1564,7 @@ mod windows_tray {
         let snap_for_thread = Arc::clone(&snapshot);
         let hwnd_for_thread = Arc::clone(&hwnd_raw);
 
-        std::thread::Builder::new()
+        let thread_handle = std::thread::Builder::new()
             .name("obs-win32-tray".to_string())
             .spawn(move || {
                 let class_name = to_wide_null("OpenBoxSyncTrayWindowClass");
@@ -1586,8 +1610,8 @@ mod windows_tray {
                 let state = Box::new(TrayWindowState {
                     snapshot: snap_for_thread,
                     cmd_tx,
-                    current_icon: initial_icon,
-                    current_visual_state: initial_visual,
+                    current_icon: Cell::new(initial_icon),
+                    current_visual_state: Cell::new(initial_visual),
                 });
                 let state_ptr = Box::into_raw(state);
                 unsafe {
@@ -1612,8 +1636,9 @@ mod windows_tray {
                     unsafe {
                         DestroyWindow(hwnd);
                         let boxed = Box::from_raw(state_ptr);
-                        if !boxed.current_icon.is_null() {
-                            DestroyIcon(boxed.current_icon);
+                        let icon = boxed.current_icon.get();
+                        if !icon.is_null() {
+                            DestroyIcon(icon);
                         }
                     }
                     let _ = ready_tx.send(Err(err));
@@ -1633,18 +1658,32 @@ mod windows_tray {
 
                 hwnd_for_thread.store(0, Ordering::SeqCst);
                 unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    if IsWindow(hwnd) != 0 {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        DestroyWindow(hwnd);
+                    }
                     let boxed = Box::from_raw(state_ptr);
-                    if !boxed.current_icon.is_null() {
-                        DestroyIcon(boxed.current_icon);
+                    let icon = boxed.current_icon.get();
+                    if !icon.is_null() {
+                        DestroyIcon(icon);
                     }
                 }
             })?;
 
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Win32TrayHandle { hwnd_raw, snapshot }),
-            Ok(Err(err)) => Err(err),
-            Err(_) => Err(io::Error::other("Win32 tray thread exited during startup")),
+            Ok(Ok(())) => Ok(Win32TrayHandle {
+                hwnd_raw,
+                snapshot,
+                thread: Arc::new(Mutex::new(Some(thread_handle))),
+            }),
+            Ok(Err(err)) => {
+                let _ = thread_handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = thread_handle.join();
+                Err(io::Error::other("Win32 tray thread exited during startup"))
+            }
         }
     }
 }

@@ -2580,9 +2580,10 @@ impl BoxApiClient {
                 HeaderValue::from_str(&range_val).map_err(|e| BoxApiError::Http(e.to_string()))?,
             );
             if let Some(etag) = if_range_etag {
+                let quoted = format_if_range_entity_tag(etag);
                 headers.insert(
                     IF_RANGE,
-                    HeaderValue::from_str(etag).map_err(|e| BoxApiError::Http(e.to_string()))?,
+                    HeaderValue::from_str(&quoted).map_err(|e| BoxApiError::Http(e.to_string()))?,
                 );
             }
         }
@@ -2844,23 +2845,6 @@ impl BoxApiClient {
         self.parse_json_response_cancellable(resp).await
     }
 
-    #[allow(dead_code)]
-    async fn send_with_retry<F>(&self, build_req: F) -> Result<Response, BoxApiError>
-    where
-        F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
-    {
-        self.send_with_retry_inner(
-            build_req,
-            RequestRetryPolicy {
-                allow_416: false,
-                idempotent: false,
-                total_timeout: Some(self.config.request_timeout),
-                ambiguous_write_tracker: None,
-            },
-        )
-        .await
-    }
-
     async fn send_with_retry_allowing_416<F>(&self, build_req: F) -> Result<Response, BoxApiError>
     where
         F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
@@ -3071,25 +3055,20 @@ impl UploadSessionAborter for BoxApiClient {
     }
 }
 
-/// Validates that a Box file or folder name conforms to Box REST v2.0 naming limits
-/// (`1..=255` characters, not `.` or `..`, and containing no `/` or `\0`).
+/// Validates that a Box file or folder name conforms to Box REST v2.0 naming rules
+/// (delegating to [`crate::platform::validate_box_item_name`] so pre-flight client validation
+/// and scanner/SafeMap validation enforce identical naming rules).
 pub fn validate_box_item_name(name: &str) -> Result<(), BoxApiError> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+    if let Err(reason) = crate::platform::validate_box_item_name(name) {
+        let code = if reason.contains("255") {
+            "item_name_too_long"
+        } else {
+            "item_name_invalid"
+        };
         return Err(BoxApiError::Api {
             status: 400,
-            code: Some("item_name_invalid".to_string()),
-            message: "Box item name cannot be empty, '.'/'..', or contain '/' or NUL".to_string(),
-            request_id: None,
-        });
-    }
-    let char_count = name.chars().count();
-    if char_count > MAX_BOX_ITEM_NAME_CHARS {
-        return Err(BoxApiError::Api {
-            status: 400,
-            code: Some("item_name_too_long".to_string()),
-            message: format!(
-                "Box item name exceeds {MAX_BOX_ITEM_NAME_CHARS} characters ({char_count} chars)"
-            ),
+            code: Some(code.to_string()),
+            message: reason.to_string(),
             request_id: None,
         });
     }
@@ -3186,7 +3165,7 @@ fn if_match_headers(if_match_etag: Option<&str>) -> Result<Option<HeaderMap>, Bo
     Ok(Some(headers))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn map_error_status(
     status: StatusCode,
     body: &str,
@@ -3339,7 +3318,7 @@ fn rate_limit_jitter(base: Duration) -> Duration {
     Duration::from_millis(rand::thread_rng().gen_range(0..=max_jitter_ms))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn compute_upload_timeout(base_timeout: Duration, payload_bytes: usize) -> Duration {
     compute_upload_timeout_with_cap(base_timeout, payload_bytes, 0)
 }
@@ -5103,5 +5082,32 @@ mod tests {
             offline_client.cached_max_upload_size_bytes(),
             Some(5_368_709_120)
         );
+    }
+
+    #[test]
+    fn test_validate_box_item_name_enforces_universal_box_rules() {
+        assert!(validate_box_item_name("normal_file.txt").is_ok());
+        assert!(validate_box_item_name("a:b?c.txt").is_ok());
+
+        for bad in ["", ".", "..", "a/b", "a\\b", "bad\x07.txt", "trailing "] {
+            match validate_box_item_name(bad) {
+                Err(BoxApiError::Api {
+                    status: 400,
+                    code: Some(code),
+                    ..
+                }) => assert_eq!(code, "item_name_invalid", "unexpected code for {bad:?}"),
+                other => panic!("expected 400 item_name_invalid for {bad:?}, got {other:?}"),
+            }
+        }
+
+        let too_long = "a".repeat(256);
+        match validate_box_item_name(&too_long) {
+            Err(BoxApiError::Api {
+                status: 400,
+                code: Some(code),
+                ..
+            }) => assert_eq!(code, "item_name_too_long"),
+            other => panic!("expected 400 item_name_too_long, got {other:?}"),
+        }
     }
 }

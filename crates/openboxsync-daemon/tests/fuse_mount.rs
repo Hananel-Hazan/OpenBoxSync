@@ -2060,3 +2060,327 @@ fn test_daemon_binary_zero_libfuse_and_zero_gui_dynamic_links() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_fuse_displaced_open_inode_close_and_rename_data_safety_regressions() {
+    if !require_or_probe_fuse_for_tests() {
+        eprintln!("skipping FUSE mount test: /dev/fuse or fusermount3 unavailable");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join(".AppImage.home");
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    let mount_dir = tmp.path().join("BoxSafety");
+    let _guard = MountCleanupGuard(mount_dir.clone());
+    let paths = AppPaths::from_root(&state_dir);
+    paths.ensure_dirs().unwrap();
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-fuse-safety").unwrap();
+    let mounts =
+        MountTable::from_proc_mountinfo().unwrap_or_else(|_| MountTable::from_mount_points(["/"]));
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "4000",
+        "BoxSafety",
+        SyncMode::OnlineOnly,
+        &mount_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let orig_report = b"original-report-v1".to_vec();
+    let orig_src = b"clean-source-payload".to_vec();
+    let orig_dst = b"original-dst-payload".to_vec();
+    let uploads_fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let new_file_uploads = Arc::new(AtomicUsize::new(0));
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/4000/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 3,
+            "entries": [
+                {
+                    "type": "file",
+                    "id": "f_displaced",
+                    "name": "report.txt",
+                    "etag": "1",
+                    "size": orig_report.len(),
+                    "sha1": sha1_hex(&orig_report),
+                    "modified_at": "2026-12-20T12:00:00Z"
+                },
+                {
+                    "type": "file",
+                    "id": "f_src",
+                    "name": "src.txt",
+                    "etag": "1",
+                    "size": orig_src.len(),
+                    "sha1": sha1_hex(&orig_src),
+                    "modified_at": "2026-12-20T12:00:00Z"
+                },
+                {
+                    "type": "file",
+                    "id": "f_dst",
+                    "name": "dst.txt",
+                    "etag": "1",
+                    "size": orig_dst.len(),
+                    "sha1": sha1_hex(&orig_dst),
+                    "modified_at": "2026-12-20T12:00:00Z"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f_displaced/content"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"1\"")
+                .set_body_bytes(orig_report.clone()),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f_src/content"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"1\"")
+                .set_body_bytes(orig_src.clone()),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f_dst/content"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"1\"")
+                .set_body_bytes(orig_dst.clone()),
+        )
+        .mount(&server)
+        .await;
+
+    struct ToggleFailUploadResponder {
+        fail: Arc<std::sync::atomic::AtomicBool>,
+        new_uploads: Arc<AtomicUsize>,
+    }
+    impl Respond for ToggleFailUploadResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let p = request.url.path();
+            if p == "/api/2.0/files/content" {
+                self.new_uploads.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.fail.load(Ordering::SeqCst) {
+                return ResponseTemplate::new(503);
+            }
+            let fid = if p.contains("f_displaced") {
+                "f_displaced"
+            } else if p.contains("f_dst") {
+                "f_dst"
+            } else {
+                "f_new_uploaded"
+            };
+            ResponseTemplate::new(201).set_body_json(json!({
+                "entries": [{
+                    "type": "file",
+                    "id": fid,
+                    "name": "uploaded.txt",
+                    "etag": "2",
+                    "size": 16,
+                    "sha1": "0000000000000000000000000000000000000000",
+                    "parent": { "id": "4000", "type": "folder" }
+                }]
+            }))
+        }
+    }
+
+    for upload_path in [
+        "/api/2.0/files/content",
+        "/api/2.0/files/f_displaced/content",
+        "/api/2.0/files/f_dst/content",
+    ] {
+        Mock::given(method("POST"))
+            .and(path(upload_path))
+            .respond_with(ToggleFailUploadResponder {
+                fail: Arc::clone(&uploads_fail),
+                new_uploads: Arc::clone(&new_file_uploads),
+            })
+            .mount(&server)
+            .await;
+    }
+
+    Mock::given(method("PUT"))
+        .and(path("/2.0/files/f_displaced"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "file",
+            "id": "f_displaced",
+            "name": "report_renamed.txt",
+            "etag": "1",
+            "size": 24,
+            "parent": { "id": "4000", "type": "folder" }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("OPTIONS"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [{ "url": format!("{}/realtime", server.uri()) }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/realtime"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(30))
+                .set_body_json(json!({ "message": "reconnect" })),
+        )
+        .mount(&server)
+        .await;
+
+    let env = make_test_env(paths.clone(), real_home, "machine-fuse-safety");
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.notifier_override = Some(Arc::new(RecordingNotifier::default()));
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.use_live_mount_table = true;
+    cfg.mount_config = OnlineOnlyMountConfig {
+        dir_cache_ttl: Duration::from_secs(60),
+        new_file_flush_coalesce: Duration::from_millis(20),
+        ..OnlineOnlyMountConfig::default()
+    };
+    let daemon = start_daemon(cfg).await.unwrap();
+
+    // Wait for FUSE mount readiness
+    for _ in 0..80 {
+        if mount_dir.join("report.txt").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(mount_dir.join("report.txt").exists());
+
+    // 1. Displaced open inode close MUST NOT delete active dirty edits of a rebound `box_id`!
+    let m1 = mount_dir.clone();
+    let new_report_bytes = b"edited-and-renamed-report-v2".to_vec();
+    let new_report_clone = new_report_bytes.clone();
+    tokio::task::spawn_blocking(move || {
+        // Hold old `report.txt` inode open while atomic editor save replaces it, then rename it!
+        let old_fd = fs::File::open(m1.join("report.txt")).unwrap();
+        let tmp_save = m1.join(".report.txt.swp");
+        fs::write(&tmp_save, &new_report_clone).unwrap();
+        fs::rename(&tmp_save, m1.join("report.txt")).unwrap();
+        // Now rename `report.txt` -> `report_renamed.txt` so old `rel_path` ("report.txt") is empty,
+        // while `by_box_id["f_displaced"]` points to `report_renamed.txt`'s new inode!
+        fs::rename(m1.join("report.txt"), m1.join("report_renamed.txt")).unwrap();
+        // Closing `old_fd` MUST NOT discard dirty staging for `f_displaced`!
+        drop(old_fd);
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let m1_read = mount_dir.clone();
+    let after_close =
+        tokio::task::spawn_blocking(move || fs::read(m1_read.join("report_renamed.txt")).unwrap())
+            .await
+            .unwrap();
+    assert_eq!(
+        after_close, new_report_bytes,
+        "closing displaced old inode must preserve rebound box_id dirty edits"
+    );
+
+    // 2. Dirty file renamed into ignored scratch path while open for writing MUST keep writer alive!
+    let m2 = mount_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut wf = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(m2.join("draft_open.txt"))
+            .unwrap();
+        wf.write_all(b"part1-").unwrap();
+        fs::rename(m2.join("draft_open.txt"), m2.join(".draft_open.swp")).unwrap();
+        wf.write_all(b"part2").unwrap();
+        drop(wf);
+        let content = fs::read(m2.join(".draft_open.swp")).unwrap();
+        assert_eq!(content, b"part1-part2");
+    })
+    .await
+    .unwrap();
+
+    // 3. Clean `RemoteFile` rename overwriting dirty `dst.txt` while offline MUST fail WITHOUT destroying `dst.txt`'s edits!
+    let m3 = mount_dir.clone();
+    let precious_dst = b"precious-uncommitted-dst-edits".to_vec();
+    let precious_c = precious_dst.clone();
+    tokio::task::spawn_blocking(move || {
+        fs::write(m3.join("dst.txt"), &precious_c).unwrap();
+        let rename_res = fs::rename(m3.join("src.txt"), m3.join("dst.txt"));
+        assert!(
+            rename_res.is_err(),
+            "offline rename overwrite over dirty dst must fail with EIO"
+        );
+        assert_eq!(
+            fs::read(m3.join("dst.txt")).unwrap(),
+            precious_c,
+            "failed overwrite must NOT destroy destination's uncommitted dirty edits"
+        );
+    })
+    .await
+    .unwrap();
+
+    // 4. Unlinking a local dirty file while a read-only handle is open discards the SQLite dirty row
+    //    immediately (preventing background flushes from uploading it) while letting the reader drain!
+    let m4 = mount_dir.clone();
+    let ephemeral_bytes = b"must-never-upload-after-unlink".to_vec();
+    let eph_c = ephemeral_bytes.clone();
+    let open_reader = tokio::task::spawn_blocking(move || {
+        fs::write(m4.join("ephemeral.txt"), &eph_c).unwrap();
+        let reader = fs::File::open(m4.join("ephemeral.txt")).unwrap();
+        fs::remove_file(m4.join("ephemeral.txt")).unwrap();
+        assert!(!m4.join("ephemeral.txt").exists());
+        reader
+    })
+    .await
+    .unwrap();
+
+    // Verify SQLite dirty row is ALREADY gone while `open_reader` is still held open!
+    let check_store = StateStore::open_in_app_paths(&paths).unwrap();
+    assert!(
+        check_store
+            .get_dirty_staging_by_rel_path(root.id, "ephemeral.txt")
+            .unwrap()
+            .is_none(),
+        "op_unlink must discard SQLite dirty row immediately even while read-only FD is open"
+    );
+
+    // Enable uploads & verify the open reader STILL drains 100% of bytes and 0 new-file uploads occur!
+    uploads_fail.store(false, Ordering::SeqCst);
+    let uploads_before = new_file_uploads.load(Ordering::SeqCst);
+    let drained = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut reader = open_reader;
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).unwrap();
+        buf
+    })
+    .await
+    .unwrap();
+    assert_eq!(drained, ephemeral_bytes);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        new_file_uploads.load(Ordering::SeqCst),
+        uploads_before,
+        "unlinked local dirty file must never be uploaded to Box"
+    );
+
+    daemon.shutdown();
+    daemon.wait().await;
+}

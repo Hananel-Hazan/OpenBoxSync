@@ -1,4 +1,6 @@
+use crate::desktop_args::xml_escape;
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -388,14 +390,149 @@ pub fn remove_dir_all_with_lock_retry(path: &Path) -> io::Result<()> {
     retry_on_lock_io(|| fs::remove_dir_all(&target))
 }
 
+/// Static PowerShell script used on Windows to display Toast notifications.
+///
+/// All dynamic values (`OBS_TOAST_XML`, `OBS_TOAST_TAG`, `OBS_TOAST_APP_ID`) are passed via child
+/// process environment variables rather than interpolated into `-Command`, eliminating PowerShell
+/// quoting/injection vectors (including Windows PowerShell 5.1 Unicode typographic quotes).
+pub const WINDOWS_TOAST_PS_SCRIPT: &str = "\
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+$xml.LoadXml($env:OBS_TOAST_XML); \
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+if ($env:OBS_TOAST_TAG) { $toast.Tag = $env:OBS_TOAST_TAG; $toast.Group = 'obs' }; \
+try { [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:OBS_TOAST_APP_ID).Show($toast) } \
+catch { [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast) }";
+
+pub const OBS_TOAST_XML_ENV: &str = "OBS_TOAST_XML";
+pub const OBS_TOAST_TAG_ENV: &str = "OBS_TOAST_TAG";
+pub const OBS_TOAST_APP_ID_ENV: &str = "OBS_TOAST_APP_ID";
+
+/// Static PowerShell script used on Windows to open a native `FolderBrowserDialog`.
+///
+/// All dynamic values (`OBS_PICKER_TITLE`, `OBS_PICKER_INITIAL`) are passed via child process
+/// environment variables so untrusted directory names or titles are never parsed by PowerShell.
+/// Guards `UseDescriptionForTitle` via `PSObject.Properties` for Windows PowerShell 5.1 (.NET 4.x)
+/// compatibility.
+pub const WINDOWS_DIR_PICKER_PS_SCRIPT: &str = "\
+Add-Type -AssemblyName System.Windows.Forms; \
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; \
+$dlg.Description = $env:OBS_PICKER_TITLE; \
+if ($dlg.PSObject.Properties['UseDescriptionForTitle']) { $dlg.UseDescriptionForTitle = $true }; \
+if ($env:OBS_PICKER_INITIAL) { $dlg.SelectedPath = $env:OBS_PICKER_INITIAL }; \
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+Write-Output $dlg.SelectedPath }";
+
+pub const OBS_PICKER_TITLE_ENV: &str = "OBS_PICKER_TITLE";
+pub const OBS_PICKER_INITIAL_ENV: &str = "OBS_PICKER_INITIAL";
+
+fn strip_illegal_xml10_control_chars(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            let code = c as u32;
+            code == 0x09 || code == 0x0A || code == 0x0D || code >= 0x20
+        })
+        .collect()
+}
+
+/// Sanitizes a Windows Toast notification `Tag` identifier (`<= 16` ASCII `[A-Za-z0-9_-]`).
+pub fn sanitize_windows_toast_tag(raw: &str) -> String {
+    let mut out = String::with_capacity(16);
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+        if out.len() >= 16 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        "obs".to_string()
+    } else {
+        out
+    }
+}
+
+/// Builds XML-escaped `ToastGeneric` payload for `Windows.Data.Xml.Dom.XmlDocument::LoadXml`.
+pub fn build_windows_toast_xml(title: &str, body: &str) -> String {
+    let safe_title = xml_escape(&strip_illegal_xml10_control_chars(title));
+    let safe_body = xml_escape(&strip_illegal_xml10_control_chars(body));
+    format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{safe_title}</text><text>{safe_body}</text></binding></visual></toast>"
+    )
+}
+
+/// Returns the static Windows Toast PowerShell script alongside the environment variables carrying
+/// all dynamic toast fields (explicitly overriding `OBS_TOAST_TAG` to empty when unset).
+pub fn build_windows_toast_command_parts(
+    title: &str,
+    body: &str,
+    slot_key: Option<&str>,
+    app_id: &str,
+) -> (&'static str, [(&'static str, String); 3]) {
+    let xml = build_windows_toast_xml(title, body);
+    let tag = slot_key.map(sanitize_windows_toast_tag).unwrap_or_default();
+    (
+        WINDOWS_TOAST_PS_SCRIPT,
+        [
+            (OBS_TOAST_XML_ENV, xml),
+            (OBS_TOAST_TAG_ENV, tag),
+            (OBS_TOAST_APP_ID_ENV, app_id.to_string()),
+        ],
+    )
+}
+
+/// Returns the static Windows directory picker PowerShell script alongside the environment
+/// variables carrying `title` and optional existing `initial_dir`.
+pub fn build_windows_dir_picker_command_parts(
+    title: &str,
+    initial_dir: Option<&Path>,
+) -> (&'static str, [(&'static str, OsString); 2]) {
+    let initial = initial_dir
+        .map(|d| d.as_os_str().to_os_string())
+        .unwrap_or_default();
+    (
+        WINDOWS_DIR_PICKER_PS_SCRIPT,
+        [
+            (OBS_PICKER_TITLE_ENV, OsString::from(title)),
+            (OBS_PICKER_INITIAL_ENV, initial),
+        ],
+    )
+}
+
+fn is_path_absolute_any_os(path: &Path) -> bool {
+    if path.is_absolute() {
+        return true;
+    }
+    let raw = path.to_string_lossy();
+    let b = raw.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+        || raw.starts_with(r"\\")
+}
+
 /// Derives a deterministic, collision-resistant Windows Named Pipe path
 /// (`\\.\pipe\openboxsync-<24-hex>`) from an IPC endpoint / state-root `socket_path`.
 ///
-/// Normalizes path separators and case (ASCII lowercase) so `C:\Users\Alice\state\run.sock`
-/// and `c:/users/alice/state/run.sock` always map to the exact same Named Pipe.
+/// Resolves relative paths against `std::env::current_dir()`, canonicalizes an existing parent
+/// directory (expanding Windows 8.3 short names and stripping `\\?\` verbatim prefixes) before
+/// re-joining `file_name()`, and normalizes separators and ASCII case so equivalent paths always
+/// map to the exact same Named Pipe.
 pub fn windows_pipe_name_for_path(socket_path: &Path) -> String {
+    let rooted = if !is_path_absolute_any_os(socket_path) {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(socket_path),
+            Err(_) => socket_path.to_path_buf(),
+        }
+    } else {
+        socket_path.to_path_buf()
+    };
+
     let mut normalized = PathBuf::new();
-    for comp in socket_path.components() {
+    for comp in rooted.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -404,7 +541,20 @@ pub fn windows_pipe_name_for_path(socket_path: &Path) -> String {
             other => normalized.push(other.as_os_str()),
         }
     }
-    let canonical = strip_windows_extended_prefix(&normalized.to_string_lossy())
+
+    let resolved = match (normalized.parent(), normalized.file_name()) {
+        (Some(parent), Some(file_name)) if !parent.as_os_str().is_empty() && parent.exists() => {
+            match fs::canonicalize(parent) {
+                Ok(canon_parent) => {
+                    strip_windows_extended_prefix_path(&canon_parent).join(file_name)
+                }
+                Err(_) => normalized,
+            }
+        }
+        _ => normalized,
+    };
+
+    let canonical = strip_windows_extended_prefix(&resolved.to_string_lossy())
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_ascii_lowercase();
@@ -662,6 +812,107 @@ mod tests {
         assert!(p1.starts_with(r"\\.\pipe\openboxsync-"));
         assert_eq!(p1, p2);
         assert_ne!(p1, p3);
+    }
+
+    #[test]
+    fn test_windows_pipe_name_relative_and_absolute_equivalence() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            windows_pipe_name_for_path(Path::new("run.sock")),
+            windows_pipe_name_for_path(&cwd.join("run.sock"))
+        );
+        assert_eq!(
+            windows_pipe_name_for_path(Path::new("./nonexistent-obs-state/run.sock")),
+            windows_pipe_name_for_path(&cwd.join("nonexistent-obs-state").join("run.sock"))
+        );
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let direct = state_dir.join("run.sock");
+        let dotted = state_dir.join("..").join("state").join("run.sock");
+        assert_eq!(
+            windows_pipe_name_for_path(&direct),
+            windows_pipe_name_for_path(&dotted)
+        );
+    }
+
+    #[test]
+    fn test_windows_powershell_scripts_isolate_unicode_quotes_and_metacharacters() {
+        let hostile_title =
+            "Shared \u{2018}file\u{2019} \u{201A}$(calc.exe)\u{201B}; `whoami` <tag>&\"'";
+        let hostile_body = "Path C:\\Box\\\u{2018}; Start-Process calc #\u{2019} `n $(1+1) & <ok>";
+        let hostile_slot = "slot\u{2018}';calc";
+
+        let (toast_script, toast_env) = build_windows_toast_command_parts(
+            hostile_title,
+            hostile_body,
+            Some(hostile_slot),
+            "OpenBoxSync.Desktop",
+        );
+        assert_eq!(toast_script, WINDOWS_TOAST_PS_SCRIPT);
+        for forbidden in [
+            "\u{2018}",
+            "\u{2019}",
+            "\u{201A}",
+            "\u{201B}",
+            "calc.exe",
+            "whoami",
+            "Start-Process",
+            "$(",
+            "`",
+            "SuppressPopup",
+        ] {
+            assert!(
+                !toast_script.contains(forbidden),
+                "toast script must never contain dynamic/forbidden token `{forbidden}`"
+            );
+        }
+        assert!(toast_script.contains("$env:OBS_TOAST_XML"));
+        assert!(toast_script.contains("$env:OBS_TOAST_TAG"));
+        assert!(toast_script.contains("$env:OBS_TOAST_APP_ID"));
+
+        let xml_val = &toast_env[0].1;
+        assert_eq!(toast_env[0].0, OBS_TOAST_XML_ENV);
+        assert!(xml_val.contains("&lt;tag&gt;&amp;&quot;&apos;"));
+        assert!(xml_val.contains('\u{2018}'));
+        assert_eq!(toast_env[1].0, OBS_TOAST_TAG_ENV);
+        assert!(toast_env[1]
+            .1
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert_eq!(
+            toast_env[2],
+            (OBS_TOAST_APP_ID_ENV, "OpenBoxSync.Desktop".to_string())
+        );
+
+        let (_, no_slot_env) =
+            build_windows_toast_command_parts("Title", "Body", None, "OpenBoxSync.Desktop");
+        assert_eq!(no_slot_env[1], (OBS_TOAST_TAG_ENV, String::new()));
+
+        let hostile_dir = Path::new("C:\\Users\\Alice\\\u{2018}; $(calc.exe) `id`\u{2019}");
+        let (picker_script, picker_env) =
+            build_windows_dir_picker_command_parts(hostile_title, Some(hostile_dir));
+        assert_eq!(picker_script, WINDOWS_DIR_PICKER_PS_SCRIPT);
+        for forbidden in [
+            "\u{2018}", "\u{2019}", "\u{201A}", "\u{201B}", "calc.exe", "whoami", "$(", "`",
+            "Alice",
+        ] {
+            assert!(
+                !picker_script.contains(forbidden),
+                "picker script must never contain dynamic/forbidden token `{forbidden}`"
+            );
+        }
+        assert!(picker_script.contains("$env:OBS_PICKER_TITLE"));
+        assert!(picker_script.contains("$env:OBS_PICKER_INITIAL"));
+        assert!(
+            picker_script.contains("PSObject.Properties['UseDescriptionForTitle']"),
+            "picker script must guard UseDescriptionForTitle for PowerShell 5.1 compatibility"
+        );
+        assert_eq!(picker_env[0].0, OBS_PICKER_TITLE_ENV);
+        assert_eq!(picker_env[0].1, OsString::from(hostile_title));
+        assert_eq!(picker_env[1].0, OBS_PICKER_INITIAL_ENV);
+        assert_eq!(picker_env[1].1, hostile_dir.as_os_str());
     }
 
     #[test]

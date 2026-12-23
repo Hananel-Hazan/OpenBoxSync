@@ -1301,21 +1301,6 @@ impl StateStore {
         tx.commit()?;
         Ok(updated)
     }
-
-    /// Resets any `dirty_staging_files` left in `uploading` state after an unexpected shutdown or
-    /// crash back to `pending_upload` so Online-Only file edits resume uploading cleanly on restart.
-    pub fn reset_uploading_dirty_staging_to_pending(&self) -> Result<usize, DbError> {
-        let conn = self.lock_conn();
-        let _hint = self.may_have_dirty_staging.begin_write_guard();
-        let now = format_utc(Utc::now());
-        let n = conn.execute(
-            "UPDATE dirty_staging_files
-             SET dirty_state = 'pending_upload', updated_at = ?1
-             WHERE dirty_state = 'uploading';",
-            [&now],
-        )?;
-        Ok(n)
-    }
 }
 
 pub(super) fn row_to_pinned_item(row: &rusqlite::Row<'_>) -> Result<PinnedItem, DbError> {

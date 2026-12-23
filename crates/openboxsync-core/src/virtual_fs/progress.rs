@@ -62,7 +62,27 @@ impl HydrationProgressTracker {
         let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .get(box_file_id)
-            .is_some_and(|e| !e.notified_done && !e.cancelled)
+            .is_some_and(|e| e.active_reads > 0 && !e.notified_done && !e.cancelled)
+    }
+
+    /// Returns `true` while an open file-handle hydration session exists and has not finished
+    /// (including between sequential FUSE read chunks or while cancelled before final `release`).
+    pub fn has_open_session(&self, box_file_id: &str) -> bool {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(box_file_id).is_some_and(|e| !e.notified_done)
+    }
+
+    /// Removes stale cancelled entries that have zero active readers and have been idle for at
+    /// least `max_idle` (guarding against permanently stuck cancellations if a handle never calls
+    /// [`Self::remove`]).
+    pub fn prune_stale_cancelled(&self, max_idle: Duration) {
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, e| {
+            !(e.cancelled
+                && e.active_reads == 0
+                && now.saturating_duration_since(e.last_activity) >= max_idle)
+        });
     }
 
     /// Registers or joins an active hydration read for `spec`. Returns `Err(HydrationCancelledError)`
@@ -75,6 +95,14 @@ impl HydrationProgressTracker {
     {
         let immediate_legacy = min_elapsed.is_zero();
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        // Drop any stale cancelled entries with zero active readers so a forgotten handle can
+        // never permanently wedge future reads of the same Box file.
+        let now_prune = Instant::now();
+        guard.retain(|_, e| {
+            !(e.cancelled
+                && e.active_reads == 0
+                && now_prune.saturating_duration_since(e.last_activity) >= Duration::from_secs(5))
+        });
         if let Some(existing) = guard.get_mut(&spec.box_file_id) {
             if existing.cancelled {
                 return Err(HydrationCancelledError);
@@ -115,11 +143,14 @@ impl HydrationProgressTracker {
         Ok((rx, event))
     }
 
-    pub fn finish_read_scope(&self, box_file_id: &str) {
+    pub fn finish_read_scope(&self, box_file_id: &str) -> usize {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get_mut(box_file_id) {
             entry.active_reads = entry.active_reads.saturating_sub(1);
             entry.last_activity = Instant::now();
+            entry.active_reads
+        } else {
+            0
         }
     }
 
@@ -204,6 +235,7 @@ impl HydrationProgressTracker {
             entry.cancelled = true;
             let _ = entry.cancel_tx.send(true);
         }
+        guard.retain(|_, e| e.active_reads > 0);
     }
 
     pub fn remove(&self, box_file_id: &str) {
@@ -223,5 +255,58 @@ impl HydrationProgressTracker {
             })
             .map(|(k, _)| k.clone())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_spec(box_file_id: &str) -> RemoteFileSpec {
+        RemoteFileSpec {
+            sync_root_id: 1,
+            box_file_id: box_file_id.to_string(),
+            parent_box_id: "0".to_string(),
+            rel_path: format!("Docs/{box_file_id}.bin"),
+            size: 10 * 1024 * 1024,
+            sha1: None,
+            etag: Some("1".to_string()),
+            content_modified_at: None,
+        }
+    }
+
+    #[test]
+    fn test_progress_tracks_active_reads_and_cleans_cancelled_entry_on_last_scope_exit() {
+        let tracker = HydrationProgressTracker::new();
+        let spec = sample_spec("f-cancel");
+        let delay = Duration::from_secs(2);
+
+        let (_rx1, _) = tracker.begin_or_join_read(&spec, delay).unwrap();
+        let (_rx2, _) = tracker.begin_or_join_read(&spec, delay).unwrap();
+        assert!(tracker.is_in_progress(&spec.box_file_id));
+
+        assert!(tracker.cancel_file(&spec.box_file_id).is_some());
+        assert!(!tracker.is_in_progress(&spec.box_file_id));
+
+        // While one active read still remains, cancelled state stays sticky.
+        assert_eq!(tracker.finish_read_scope(&spec.box_file_id), 1);
+        assert!(tracker.begin_or_join_read(&spec, delay).is_err());
+
+        // When the final active read exits, `active_reads` reaches 0; `has_open_session` stays
+        // sticky for trailing pipelined FUSE reads until `remove` or stale-cancelled cleanup runs.
+        assert_eq!(tracker.finish_read_scope(&spec.box_file_id), 0);
+        assert!(tracker.has_open_session(&spec.box_file_id));
+        tracker.prune_stale_cancelled(Duration::ZERO);
+        assert!(!tracker.has_open_session(&spec.box_file_id));
+        let (_rx3, _) = tracker.begin_or_join_read(&spec, delay).unwrap();
+        assert!(tracker.is_in_progress(&spec.box_file_id));
+        assert_eq!(tracker.finish_read_scope(&spec.box_file_id), 0);
+        assert!(
+            !tracker.is_in_progress(&spec.box_file_id),
+            "is_in_progress must be false once active_reads reaches 0"
+        );
+        assert!(tracker.has_open_session(&spec.box_file_id));
+        tracker.remove(&spec.box_file_id);
+        assert!(!tracker.has_open_session(&spec.box_file_id));
     }
 }

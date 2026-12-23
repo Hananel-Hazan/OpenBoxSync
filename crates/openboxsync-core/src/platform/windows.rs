@@ -1,5 +1,7 @@
 use crate::paths::RealUserHome;
-use crate::platform::fs_safety::{to_os_fs_path, windows_pipe_name_for_path, FileIdentity};
+use crate::platform::fs_safety::{
+    build_windows_dir_picker_command_parts, to_os_fs_path, windows_pipe_name_for_path, FileIdentity,
+};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -21,9 +23,9 @@ use tokio::net::windows::named_pipe::{
 use tokio::sync::Mutex as AsyncMutex;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_IO_PENDING,
-    ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE,
-    MAX_PATH, STILL_ACTIVE,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+    ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES, ERROR_PIPE_BUSY, HANDLE,
+    INVALID_HANDLE_VALUE, MAX_PATH, STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -129,18 +131,32 @@ fn current_user_sid_string() -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
 
-    let mut buf = vec![0u8; needed as usize];
+    if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GetTokenInformation(TokenUser) returned buffer size smaller than TOKEN_USER",
+        ));
+    }
+
+    let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+    let buf_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
     let ok = unsafe {
         GetTokenInformation(
             token,
             TokenUser,
             buf.as_mut_ptr().cast(),
-            needed,
+            buf_bytes,
             &mut needed,
         )
     };
     if ok == 0 {
         return Err(io::Error::last_os_error());
+    }
+    if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GetTokenInformation(TokenUser) returned truncated TOKEN_USER buffer",
+        ));
     }
 
     let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
@@ -818,7 +834,7 @@ pub fn write_windows_autostart_value(command_line: &str) -> io::Result<()> {
             0,
             ptr::null(),
             0,
-            KEY_SET_VALUE,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
             ptr::null(),
             &mut hkey,
             ptr::null_mut(),
@@ -857,12 +873,15 @@ pub fn remove_windows_autostart_value() -> io::Result<bool> {
             HKEY_CURRENT_USER,
             subkey_w.as_ptr(),
             0,
-            KEY_SET_VALUE | KEY_READ,
+            KEY_SET_VALUE | KEY_READ | KEY_WOW64_64KEY,
             &mut hkey,
         )
     };
-    if rc != 0 {
+    if rc == ERROR_FILE_NOT_FOUND {
         return Ok(false);
+    }
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc as i32));
     }
     let val_name_w = to_wide_null(WINDOWS_RUN_VALUE_NAME);
     let rc_del = unsafe { RegDeleteValueW(hkey, val_name_w.as_ptr()) };
@@ -871,8 +890,7 @@ pub fn remove_windows_autostart_value() -> io::Result<bool> {
     }
     if rc_del == 0 {
         Ok(true)
-    } else if rc_del == 2 {
-        // ERROR_FILE_NOT_FOUND
+    } else if rc_del == ERROR_FILE_NOT_FOUND {
         Ok(false)
     } else {
         Err(io::Error::from_raw_os_error(rc_del as i32))
@@ -912,26 +930,8 @@ pub fn open_native_directory_picker_platform(
     title: &str,
     initial_dir: Option<&Path>,
 ) -> Option<io::Result<Option<PathBuf>>> {
-    let escaped_title = title.replace('\'', "''");
-    let init_clause = initial_dir
-        .filter(|d| d.is_dir())
-        .map(|d| {
-            let s = d.to_string_lossy().replace('\'', "''");
-            format!("$dlg.SelectedPath = '{s}';")
-        })
-        .unwrap_or_default();
-
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; \
-         $dlg = New-Object System.Windows.Forms.FolderBrowserDialog; \
-         $dlg.Description = '{escaped_title}'; \
-         $dlg.UseDescriptionForTitle = $true; \
-         {init_clause} \
-         if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-             Write-Output $dlg.SelectedPath \
-         }}"
-    );
+    let existing_initial = initial_dir.filter(|d| d.is_dir());
+    let (script, env_vars) = build_windows_dir_picker_command_parts(title, existing_initial);
 
     let mut cmd = Command::new("powershell.exe");
     cmd.arg("-NoProfile")
@@ -939,6 +939,7 @@ pub fn open_native_directory_picker_platform(
         .arg("-STA")
         .arg("-Command")
         .arg(script)
+        .envs(env_vars)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

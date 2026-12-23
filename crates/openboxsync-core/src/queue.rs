@@ -291,8 +291,10 @@ impl TwoLaneExecutor {
         T: Send + 'static,
         E: Send + 'static,
     {
-        self.execute_all_with_cancel(tasks, None, || unreachable!("no cancel signal"))
-            .await
+        self.execute_all_with_cancel(tasks, None, || {
+            panic!("internal error: cancel callback invoked without a cancel signal")
+        })
+        .await
     }
 
     /// Runs a heterogeneous batch of `(TransferLane, Future)` tasks across both lanes concurrently
@@ -347,23 +349,27 @@ impl TwoLaneExecutor {
 
         let max_fast_window = self.config.fast_lane_workers.max(1).saturating_mul(2);
         let max_heavy_window = self.config.heavy_lane_workers.max(1).saturating_mul(2);
-        let mut fast_spawned = 0usize;
-        let mut heavy_spawned = 0usize;
-        let mut set: JoinSet<(usize, TransferLane, Result<T, E>)> = JoinSet::new();
+        let fast_spawned = Arc::new(AtomicUsize::new(0));
+        let heavy_spawned = Arc::new(AtomicUsize::new(0));
+        let mut set: JoinSet<(usize, Result<T, E>)> = JoinSet::new();
         let mut ordered: Vec<Option<Result<T, E>>> = (0..count).map(|_| None).collect();
 
-        let spawn_lane_task = |set: &mut JoinSet<(usize, TransferLane, Result<T, E>)>,
+        let spawn_lane_task = |set: &mut JoinSet<(usize, Result<T, E>)>,
                                exec: TwoLaneExecutor,
                                lane: TransferLane,
+                               spawned_counter: &Arc<AtomicUsize>,
                                idx: usize,
                                fut: F,
                                cancel_opt: Option<CancelSignal>,
                                on_cancel: C| {
+            spawned_counter.fetch_add(1, Ordering::SeqCst);
+            let lane_guard = SpawnedLaneGuard(Arc::clone(spawned_counter));
             set.spawn(async move {
+                let _lane_guard = lane_guard;
                 let res = exec
                     .run_in_lane_cancellable(lane, cancel_opt.as_ref(), on_cancel, fut)
                     .await;
-                (idx, lane, res)
+                (idx, res)
             });
         };
 
@@ -378,30 +384,30 @@ impl TwoLaneExecutor {
                     ordered[idx] = Some(Err(on_cancelled()));
                 }
             } else {
-                while fast_spawned < max_fast_window {
+                while fast_spawned.load(Ordering::SeqCst) < max_fast_window {
                     let Some((idx, fut)) = fast_pending.pop_front() else {
                         break;
                     };
-                    fast_spawned += 1;
                     spawn_lane_task(
                         &mut set,
                         self.clone(),
                         TransferLane::Fast,
+                        &fast_spawned,
                         idx,
                         fut,
                         cancel_owned.clone(),
                         on_cancelled.clone(),
                     );
                 }
-                while heavy_spawned < max_heavy_window {
+                while heavy_spawned.load(Ordering::SeqCst) < max_heavy_window {
                     let Some((idx, fut)) = heavy_pending.pop_front() else {
                         break;
                     };
-                    heavy_spawned += 1;
                     spawn_lane_task(
                         &mut set,
                         self.clone(),
                         TransferLane::Heavy,
+                        &heavy_spawned,
                         idx,
                         fut,
                         cancel_owned.clone(),
@@ -413,18 +419,33 @@ impl TwoLaneExecutor {
             let Some(joined) = set.join_next().await else {
                 break;
             };
-            if let Ok((idx, lane, res)) = joined {
-                match lane {
-                    TransferLane::Fast => fast_spawned = fast_spawned.saturating_sub(1),
-                    TransferLane::Heavy => heavy_spawned = heavy_spawned.saturating_sub(1),
+            match joined {
+                Ok((idx, res)) => {
+                    ordered[idx] = Some(res);
                 }
-                ordered[idx] = Some(res);
+                Err(join_err) => {
+                    if join_err.is_panic() {
+                        std::panic::resume_unwind(join_err.into_panic());
+                    }
+                    if cancel.is_none() {
+                        panic!("spawned transfer task aborted unexpectedly: {join_err}");
+                    }
+                }
             }
         }
 
         ordered
             .into_iter()
-            .map(|item| item.unwrap_or_else(|| Err(on_cancelled())))
+            .map(|item| match item {
+                Some(res) => res,
+                None => {
+                    if cancel.is_some() {
+                        Err(on_cancelled())
+                    } else {
+                        panic!("spawned transfer task exited without producing a result")
+                    }
+                }
+            })
             .collect()
     }
 
@@ -432,12 +453,98 @@ impl TwoLaneExecutor {
     /// via `make_fut` ONLY when a bounded window slot opens and streaming each result directly
     /// into `on_result` without pre-allocating millions of unpolled async futures or a full
     /// `Vec<Result<T, E>>` in memory.
+    ///
+    /// Propagates any worker task panic rather than masquerading it as cancellation. Use
+    /// [`Self::execute_all_lazy_streaming_cancellable_with_panic`] to convert worker panics into
+    /// domain errors instead of unwinding.
     pub async fn execute_all_lazy_streaming_cancellable<I, Item, MakeFut, F, T, E, C, R>(
+        &self,
+        items: I,
+        make_fut: MakeFut,
+        cancel: Option<&CancelSignal>,
+        on_cancelled: C,
+        on_result: R,
+    ) where
+        I: IntoIterator<Item = (TransferLane, Item)>,
+        MakeFut: FnMut(Item) -> F,
+        F: Future<Output = Result<T, E>> + Send + 'static,
+        T: Send + 'static,
+        E: Send + 'static,
+        C: Fn() -> E + Send + Sync + Clone + 'static,
+        R: FnMut(Result<T, E>),
+    {
+        let on_cancel_join = on_cancelled.clone();
+        self.execute_all_lazy_streaming_inner(
+            items,
+            make_fut,
+            cancel,
+            on_cancelled,
+            move |join_err| {
+                if join_err.is_panic() {
+                    std::panic::resume_unwind(join_err.into_panic());
+                }
+                on_cancel_join()
+            },
+            on_result,
+        )
+        .await;
+    }
+
+    /// Executes a lazy streaming batch across both lanes, converting any spawned worker task
+    /// panic via `on_panic` instead of masquerading it as cancellation or unwinding the caller.
+    pub async fn execute_all_lazy_streaming_cancellable_with_panic<
+        I,
+        Item,
+        MakeFut,
+        F,
+        T,
+        E,
+        C,
+        P,
+        R,
+    >(
+        &self,
+        items: I,
+        make_fut: MakeFut,
+        cancel: Option<&CancelSignal>,
+        on_cancelled: C,
+        mut on_panic: P,
+        on_result: R,
+    ) where
+        I: IntoIterator<Item = (TransferLane, Item)>,
+        MakeFut: FnMut(Item) -> F,
+        F: Future<Output = Result<T, E>> + Send + 'static,
+        T: Send + 'static,
+        E: Send + 'static,
+        C: Fn() -> E + Send + Sync + Clone + 'static,
+        P: FnMut(String) -> E,
+        R: FnMut(Result<T, E>),
+    {
+        let on_cancel_join = on_cancelled.clone();
+        self.execute_all_lazy_streaming_inner(
+            items,
+            make_fut,
+            cancel,
+            on_cancelled,
+            move |join_err| {
+                if join_err.is_panic() {
+                    on_panic(join_err.to_string())
+                } else {
+                    on_cancel_join()
+                }
+            },
+            on_result,
+        )
+        .await;
+    }
+
+    async fn execute_all_lazy_streaming_inner<I, Item, MakeFut, F, T, E, C, J, R>(
         &self,
         items: I,
         mut make_fut: MakeFut,
         cancel: Option<&CancelSignal>,
         on_cancelled: C,
+        mut on_join_err: J,
         mut on_result: R,
     ) where
         I: IntoIterator<Item = (TransferLane, Item)>,
@@ -446,6 +553,7 @@ impl TwoLaneExecutor {
         T: Send + 'static,
         E: Send + 'static,
         C: Fn() -> E + Send + Sync + Clone + 'static,
+        J: FnMut(tokio::task::JoinError) -> E,
         R: FnMut(Result<T, E>),
     {
         let mut fast_pending = std::collections::VecDeque::new();
@@ -462,10 +570,10 @@ impl TwoLaneExecutor {
 
         let max_fast_window = self.config.fast_lane_workers.max(1).saturating_mul(2);
         let max_heavy_window = self.config.heavy_lane_workers.max(1).saturating_mul(2);
-        let mut fast_spawned = 0usize;
-        let mut heavy_spawned = 0usize;
+        let fast_spawned = Arc::new(AtomicUsize::new(0));
+        let heavy_spawned = Arc::new(AtomicUsize::new(0));
         let mut popped_since_shrink = 0usize;
-        let mut set: JoinSet<(TransferLane, Result<T, E>)> = JoinSet::new();
+        let mut set: JoinSet<Result<T, E>> = JoinSet::new();
         let cancel_owned = cancel.cloned();
 
         loop {
@@ -477,48 +585,48 @@ impl TwoLaneExecutor {
                     on_result(Err(on_cancelled()));
                 }
             } else {
-                while fast_spawned < max_fast_window {
+                while fast_spawned.load(Ordering::SeqCst) < max_fast_window {
                     let Some(item) = fast_pending.pop_front() else {
                         break;
                     };
                     popped_since_shrink += 1;
                     let fut = make_fut(item);
-                    fast_spawned += 1;
+                    fast_spawned.fetch_add(1, Ordering::SeqCst);
+                    let lane_guard = SpawnedLaneGuard(Arc::clone(&fast_spawned));
                     let exec = self.clone();
                     let cancel_opt = cancel_owned.clone();
                     let on_cancel = on_cancelled.clone();
                     set.spawn(async move {
-                        let res = exec
-                            .run_in_lane_cancellable(
-                                TransferLane::Fast,
-                                cancel_opt.as_ref(),
-                                on_cancel,
-                                fut,
-                            )
-                            .await;
-                        (TransferLane::Fast, res)
+                        let _lane_guard = lane_guard;
+                        exec.run_in_lane_cancellable(
+                            TransferLane::Fast,
+                            cancel_opt.as_ref(),
+                            on_cancel,
+                            fut,
+                        )
+                        .await
                     });
                 }
-                while heavy_spawned < max_heavy_window {
+                while heavy_spawned.load(Ordering::SeqCst) < max_heavy_window {
                     let Some(item) = heavy_pending.pop_front() else {
                         break;
                     };
                     popped_since_shrink += 1;
                     let fut = make_fut(item);
-                    heavy_spawned += 1;
+                    heavy_spawned.fetch_add(1, Ordering::SeqCst);
+                    let lane_guard = SpawnedLaneGuard(Arc::clone(&heavy_spawned));
                     let exec = self.clone();
                     let cancel_opt = cancel_owned.clone();
                     let on_cancel = on_cancelled.clone();
                     set.spawn(async move {
-                        let res = exec
-                            .run_in_lane_cancellable(
-                                TransferLane::Heavy,
-                                cancel_opt.as_ref(),
-                                on_cancel,
-                                fut,
-                            )
-                            .await;
-                        (TransferLane::Heavy, res)
+                        let _lane_guard = lane_guard;
+                        exec.run_in_lane_cancellable(
+                            TransferLane::Heavy,
+                            cancel_opt.as_ref(),
+                            on_cancel,
+                            fut,
+                        )
+                        .await
                     });
                 }
                 if popped_since_shrink >= 16_384 {
@@ -536,15 +644,11 @@ impl TwoLaneExecutor {
                 break;
             };
             match joined {
-                Ok((lane, res)) => {
-                    match lane {
-                        TransferLane::Fast => fast_spawned = fast_spawned.saturating_sub(1),
-                        TransferLane::Heavy => heavy_spawned = heavy_spawned.saturating_sub(1),
-                    }
+                Ok(res) => {
                     on_result(res);
                 }
-                Err(_) => {
-                    on_result(Err(on_cancelled()));
+                Err(join_err) => {
+                    on_result(Err(on_join_err(join_err)));
                 }
             }
         }
@@ -554,6 +658,14 @@ impl TwoLaneExecutor {
 struct InFlightGuard<'a>(&'a AtomicUsize);
 
 impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct SpawnedLaneGuard(Arc<AtomicUsize>);
+
+impl Drop for SpawnedLaneGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -834,6 +946,54 @@ mod tests {
         .await;
         assert_eq!(completed_count, 300);
         assert_eq!(completed_sum, (0..300usize).sum::<usize>());
+        assert_eq!(exec.metrics().fast_in_flight, 0);
+        assert_eq!(exec.metrics().heavy_in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn test_lazy_streaming_worker_panic_calls_on_panic_and_releases_lane_slots() {
+        let exec = TwoLaneExecutor::new(QueueConfig {
+            fast_lane_workers: 2,
+            heavy_lane_workers: 1,
+            heavy_threshold_bytes: 20 * 1024 * 1024,
+        });
+
+        let mut panic_errors = Vec::new();
+        let mut cancel_errors = 0usize;
+        let mut ok_values = Vec::new();
+
+        // Launch more tasks than the fast window (`2 * 2 = 4`) so that leaking a lane slot on
+        // panic would starve or hang the tail of the batch.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            exec.execute_all_lazy_streaming_cancellable_with_panic(
+                (0..12usize).map(|i| (TransferLane::Fast, i)),
+                |i| async move {
+                    if i == 1 || i == 2 {
+                        panic!("simulated worker panic on item {i}");
+                    }
+                    Ok::<usize, String>(i)
+                },
+                None,
+                || "cancelled".to_string(),
+                |msg| format!("panic:{msg}"),
+                |res| match res {
+                    Ok(v) => ok_values.push(v),
+                    Err(e) if e == "cancelled" => cancel_errors += 1,
+                    Err(e) => panic_errors.push(e),
+                },
+            ),
+        )
+        .await
+        .expect("worker panics must release lane counters and never deadlock remaining tasks");
+
+        assert_eq!(
+            cancel_errors, 0,
+            "worker panics must never masquerade as Cancelled"
+        );
+        assert_eq!(panic_errors.len(), 2);
+        assert!(panic_errors.iter().all(|e| e.starts_with("panic:")));
+        assert_eq!(ok_values.len(), 10);
         assert_eq!(exec.metrics().fast_in_flight, 0);
         assert_eq!(exec.metrics().heavy_in_flight, 0);
     }

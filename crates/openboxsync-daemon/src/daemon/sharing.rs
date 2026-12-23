@@ -565,8 +565,13 @@ impl DaemonController {
             };
 
             let local_dir = root_dir.join(&cur_rel);
-            let local_meta = std::fs::symlink_metadata(&local_dir).ok();
-            let ident = file_identity_for_path(&local_dir, local_meta.as_ref());
+            let (local_meta, ident) = tokio::task::spawn_blocking(move || {
+                let meta = std::fs::symlink_metadata(&local_dir).ok();
+                let id = file_identity_for_path(&local_dir, meta.as_ref());
+                (meta, id)
+            })
+            .await
+            .unwrap_or((None, None));
             let tracked_folder = TrackedItem {
                 box_id: created_or_found.id.clone(),
                 parent_box_id: Some(cur_parent_id.clone()),
@@ -800,8 +805,32 @@ impl DaemonController {
                         &format!("Uploading before {action_verb}..."),
                         &format!("Uploading unsynced changes for '{disp}' to Box first..."),
                     );
+                    self.ops.preempt_if_lower_priority_active(
+                        OP_PRIORITY_INTERACTIVE,
+                        PreemptReason::HigherPriority,
+                    );
+                    let _sync_guard = tokio::select! {
+                        biased;
+                        _ = self.shutdown_cancel.cancelled() => {
+                            return Err(("daemon_shutting_down", "Daemon is shutting down.".to_string()));
+                        }
+                        guard = self.sync_lock.lock() => guard,
+                    };
                     let _ = hyd.wait_for_active_uploads(None).await;
-                    for d_rel in dirty_matches {
+                    let remaining_dirty: Vec<String> = self
+                        .store
+                        .list_dirty_staging_for_root(root.id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|d| {
+                            matches!(
+                                d.dirty_state,
+                                DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
+                            ) && (d.rel_path == norm_rel || d.rel_path.starts_with(&prefix_slash))
+                        })
+                        .map(|d| d.rel_path)
+                        .collect();
+                    for d_rel in remaining_dirty {
                         if let Some(flushed) = self
                             .mount_manager
                             .flush_dirty_rel_path(root.id, &d_rel)
@@ -904,19 +933,41 @@ impl DaemonController {
 
         // Disk-backed root (`ActiveTwoWay`, `LowFreqClone`, `BackupUploadOnly`).
         let local_full = root_dir.join(&norm_rel);
-        let local_meta = std::fs::metadata(&local_full).map_err(|_| {
-            (
-                "not_found",
-                format!(
-                    "Local path '{}' does not exist on disk.",
-                    local_full.display()
-                ),
+        let (local_meta, ignore, is_ignored) = {
+            let store_c = Arc::clone(&self.store);
+            let root_c = root.clone();
+            let root_dir_c = root_dir.to_path_buf();
+            let norm_rel_c = norm_rel.clone();
+            let local_full_c = local_full.clone();
+            tokio::task::spawn_blocking(
+                move || -> Result<(std::fs::Metadata, IgnoreFilter, bool), (&'static str, String)> {
+                    let meta = std::fs::metadata(&local_full_c).map_err(|_| {
+                        (
+                            "not_found",
+                            format!(
+                                "Local path '{}' does not exist on disk.",
+                                local_full_c.display()
+                            ),
+                        )
+                    })?;
+                    let is_dir = meta.is_dir();
+                    let ig = load_ignore_filter_with_ancestors(
+                        &store_c,
+                        &root_c,
+                        &root_dir_c,
+                        &norm_rel_c,
+                    );
+                    let ignored =
+                        ig.should_ignore_local_with_disk_root(&root_dir_c, &norm_rel_c, is_dir);
+                    Ok((meta, ig, ignored))
+                },
             )
-        })?;
+            .await
+            .map_err(|e| ("internal_error", e.to_string()))??
+        };
         let is_dir = local_meta.is_dir();
 
-        let ignore = load_ignore_filter_with_ancestors(&self.store, &root, root_dir, &norm_rel);
-        if ignore.should_ignore_local_with_disk_root(root_dir, &norm_rel, is_dir) {
+        if is_ignored {
             return Err((
                 "path_ignored",
                 format!(
@@ -972,6 +1023,45 @@ impl DaemonController {
                 &format!("Uploading '{file_name}' to Box first..."),
             );
 
+            // Serialize upload-before-share mutations against `sync_lock` so concurrent syncs
+            // cannot race on `transfer_sessions` or `tracked_items`.
+            self.ops.preempt_if_lower_priority_active(
+                OP_PRIORITY_INTERACTIVE,
+                PreemptReason::HigherPriority,
+            );
+            let _sync_guard = tokio::select! {
+                biased;
+                _ = self.shutdown_cancel.cancelled() => {
+                    return Err(("daemon_shutting_down", "Daemon is shutting down.".to_string()));
+                }
+                guard = self.sync_lock.lock() => guard,
+            };
+
+            // Re-check tracked state under `sync_lock` in case a preempted sync just uploaded it.
+            let fresh_existing = self
+                .store
+                .get_tracked_item_by_rel_path(root.id, &norm_rel)
+                .map_err(|e| ("db_error", e.to_string()))?;
+            if let Some(ref tracked) = fresh_existing {
+                if tracked.item_type == ItemType::File
+                    && !tracked.box_id.is_empty()
+                    && tracked.sync_state == SyncState::Synced
+                    && tracked.size as u64 == local_meta.len()
+                    && tracked.local_mtime_ns == metadata_mtime_ns(&local_meta)
+                {
+                    return Ok(PreparedShareItem {
+                        local_path: Some(raw_path.to_string()),
+                        root_id: Some(root.id),
+                        box_id: tracked.box_id.clone(),
+                        parent_box_id: tracked.parent_box_id.clone(),
+                        name: tracked.name.clone(),
+                        is_dir: false,
+                        uploaded_before_share: false,
+                        background_upload_files: 0,
+                    });
+                }
+            }
+
             let parent_rel = norm_rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             let (parent_box_id, _, _) = self
                 .ensure_remote_folder_path(engine, &root, parent_rel)
@@ -983,9 +1073,10 @@ impl DaemonController {
                     &parent_box_id,
                     &norm_rel,
                     &local_full,
-                    existing.as_ref(),
+                    fresh_existing.as_ref(),
                 )
                 .await?;
+            drop(_sync_guard);
             self.notify_badge_epoch_for_paths(&[local_full]);
 
             return Ok(PreparedShareItem {
@@ -1000,27 +1091,23 @@ impl DaemonController {
             });
         }
 
-        // Folder inside disk-backed root: ensure folder exists on Box first, then upload small
-        // unsynced contents inline (or queue background sync if large).
+        // Folder inside disk-backed root: check whether remote folder creation or inline file
+        // uploads are actually needed so already-synced folders stay lock-free.
         let folder_name = local_full
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&root.name)
             .to_string();
-        let (folder_box_id, parent_box_id, created_folder) = self
-            .ensure_remote_folder_path(engine, &root, &norm_rel)
-            .await?;
+        let existing_tracked_folder = existing
+            .as_ref()
+            .filter(|t| t.item_type == ItemType::Folder && !t.box_id.is_empty());
 
         let store_for_scan = Arc::clone(&self.store);
         let root_dir_owned = root_dir.to_path_buf();
         let norm_rel_owned = norm_rel.clone();
         let ignore_for_scan = ignore.clone();
         let root_id = root.id;
-        let UnsyncedFolderScanResult {
-            inline_files,
-            total_unsynced,
-            exceeded_inline,
-        } = tokio::task::spawn_blocking(move || {
+        let initial_scan = tokio::task::spawn_blocking(move || {
             collect_unsynced_local_files_bounded(
                 &store_for_scan,
                 root_id,
@@ -1031,6 +1118,79 @@ impl DaemonController {
         })
         .await
         .map_err(|e| ("internal_error", e.to_string()))?;
+
+        let needs_folder_create = existing_tracked_folder.is_none();
+        let needs_inline_uploads = initial_scan.total_unsynced > 0
+            && !initial_scan.exceeded_inline
+            && !initial_scan.inline_files.is_empty();
+
+        if !needs_folder_create && !needs_inline_uploads {
+            let tracked = existing_tracked_folder.unwrap();
+            let mut background_upload_files = 0usize;
+            if initial_scan.total_unsynced > 0 {
+                background_upload_files = initial_scan.total_unsynced;
+                let _ = self.ops.enqueue_local_watch_sync(
+                    root.id,
+                    vec![norm_rel.clone()],
+                    false,
+                    false,
+                    Some(&root.name),
+                );
+            }
+            return Ok(PreparedShareItem {
+                local_path: Some(raw_path.to_string()),
+                root_id: Some(root.id),
+                box_id: tracked.box_id.clone(),
+                parent_box_id: tracked.parent_box_id.clone(),
+                name: folder_name,
+                is_dir: true,
+                uploaded_before_share: false,
+                background_upload_files,
+            });
+        }
+
+        // Acquire `sync_lock` ONLY when creating remote folders or uploading inline files.
+        self.ops.preempt_if_lower_priority_active(
+            OP_PRIORITY_INTERACTIVE,
+            PreemptReason::HigherPriority,
+        );
+        let _sync_guard = tokio::select! {
+            biased;
+            _ = self.shutdown_cancel.cancelled() => {
+                return Err(("daemon_shutting_down", "Daemon is shutting down.".to_string()));
+            }
+            guard = self.sync_lock.lock() => guard,
+        };
+
+        let (folder_box_id, parent_box_id, created_folder) = self
+            .ensure_remote_folder_path(engine, &root, &norm_rel)
+            .await?;
+
+        let scan_under_lock = if needs_inline_uploads {
+            let store_for_rescan = Arc::clone(&self.store);
+            let root_dir_rescan = root_dir.to_path_buf();
+            let norm_rel_rescan = norm_rel.clone();
+            let ignore_rescan = ignore.clone();
+            tokio::task::spawn_blocking(move || {
+                collect_unsynced_local_files_bounded(
+                    &store_for_rescan,
+                    root_id,
+                    &root_dir_rescan,
+                    &norm_rel_rescan,
+                    &ignore_rescan,
+                )
+            })
+            .await
+            .map_err(|e| ("internal_error", e.to_string()))?
+        } else {
+            initial_scan
+        };
+
+        let UnsyncedFolderScanResult {
+            inline_files,
+            total_unsynced,
+            exceeded_inline,
+        } = scan_under_lock;
 
         let mut uploaded_any = created_folder;
         let mut background_upload_files = 0usize;
@@ -1062,8 +1222,10 @@ impl DaemonController {
                         .await?;
                     uploaded_any = true;
                 }
+                drop(_sync_guard);
                 self.notify_badge_epoch_for_paths(&[local_full]);
             } else {
+                drop(_sync_guard);
                 background_upload_files = total_unsynced;
                 let _ = self.ops.enqueue_local_watch_sync(
                     root.id,
@@ -1073,6 +1235,8 @@ impl DaemonController {
                     Some(&root.name),
                 );
             }
+        } else {
+            drop(_sync_guard);
         }
 
         Ok(PreparedShareItem {

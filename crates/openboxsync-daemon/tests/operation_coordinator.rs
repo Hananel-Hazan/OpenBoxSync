@@ -1561,3 +1561,328 @@ async fn test_per_root_circuit_breaker_isolates_paused_root_while_siblings_sync_
     daemon.shutdown();
     daemon.wait().await;
 }
+
+#[tokio::test]
+async fn test_restore_circuit_breaker_cancelled_mid_loop_preserves_circuit_breaker() {
+    use openboxsync_core::ipc::{
+        load_circuit_breaker_report_for_root, save_circuit_breaker_report,
+        CircuitBreakerFolderSummary, CircuitBreakerReport, RecoveryAction,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+
+    let root_dir = tmp.path().join("BoxRestoreCancel");
+    fs::create_dir_all(&root_dir).unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-cb-restore-cancel").unwrap();
+    let mounts = MountTable::from_mount_points(["/"]);
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "BoxRestoreCancel",
+        SyncMode::ActiveTwoWay,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    // Seed two missing subtrees (`MissingA` with 30 files, `MissingB` with 30 files -> 60 total > 50).
+    // Even if `MissingA` completes before cancellation, `MissingB` still has 30 missing files
+    // (<= 50 limit!) and MUST keep the circuit breaker intact so a subsequent sync never deletes
+    // `MissingB` on Box.
+    let now_s = format_utc(Utc::now());
+    let mut rows = Vec::new();
+    rows.push(TrackedItem {
+        box_id: "fld-miss-a".to_string(),
+        sync_root_id: root.id,
+        parent_box_id: Some("0".to_string()),
+        item_type: ItemType::Folder,
+        rel_path: "MissingA".to_string(),
+        name: "MissingA".to_string(),
+        size: 0,
+        sha1: None,
+        etag: Some("1".to_string()),
+        remote_modified_at: None,
+        local_mtime_ns: None,
+        local_dev: None,
+        local_ino: None,
+        sync_state: SyncState::Synced,
+        last_synced_at: Some(now_s.clone()),
+        updated_at: now_s.clone(),
+        remote_name: None,
+    });
+    rows.push(TrackedItem {
+        box_id: "fld-miss-b".to_string(),
+        sync_root_id: root.id,
+        parent_box_id: Some("0".to_string()),
+        item_type: ItemType::Folder,
+        rel_path: "MissingB".to_string(),
+        name: "MissingB".to_string(),
+        size: 0,
+        sha1: None,
+        etag: Some("1".to_string()),
+        remote_modified_at: None,
+        local_mtime_ns: None,
+        local_dev: None,
+        local_ino: None,
+        sync_state: SyncState::Synced,
+        last_synced_at: Some(now_s.clone()),
+        updated_at: now_s.clone(),
+        remote_name: None,
+    });
+    for i in 0..30usize {
+        rows.push(TrackedItem {
+            box_id: format!("fa-{i}"),
+            sync_root_id: root.id,
+            parent_box_id: Some("fld-miss-a".to_string()),
+            item_type: ItemType::File,
+            rel_path: format!("MissingA/a_{i:02}.txt"),
+            name: format!("a_{i:02}.txt"),
+            size: 4,
+            sha1: Some(hex::encode(Sha1::digest(b"data"))),
+            etag: Some("1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: Some(1_000),
+            local_dev: Some(1),
+            local_ino: Some(100 + i as i64),
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now_s.clone()),
+            updated_at: now_s.clone(),
+            remote_name: None,
+        });
+        rows.push(TrackedItem {
+            box_id: format!("fb-{i}"),
+            sync_root_id: root.id,
+            parent_box_id: Some("fld-miss-b".to_string()),
+            item_type: ItemType::File,
+            rel_path: format!("MissingB/b_{i:02}.txt"),
+            name: format!("b_{i:02}.txt"),
+            size: 4,
+            sha1: Some(hex::encode(Sha1::digest(b"data"))),
+            etag: Some("1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: Some(1_000),
+            local_dev: Some(1),
+            local_ino: Some(200 + i as i64),
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now_s.clone()),
+            updated_at: now_s.clone(),
+            remote_name: None,
+        });
+    }
+    store.bulk_upsert_tracked_items(&rows).unwrap();
+
+    let cb = CircuitBreakerReport {
+        sync_root_id: root.id,
+        root_name: root.name.clone(),
+        local_root_path: root_dir.display().to_string(),
+        detected_file_deletes: 60,
+        already_deleted_before_trip: 0,
+        total_bytes: 240,
+        limit: 50,
+        tripped_at: now_s,
+        topmost_missing_prefixes: vec!["MissingA".to_string(), "MissingB".to_string()],
+        folder_summaries: vec![
+            CircuitBreakerFolderSummary {
+                folder_path: "MissingA".to_string(),
+                file_count: 30,
+                total_bytes: 120,
+            },
+            CircuitBreakerFolderSummary {
+                folder_path: "MissingB".to_string(),
+                file_count: 30,
+                total_bytes: 120,
+            },
+        ],
+        sample_paths: vec![
+            "MissingA/a_00.txt".to_string(),
+            "MissingB/b_00.txt".to_string(),
+        ],
+    };
+    save_circuit_breaker_report(&store, &cb).unwrap();
+    drop(store);
+
+    let server = MockServer::start().await;
+    let a_hits = Arc::new(AtomicUsize::new(0));
+    let b_hits = Arc::new(AtomicUsize::new(0));
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [
+                {
+                    "id": "fld-miss-a",
+                    "type": "folder",
+                    "name": "MissingA",
+                    "etag": "1",
+                    "parent": { "id": "0", "type": "folder" }
+                },
+                {
+                    "id": "fld-miss-b",
+                    "type": "folder",
+                    "name": "MissingB",
+                    "etag": "1",
+                    "parent": { "id": "0", "type": "folder" }
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-miss-a/items"))
+        .respond_with(SlowOnceFolderResponder {
+            hits: Arc::clone(&a_hits),
+            slow_delay: Duration::from_millis(350),
+        })
+        .mount(&server)
+        .await;
+
+    let b_hits_c = Arc::clone(&b_hits);
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-miss-b/items"))
+        .respond_with(move |_req: &Request| {
+            b_hits_c.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({ "entries": [] }))
+        })
+        .mount(&server)
+        .await;
+
+    let env = make_test_env(paths.clone(), real_home, "machine-cb-restore-cancel");
+    let daemon = start_daemon(make_daemon_cfg(paths.clone(), env, &server.uri()))
+        .await
+        .unwrap();
+    let sock = daemon.socket_path.clone();
+
+    let sock_c = sock.clone();
+    let restore_task = tokio::spawn(async move {
+        IpcClient::send(
+            &sock_c,
+            &IpcRequest::ApplyRecovery {
+                action: RecoveryAction::RestoreCircuitBreakerFiles {
+                    sync_root_id: root.id,
+                },
+            },
+        )
+        .await
+    });
+
+    // Wait until prefix 1 (`MissingA`) is mid-flight, then cancel via daemon shutdown.
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while a_hits.load(Ordering::SeqCst) == 0 && Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        a_hits.load(Ordering::SeqCst) >= 1,
+        "expected RestoreCircuitBreakerFiles to reach MissingA"
+    );
+
+    daemon.shutdown();
+    daemon.wait().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), restore_task).await;
+
+    assert_eq!(
+        b_hits.load(Ordering::SeqCst),
+        0,
+        "cancellation mid-restore must stop before processing MissingB"
+    );
+
+    let check_store = StateStore::open_in_app_paths(&paths).unwrap();
+    let persisted = load_circuit_breaker_report_for_root(&check_store, root.id);
+    assert!(
+        persisted.is_some(),
+        "mid-loop cancellation of RestoreCircuitBreakerFiles must preserve the circuit breaker in SQLite"
+    );
+}
+
+#[tokio::test]
+async fn test_operation_coordinator_submit_and_wait_never_loses_wakeup_or_leaks_waiter() {
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let ops = Arc::new(OperationCoordinator::new(Arc::clone(&store)));
+
+    // 1. Rapid concurrent execution race test: a tight background claimer polls SQLite continuously
+    //    (even before `wake()` runs) and immediately resolves each claimed op. Because `submit_and_wait`
+    //    inserts the waiter keyed by `dedup_key` BEFORE SQLite commit, zero wakeups can be lost.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_missing_waiter = Arc::new(AtomicUsize::new(0));
+    let worker_store = Arc::clone(&store);
+    let worker_ops = Arc::clone(&ops);
+    let worker_stop = Arc::clone(&stop);
+    let worker_missing = Arc::clone(&saw_missing_waiter);
+    let worker = tokio::spawn(async move {
+        while !worker_stop.load(Ordering::Acquire) {
+            if let Ok(Some(op)) =
+                worker_store.claim_next_pending_operation(OP_PRIORITY_INTERACTIVE, Utc::now())
+            {
+                if !worker_ops.has_live_waiter(&op.dedup_key) {
+                    worker_missing.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = worker_store.complete_pending_operation(op.id);
+                worker_ops.resolve_waiter(
+                    &op.dedup_key,
+                    IpcResponse::Ok(IpcPayload::Pong { pid: op.id as u32 }),
+                );
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+
+    let mut handles = Vec::new();
+    for i in 0..80usize {
+        let ops_c = Arc::clone(&ops);
+        handles.push(tokio::spawn(async move {
+            let resp = ops_c
+                .submit_and_wait(
+                    DurableOpPayload::ApplyRecovery {
+                        action: openboxsync_core::ipc::RecoveryAction::Revalidate,
+                    },
+                    Some(format!("fast-op-{i}")),
+                )
+                .await;
+            matches!(resp, IpcResponse::Ok(IpcPayload::Pong { .. }))
+        }));
+    }
+
+    for h in handles {
+        let ok = tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .expect("submit_and_wait must never hang with a lost wakeup")
+            .unwrap();
+        assert!(ok, "expected Pong response from rapid worker");
+    }
+
+    stop.store(true, Ordering::Release);
+    worker.await.unwrap();
+    assert_eq!(
+        saw_missing_waiter.load(Ordering::SeqCst),
+        0,
+        "waiter must always be registered before SQLite commit"
+    );
+
+    // 2. Dropped future RAII cleanup: cancelling `submit_and_wait` before resolution must remove
+    //    the waiter entry immediately so `waiters` never leaks.
+    let drop_fut = ops.submit_and_wait(
+        DurableOpPayload::ApplyRecovery {
+            action: openboxsync_core::ipc::RecoveryAction::Revalidate,
+        },
+        Some("dropped-waiter-op".to_string()),
+    );
+    let timed_out = tokio::time::timeout(Duration::from_millis(50), drop_fut).await;
+    assert!(timed_out.is_err(), "unresolved op should time out and drop");
+
+    let claimed = store
+        .claim_next_pending_operation(OP_PRIORITY_INTERACTIVE, Utc::now())
+        .unwrap()
+        .expect("dropped submit_and_wait should still persist durable op row");
+    assert!(
+        !ops.has_live_waiter(&claimed.dedup_key),
+        "dropping submit_and_wait future must clean up waiter map entry via RAII guard"
+    );
+}

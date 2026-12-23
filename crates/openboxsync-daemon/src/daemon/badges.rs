@@ -854,8 +854,7 @@ impl DaemonController {
         engine: &SyncEngine,
         hyd: &HydrationCacheManager,
     ) -> PathBadgeEntry {
-        let trimmed = raw_path.trim();
-        let target_path = Path::new(trimmed);
+        let target_path = Path::new(raw_path);
         if let Some((root, rel_path)) = match_path_to_sync_root(target_path, roots) {
             if root.sync_mode == SyncMode::OnlineOnly {
                 if let Some(mount_res) = self

@@ -141,19 +141,25 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
 
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .checkbox(
-                            &mut badges_on,
-                            "Show sync badges & right-click menu in file manager",
+                        .add_enabled(
+                            !state.badges_action_in_flight,
+                            egui::Checkbox::new(
+                                &mut badges_on,
+                                "Show sync badges & right-click menu in file manager",
+                            ),
                         )
                         .on_hover_text(
                             "Adds sync status icons and 'Always Keep Offline / Make Online-Only' right-click actions to supported Linux file managers (Dolphin, Nautilus, Nemo, Caja, Thunar). Unchecking removes all installed plugin files cleanly.",
                         )
                         .changed()
                     {
+                        state.badges_action_in_flight = true;
                         bridge.set_file_manager_badges(badges_on);
                     }
 
-                    if let Some(ref b_dto) = state.badges_status {
+                    if state.badges_action_in_flight {
+                        muted_text(ui, palette, "Updating...");
+                    } else if let Some(ref b_dto) = state.badges_status {
                         let active_labels: Vec<&str> = b_dto
                             .targets
                             .iter()

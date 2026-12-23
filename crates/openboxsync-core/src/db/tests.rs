@@ -1201,7 +1201,7 @@ fn test_pending_operations_priority_coalescing_preemption_and_crash_recovery() {
             .unwrap(),
         1
     );
-    assert_eq!(store.reset_uploading_dirty_staging_to_pending().unwrap(), 1);
+    assert_eq!(store.reset_interrupted_dirty_uploads().unwrap(), 1);
     let recovered_dirty = store
         .get_dirty_staging_by_rel_path(root.id, "Notes/draft.txt")
         .unwrap()
@@ -2419,4 +2419,121 @@ fn test_alert_no_auto_quiet_legacy_migration_and_reopen_cooldown() {
     assert_eq!(fresh_next_day.occurrence_count, 1);
     assert_eq!(fresh_next_day.initial_notified_at, None);
     assert!(fresh_next_day.is_due_at(t_next_day + chrono::Duration::seconds(15)));
+}
+
+#[test]
+fn test_collect_sqlite_diagnostic_stats_and_empty_prefix_boxignore_rejected_sweep() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("state"));
+    paths.ensure_dirs().unwrap();
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+
+    // 1. Verify `collect_sqlite_diagnostic_stats` reports `global_ignore_rules` (not legacy
+    //    `ignore_rules`) plus `global_ignore_presets`, `pending_operations`, and `split_backups`.
+    let stats = store.collect_sqlite_diagnostic_stats(&paths).unwrap();
+    assert!(!stats.table_counts.contains_key("ignore_rules"));
+    for expected_table in [
+        "global_ignore_rules",
+        "global_ignore_presets",
+        "pending_operations",
+        "split_backups",
+    ] {
+        assert!(
+            stats.table_counts.contains_key(expected_table),
+            "expected `{expected_table}` in diagnostic table counts: {:?}",
+            stats.table_counts
+        );
+    }
+
+    // 2. Verify `untrack_ignored_items_for_root_prefix` sweeps stale `rejected_uploads` using
+    //    `<prefix>/.boxignore` AND `extra_boxignore_dirs` even when zero `tracked_items` exist.
+    let root_dir = tmp.path().join("sync_root");
+    std::fs::create_dir_all(root_dir.join("proj/nested")).unwrap();
+    std::fs::write(root_dir.join("proj/.boxignore"), "*.bad\n").unwrap();
+    std::fs::write(root_dir.join("proj/nested/.boxignore"), "*.extra\n").unwrap();
+
+    let root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "0".to_string(),
+            name: "Box".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            local_path: root_dir.display().to_string(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-empty-prefix-sweep".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+
+    for rel in ["proj/file.bad", "proj/nested/file.extra", "proj/keep.txt"] {
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root.id,
+                rel_path: rel.to_string(),
+                item_type: ItemType::File,
+                size: 12,
+                mtime_ns: 1,
+                reason: UploadRejectionReason::InvalidName,
+                message: "[Invalid Box Name] test".to_string(),
+            })
+            .unwrap();
+    }
+
+    let report = store
+        .untrack_ignored_items_for_root_prefix(
+            root.id,
+            &root_dir,
+            Some("proj"),
+            &["proj/nested".to_string()],
+        )
+        .unwrap();
+    assert_eq!(report.untracked_files, 0);
+    assert_eq!(report.untracked_folders, 0);
+    let remaining: Vec<String> = store
+        .list_rejected_uploads_for_root(root.id)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.rel_path)
+        .collect();
+    assert_eq!(remaining, vec!["proj/keep.txt".to_string()]);
+
+    // 3. Verify alert hint stays true across open -> resolved pending All Clear and clears once
+    //    resolved notification is marked sent.
+    let now = Utc::now();
+    let key = crate::alerts::AlertIncidentKind::DaemonError.global_key();
+    store
+        .upsert_open_alert_incident(
+            &crate::alerts::AlertIncidentUpdate::new(
+                key.clone(),
+                crate::alerts::AlertIncidentKind::DaemonError,
+                None,
+                "Disk full",
+                "Details",
+            ),
+            now,
+        )
+        .unwrap();
+    assert!(store.may_have_pending_alert_work());
+    store
+        .mark_alert_incidents_delivered(
+            std::slice::from_ref(&key),
+            now + chrono::Duration::hours(24),
+            now,
+        )
+        .unwrap();
+    store
+        .mark_alert_incidents_delivery_failed(std::slice::from_ref(&key), "transient", now)
+        .unwrap();
+    assert!(store.resolve_alert_incident(&key, now).unwrap());
+    assert!(store.may_have_pending_alert_work());
+    let pending_resolved = store.list_pending_resolved_alert_notifications().unwrap();
+    assert_eq!(pending_resolved.len(), 1);
+    assert_eq!(pending_resolved[0].retry_count, 0);
+    assert_eq!(pending_resolved[0].next_notify_at, None);
+    assert!(store.may_have_pending_alert_work());
+    store
+        .mark_alert_incidents_resolved_notified(std::slice::from_ref(&key), now)
+        .unwrap();
+    assert!(!store.may_have_pending_alert_work());
 }

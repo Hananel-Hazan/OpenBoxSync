@@ -31,7 +31,7 @@ use openboxsync_core::ipc::DaemonPhase;
 use openboxsync_core::paths::{
     ensure_not_running_as_root, sanitize_host_command_env, AppPaths, RealUserHome,
 };
-use openboxsync_core::updater::{resolve_installed_appimage_path, SemVer};
+use openboxsync_core::updater::SemVer;
 use openboxsync_core::UNOFFICIAL_NOTICE;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -394,9 +394,7 @@ impl OpenBoxSyncUiApp {
                         .daemon_status
                         .as_ref()
                         .is_none_or(|prev| prev.roots != status.roots);
-                    if status.circuit_breaker.is_none() {
-                        self.state.cb_confirm_delete_armed = false;
-                    }
+                    self.state.reconcile_cb_confirm_delete_armed(&status);
                     let daemon_upgraded_ahead =
                         status.version.as_deref().is_some_and(|dv| {
                             match (
@@ -427,7 +425,8 @@ impl OpenBoxSyncUiApp {
                             || self.state.setup.auth_busy
                             || self.state.self_update_in_flight;
                         if !already_relaunched_from_this_ver && !modal_or_auth_busy {
-                            if let Some(appimage_path) = resolve_installed_appimage_path(None) {
+                            if let Some(appimage_path) = self.state.installed_appimage_path_cached()
+                            {
                                 *self
                                     .relaunch_on_exit
                                     .lock()
@@ -466,6 +465,7 @@ impl OpenBoxSyncUiApp {
                             || self.state.consecutive_unreachable_polls >= 2
                         {
                             self.state.daemon_status = None;
+                            self.state.cb_confirm_delete_armed = None;
                         }
                     }
                     self.state.last_ipc_error = Some(err);
@@ -541,6 +541,7 @@ impl OpenBoxSyncUiApp {
                             if let Some(status) = status_opt {
                                 self.state.folder_cache.sync_root_assignments(&status.roots);
                                 self.state.sync_mount_point_tree_state(&status.roots);
+                                self.state.reconcile_cb_confirm_delete_armed(&status);
                                 self.state.daemon_status = Some(status);
                             }
                             self.state.folder_cache.clear();
@@ -576,9 +577,7 @@ impl OpenBoxSyncUiApp {
                     self.state.setup.verified_enterprise = info.enterprise;
                     if let Some(status) = info.status {
                         self.state.folder_cache.sync_root_assignments(&status.roots);
-                        if status.circuit_breaker.is_none() {
-                            self.state.cb_confirm_delete_armed = false;
-                        }
+                        self.state.reconcile_cb_confirm_delete_armed(&status);
                         self.state.daemon_status = Some(status);
                     }
                     self.reload_expanded_folder_listings();
@@ -628,9 +627,7 @@ impl OpenBoxSyncUiApp {
                     self.state.sync_mount_point_tree_state(&status.roots);
                     self.state.setup.enable_autostart = status.autostart_enabled;
                     self.state.setup.enable_desktop_shortcut = status.desktop_shortcut_enabled;
-                    if status.circuit_breaker.is_none() {
-                        self.state.cb_confirm_delete_armed = false;
-                    }
+                    self.state.reconcile_cb_confirm_delete_armed(&status);
                     self.state.daemon_status = Some(status);
                     self.reload_expanded_folder_listings();
                     self.state.banner = Some((false, msg));
@@ -642,27 +639,32 @@ impl OpenBoxSyncUiApp {
                     self.state.setup.finishing = false;
                     self.state.banner = Some((true, format!("Setup failed: {err}")));
                 }
-                UiEvent::ActionFeedback(Ok((msg, status_opt))) => {
-                    self.state.cb_action_in_flight = false;
-                    self.state.move_copy_in_flight_ids.clear();
-                    if let Some(status) = status_opt {
-                        self.state.folder_cache.sync_root_assignments(&status.roots);
-                        self.state.sync_mount_point_tree_state(&status.roots);
-                        self.state.setup.enable_autostart = status.autostart_enabled;
-                        self.state.setup.enable_desktop_shortcut = status.desktop_shortcut_enabled;
-                        if status.circuit_breaker.is_none() {
-                            self.state.cb_confirm_delete_armed = false;
-                        }
-                        self.state.daemon_status = Some(status);
+                UiEvent::ActionFeedback(res) => {
+                    if self.state.handle_action_feedback(res) {
+                        self.bridge.refresh_conflicts();
+                        self.bridge.refresh_activity();
                     }
-                    self.state.banner = Some((false, msg));
-                    self.bridge.refresh_conflicts();
-                    self.bridge.refresh_activity();
                 }
-                UiEvent::ActionFeedback(Err(err)) => {
-                    self.state.cb_action_in_flight = false;
-                    self.state.move_copy_in_flight_ids.clear();
-                    self.state.banner = Some((true, err));
+                UiEvent::RecoveryActionFinished {
+                    sync_root_id,
+                    result,
+                } => {
+                    if self
+                        .state
+                        .handle_recovery_action_finished(sync_root_id, result)
+                    {
+                        self.bridge.refresh_conflicts();
+                        self.bridge.refresh_activity();
+                    }
+                }
+                UiEvent::MoveCopyActionFinished { entry_id, result } => {
+                    if self
+                        .state
+                        .handle_move_copy_action_finished(entry_id, result)
+                    {
+                        self.bridge.refresh_conflicts();
+                        self.bridge.refresh_activity();
+                    }
                 }
                 UiEvent::SyncNowFinished(res) => {
                     self.state.sync_now_in_flight = false;
@@ -671,6 +673,7 @@ impl OpenBoxSyncUiApp {
                             if let Some(status) = status_opt {
                                 self.state.folder_cache.sync_root_assignments(&status.roots);
                                 self.state.sync_mount_point_tree_state(&status.roots);
+                                self.state.reconcile_cb_confirm_delete_armed(&status);
                                 self.state.daemon_status = Some(status);
                             }
                             self.reload_expanded_folder_listings();
@@ -690,6 +693,7 @@ impl OpenBoxSyncUiApp {
                             if let Some(status) = status_opt {
                                 self.state.folder_cache.sync_root_assignments(&status.roots);
                                 self.state.sync_mount_point_tree_state(&status.roots);
+                                self.state.reconcile_cb_confirm_delete_armed(&status);
                                 self.state.daemon_status = Some(status);
                             }
                             self.state.banner = Some((false, msg));
@@ -708,6 +712,7 @@ impl OpenBoxSyncUiApp {
                             if let Some(status) = status_opt {
                                 self.state.folder_cache.sync_root_assignments(&status.roots);
                                 self.state.sync_mount_point_tree_state(&status.roots);
+                                self.state.reconcile_cb_confirm_delete_armed(&status);
                                 self.state.daemon_status = Some(status);
                             }
                             self.state.banner = Some((false, msg));
@@ -772,19 +777,10 @@ impl OpenBoxSyncUiApp {
                     self.state.badges_status = Some(dto);
                 }
                 UiEvent::BadgesStatusUpdated(Err(_)) => {}
-                UiEvent::BadgesToggled(Ok((enabled, dto))) => {
-                    let msg = if enabled {
-                        "Installed file manager badges & context menus."
-                    } else {
-                        "Removed file manager badges & context menus cleanly."
-                    };
-                    self.state.badges_status = Some(dto);
-                    self.state.banner = Some((false, msg.to_string()));
-                    self.bridge.refresh_status();
-                }
-                UiEvent::BadgesToggled(Err(err)) => {
-                    self.state.banner =
-                        Some((true, format!("File manager badges update failed: {err}")));
+                UiEvent::BadgesToggled(res) => {
+                    if self.state.handle_badges_toggled(res) {
+                        self.bridge.refresh_status();
+                    }
                 }
                 UiEvent::AdoptionJobProgress {
                     job_id,
@@ -844,6 +840,7 @@ impl OpenBoxSyncUiApp {
                     self.state.sync_mount_point_tree_state(&status.roots);
                     self.state.setup.enable_autostart = status.autostart_enabled;
                     self.state.setup.enable_desktop_shortcut = status.desktop_shortcut_enabled;
+                    self.state.reconcile_cb_confirm_delete_armed(&status);
                     self.state.daemon_status = Some(*status);
                     if let Some(ref mut modal) = self.state.adoption_modal {
                         modal.apply_report(*report);
@@ -867,9 +864,7 @@ impl OpenBoxSyncUiApp {
                     self.state.rename_online_only_modal = None;
                     self.state.folder_cache.sync_root_assignments(&status.roots);
                     self.state.sync_mount_point_tree_state(&status.roots);
-                    if status.circuit_breaker.is_none() {
-                        self.state.cb_confirm_delete_armed = false;
-                    }
+                    self.state.reconcile_cb_confirm_delete_armed(&status);
                     self.state.daemon_status = Some(status);
                     self.reload_expanded_folder_listings();
                     self.state.banner = Some((
@@ -903,7 +898,11 @@ impl OpenBoxSyncUiApp {
                     }
                     NativeDirPickOutcome::Cancelled => {}
                     NativeDirPickOutcome::Unavailable => {
-                        self.state.open_fallback_dir_picker(target, &initial_dir);
+                        self.state.open_fallback_dir_picker(
+                            target,
+                            &initial_dir,
+                            Some(ctx.clone()),
+                        );
                     }
                 },
                 UiEvent::DaemonStartRequested(Ok(_pid)) => {
@@ -922,6 +921,7 @@ impl OpenBoxSyncUiApp {
                 }
                 UiEvent::DaemonStopped(Ok(msg)) => {
                     self.state.daemon_status = None;
+                    self.state.cb_confirm_delete_armed = None;
                     self.state.daemon_starting_until = None;
                     self.state.daemon_stopped_by_user = true;
                     self.state.last_ipc_error = None;
@@ -997,6 +997,7 @@ impl OpenBoxSyncUiApp {
                     if let Some(status) = res.status {
                         self.state.folder_cache.sync_root_assignments(&status.roots);
                         self.state.sync_mount_point_tree_state(&status.roots);
+                        self.state.reconcile_cb_confirm_delete_armed(&status);
                         self.state.daemon_status = Some(status);
                     }
                     self.state.banner = Some((false, res.message));
@@ -1455,6 +1456,7 @@ impl OpenBoxSyncUiApp {
                 let summary = friendly_sync_mode_label(root.sync_mode).to_string();
                 self.state.folder_cache.sync_root_assignments(&status.roots);
                 self.state.sync_mount_point_tree_state(&status.roots);
+                self.state.reconcile_cb_confirm_delete_armed(&status);
                 self.state.daemon_status = Some(*status);
                 self.state.action_queue.mark_succeeded(id, summary);
                 refresh_badges = true;
@@ -1476,6 +1478,7 @@ impl OpenBoxSyncUiApp {
                 }
                 self.state.folder_cache.sync_root_assignments(&status.roots);
                 self.state.sync_mount_point_tree_state(&status.roots);
+                self.state.reconcile_cb_confirm_delete_armed(&status);
                 self.state.daemon_status = Some(*status);
                 let _ = root;
                 self.state.action_queue.mark_succeeded(id, summary);
@@ -1516,6 +1519,7 @@ impl OpenBoxSyncUiApp {
             ActionJobOutcome::DeselectDone { summary, status } => {
                 self.state.folder_cache.sync_root_assignments(&status.roots);
                 self.state.sync_mount_point_tree_state(&status.roots);
+                self.state.reconcile_cb_confirm_delete_armed(&status);
                 self.state.daemon_status = Some(*status);
                 self.state.action_queue.mark_succeeded(id, summary);
                 refresh_badges = true;
@@ -1547,6 +1551,7 @@ impl OpenBoxSyncUiApp {
                 self.state.folder_cache.sync_root_assignments(&status.roots);
                 self.state.setup.enable_autostart = status.autostart_enabled;
                 self.state.setup.enable_desktop_shortcut = status.desktop_shortcut_enabled;
+                self.state.reconcile_cb_confirm_delete_armed(&status);
                 self.state.daemon_status = Some(*status);
                 self.state.action_queue.mark_succeeded(id, summary);
                 refresh_badges = true;
@@ -2235,7 +2240,7 @@ impl eframe::App for OpenBoxSyncUiApp {
                             };
                         ui.add_space(4.0);
                         let installed_appimage = if daemon_is_newer {
-                            resolve_installed_appimage_path(None)
+                            self.state.installed_appimage_path_cached()
                         } else {
                             None
                         };

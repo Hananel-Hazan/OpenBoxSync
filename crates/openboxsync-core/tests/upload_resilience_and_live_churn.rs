@@ -2308,3 +2308,286 @@ fn test_ignore_preset_v13_claude_remote_run_and_preserved_claude_files() {
         }
     }
 }
+
+/// 6. Remote Cyclic Swap (`A <-> B` folders and `x.txt <-> y.txt` files) + Non-Aborting
+///    `409`/`400`/`404` Remote-Move Error Alignment.
+#[tokio::test]
+async fn test_remote_moves_cyclic_swap_and_409_400_404_alignment() {
+    // Part A: Local 2-cycle folder swap (`SwapA <-> SwapB`) + file swap (`alpha.txt <-> beta.txt`)
+    // against strict Box mock enforcing 409 on duplicate sibling names.
+    {
+        let server = MockServer::start().await;
+        let state = Arc::new(Mutex::new(StrictBoxState::new("0")));
+        Mock::given(any())
+            .respond_with(StrictBoxResponder::new(Arc::clone(&state)))
+            .mount(&server)
+            .await;
+
+        let tmp = TempDir::new().unwrap();
+        let (store, root, sync_dir, engine) = setup_test_root_and_engine(
+            &tmp,
+            &server,
+            SyncMode::ActiveTwoWay,
+            64 * 1024 * 1024,
+            32 * 1024,
+        );
+
+        fs::create_dir_all(sync_dir.join("SwapA")).unwrap();
+        fs::create_dir_all(sync_dir.join("SwapB")).unwrap();
+        fs::write(sync_dir.join("SwapA/only_a.txt"), b"from-a").unwrap();
+        fs::write(sync_dir.join("SwapB/only_b.txt"), b"from-b").unwrap();
+        fs::write(sync_dir.join("alpha.txt"), b"alpha-body").unwrap();
+        fs::write(sync_dir.join("beta.txt"), b"beta-body").unwrap();
+
+        let rep1 = engine.reconcile_and_sync_root(&root, true).await.unwrap();
+        assert!(matches!(rep1, SyncRunReport::Completed { uploads: 4, .. }));
+
+        let id_swap_a = store
+            .get_tracked_item_by_rel_path(root.id, "SwapA")
+            .unwrap()
+            .unwrap()
+            .box_id;
+        let id_swap_b = store
+            .get_tracked_item_by_rel_path(root.id, "SwapB")
+            .unwrap()
+            .unwrap()
+            .box_id;
+        let id_alpha = store
+            .get_tracked_item_by_rel_path(root.id, "alpha.txt")
+            .unwrap()
+            .unwrap()
+            .box_id;
+        let id_beta = store
+            .get_tracked_item_by_rel_path(root.id, "beta.txt")
+            .unwrap()
+            .unwrap()
+            .box_id;
+
+        // Swap `SwapA <-> SwapB` and `alpha.txt <-> beta.txt` locally.
+        fs::rename(sync_dir.join("SwapA"), sync_dir.join("SwapTmp")).unwrap();
+        fs::rename(sync_dir.join("SwapB"), sync_dir.join("SwapA")).unwrap();
+        fs::rename(sync_dir.join("SwapTmp"), sync_dir.join("SwapB")).unwrap();
+        fs::rename(sync_dir.join("alpha.txt"), sync_dir.join("tmp_swap.txt")).unwrap();
+        fs::rename(sync_dir.join("beta.txt"), sync_dir.join("alpha.txt")).unwrap();
+        fs::rename(sync_dir.join("tmp_swap.txt"), sync_dir.join("beta.txt")).unwrap();
+
+        state.lock().unwrap().op_log.clear();
+        let rep2 = engine.reconcile_and_sync_root(&root, true).await.unwrap();
+        assert!(
+            matches!(
+                rep2,
+                SyncRunReport::Completed {
+                    uploads: 0,
+                    uploads_rejected: 0,
+                    ..
+                }
+            ),
+            "cyclic folder and file swaps must succeed via temporary Box renames with 0 re-uploads and 0 rejections, got {rep2:?}"
+        );
+
+        let st = state.lock().unwrap();
+        assert!(
+            st.op_log
+                .iter()
+                .any(|entry| entry.contains("PUT_FOLDER:") && entry.contains(".openboxsync-swap-")),
+            "folder 2-cycle must use a temporary .openboxsync-swap-* rename: {:?}",
+            st.op_log
+        );
+        assert!(
+            st.op_log
+                .iter()
+                .any(|entry| entry.contains("PUT_FILE:") && entry.contains(".openboxsync-swap-")),
+            "file 2-cycle must use a temporary .openboxsync-swap-* rename: {:?}",
+            st.op_log
+        );
+        let box_files = st.collect_rel_files("0");
+        assert_eq!(
+            box_files.get("SwapB/only_a.txt").map(Vec::as_slice),
+            Some(b"from-a".as_slice())
+        );
+        assert_eq!(
+            box_files.get("SwapA/only_b.txt").map(Vec::as_slice),
+            Some(b"from-b".as_slice())
+        );
+        assert_eq!(
+            box_files.get("beta.txt").map(Vec::as_slice),
+            Some(b"alpha-body".as_slice())
+        );
+        assert_eq!(
+            box_files.get("alpha.txt").map(Vec::as_slice),
+            Some(b"beta-body".as_slice())
+        );
+        drop(st);
+
+        assert_eq!(
+            store
+                .get_tracked_item_by_box_id(&id_swap_a)
+                .unwrap()
+                .unwrap()
+                .rel_path,
+            "SwapB"
+        );
+        assert_eq!(
+            store
+                .get_tracked_item_by_box_id(&id_swap_b)
+                .unwrap()
+                .unwrap()
+                .rel_path,
+            "SwapA"
+        );
+        assert_eq!(
+            store
+                .get_tracked_item_by_box_id(&id_alpha)
+                .unwrap()
+                .unwrap()
+                .rel_path,
+            "beta.txt"
+        );
+        assert_eq!(
+            store
+                .get_tracked_item_by_box_id(&id_beta)
+                .unwrap()
+                .unwrap()
+                .rel_path,
+            "alpha.txt"
+        );
+    }
+
+    // Part B: `execute_remote_move_action` handles 409 `item_name_in_use`, 400 `item_name_invalid`,
+    // and 404 `not_found` cleanly without aborting the sync batch.
+    {
+        let server = MockServer::start().await;
+        let tmp = TempDir::new().unwrap();
+        let (store, root, sync_dir, engine) = setup_test_root_and_engine(
+            &tmp,
+            &server,
+            SyncMode::ActiveTwoWay,
+            64 * 1024 * 1024,
+            32 * 1024,
+        );
+
+        let now = openboxsync_core::db::format_utc(chrono::Utc::now());
+        let seed_file = |rel_old: &str, rel_new: &str, box_id: &str, bytes: &[u8]| {
+            let p_old = sync_dir.join(rel_old);
+            fs::write(&p_old, bytes).unwrap();
+            let meta = fs::symlink_metadata(&p_old).unwrap();
+            let id = openboxsync_core::platform::file_identity_for_path(&p_old, Some(&meta));
+            let mtime = openboxsync_core::transfers::metadata_mtime_ns(&meta);
+            let item = openboxsync_core::db::TrackedItem {
+                box_id: box_id.to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: openboxsync_core::db::ItemType::File,
+                rel_path: rel_old.to_string(),
+                name: rel_old.to_string(),
+                size: bytes.len() as i64,
+                sha1: Some(sha1_hex(bytes)),
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: mtime,
+                local_dev: id.map(|x| x.dev),
+                local_ino: id.map(|x| x.ino),
+                sync_state: openboxsync_core::db::SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+                remote_name: None,
+            };
+            store.upsert_tracked_item(&item).unwrap();
+            fs::rename(&p_old, sync_dir.join(rel_new)).unwrap();
+        };
+
+        seed_file("old_409.txt", "new_409.txt", "fid-409", b"payload-409");
+        seed_file("old_400.txt", "new_400.txt", "fid-400", b"payload-400");
+        seed_file("old_404.txt", "new_404.txt", "fid-404", b"payload-404");
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/0/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "entries": [
+                    {
+                        "id": "fid-409", "type": "file", "name": "old_409.txt",
+                        "size": 11, "sha1": sha1_hex(b"payload-409"), "etag": "1",
+                        "item_status": "active", "parent": { "id": "0", "type": "folder" }
+                    },
+                    {
+                        "id": "fid-400", "type": "file", "name": "old_400.txt",
+                        "size": 11, "sha1": sha1_hex(b"payload-400"), "etag": "1",
+                        "item_status": "active", "parent": { "id": "0", "type": "folder" }
+                    },
+                    {
+                        "id": "fid-404", "type": "file", "name": "old_404.txt",
+                        "size": 11, "sha1": sha1_hex(b"payload-404"), "etag": "1",
+                        "item_status": "active", "parent": { "id": "0", "type": "folder" }
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path("/2.0/files/fid-409"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+                "type": "error", "status": 409, "code": "item_name_in_use",
+                "message": "Item with the same name already exists"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/2.0/files/fid-400"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "type": "error", "status": 400, "code": "item_name_invalid",
+                "message": "Invalid item name"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/2.0/files/fid-404"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "type": "error", "status": 404, "code": "not_found",
+                "message": "File vanished"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let rep = engine
+            .reconcile_local_full_disk_diff(&root)
+            .await
+            .expect("409/400/404 during remote move must NOT abort the sync pass");
+        assert!(
+            matches!(
+                rep,
+                SyncRunReport::Completed {
+                    uploads_rejected: 2,
+                    ..
+                }
+            ),
+            "expected 2 recorded rejections (409 + 400) and clean untrack on 404, got {rep:?}"
+        );
+        assert_eq!(
+            store
+                .get_rejected_upload(root.id, "new_409.txt")
+                .unwrap()
+                .unwrap()
+                .reason,
+            UploadRejectionReason::NameConflict
+        );
+        assert_eq!(
+            store
+                .get_rejected_upload(root.id, "new_400.txt")
+                .unwrap()
+                .unwrap()
+                .reason,
+            UploadRejectionReason::NameConflict
+        );
+        assert!(
+            store
+                .get_tracked_item_by_box_id("fid-404")
+                .unwrap()
+                .is_none(),
+            "404 on remote move must untrack the vanished Box ID cleanly"
+        );
+    }
+}

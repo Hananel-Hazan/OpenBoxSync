@@ -319,6 +319,13 @@ pub fn is_thumbnailer_or_indexer_comm(caller_comm: &str) -> bool {
     })
 }
 
+#[derive(Default)]
+struct ActiveUploads {
+    staging_paths: HashMap<PathBuf, usize>,
+    targets: HashMap<(i64, String), usize>,
+    box_ids: HashMap<(i64, String), usize>,
+}
+
 /// Configurable zero-at-rest `OnlineOnly` hydration cache manager.
 ///
 /// Enforces:
@@ -337,7 +344,7 @@ pub struct HydrationCacheManager {
     open_writers: Mutex<HashMap<(i64, String), usize>>,
     open_cloud_readers: Mutex<HashMap<String, usize>>,
     dirty_mutation_seq: Mutex<HashMap<(i64, String), u64>>,
-    active_upload_paths: Mutex<HashMap<PathBuf, usize>>,
+    active_uploads: Mutex<ActiveUploads>,
     upload_done_notify: tokio::sync::Notify,
     next_dirty_seq: AtomicU64,
     write_staging_lock: AsyncMutex<()>,
@@ -382,7 +389,7 @@ impl HydrationCacheManager {
             open_writers: Mutex::new(HashMap::new()),
             open_cloud_readers: Mutex::new(HashMap::new()),
             dirty_mutation_seq: Mutex::new(HashMap::new()),
-            active_upload_paths: Mutex::new(HashMap::new()),
+            active_uploads: Mutex::new(ActiveUploads::default()),
             upload_done_notify: tokio::sync::Notify::new(),
             next_dirty_seq: AtomicU64::new(1),
             write_staging_lock: AsyncMutex::new(()),
@@ -623,9 +630,16 @@ impl HydrationCacheManager {
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("{}_{}.stg", row.sync_root_id, row.id));
             let new_stg = staging_subdir(new_cache_dir).join(file_name);
-            if old_stg.exists() {
-                move_file_with_fallback(&old_stg, &new_stg, strict_new)?;
-            }
+            let old_c = old_stg.clone();
+            let new_c = new_stg.clone();
+            tokio::task::spawn_blocking(move || -> io::Result<()> {
+                if old_c.exists() {
+                    move_file_with_fallback(&old_c, &new_c, strict_new)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
             self.store
                 .update_dirty_staging_path(row.id, &new_stg.to_string_lossy())?;
         }
@@ -645,12 +659,19 @@ impl HydrationCacheManager {
                     format!("{}_{}.pin", pin.sync_root_id, sanitize_id(&pin.box_id))
                 });
             let new_pin = pinned_subdir(new_cache_dir).join(file_name);
-            let hydrated = if old_pin.exists() {
-                move_file_with_fallback(&old_pin, &new_pin, strict_new)?;
-                pin.hydrated
-            } else {
-                false
-            };
+            let old_c = old_pin.clone();
+            let new_c = new_pin.clone();
+            let pin_hydrated = pin.hydrated;
+            let hydrated = tokio::task::spawn_blocking(move || -> io::Result<bool> {
+                if old_c.exists() {
+                    move_file_with_fallback(&old_c, &new_c, strict_new)?;
+                    Ok(pin_hydrated)
+                } else {
+                    Ok(false)
+                }
+            })
+            .await
+            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
             self.store.update_pinned_item_hydration(
                 pin.sync_root_id,
                 &pin.box_id,
@@ -662,23 +683,46 @@ impl HydrationCacheManager {
             )?;
         }
 
-        // 3. Move clean unreferenced blocks (or drop any block that fails to move cleanly).
+        // 3. Move clean unreferenced blocks off the async executor (dropping any block that fails).
+        let block_moves: Vec<(BlockKey, PathBuf, PathBuf)> = {
+            let pool = self.lock_pool();
+            pool.blocks
+                .iter()
+                .filter_map(|(key, entry)| {
+                    entry.path.file_name().map(|fname| {
+                        (
+                            key.clone(),
+                            entry.path.clone(),
+                            blocks_subdir(new_cache_dir).join(fname),
+                        )
+                    })
+                })
+                .collect()
+        };
+        let (moved_blocks, failed_keys) = tokio::task::spawn_blocking(move || {
+            let mut moved = Vec::with_capacity(block_moves.len());
+            let mut failed = Vec::new();
+            for (key, src, dst) in block_moves {
+                if src.exists() {
+                    if move_file_with_fallback(&src, &dst, strict_new).is_ok() {
+                        moved.push((key, dst));
+                    } else {
+                        let _ = fs::remove_file(&src);
+                        failed.push(key);
+                    }
+                } else {
+                    failed.push(key);
+                }
+            }
+            (moved, failed)
+        })
+        .await
+        .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))?;
         {
             let mut pool = self.lock_pool();
-            let mut failed_keys = Vec::new();
-            for (key, entry) in pool.blocks.iter_mut() {
-                if let Some(fname) = entry.path.file_name() {
-                    let dst = blocks_subdir(new_cache_dir).join(fname);
-                    if entry.path.exists() {
-                        if move_file_with_fallback(&entry.path, &dst, strict_new).is_ok() {
-                            entry.path = dst;
-                        } else {
-                            let _ = fs::remove_file(&entry.path);
-                            failed_keys.push(key.clone());
-                        }
-                    } else {
-                        failed_keys.push(key.clone());
-                    }
+            for (k, dst) in moved_blocks {
+                if let Some(entry) = pool.blocks.get_mut(&k) {
+                    entry.path = dst;
                 }
             }
             for k in failed_keys {
@@ -688,16 +732,22 @@ impl HydrationCacheManager {
 
         // 3b. Move any local scratch files preserving their `<root>_<uuid>.scr` basenames.
         let old_scr_dir = scratch_subdir(&old_cache_dir);
-        if old_scr_dir.is_dir() {
-            for entry in fs::read_dir(&old_scr_dir)? {
-                let entry = entry?;
-                let src_p = entry.path();
-                if src_p.is_file() {
-                    let dst_p = scratch_subdir(new_cache_dir).join(entry.file_name());
-                    let _ = move_file_with_fallback(&src_p, &dst_p, strict_new);
+        let new_scr_dir = scratch_subdir(new_cache_dir);
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            if old_scr_dir.is_dir() {
+                for entry in fs::read_dir(&old_scr_dir)? {
+                    let entry = entry?;
+                    let src_p = entry.path();
+                    if src_p.is_file() {
+                        let dst_p = new_scr_dir.join(entry.file_name());
+                        let _ = move_file_with_fallback(&src_p, &dst_p, strict_new);
+                    }
                 }
             }
-        }
+            Ok(())
+        })
+        .await
+        .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
 
         // 4. Persist updated settings in SQLite and memory.
         let mut next_settings = current_settings;
@@ -707,15 +757,19 @@ impl HydrationCacheManager {
         *self.settings.write().await = next_settings.clone();
 
         // 5. Remove empty subdirectories from old_cache_dir (and old_cache_dir itself if empty).
-        for sub in [
-            blocks_subdir(&old_cache_dir),
-            pinned_subdir(&old_cache_dir),
-            staging_subdir(&old_cache_dir),
-            scratch_subdir(&old_cache_dir),
-        ] {
-            let _ = fs::remove_dir(&sub);
-        }
-        let _ = fs::remove_dir(&old_cache_dir);
+        let old_dir_cleanup = old_cache_dir;
+        let _ = tokio::task::spawn_blocking(move || {
+            for sub in [
+                blocks_subdir(&old_dir_cleanup),
+                pinned_subdir(&old_dir_cleanup),
+                staging_subdir(&old_dir_cleanup),
+                scratch_subdir(&old_dir_cleanup),
+            ] {
+                let _ = fs::remove_dir(&sub);
+            }
+            let _ = fs::remove_dir(&old_dir_cleanup);
+        })
+        .await;
 
         Ok(next_settings)
     }
@@ -924,6 +978,10 @@ impl HydrationCacheManager {
                 Fetch(InFlightBlockTx),
             }
 
+            // Acquire `migration_lock.read_owned()` BEFORE reading `entry.path` from `pool` so
+            // `move_cache_dir` cannot relocate the `.blk` file between lookup and read. Drop it
+            // immediately on `Wait`/`Fetch` so slow network I/O never blocks cache migration.
+            let mig_guard = Arc::clone(&self.migration_lock).read_owned().await;
             let action = {
                 let mut pool = self.lock_pool();
                 if let Some(existing_path) = pool.blocks.get(&key).map(|e| e.path.clone()) {
@@ -956,7 +1014,7 @@ impl HydrationCacheManager {
                         pool: Arc::clone(&self.pool),
                         key: key.clone(),
                     };
-                    let mig_guard = Arc::clone(&self.migration_lock).read_owned().await;
+                    let failed_path = path.clone();
                     let want = dst.len();
                     let read_res = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
                         let _mig = mig_guard;
@@ -981,14 +1039,19 @@ impl HydrationCacheManager {
                             return Ok(n);
                         }
                         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                            // Backing `.blk` file was removed externally; drop stale pool entry and re-fetch.
-                            let _ = self.lock_pool().remove_block(&key);
+                            // Backing `.blk` file was removed externally; drop stale pool entry
+                            // only if it still points to `failed_path`, then re-fetch.
+                            let mut pool = self.lock_pool();
+                            if pool.blocks.get(&key).is_some_and(|e| e.path == failed_path) {
+                                let _ = pool.remove_block(&key);
+                            }
                             continue;
                         }
                         Err(err) => return Err(HydrationError::Io(err)),
                     }
                 }
                 LookupAction::Wait(mut rx) => {
+                    drop(mig_guard);
                     let waited = rx.wait_for(|v| v.is_some()).await;
                     if let Ok(val) = waited {
                         if let Some(Ok(ref data)) = *val {
@@ -1004,6 +1067,7 @@ impl HydrationCacheManager {
                     continue;
                 }
                 LookupAction::Fetch(tx) => {
+                    drop(mig_guard);
                     let mut inflight_guard = InFlightBlockGuard {
                         manager: self,
                         key: key.clone(),
@@ -1459,51 +1523,104 @@ impl HydrationCacheManager {
         &self,
         spec: &RemoteFileSpec,
     ) -> Result<PinnedItem, HydrationError> {
+        let need_download: Option<(PathBuf, bool)> = {
+            let _mig_guard = self.migration_lock.read().await;
+            let settings = self.settings.read().await.clone();
+            let strict_perms = is_path_inside(&settings.cache_dir, self.app_paths.root());
+            ensure_cache_subdirs(&settings.cache_dir, strict_perms)?;
+
+            let pin_dir = pinned_subdir(&settings.cache_dir);
+            let pin_path = pin_dir.join(format!(
+                "{}_{}.pin",
+                spec.sync_root_id,
+                sanitize_id(&spec.box_file_id)
+            ));
+
+            // Reuse existing pinned file if already verified for the same size & sha1/etag.
+            let already_valid = if pin_path.is_file() {
+                if let Ok((sha1_hex, _, actual_size)) =
+                    compute_file_sha1(&pin_path, DEFAULT_HASH_BUFFER_BYTES).await
+                {
+                    actual_size == spec.size
+                        && spec
+                            .sha1
+                            .as_deref()
+                            .is_none_or(|exp| exp.eq_ignore_ascii_case(&sha1_hex))
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            let materialized = already_valid
+                || self
+                    .try_materialize_from_cached_blocks(spec, &pin_dir, &pin_path, strict_perms)
+                    .await?;
+
+            if materialized {
+                // Drop any duplicate read-pool blocks for this file now that it is fully pinned offline.
+                self.invalidate_file_blocks_except_etag(&spec.box_file_id, None);
+
+                let pinned = self.store.upsert_pinned_item(&NewPinnedItem {
+                    sync_root_id: spec.sync_root_id,
+                    box_id: spec.box_file_id.clone(),
+                    item_type: ItemType::File,
+                    rel_path: normalize_rel(&spec.rel_path),
+                    pinned_path: Some(pin_path.to_string_lossy().into_owned()),
+                    expected_size: Some(spec.size),
+                    expected_sha1: spec.sha1.clone(),
+                    expected_etag: spec.etag.clone(),
+                    hydrated: true,
+                })?;
+                return Ok(pinned);
+            }
+
+            Some((pin_dir, strict_perms))
+        };
+
+        // Perform network download strictly outside `migration_lock` so large pins never block
+        // concurrent `move_cache_dir` operations (matching `open_writable_existing`).
+        let Some((dl_dir, dl_strict_perms)) = need_download else {
+            unreachable!("materialized path always returns")
+        };
+        let dl_tmp = dl_dir.join(format!(".{}_{}.dl.pin", spec.sync_root_id, Uuid::new_v4()));
+        let mut dl_guard = TempFileCleanupGuard::new(dl_tmp.clone());
+        download_remote_to_local_verified(
+            &self.client,
+            &spec.box_file_id,
+            &spec.rel_path,
+            spec.size,
+            spec.sha1.as_deref(),
+            spec.etag.as_deref(),
+            spec.content_modified_at.as_deref(),
+            &dl_dir,
+            &dl_tmp,
+            dl_strict_perms,
+        )
+        .await?;
+
         let _mig_guard = self.migration_lock.read().await;
         let settings = self.settings.read().await.clone();
-        let strict_perms = is_path_inside(&settings.cache_dir, self.app_paths.root());
-        ensure_cache_subdirs(&settings.cache_dir, strict_perms)?;
-
-        let pin_dir = pinned_subdir(&settings.cache_dir);
-        let pin_path = pin_dir.join(format!(
+        let live_strict_perms = is_path_inside(&settings.cache_dir, self.app_paths.root());
+        ensure_cache_subdirs(&settings.cache_dir, live_strict_perms)?;
+        let live_pin_dir = pinned_subdir(&settings.cache_dir);
+        let live_pin_path = live_pin_dir.join(format!(
             "{}_{}.pin",
             spec.sync_root_id,
             sanitize_id(&spec.box_file_id)
         ));
-
-        // Reuse existing pinned file if already verified for the same size & sha1/etag.
-        let already_valid = if pin_path.is_file() {
-            if let Ok((sha1_hex, _, actual_size)) =
-                compute_file_sha1(&pin_path, DEFAULT_HASH_BUFFER_BYTES).await
-            {
-                actual_size == spec.size
-                    && spec
-                        .sha1
-                        .as_deref()
-                        .is_none_or(|exp| exp.eq_ignore_ascii_case(&sha1_hex))
-            } else {
-                false
+        if let Some(dl_path) = dl_guard.take() {
+            let dst_c = live_pin_path.clone();
+            let mv_res = tokio::task::spawn_blocking(move || {
+                move_file_with_fallback(&dl_path, &dst_c, live_strict_perms)
+            })
+            .await
+            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))?;
+            if let Err(err) = mv_res {
+                let _ = fs::remove_file(&dl_tmp);
+                return Err(HydrationError::Io(err));
             }
-        } else {
-            false
-        };
-
-        if !already_valid
-            && !self.try_materialize_from_cached_blocks(spec, &pin_dir, &pin_path, strict_perms)?
-        {
-            download_remote_to_local_verified(
-                &self.client,
-                &spec.box_file_id,
-                &spec.rel_path,
-                spec.size,
-                spec.sha1.as_deref(),
-                spec.etag.as_deref(),
-                spec.content_modified_at.as_deref(),
-                &pin_dir,
-                &pin_path,
-                strict_perms,
-            )
-            .await?;
         }
 
         // Drop any duplicate read-pool blocks for this file now that it is fully pinned offline.
@@ -1514,7 +1631,7 @@ impl HydrationCacheManager {
             box_id: spec.box_file_id.clone(),
             item_type: ItemType::File,
             rel_path: normalize_rel(&spec.rel_path),
-            pinned_path: Some(pin_path.to_string_lossy().into_owned()),
+            pinned_path: Some(live_pin_path.to_string_lossy().into_owned()),
             expected_size: Some(spec.size),
             expected_sha1: spec.sha1.clone(),
             expected_etag: spec.etag.clone(),
@@ -1762,12 +1879,14 @@ impl HydrationCacheManager {
                     }
 
                     if !materialized
-                        && self.try_materialize_from_cached_blocks(
-                            spec,
-                            &stg_dir,
-                            &stg_path,
-                            strict_perms,
-                        )?
+                        && self
+                            .try_materialize_from_cached_blocks(
+                                spec,
+                                &stg_dir,
+                                &stg_path,
+                                strict_perms,
+                            )
+                            .await?
                     {
                         materialized = true;
                     }
@@ -2274,7 +2393,12 @@ impl HydrationCacheManager {
 
             let stg_path = PathBuf::from(&dirty.staging_path);
             if dirty.dirty_state == DirtyStagingState::Uploading
-                || self.is_staging_path_uploading(&stg_path)
+                || self.is_upload_active_for(
+                    &stg_path,
+                    dirty.sync_root_id,
+                    &norm_rel,
+                    dirty.box_file_id.as_deref(),
+                )
             {
                 return Ok(DirtyFlushOutcome::SkippedOpenHandle);
             }
@@ -2291,7 +2415,12 @@ impl HydrationCacheManager {
                 None,
                 None,
             )?;
-            let upload_guard = self.begin_staging_upload(stg_path.clone());
+            let upload_guard = self.begin_staging_upload(
+                stg_path.clone(),
+                dirty.sync_root_id,
+                norm_rel.clone(),
+                dirty.box_file_id.clone(),
+            );
             (
                 dirty,
                 stg_path,
@@ -3069,6 +3198,48 @@ impl HydrationCacheManager {
                 conflicted_copy_entry: None,
                 message: warn_msg,
             });
+        }
+
+        // Verify under `migration_lock -> write_staging_lock` that this dirty snapshot is still
+        // current before creating any conflict copy on Box (never upload ghost conflict copies for
+        // already-superseded, renamed, or unlinked edits).
+        {
+            let _mig_guard = self.migration_lock.read().await;
+            let _stg_guard = self.write_staging_lock.lock().await;
+            let still_current = self
+                .store
+                .get_dirty_staging_by_rel_path(dirty.sync_root_id, &dirty.rel_path)?
+                .is_some_and(|cur| {
+                    self.dirty_row_unchanged_under_lock(
+                        &dirty,
+                        &cur,
+                        disk_size,
+                        disk_mtime_ns,
+                        start_seq,
+                    )
+                });
+            if !still_current {
+                if let Ok(Some(cur)) = self.store.get_dirty_staging_by_id(dirty.id) {
+                    if cur.staging_path == dirty.staging_path
+                        && cur.dirty_state == DirtyStagingState::Uploading
+                    {
+                        let _ = self.store.update_dirty_staging_state(
+                            cur.id,
+                            DirtyStagingState::PendingUpload,
+                            None,
+                            None,
+                        );
+                    }
+                }
+                self.remove_staging_path_if_unreferenced(&dirty.staging_path);
+                return Ok(DirtyFlushOutcome::Conflict {
+                    conflicted_copy_entry: None,
+                    message: format!(
+                        "Superseded local version of '{}' conflicted with remote Box change ({message}); skipped stale conflict copy while preserving newer local edits.",
+                        dirty.rel_path
+                    ),
+                });
+            }
         }
 
         let base_conflict_rel =
@@ -3857,32 +4028,86 @@ impl HydrationCacheManager {
     }
 
     fn has_active_uploads(&self) -> bool {
-        let map = self
-            .active_upload_paths
+        let active = self
+            .active_uploads
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        !map.is_empty()
+        !active.staging_paths.is_empty() || !active.targets.is_empty() || !active.box_ids.is_empty()
     }
 
     fn is_staging_path_uploading(&self, path: &Path) -> bool {
         let norm = normalize_lex(path);
-        let map = self
-            .active_upload_paths
+        let active = self
+            .active_uploads
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.get(&norm).copied().unwrap_or(0) > 0
+        active.staging_paths.get(&norm).copied().unwrap_or(0) > 0
     }
 
-    fn begin_staging_upload(&self, path: PathBuf) -> ActiveUploadPathGuard<'_> {
-        let norm = normalize_lex(&path);
-        let mut map = self
-            .active_upload_paths
+    fn is_upload_active_for(
+        &self,
+        path: &Path,
+        sync_root_id: i64,
+        norm_rel: &str,
+        box_file_id: Option<&str>,
+    ) -> bool {
+        let norm_path = normalize_lex(path);
+        let active = self
+            .active_uploads
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *map.entry(norm.clone()).or_insert(0) += 1;
+        if active.staging_paths.get(&norm_path).copied().unwrap_or(0) > 0 {
+            return true;
+        }
+        if active
+            .targets
+            .get(&(sync_root_id, norm_rel.to_string()))
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            return true;
+        }
+        if let Some(bid) = box_file_id.filter(|s| !s.is_empty()) {
+            if active
+                .box_ids
+                .get(&(sync_root_id, bid.to_string()))
+                .copied()
+                .unwrap_or(0)
+                > 0
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn begin_staging_upload(
+        &self,
+        path: PathBuf,
+        sync_root_id: i64,
+        norm_rel: String,
+        box_file_id: Option<String>,
+    ) -> ActiveUploadPathGuard<'_> {
+        let norm_path = normalize_lex(&path);
+        let target_key = (sync_root_id, norm_rel);
+        let box_key = box_file_id
+            .filter(|s| !s.is_empty())
+            .map(|bid| (sync_root_id, bid));
+        let mut active = self
+            .active_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *active.staging_paths.entry(norm_path.clone()).or_insert(0) += 1;
+        *active.targets.entry(target_key.clone()).or_insert(0) += 1;
+        if let Some(ref bk) = box_key {
+            *active.box_ids.entry(bk.clone()).or_insert(0) += 1;
+        }
         ActiveUploadPathGuard {
             manager: self,
-            path: norm,
+            path: norm_path,
+            target_key,
+            box_key,
         }
     }
 
@@ -3900,10 +4125,10 @@ impl HydrationCacheManager {
         }
     }
 
-    /// Attempts to assemble `spec` locally from warm read-cache `.blk` chunks when every block
-    /// of `[0..spec.size)` is already resident on disk, avoiding redundant network transfers
-    /// and allowing `O_RDWR` saves even if Wi-Fi dropped after reading a file.
-    fn try_materialize_from_cached_blocks(
+    /// Attempts to assemble `spec` locally from warm read-cache `.blk` chunks off the async
+    /// executor when every block of `[0..spec.size)` is already resident on disk, avoiding
+    /// redundant network transfers and allowing `O_RDWR` saves even if Wi-Fi dropped after reading.
+    async fn try_materialize_from_cached_blocks(
         &self,
         spec: &RemoteFileSpec,
         dir: &Path,
@@ -3911,7 +4136,13 @@ impl HydrationCacheManager {
         strict_perms: bool,
     ) -> Result<bool, HydrationError> {
         if spec.size == 0 {
-            write_cache_file_atomic(dir, target_path, &[], strict_perms)?;
+            let dir_c = dir.to_path_buf();
+            let target_c = target_path.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                write_cache_file_atomic(&dir_c, &target_c, &[], strict_perms)
+            })
+            .await
+            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
             return Ok(true);
         }
 
@@ -3929,10 +4160,8 @@ impl HydrationCacheManager {
                     block_idx: idx,
                 };
                 if let Some(entry) = pool.blocks.get(&k) {
-                    if entry.path.is_file() {
-                        found.push((k, entry.path.clone()));
-                        continue;
-                    }
+                    found.push((k, entry.path.clone()));
+                    continue;
                 }
                 return Ok(false);
             }
@@ -3944,78 +4173,96 @@ impl HydrationCacheManager {
             found
         };
 
-        let assemble_res = (|| -> io::Result<bool> {
-            ensure_dir_0700_with_policy(dir, strict_perms)?;
-            let tmp_path = dir.join(format!(
+        struct MultiBlockReaderGuard {
+            pool: Arc<Mutex<BlockPoolState>>,
+            keys: Vec<BlockKey>,
+        }
+        impl Drop for MultiBlockReaderGuard {
+            fn drop(&mut self) {
+                let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                for k in &self.keys {
+                    if let Some(entry) = pool.blocks.get_mut(k) {
+                        entry.active_readers = entry.active_readers.saturating_sub(1);
+                        entry.touch(now);
+                    }
+                }
+            }
+        }
+
+        let block_paths: Vec<PathBuf> = locked_blocks.iter().map(|(_, p)| p.clone()).collect();
+        let reader_guard = MultiBlockReaderGuard {
+            pool: Arc::clone(&self.pool),
+            keys: locked_blocks.into_iter().map(|(k, _)| k).collect(),
+        };
+        let dir_c = dir.to_path_buf();
+        let target_c = target_path.to_path_buf();
+        let expected_size = spec.size;
+        let expected_sha1 = spec.sha1.clone();
+        let content_modified_at = spec.content_modified_at.clone();
+
+        let assemble_res = tokio::task::spawn_blocking(move || -> io::Result<bool> {
+            let _guard = reader_guard;
+            if !block_paths.iter().all(|p| p.is_file()) {
+                return Ok(false);
+            }
+            ensure_dir_0700_with_policy(&dir_c, strict_perms)?;
+            let tmp_path = dir_c.join(format!(
                 ".{}.tmp.{}",
-                target_path
+                target_c
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("assemble"),
                 Uuid::new_v4()
             ));
-            let res = (|| -> io::Result<bool> {
-                let mut opts = OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                opts.mode(0o600);
-                let mut out = opts.open(&tmp_path)?;
-                let mut hasher = FastSha1::new();
-                let mut total = 0u64;
-                let mut buf = vec![0u8; 64 * 1024];
+            let mut tmp_guard = TempFileCleanupGuard::new(tmp_path.clone());
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut out = opts.open(&tmp_path)?;
+            let mut hasher = FastSha1::new();
+            let mut total = 0u64;
+            let mut buf = vec![0u8; 64 * 1024];
 
-                for (_, blk_path) in &locked_blocks {
-                    let mut inp = fs::File::open(blk_path)?;
-                    loop {
-                        let n = inp.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        hasher.update(&buf[..n]);
-                        out.write_all(&buf[..n])?;
-                        total += n as u64;
+            for blk_path in &block_paths {
+                let mut inp = fs::File::open(blk_path)?;
+                loop {
+                    let n = inp.read(&mut buf)?;
+                    if n == 0 {
+                        break;
                     }
+                    hasher.update(&buf[..n]);
+                    out.write_all(&buf[..n])?;
+                    total += n as u64;
                 }
+            }
 
-                if total != spec.size {
+            if total != expected_size {
+                return Ok(false);
+            }
+            let actual_sha1 = hex::encode(hasher.finalize().as_ref());
+            if let Some(ref exp_sha1) = expected_sha1 {
+                if !exp_sha1.eq_ignore_ascii_case(&actual_sha1) {
                     return Ok(false);
                 }
-                let actual_sha1 = hex::encode(hasher.finalize().as_ref());
-                if let Some(ref exp_sha1) = spec.sha1 {
-                    if !exp_sha1.eq_ignore_ascii_case(&actual_sha1) {
-                        return Ok(false);
-                    }
-                }
-
-                if let Some(ts) = spec
-                    .content_modified_at
-                    .as_deref()
-                    .and_then(parse_rfc3339_to_system_time)
-                {
-                    let _ = out.set_modified(ts);
-                }
-                out.sync_all()?;
-                drop(out);
-                apply_staging_perms(&tmp_path, strict_perms)?;
-                fs::rename(&tmp_path, target_path)?;
-                Ok(true)
-            })();
-            if !matches!(res, Ok(true)) {
-                let _ = fs::remove_file(&tmp_path);
             }
-            res
-        })();
 
-        {
-            let mut pool = self.lock_pool();
-            let now = Instant::now();
-            for (k, _) in locked_blocks {
-                if let Some(entry) = pool.blocks.get_mut(&k) {
-                    entry.active_readers = entry.active_readers.saturating_sub(1);
-                    entry.touch(now);
-                }
+            if let Some(ts) = content_modified_at
+                .as_deref()
+                .and_then(parse_rfc3339_to_system_time)
+            {
+                let _ = out.set_modified(ts);
             }
-        }
+            out.sync_all()?;
+            drop(out);
+            apply_staging_perms(&tmp_path, strict_perms)?;
+            fs::rename(&tmp_path, &target_c)?;
+            let _ = tmp_guard.take();
+            Ok(true)
+        })
+        .await
+        .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))?;
 
         Ok(assemble_res.unwrap_or(false))
     }
@@ -4061,6 +4308,13 @@ impl WritableStagingHandle {
         let f = self.file.lock().unwrap_or_else(|e| e.into_inner());
         f.sync_all()?;
         Ok(())
+    }
+
+    /// Queries metadata directly from the open staging file descriptor (POSIX-safe even after
+    /// `unlink()` removed the staging path from disk while this handle remains open).
+    pub fn metadata(&self) -> Result<fs::Metadata, HydrationError> {
+        let f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(f.metadata()?)
     }
 
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, HydrationError> {
@@ -4232,22 +4486,38 @@ impl Drop for OwnedPoolReservationGuard {
 struct ActiveUploadPathGuard<'a> {
     manager: &'a HydrationCacheManager,
     path: PathBuf,
+    target_key: (i64, String),
+    box_key: Option<(i64, String)>,
 }
 
 impl Drop for ActiveUploadPathGuard<'_> {
     fn drop(&mut self) {
-        let mut map = self
+        let mut active = self
             .manager
-            .active_upload_paths
+            .active_uploads
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(cnt) = map.get_mut(&self.path) {
+        if let Some(cnt) = active.staging_paths.get_mut(&self.path) {
             *cnt = cnt.saturating_sub(1);
             if *cnt == 0 {
-                map.remove(&self.path);
+                active.staging_paths.remove(&self.path);
             }
         }
-        drop(map);
+        if let Some(cnt) = active.targets.get_mut(&self.target_key) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                active.targets.remove(&self.target_key);
+            }
+        }
+        if let Some(ref bk) = self.box_key {
+            if let Some(cnt) = active.box_ids.get_mut(bk) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    active.box_ids.remove(bk);
+                }
+            }
+        }
+        drop(active);
         self.manager.upload_done_notify.notify_waiters();
     }
 }
@@ -4717,6 +4987,9 @@ async fn download_remote_to_local_verified(
             .unwrap_or("hydrate"),
         Uuid::new_v4()
     ));
+    // Declared BEFORE `file` so on cancellation or error `file` drops (closing its OS handle on
+    // Windows) strictly before `TempFileCleanupGuard` unlinks `tmp_path`.
+    let mut tmp_cleanup_guard = TempFileCleanupGuard::new(tmp_path.clone());
 
     let mut file = {
         let mut opts = tokio::fs::OpenOptions::new();
@@ -4851,6 +5124,7 @@ async fn download_remote_to_local_verified(
     }
     apply_staging_perms(&tmp_path, strict_perms)?;
     tokio::fs::rename(&tmp_path, target_path).await?;
+    let _ = tmp_cleanup_guard.take();
     Ok(())
 }
 

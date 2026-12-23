@@ -397,56 +397,61 @@ impl StateStore {
             (g, ex, items)
         };
 
+        let mut base_ignore =
+            IgnoreFilter::load_from_root_with_global(root_dir, &global, &exclusions);
+        // When scoped to a nested prefix, layer ancestor `.boxignore` files along that prefix.
+        let mut prefix_accum = String::new();
+        if let Some(pfx) = rel_path_prefix {
+            let trimmed = pfx.trim_matches('/');
+            for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
+                if !prefix_accum.is_empty() {
+                    if let Ok(content) =
+                        fs::read_to_string(root_dir.join(&prefix_accum).join(BOXIGNORE_FILENAME))
+                    {
+                        base_ignore.add_boxignore_file(&prefix_accum, &content);
+                    }
+                    prefix_accum.push('/');
+                }
+                prefix_accum.push_str(seg);
+            }
+        }
+
         if rows.is_empty() {
             // Still sweep stale `rejected_uploads` warnings (e.g. case collisions inside newly
-            // ignored folders that were never tracked in `tracked_items`).
-            let mut base_ignore =
-                IgnoreFilter::load_from_root_with_global(root_dir, &global, &exclusions);
-            if let Some(pfx) = rel_path_prefix {
-                let trimmed = pfx.trim_matches('/');
-                let mut accum = String::new();
-                for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
-                    if !accum.is_empty() {
-                        if let Ok(content) =
-                            fs::read_to_string(root_dir.join(&accum).join(BOXIGNORE_FILENAME))
-                        {
-                            base_ignore.add_boxignore_file(&accum, &content);
-                        }
-                        accum.push('/');
-                    }
-                    accum.push_str(seg);
+            // ignored folders that were never tracked in `tracked_items`). Include `.boxignore`
+            // directly at the target prefix AND any caller-provided `extra_boxignore_dirs`.
+            if !prefix_accum.is_empty() {
+                if let Ok(content) =
+                    fs::read_to_string(root_dir.join(&prefix_accum).join(BOXIGNORE_FILENAME))
+                {
+                    base_ignore.add_boxignore_file(&prefix_accum, &content);
                 }
             }
+            let mut sub_bi_dirs: Vec<String> = extra_boxignore_dirs
+                .iter()
+                .map(|extra| extra.trim_matches('/').to_string())
+                .filter(|norm| !norm.is_empty() && norm != &prefix_accum)
+                .collect();
+            sub_bi_dirs.sort_by(|a, b| {
+                a.bytes()
+                    .filter(|&c| c == b'/')
+                    .count()
+                    .cmp(&b.bytes().filter(|&c| c == b'/').count())
+                    .then_with(|| a.cmp(b))
+            });
+            sub_bi_dirs.dedup();
+            let sub_ignores_by_dir = load_sub_ignores_by_dir(root_dir, &base_ignore, &sub_bi_dirs);
             let _ = self.delete_ignored_rejected_uploads_for_prefix(
                 sync_root_id,
                 root_dir,
                 rel_path_prefix,
                 &base_ignore,
-                &HashMap::new(),
+                &sub_ignores_by_dir,
             );
             return Ok(UntrackIgnoredReport {
                 sync_root_id,
                 ..Default::default()
             });
-        }
-
-        let mut base_ignore =
-            IgnoreFilter::load_from_root_with_global(root_dir, &global, &exclusions);
-        // When scoped to a nested prefix, layer ancestor `.boxignore` files along that prefix.
-        if let Some(pfx) = rel_path_prefix {
-            let trimmed = pfx.trim_matches('/');
-            let mut accum = String::new();
-            for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
-                if !accum.is_empty() {
-                    if let Ok(content) =
-                        fs::read_to_string(root_dir.join(&accum).join(BOXIGNORE_FILENAME))
-                    {
-                        base_ignore.add_boxignore_file(&accum, &content);
-                    }
-                    accum.push('/');
-                }
-                accum.push_str(seg);
-            }
         }
 
         // Discover any subdirectory `.boxignore` files from tracked rows (including tracked folders
@@ -486,27 +491,7 @@ impl StateStore {
 
         // Index loaded subdirectory filters by directory rel_path so both inheritance and per-row
         // evaluation run in O(depth) hash lookups instead of O(N * K) linear scans.
-        let mut sub_ignores_by_dir: HashMap<String, IgnoreFilter> = HashMap::new();
-        for dir_rel in sub_bi_dirs {
-            if let Ok(content) =
-                fs::read_to_string(root_dir.join(&dir_rel).join(BOXIGNORE_FILENAME))
-            {
-                let mut inherited = {
-                    let mut cur = dir_rel.as_str();
-                    let mut found: Option<&IgnoreFilter> = None;
-                    while let Some((anc, _)) = cur.rsplit_once('/') {
-                        if let Some(f) = sub_ignores_by_dir.get(anc) {
-                            found = Some(f);
-                            break;
-                        }
-                        cur = anc;
-                    }
-                    found.cloned().unwrap_or_else(|| base_ignore.clone())
-                };
-                inherited.add_boxignore_file(&dir_rel, &content);
-                sub_ignores_by_dir.insert(dir_rel, inherited);
-            }
-        }
+        let sub_ignores_by_dir = load_sub_ignores_by_dir(root_dir, &base_ignore, &sub_bi_dirs);
 
         let lookup_active_filter = |rel_path: &str| -> &IgnoreFilter {
             if sub_ignores_by_dir.is_empty() {
@@ -1339,4 +1324,31 @@ pub(super) fn load_global_ignore_config_conn(
         enabled_presets: list_enabled_ignore_presets_conn(conn)?,
         custom_rules: list_global_ignore_rules_conn(conn)?,
     })
+}
+
+fn load_sub_ignores_by_dir(
+    root_dir: &Path,
+    base_ignore: &IgnoreFilter,
+    sub_bi_dirs: &[String],
+) -> HashMap<String, IgnoreFilter> {
+    let mut sub_ignores_by_dir: HashMap<String, IgnoreFilter> = HashMap::new();
+    for dir_rel in sub_bi_dirs {
+        if let Ok(content) = fs::read_to_string(root_dir.join(dir_rel).join(BOXIGNORE_FILENAME)) {
+            let mut inherited = {
+                let mut cur = dir_rel.as_str();
+                let mut found: Option<&IgnoreFilter> = None;
+                while let Some((anc, _)) = cur.rsplit_once('/') {
+                    if let Some(f) = sub_ignores_by_dir.get(anc) {
+                        found = Some(f);
+                        break;
+                    }
+                    cur = anc;
+                }
+                found.cloned().unwrap_or_else(|| base_ignore.clone())
+            };
+            inherited.add_boxignore_file(dir_rel, &content);
+            sub_ignores_by_dir.insert(dir_rel.clone(), inherited);
+        }
+    }
+    sub_ignores_by_dir
 }

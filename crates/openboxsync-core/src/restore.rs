@@ -1,5 +1,6 @@
 use crate::box_api::{BoxApiClient, BoxApiError, BoxEntry};
 use crate::db::{NewSyncRoot, StateStore, SyncMode};
+use crate::platform::{rel_path_to_local_path, to_os_fs_path};
 use crate::reconciler::CancelSignal;
 use crate::split_backup::{
     download_and_parse_box_split_manifest, is_split_artifact_filename, is_split_backup_folder_name,
@@ -340,13 +341,7 @@ fn join_rel_path(prefix: &str, name: &str) -> String {
 }
 
 fn rel_path_to_target(target_dir: &Path, rel_path: &str) -> PathBuf {
-    let mut out = target_dir.to_path_buf();
-    for seg in rel_path.split('/') {
-        if !seg.is_empty() {
-            out.push(seg);
-        }
-    }
-    out
+    rel_path_to_local_path(target_dir, rel_path)
 }
 
 fn check_restore_cancelled(cancel: Option<&CancelSignal>) -> Result<(), TransferError> {
@@ -382,11 +377,12 @@ fn normalize_restore_prefix(raw: &str) -> Result<Vec<String>, TransferError> {
 
 /// Returns `true` if any existing path segment inside `target_dir` along `rel_path` (including
 /// the leaf itself) is a symbolic link, preventing symlink-traversal writes or overwrites.
-fn has_symlink_component(target_dir: &Path, rel_path: &str) -> bool {
+async fn has_symlink_component(target_dir: &Path, rel_path: &str) -> bool {
     let mut cur = target_dir.to_path_buf();
     for seg in rel_path.split('/').filter(|s| !s.is_empty()) {
         cur.push(seg);
-        match std::fs::symlink_metadata(&cur) {
+        let os_cur = to_os_fs_path(&cur);
+        match tokio::fs::symlink_metadata(&os_cur).await {
             Ok(meta) if meta.file_type().is_symlink() => return true,
             Ok(_) => {}
             Err(_) => return false,
@@ -907,10 +903,10 @@ pub async fn execute_verified_restore_with_decoder(
 
     // 2. Ensure target directory tree (strictly skipped in dry-run and verify-only modes).
     if !opts.dry_run && !opts.verify_only {
-        tokio::fs::create_dir_all(&opts.target_dir).await?;
+        tokio::fs::create_dir_all(to_os_fs_path(&opts.target_dir)).await?;
         for rel_dir in &folders {
             check_restore_cancelled(opts.cancel.as_ref())?;
-            if has_symlink_component(&opts.target_dir, rel_dir) {
+            if has_symlink_component(&opts.target_dir, rel_dir).await {
                 report.files_skipped_unsafe_path += 1;
                 continue;
             }
@@ -972,7 +968,7 @@ pub async fn execute_verified_restore_with_decoder(
             let cancel_c = opts.cancel.clone();
 
             dl_in_flight.push(async move {
-                if has_symlink_component(&target_dir_c, &spec.rel_path) {
+                if has_symlink_component(&target_dir_c, &spec.rel_path).await {
                     if verify_only {
                         return FileRestoreResult::VerifyMismatched(spec.rel_path);
                     }

@@ -580,12 +580,25 @@ pub fn heal_systemd_user_service_if_enabled(
         enable_watchdog: watchdog_installed,
         watchdog_interval_secs: DEFAULT_WATCHDOG_INTERVAL_SECS,
     };
+    let mut updated = false;
     let desired = render_user_service_unit(&spec);
-    if existing == desired {
-        return Ok(false);
+    if existing != desired {
+        write_file_atomic_preserve_dir(&unit_path, desired.as_bytes(), 0o644)?;
+        updated = true;
     }
-    write_file_atomic_preserve_dir(&unit_path, desired.as_bytes(), 0o644)?;
-    Ok(true)
+    if watchdog_installed {
+        let wd_service_path = real_home.systemd_user_watchdog_service_path();
+        let existing_wd = fs::read_to_string(&wd_service_path).unwrap_or_default();
+        let desired_wd = render_user_watchdog_service_unit(&spec);
+        if existing_wd != desired_wd {
+            write_file_atomic_preserve_dir(&wd_service_path, desired_wd.as_bytes(), 0o644)?;
+            updated = true;
+        }
+    }
+    if updated {
+        let _ = run_user_systemctl(real_home, Some(state_root), &["daemon-reload"]);
+    }
+    Ok(updated)
 }
 
 /// Queries current `systemd --user` service installation and runtime state.
@@ -1539,6 +1552,53 @@ mod tests {
         assert_eq!(
             store.load_persisted_last_sync_at().unwrap().as_deref(),
             Some("2026-12-13T21:00:00Z")
+        );
+    }
+
+    #[test]
+    fn test_heal_systemd_user_service_also_updates_watchdog_service_unit() {
+        let tmp = TempDir::new().unwrap();
+        let real_home = RealUserHome::from_path(tmp.path().join("home"));
+        let state_root = tmp.path().join("state");
+        fs::create_dir_all(real_home.path()).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+
+        let store = StateStore::open_in_memory().unwrap();
+        let old_exec = tmp.path().join("old/OpenBoxSync.AppImage");
+        let new_exec = tmp.path().join("new/OpenBoxSync.AppImage");
+        let spec = SystemdServiceSpec {
+            exec_path: old_exec.clone(),
+            state_root: state_root.clone(),
+            log_format: LogFormat::Compact,
+            max_upload_kbps: None,
+            max_download_kbps: None,
+            enable_watchdog: true,
+            watchdog_interval_secs: DEFAULT_WATCHDOG_INTERVAL_SECS,
+        };
+        install_systemd_user_service(&store, &real_home, &spec, false, false).unwrap();
+
+        let old_exec_escaped = escape_systemd_exec_arg(&old_exec.to_string_lossy());
+        let new_exec_escaped = escape_systemd_exec_arg(&new_exec.to_string_lossy());
+        let main_unit = fs::read_to_string(real_home.systemd_user_service_path()).unwrap();
+        let wd_unit = fs::read_to_string(real_home.systemd_user_watchdog_service_path()).unwrap();
+        assert!(main_unit.contains(&old_exec_escaped));
+        assert!(wd_unit.contains(&old_exec_escaped));
+
+        // Healing after binary moved must update BOTH main unit AND watchdog service unit.
+        let healed =
+            heal_systemd_user_service_if_enabled(&store, &real_home, &new_exec, &state_root)
+                .unwrap();
+        assert!(healed);
+        let main_after = fs::read_to_string(real_home.systemd_user_service_path()).unwrap();
+        let wd_after = fs::read_to_string(real_home.systemd_user_watchdog_service_path()).unwrap();
+        assert!(main_after.contains(&new_exec_escaped));
+        assert!(wd_after.contains(&new_exec_escaped));
+        assert!(!wd_after.contains(&old_exec_escaped));
+
+        // Second call with unchanged exec path is an idempotent no-op.
+        assert!(
+            !heal_systemd_user_service_if_enabled(&store, &real_home, &new_exec, &state_root)
+                .unwrap()
         );
     }
 }

@@ -165,10 +165,13 @@ pub async fn send_alert_verification_codes_in_paths(
             }
         };
 
-    let mut issued_pairs = Vec::with_capacity(targets.len());
-    for target in &targets {
-        let code = cfg.issue_verification_challenge(target, now)?;
-        issued_pairs.push((target.clone(), code));
+    // Pre-validate every target recipient and resend cooldown on a clone before sending any email,
+    // without mutating `cfg` until each recipient's delivery actually succeeds.
+    {
+        let mut precheck = cfg.clone();
+        for target in &targets {
+            let _ = precheck.issue_verification_challenge(target, now)?;
+        }
     }
 
     let transport = match transport_override {
@@ -177,11 +180,15 @@ pub async fn send_alert_verification_codes_in_paths(
     };
     let host = local_hostname_label();
 
-    let mut sent_recipients = Vec::with_capacity(issued_pairs.len());
-    for (recip, code) in &issued_pairs {
-        let msg = compose_verification_email_message(&cfg, recip, code, &host);
+    let mut sent_recipients = Vec::with_capacity(targets.len());
+    for recip in &targets {
+        let mut candidate_cfg = cfg.clone();
+        let code = candidate_cfg.issue_verification_challenge(recip, now)?;
+        let msg = compose_verification_email_message(&candidate_cfg, recip, &code, &host);
         match transport.send_email(&msg).await {
             Ok(()) => {
+                // Commit this recipient's pending challenge ONLY after transport delivery succeeds.
+                cfg = candidate_cfg;
                 sent_recipients.push(recip.clone());
                 let _ = store.record_alert_delivery(
                     "verification",
@@ -206,7 +213,7 @@ pub async fn send_alert_verification_codes_in_paths(
                     Some(&summary),
                     now,
                 );
-                // Do not persist pending challenge if delivery failed on the first recipient.
+                // Persist only challenges for recipients whose email already succeeded.
                 if !sent_recipients.is_empty() {
                     let _ = save_alert_email_config(paths, &cfg);
                 }
@@ -236,9 +243,11 @@ pub fn verify_alert_email_code_in_paths(
 ) -> Result<(String, AlertEmailStatusDto), AlertOperationError> {
     let mut cfg = load_alert_email_config(paths)?.ok_or(AlertOperationError::NotConfigured)?;
     let verify_res = cfg.verify_code(recipient_opt, code, now);
-    // Persist attempt increments / expiry pruning even on wrong code so brute-force limits stick.
-    let _ = save_alert_email_config(paths, &cfg);
+    // Persist attempt increments / expiry pruning even on wrong code so brute-force limits stick,
+    // and propagate save errors whenever verification succeeded so callers never see a false success.
+    let save_res = save_alert_email_config(paths, &cfg);
     let verified_recipient = verify_res?;
+    save_res?;
     let dto = build_alert_email_status_dto(
         paths,
         store,
@@ -361,4 +370,83 @@ pub async fn run_watchdog_email_check(
     dispatch_due_alert_emails_with_mode(&store, &cfg, &host, system_mode, transport_override, now)
         .await
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alerts::config::{
+        AlertEmailConfigureRequest, AlertTransportConfig, SendmailConfig,
+        DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+    };
+    use crate::alerts::transport::{AlertDeliveryError, AlertDeliveryErrorKind, AlertEmailMessage};
+    use async_trait::async_trait;
+    use tempfile::TempDir;
+
+    struct FailSecondRecipientTransport;
+
+    #[async_trait]
+    impl AlertEmailTransport for FailSecondRecipientTransport {
+        fn kind_label(&self) -> &'static str {
+            "mock"
+        }
+
+        async fn send_email(&self, msg: &AlertEmailMessage) -> Result<(), AlertDeliveryError> {
+            if msg.to.iter().any(|r| r == "second@example.com") {
+                Err(AlertDeliveryError::new(
+                    AlertDeliveryErrorKind::SoftBounceOrTransient,
+                    "simulated bounce for second recipient",
+                    None,
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_verification_challenge_not_persisted_for_failed_recipient() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("state"));
+        paths.ensure_dirs().unwrap();
+        let store = StateStore::open_in_app_paths(&paths).unwrap();
+        let now = Utc::now();
+
+        let req = AlertEmailConfigureRequest {
+            enabled: true,
+            recipients: vec![
+                "first@example.com".to_string(),
+                "second@example.com".to_string(),
+            ],
+            from_address: "alerts@example.com".to_string(),
+            from_name: None,
+            transport: AlertTransportConfig::Sendmail(SendmailConfig::default()),
+            reminder_interval_secs: DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+            preferred_digest_hour_local: None,
+            send_resolved_emails: true,
+            weekly_report: None,
+        };
+        configure_alert_email_in_paths(&paths, &store, req, false, None, now).unwrap();
+
+        let err = send_alert_verification_codes_in_paths(
+            &paths,
+            &store,
+            None,
+            Some(Arc::new(FailSecondRecipientTransport)),
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AlertOperationError::Delivery(_)));
+
+        let saved = load_alert_email_config(&paths).unwrap().unwrap();
+        assert!(
+            saved.pending_challenges.contains_key("first@example.com"),
+            "delivered recipient's pending challenge must be persisted"
+        );
+        assert!(
+            !saved.pending_challenges.contains_key("second@example.com"),
+            "failed recipient's unsent pending challenge must NOT be persisted"
+        );
+    }
 }

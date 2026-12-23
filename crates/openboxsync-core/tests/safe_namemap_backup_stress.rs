@@ -4230,3 +4230,273 @@ async fn test_remote_non_sidecar_collision_empty_expected_clears_pending_and_rej
     ));
     assert_eq!(h.state.lock().unwrap().total_requests, 0);
 }
+
+/// 13. HTTP `412 PreconditionFailed` concurrent sidecar race protection (both update and trash):
+///    - Update 412 race: re-lists folder, re-downloads & validates the newer sidecar, re-merges
+///      both hosts' entries, and retries strictly with the fresh `If-Match` ETag (NEVER `None`!).
+///    - Trash 412 race: when another host concurrently adds an active entry before our `DELETE`,
+///      re-lists & re-merges and aborts the stale trash instead of deleting with `etag = None`!
+#[tokio::test]
+async fn test_namemap_sidecar_412_race_remerges_update_and_aborts_stale_trash() {
+    use openboxsync_core::safe_namemap::{sync_box_folder_namemap, SidecarSyncOutcome};
+
+    struct RaceSidecarState {
+        etag: u64,
+        sidecar_bytes: Vec<u8>,
+        active_children: Vec<String>,
+        inject_412_on_update: bool,
+        inject_412_on_delete: bool,
+        update_if_matches: Vec<Option<String>>,
+        delete_if_matches: Vec<Option<String>>,
+        trashed: bool,
+    }
+
+    struct RaceSidecarResponder(Arc<Mutex<RaceSidecarState>>);
+
+    impl Respond for RaceSidecarResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let path = req.url.path();
+            let method = req.method.as_str();
+            let mut st = self.0.lock().unwrap();
+
+            if method == "GET" && path == "/2.0/folders/fld-race/items" {
+                let mut entries = Vec::new();
+                if !st.trashed {
+                    entries.push(json!({
+                        "id": "nm-race-1",
+                        "type": "file",
+                        "name": BACKUP_NAMEMAP_FILENAME,
+                        "size": st.sidecar_bytes.len(),
+                        "sha1": sha1_hex(&st.sidecar_bytes),
+                        "etag": st.etag.to_string(),
+                        "item_status": "active",
+                        "parent": { "id": "fld-race", "type": "folder" }
+                    }));
+                }
+                for (i, child_name) in st.active_children.iter().enumerate() {
+                    entries.push(json!({
+                        "id": format!("child-{i}"),
+                        "type": "file",
+                        "name": child_name,
+                        "size": 10,
+                        "sha1": sha1_hex(b"0123456789"),
+                        "etag": "1",
+                        "item_status": "active",
+                        "parent": { "id": "fld-race", "type": "folder" }
+                    }));
+                }
+                return ResponseTemplate::new(200).set_body_json(json!({ "entries": entries }));
+            }
+
+            if method == "GET" && path == "/2.0/files/nm-race-1/content" {
+                return ResponseTemplate::new(200).set_body_bytes(st.sidecar_bytes.clone());
+            }
+
+            if method == "POST" && path == "/api/2.0/files/nm-race-1/content" {
+                let if_match = req
+                    .headers
+                    .get("if-match")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                st.update_if_matches.push(if_match.clone());
+                if st.inject_412_on_update {
+                    st.inject_412_on_update = false;
+                    // Simulate sibling host concurrently adding active child `host_c__obx_cccccccc.txt`.
+                    st.active_children
+                        .push("host_c__obx_cccccccc.txt".to_string());
+                    let mut m: BackupNameMapManifest =
+                        serde_json::from_slice(&st.sidecar_bytes).unwrap();
+                    m.entries.insert(
+                        "host_c__obx_cccccccc.txt".to_string(),
+                        BackupNameMapEntry {
+                            original_name: "host_c ".to_string(),
+                            item_type: ItemType::File,
+                            reason: NameMapReason::InvalidName,
+                            sha256_tag: "cccccccc".to_string(),
+                        },
+                    );
+                    st.sidecar_bytes = serde_json::to_vec_pretty(&m).unwrap();
+                    st.etag += 1;
+                    return ResponseTemplate::new(412).set_body_json(json!({
+                        "type": "error", "status": 412, "code": "precondition_failed",
+                        "message": "ETag mismatch"
+                    }));
+                }
+                if if_match.as_deref() != Some(&st.etag.to_string()) {
+                    return ResponseTemplate::new(412).set_body_json(json!({
+                        "type": "error", "status": 412, "code": "precondition_failed",
+                        "message": "Stale or missing If-Match ETag"
+                    }));
+                }
+                // Extract the uploaded manifest JSON from the multipart body.
+                let body_str = String::from_utf8_lossy(&req.body);
+                let json_start = body_str.find("\"schema_version\"").unwrap();
+                let open_brace = body_str[..json_start].rfind('{').unwrap();
+                let close_brace = body_str.rfind('}').unwrap();
+                let uploaded_json = body_str[open_brace..=close_brace].as_bytes().to_vec();
+                st.sidecar_bytes = uploaded_json;
+                st.etag += 1;
+                return ResponseTemplate::new(201).set_body_json(json!({
+                    "entries": [{
+                        "id": "nm-race-1",
+                        "type": "file",
+                        "name": BACKUP_NAMEMAP_FILENAME,
+                        "size": st.sidecar_bytes.len(),
+                        "sha1": sha1_hex(&st.sidecar_bytes),
+                        "etag": st.etag.to_string(),
+                        "item_status": "active",
+                        "parent": { "id": "fld-race", "type": "folder" }
+                    }]
+                }));
+            }
+
+            if method == "DELETE" && path == "/2.0/files/nm-race-1" {
+                let if_match = req
+                    .headers
+                    .get("if-match")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                st.delete_if_matches.push(if_match.clone());
+                if st.inject_412_on_delete {
+                    st.inject_412_on_delete = false;
+                    // Simulate another host concurrently adding active child `host_d__obx_dddddddd.txt`
+                    // right before our trash request landed!
+                    st.active_children
+                        .push("host_d__obx_dddddddd.txt".to_string());
+                    let mut entries = BTreeMap::new();
+                    entries.insert(
+                        "host_d__obx_dddddddd.txt".to_string(),
+                        BackupNameMapEntry {
+                            original_name: "host_d ".to_string(),
+                            item_type: ItemType::File,
+                            reason: NameMapReason::InvalidName,
+                            sha256_tag: "dddddddd".to_string(),
+                        },
+                    );
+                    let m = BackupNameMapManifest::new(entries);
+                    st.sidecar_bytes = serde_json::to_vec_pretty(&m).unwrap();
+                    st.etag += 1;
+                    return ResponseTemplate::new(412).set_body_json(json!({
+                        "type": "error", "status": 412, "code": "precondition_failed",
+                        "message": "ETag mismatch before delete"
+                    }));
+                }
+                if if_match.as_deref() != Some(&st.etag.to_string()) {
+                    return ResponseTemplate::new(412).set_body_json(json!({
+                        "type": "error", "status": 412, "code": "precondition_failed",
+                        "message": "Stale or missing If-Match ETag on delete"
+                    }));
+                }
+                st.trashed = true;
+                return ResponseTemplate::new(204);
+            }
+
+            ResponseTemplate::new(404)
+        }
+    }
+
+    // --- Part A: Update 412 race re-merges concurrent sibling entry with fresh ETag ---
+    let mut initial_entries = BTreeMap::new();
+    initial_entries.insert(
+        "host_a__obx_aaaaaaaa.txt".to_string(),
+        BackupNameMapEntry {
+            original_name: "host_a ".to_string(),
+            item_type: ItemType::File,
+            reason: NameMapReason::InvalidName,
+            sha256_tag: "aaaaaaaa".to_string(),
+        },
+    );
+    let state = Arc::new(Mutex::new(RaceSidecarState {
+        etag: 1,
+        sidecar_bytes: serde_json::to_vec_pretty(&BackupNameMapManifest::new(initial_entries))
+            .unwrap(),
+        active_children: vec![
+            "host_a__obx_aaaaaaaa.txt".to_string(),
+            "host_b__obx_bbbbbbbb.txt".to_string(),
+        ],
+        inject_412_on_update: true,
+        inject_412_on_delete: false,
+        update_if_matches: Vec::new(),
+        delete_if_matches: Vec::new(),
+        trashed: false,
+    }));
+
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(RaceSidecarResponder(Arc::clone(&state)))
+        .mount(&server)
+        .await;
+    let client = BoxApiClient::new(
+        Arc::new(StaticNameMapAuth),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 0,
+            base_retry_delay: Duration::from_millis(1),
+            request_timeout: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+
+    let mut expected = BTreeMap::new();
+    expected.insert(
+        "host_b__obx_bbbbbbbb.txt".to_string(),
+        BackupNameMapEntry {
+            original_name: "host_b ".to_string(),
+            item_type: ItemType::File,
+            reason: NameMapReason::InvalidName,
+            sha256_tag: "bbbbbbbb".to_string(),
+        },
+    );
+
+    let out = sync_box_folder_namemap(&client, "fld-race", None, "", &expected, None)
+        .await
+        .expect("412 update race must re-list, re-merge, and succeed with fresh ETag");
+    assert!(matches!(
+        out,
+        SidecarSyncOutcome::Uploaded { entries: 3, .. }
+    ));
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.update_if_matches,
+            vec![Some("1".to_string()), Some("2".to_string())],
+            "update retry must NEVER drop If-Match to None"
+        );
+        let final_m: BackupNameMapManifest = serde_json::from_slice(&st.sidecar_bytes).unwrap();
+        assert!(final_m.entries.contains_key("host_a__obx_aaaaaaaa.txt"));
+        assert!(final_m.entries.contains_key("host_b__obx_bbbbbbbb.txt"));
+        assert!(
+            final_m.entries.contains_key("host_c__obx_cccccccc.txt"),
+            "concurrently added sibling host entry must be preserved across 412 retry"
+        );
+    }
+
+    // --- Part B: Trash 412 race aborts stale trash when concurrent host adds a live entry ---
+    {
+        let mut st = state.lock().unwrap();
+        st.active_children.clear(); // makes current sidecar entries appear stale -> attempts trash
+        st.inject_412_on_delete = true;
+        st.delete_if_matches.clear();
+    }
+    let out_trash = sync_box_folder_namemap(&client, "fld-race", None, "", &BTreeMap::new(), None)
+        .await
+        .expect("412 trash race must re-list and preserve newly added active entry");
+    assert_eq!(
+        out_trash,
+        SidecarSyncOutcome::Unchanged,
+        "re-merged sidecar now has live host_d entry so stale trash must abort cleanly"
+    );
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            !st.trashed,
+            "sidecar must NOT be trashed after concurrent host added live entry"
+        );
+        assert_eq!(
+            st.delete_if_matches,
+            vec![Some("3".to_string())],
+            "trash must NEVER retry DELETE with etag = None"
+        );
+    }
+}

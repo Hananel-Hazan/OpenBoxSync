@@ -209,6 +209,13 @@ fn is_cancel_safe_read_only_request(req: &IpcRequest) -> bool {
             | IpcRequest::GetIgnoreRules
             | IpcRequest::TestIgnorePath { .. }
             | IpcRequest::AnalyzeNoisyFolders { .. }
+            | IpcRequest::GetTransferSettings
+            | IpcRequest::GetShareSettings
+            | IpcRequest::GetAlertEmailStatus
+            | IpcRequest::ListAlertIncidents { .. }
+            | IpcRequest::GetBackupReport
+            | IpcRequest::ExportConfigSnapshot
+            | IpcRequest::QueryActivityHistory { .. }
     )
 }
 

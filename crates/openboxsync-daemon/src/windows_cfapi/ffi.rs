@@ -5,7 +5,8 @@
 #![cfg(windows)]
 
 use openboxsync_core::platform::{
-    strip_windows_extended_prefix_path, unregister_cfapi_sync_root, OPENBOXSYNC_CFAPI_PROVIDER_GUID,
+    strip_windows_extended_prefix_path, to_os_fs_path, unregister_cfapi_sync_root,
+    OPENBOXSYNC_CFAPI_PROVIDER_GUID,
 };
 use openboxsync_core::virtual_fs::{
     unix_ns_to_windows_filetime, CfFileIdentity, CfPlaceholderPinState, PlaceholderDiskSnapshot,
@@ -23,35 +24,38 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::CloudFilters::{
     CfCloseHandle, CfConnectSyncRoot, CfConvertToPlaceholder, CfCreatePlaceholders,
     CfDehydratePlaceholder, CfDisconnectSyncRoot, CfExecute, CfGetPlaceholderInfo,
-    CfHydratePlaceholder, CfOpenFileWithOplock, CfRegisterSyncRoot, CfReportProviderProgress,
-    CfSetInSyncState, CfSetPinState, CfUpdatePlaceholder, CF_CALLBACK_REGISTRATION,
-    CF_CONNECTION_KEY, CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
-    CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,
-    CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CONVERT_FLAG_NONE, CF_CREATE_FLAG_NONE,
-    CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA, CF_HARDLINK_POLICY_NONE, CF_HYDRATE_FLAG_NONE,
-    CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
-    CF_HYDRATION_POLICY_PARTIAL, CF_INSYNC_POLICY_PRESERVE_INSYNC_FOR_SYNC_ENGINE,
-    CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME, CF_IN_SYNC_STATE_IN_SYNC,
-    CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_OPEN_FILE_FLAG_EXCLUSIVE, CF_OPEN_FILE_FLAG_WRITE_ACCESS,
-    CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE, CF_OPERATION_ACK_DELETE_FLAG_NONE,
-    CF_OPERATION_ACK_RENAME_FLAG_NONE, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
-    CF_OPERATION_PARAMETERS_0_1, CF_OPERATION_PARAMETERS_0_2, CF_OPERATION_PARAMETERS_0_3,
-    CF_OPERATION_PARAMETERS_0_6, CF_OPERATION_PARAMETERS_0_7, CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+    CfGetPlaceholderStateFromAttributeTag, CfHydratePlaceholder, CfOpenFileWithOplock,
+    CfRegisterSyncRoot, CfReportProviderProgress, CfSetInSyncState, CfSetPinState,
+    CfUpdatePlaceholder, CF_CALLBACK_REGISTRATION, CF_CONNECTION_KEY,
+    CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION, CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
+    CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO, CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CONVERT_FLAG_NONE,
+    CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA, CF_HARDLINK_POLICY_NONE,
+    CF_HYDRATE_FLAG_NONE, CF_HYDRATION_POLICY,
+    CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED, CF_HYDRATION_POLICY_PARTIAL,
+    CF_INSYNC_POLICY_PRESERVE_INSYNC_FOR_SYNC_ENGINE, CF_INSYNC_POLICY_TRACK_FILE_LAST_WRITE_TIME,
+    CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_OPEN_FILE_FLAG_EXCLUSIVE,
+    CF_OPEN_FILE_FLAG_WRITE_ACCESS, CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE,
+    CF_OPERATION_ACK_DELETE_FLAG_NONE, CF_OPERATION_ACK_RENAME_FLAG_NONE, CF_OPERATION_INFO,
+    CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0_1, CF_OPERATION_PARAMETERS_0_2,
+    CF_OPERATION_PARAMETERS_0_3, CF_OPERATION_PARAMETERS_0_6, CF_OPERATION_PARAMETERS_0_7,
+    CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
     CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
     CF_OPERATION_TYPE_ACK_DEHYDRATE, CF_OPERATION_TYPE_ACK_DELETE, CF_OPERATION_TYPE_ACK_RENAME,
     CF_OPERATION_TYPE_TRANSFER_DATA, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS, CF_PIN_STATE,
     CF_PIN_STATE_EXCLUDED, CF_PIN_STATE_INHERIT, CF_PIN_STATE_PINNED, CF_PIN_STATE_UNPINNED,
-    CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
-    CF_PLACEHOLDER_INFO_STANDARD, CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
-    CF_PLACEHOLDER_STANDARD_INFO, CF_POPULATION_POLICY, CF_POPULATION_POLICY_FULL,
+    CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE,
+    CF_PLACEHOLDER_CREATE_INFO, CF_PLACEHOLDER_INFO_STANDARD,
+    CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT, CF_PLACEHOLDER_STANDARD_INFO,
+    CF_PLACEHOLDER_STATE_PARTIAL, CF_POPULATION_POLICY, CF_POPULATION_POLICY_FULL,
     CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_NONE, CF_REGISTER_FLAG_UPDATE,
     CF_SET_IN_SYNC_FLAG_NONE, CF_SET_PIN_FLAG_NONE, CF_SET_PIN_FLAG_RECURSE, CF_SYNC_POLICIES,
     CF_SYNC_REGISTRATION, CF_UPDATE_FLAG_CLEAR_IN_SYNC, CF_UPDATE_FLAG_MARK_IN_SYNC,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+    CreateFileW, FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING,
 };
 use windows_sys::Win32::UI::Shell::{
     SHChangeNotify, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, SHCNF_PATHW,
@@ -93,8 +97,8 @@ struct OwnedWinHandle(HANDLE);
 
 impl OwnedWinHandle {
     fn open(path: &Path, desired_access: u32) -> io::Result<Self> {
-        let clean = strip_windows_extended_prefix_path(path);
-        let wide = to_wide_null(clean.as_os_str());
+        let os_path = to_os_fs_path(path);
+        let wide = to_wide_null(os_path.as_os_str());
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -132,8 +136,8 @@ struct OwnedCfProtectedHandle(HANDLE);
 
 impl OwnedCfProtectedHandle {
     fn open_exclusive(path: &Path) -> io::Result<Self> {
-        let clean = strip_windows_extended_prefix_path(path);
-        let wide = to_wide_null(clean.as_os_str());
+        let os_path = to_os_fs_path(path);
+        let wide = to_wide_null(os_path.as_os_str());
         let mut handle: HANDLE = ptr::null_mut();
         let hr = unsafe {
             CfOpenFileWithOplock(
@@ -271,11 +275,17 @@ pub fn disconnect_sync_root(connection_key: CF_CONNECTION_KEY) -> io::Result<()>
 
 fn build_create_infos(
     specs: &[CfPlaceholderEntrySpec],
+    supersede: bool,
 ) -> (Vec<Vec<u16>>, Vec<CF_PLACEHOLDER_CREATE_INFO>) {
     let wide_names: Vec<Vec<u16>> = specs
         .iter()
         .map(|s| to_wide_null(&s.relative_name))
         .collect();
+    let flags = if supersede {
+        CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC | CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE
+    } else {
+        CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC
+    };
     let infos: Vec<CF_PLACEHOLDER_CREATE_INFO> = specs
         .iter()
         .zip(wide_names.iter())
@@ -286,9 +296,6 @@ fn build_create_infos(
             } else {
                 FILE_ATTRIBUTE_NORMAL
             };
-            // Never pass `CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE`: existing local or dirty files
-            // must be preserved untouched rather than overwritten with a 0 B placeholder.
-            let flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
             CF_PLACEHOLDER_CREATE_INFO {
                 RelativeFileName: wname.as_ptr(),
                 FsMetadata: CF_FS_METADATA {
@@ -312,14 +319,17 @@ fn build_create_infos(
     (wide_names, infos)
 }
 
-/// Creates `0 B` file placeholders and on-demand-populated folder placeholders directly inside `base_dir`.
-pub fn create_placeholders(base_dir: &Path, specs: &[CfPlaceholderEntrySpec]) -> io::Result<u32> {
+fn create_placeholders_with_mode(
+    base_dir: &Path,
+    specs: &[CfPlaceholderEntrySpec],
+    supersede: bool,
+) -> io::Result<u32> {
     if specs.is_empty() {
         return Ok(0);
     }
-    let clean = strip_windows_extended_prefix_path(base_dir);
-    let base_w = to_wide_null(clean.as_os_str());
-    let (_wide_names, mut infos) = build_create_infos(specs);
+    let os_path = to_os_fs_path(base_dir);
+    let base_w = to_wide_null(os_path.as_os_str());
+    let (_wide_names, mut infos) = build_create_infos(specs, supersede);
     let mut processed: u32 = 0;
     let hr = unsafe {
         CfCreatePlaceholders(
@@ -337,6 +347,22 @@ pub fn create_placeholders(base_dir: &Path, specs: &[CfPlaceholderEntrySpec]) ->
     }
 }
 
+/// Creates `0 B` file placeholders and on-demand-populated folder placeholders directly inside
+/// `base_dir` without overwriting any pre-existing local or dirty files.
+pub fn create_placeholders(base_dir: &Path, specs: &[CfPlaceholderEntrySpec]) -> io::Result<u32> {
+    create_placeholders_with_mode(base_dir, specs, false)
+}
+
+/// Creates or supersedes clean placeholders directly inside `base_dir` using
+/// `CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE` so remote updates refresh stale placeholder metadata.
+/// Callers MUST verify that none of `specs` correspond to dirty or locally modified files.
+pub fn create_or_supersede_placeholders(
+    base_dir: &Path,
+    specs: &[CfPlaceholderEntrySpec],
+) -> io::Result<u32> {
+    create_placeholders_with_mode(base_dir, specs, true)
+}
+
 /// Completes a `CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS` callback with child placeholders.
 pub fn execute_transfer_placeholders(
     connection_key: CF_CONNECTION_KEY,
@@ -344,7 +370,7 @@ pub fn execute_transfer_placeholders(
     specs: &[CfPlaceholderEntrySpec],
     completion_status: NTSTATUS,
 ) -> io::Result<()> {
-    let (_wide_names, mut infos) = build_create_infos(specs);
+    let (_wide_names, mut infos) = build_create_infos(specs, false);
     let op_info = CF_OPERATION_INFO {
         StructSize: size_of::<CF_OPERATION_INFO>() as u32,
         Type: CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS,
@@ -543,7 +569,11 @@ pub fn query_placeholder_snapshot(
     full_path: &Path,
     rel_path: &str,
 ) -> io::Result<PlaceholderDiskSnapshot> {
-    let is_dir = full_path.is_dir();
+    const HRESULT_ERROR_NOT_A_CLOUD_FILE: i32 = 0x8007_0178u32 as i32;
+    const HRESULT_ERROR_CLOUD_FILE_NOT_SUPPORTED: i32 = 0x8007_017Bu32 as i32;
+
+    let os_path = to_os_fs_path(full_path);
+    let is_dir = os_path.is_dir();
     let handle = OwnedWinHandle::open(full_path, FILE_READ_ATTRIBUTES)?;
 
     let byte_len = size_of::<CF_PLACEHOLDER_STANDARD_INFO>() + CF_MAX_FILE_IDENTITY_BYTES;
@@ -560,19 +590,20 @@ pub fn query_placeholder_snapshot(
         )
     };
     if hr < 0 {
-        // Non-placeholder regular files/folders created locally return `ERROR_NOT_A_CLOUD_FILE`
-        // (`0x80070178`) or `ERROR_CLOUD_FILE_NOT_SUPPORTED` (`0x8007017B`).
-        let on_disk = std::fs::metadata(full_path).map(|m| m.len()).unwrap_or(0);
-        return Ok(PlaceholderDiskSnapshot {
-            rel_path: rel_path.to_string(),
-            is_dir,
-            is_placeholder: false,
-            in_sync: false,
-            pin_state: CfPlaceholderPinState::Unspecified,
-            on_disk_data_size: on_disk,
-            modified_data_size: on_disk,
-            identity: None,
-        });
+        if hr == HRESULT_ERROR_NOT_A_CLOUD_FILE || hr == HRESULT_ERROR_CLOUD_FILE_NOT_SUPPORTED {
+            let on_disk = std::fs::metadata(&os_path).map(|m| m.len()).unwrap_or(0);
+            return Ok(PlaceholderDiskSnapshot {
+                rel_path: rel_path.to_string(),
+                is_dir,
+                is_placeholder: false,
+                in_sync: false,
+                pin_state: CfPlaceholderPinState::Unspecified,
+                on_disk_data_size: on_disk,
+                modified_data_size: on_disk,
+                identity: None,
+            });
+        }
+        return Err(hresult_err(hr, "CfGetPlaceholderInfo"));
     }
 
     // SAFETY: `aligned_buf` is 8-byte aligned (`Vec<u64>`) and sized >= `CF_PLACEHOLDER_STANDARD_INFO`.
@@ -599,9 +630,35 @@ pub fn query_placeholder_snapshot(
     })
 }
 
+/// Returns `true` when directory `full_path` already has its children populated on disk
+/// (`CF_PLACEHOLDER_STATE_PARTIAL` is unset — true for both regular non-placeholder directories
+/// and already-populated `CfApi` directory placeholders) without triggering `FETCH_PLACEHOLDERS`.
+pub fn is_dir_placeholder_populated(full_path: &Path) -> io::Result<bool> {
+    let handle = OwnedWinHandle::open(full_path, FILE_READ_ATTRIBUTES)?;
+    let mut tag_info: FILE_ATTRIBUTE_TAG_INFO = unsafe { zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.raw(),
+            FileAttributeTagInfo,
+            (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let state = unsafe {
+        CfGetPlaceholderStateFromAttributeTag(tag_info.FileAttributes, tag_info.ReparseTag)
+    };
+    Ok((state & CF_PLACEHOLDER_STATE_PARTIAL) == 0)
+}
+
 /// Sets native Explorer cloud pin state (`Pinned` = solid green checkmark, `Unpinned` = cloud icon).
 pub fn set_pin_state(full_path: &Path, pinned: bool, recurse: bool) -> io::Result<()> {
-    let handle = OwnedWinHandle::open(full_path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
+    let handle = OwnedWinHandle::open(
+        full_path,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+    )?;
     let state = if pinned {
         CF_PIN_STATE_PINNED
     } else {
@@ -622,7 +679,10 @@ pub fn set_pin_state(full_path: &Path, pinned: bool, recurse: bool) -> io::Resul
 
 /// Marks a placeholder as `IN_SYNC` or `NOT_IN_SYNC` in Windows Explorer.
 pub fn set_in_sync_state(full_path: &Path, in_sync: bool) -> io::Result<()> {
-    let handle = OwnedWinHandle::open(full_path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
+    let handle = OwnedWinHandle::open(
+        full_path,
+        FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+    )?;
     let state = if in_sync {
         CF_IN_SYNC_STATE_IN_SYNC
     } else {
@@ -639,7 +699,10 @@ pub fn set_in_sync_state(full_path: &Path, in_sync: bool) -> io::Result<()> {
 
 /// Explicitly hydrates a placeholder on disk (e.g., when pinned offline).
 pub fn hydrate_placeholder(full_path: &Path) -> io::Result<()> {
-    let handle = OwnedWinHandle::open(full_path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
+    let handle = OwnedWinHandle::open(
+        full_path,
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+    )?;
     let hr =
         unsafe { CfHydratePlaceholder(handle.raw(), 0, -1, CF_HYDRATE_FLAG_NONE, ptr::null_mut()) };
     if hr >= 0 {
@@ -668,7 +731,10 @@ pub fn convert_to_placeholder(
     identity_bytes: &[u8],
     mark_in_sync: bool,
 ) -> io::Result<()> {
-    let handle = OwnedWinHandle::open(full_path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
+    let handle = OwnedWinHandle::open(
+        full_path,
+        FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+    )?;
     let flags = if mark_in_sync {
         CF_CONVERT_FLAG_MARK_IN_SYNC
     } else {
@@ -700,9 +766,12 @@ pub fn update_placeholder_metadata(
     modified_ns: i64,
     mark_in_sync: bool,
 ) -> io::Result<()> {
-    let handle = OwnedWinHandle::open(full_path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
+    let handle = OwnedWinHandle::open(
+        full_path,
+        FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+    )?;
     let ft = unix_ns_to_windows_filetime(modified_ns);
-    let is_dir = full_path.is_dir();
+    let is_dir = to_os_fs_path(full_path).is_dir();
     let meta = CF_FS_METADATA {
         BasicInfo: FILE_BASIC_INFO {
             CreationTime: ft,

@@ -311,7 +311,29 @@ async fn test_multipart_filename_sanitization_attributes_ordering_and_255_char_v
     )
     .unwrap();
 
-    let tricky_name = "Draft \"Q4\" \\ Final — דוח.txt";
+    // Backslash is Box-forbidden and rejected pre-flight; verify both the sanitizer and pre-flight rejection.
+    let backslash_name = "Draft \"Q4\" \\ Final — דוח.txt";
+    let sanitized_backslash =
+        openboxsync_core::box_api::sanitize_multipart_filename(backslash_name);
+    assert!(
+        !sanitized_backslash.contains('\\')
+            && !sanitized_backslash.contains('"')
+            && sanitized_backslash.is_ascii()
+    );
+    let backslash_err = client
+        .upload_new_file("0", backslash_name, Bytes::from_static(b"x"), None)
+        .await
+        .expect_err("backslashes must be rejected pre-flight as Box-invalid");
+    assert!(matches!(
+        backslash_err,
+        BoxApiError::Api {
+            status: 400,
+            code: Some(ref c),
+            ..
+        } if c == "item_name_invalid"
+    ));
+
+    let tricky_name = "Draft \"Q4\" ; Final — דוח.txt";
     let payload = b"exact-utf8-multipart-test";
     let payload_sha1 = sha1_hex(payload);
 

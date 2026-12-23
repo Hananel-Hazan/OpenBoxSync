@@ -460,11 +460,15 @@ pub fn evaluate_alert_dispatch_plan(
     }
 
     // Only send "Resolved / All Clear" when NO unsnoozed open incidents remain AND at least one
-    // previously-emailed incident resolved without a resolution email yet.
-    if active_unsnoozed.is_empty()
-        && config.send_resolved_emails
-        && !pending_resolved_notified.is_empty()
-    {
+    // previously-emailed resolved incident is due (honoring durable failure retry backoff).
+    let any_resolved_due = pending_resolved_notified.iter().any(|inc| {
+        inc.next_notify_at
+            .as_deref()
+            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .is_none_or(|due| due <= now)
+    });
+    if active_unsnoozed.is_empty() && config.send_resolved_emails && any_resolved_due {
         if recent_successful_last_hour >= MAX_ALERT_EMAILS_PER_HOUR {
             return AlertDispatchPlan::DeferredByHourlyCap {
                 recent_sent_last_hour: recent_successful_last_hour,
@@ -759,9 +763,10 @@ pub fn compose_alert_email_message_with_mode(
     let has_conflicts = incidents
         .iter()
         .any(|i| i.kind == AlertIncidentKind::ConflictPendingUser);
-    let has_rejected = incidents
+    let rejected_incidents: Vec<&AlertIncident> = incidents
         .iter()
-        .any(|i| i.kind == AlertIncidentKind::RejectedUploads);
+        .filter(|i| i.kind == AlertIncidentKind::RejectedUploads)
+        .collect();
 
     body.push_str("Recommended next steps:\n");
     body.push_str(&format!("- Inspect live sync health:   {status_cmd}\n"));
@@ -786,10 +791,54 @@ pub fn compose_alert_email_message_with_mode(
             "- Review large conflicts:     {admin_cmd} conflicts list\n"
         ));
     }
-    if has_rejected {
-        body.push_str(
-            "- Fix or ignore skipped names: Box treats uppercase/lowercase names as identical and rejects backslashes\n",
-        );
+    if !rejected_incidents.is_empty() {
+        let has_reason = |label: &str| {
+            rejected_incidents
+                .iter()
+                .any(|inc| inc.details.contains(label))
+        };
+        let mut emitted_specific = false;
+        if has_reason("Invalid Box Name") || has_reason("Case Collision") {
+            body.push_str(&format!(
+                "- Fix or ignore skipped names: rename/ignore incompatible or case-colliding names, or on backup roots enable `{admin_cmd} roots set-name-policy <ROOT> safe-map`\n"
+            ));
+            emitted_specific = true;
+        }
+        if has_reason("413 File Size Limit") {
+            body.push_str(&format!(
+                "- Handle oversized files (413): ignore/archive oversized files, or on backup roots enable `{admin_cmd} roots set-oversized-policy <ROOT> split`\n"
+            ));
+            emitted_specific = true;
+        }
+        if has_reason("507 Quota Full") {
+            body.push_str(&format!(
+                "- Resolve Box quota full (507): free space on Box or upgrade Box storage quota, then retry (`{admin_cmd} activity --retry-failed`)\n"
+            ));
+            emitted_specific = true;
+        }
+        if has_reason("403 Read-Only") {
+            body.push_str(
+                "- Check folder permissions (403): verify Box folder write permissions or move edits out of read-only shared folders\n",
+            );
+            emitted_specific = true;
+        }
+        if has_reason("403 Security Filter") {
+            body.push_str(
+                "- Box security filter block (403): Box edge security filter blocked the file (permanent skip); ignore or repackage locally\n",
+            );
+            emitted_specific = true;
+        }
+        if has_reason("409 Name Conflict") {
+            body.push_str(&format!(
+                "- Resolve name conflict (409): inspect the conflicting existing item on Box or retry (`{admin_cmd} activity --retry-failed`)\n"
+            ));
+            emitted_specific = true;
+        }
+        if !emitted_specific {
+            body.push_str(&format!(
+                "- Inspect skipped uploads:    review rejected files and retry or ignore them (`{admin_cmd} activity --retry-failed`)\n"
+            ));
+        }
     }
     let repeat_note = format!(
         "OpenBoxSync will repeat one consolidated reminder every {} until all open issues are resolved or explicitly acknowledged (`{admin_cmd} alerts ack <KEY> --until-changed` or `--for 7d`).",
@@ -1025,6 +1074,7 @@ pub async fn dispatch_due_alert_emails_with_mode(
                 }
                 Err(err) => {
                     let summary = err.friendly_summary();
+                    let _ = store.mark_alert_incidents_delivery_failed(&keys, &summary, now);
                     let _ = store.record_alert_delivery(
                         "resolved",
                         transport.kind_label(),
@@ -1268,5 +1318,227 @@ mod tests {
         assert!(resolved_msg
             .body_text
             .contains("Last summary: Line A Line B Line C\n"));
+    }
+
+    #[tokio::test]
+    async fn test_failed_resolved_all_clear_backs_off_instead_of_retrying_every_15s() {
+        use crate::alerts::transport::{
+            AlertDeliveryError, AlertDeliveryErrorKind, AlertEmailTransport,
+        };
+        use async_trait::async_trait;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct ToggleTransport {
+            should_fail: AtomicBool,
+            attempts: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl AlertEmailTransport for ToggleTransport {
+            fn kind_label(&self) -> &'static str {
+                "mock"
+            }
+
+            async fn send_email(&self, _msg: &AlertEmailMessage) -> Result<(), AlertDeliveryError> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                if self.should_fail.load(Ordering::SeqCst) {
+                    Err(AlertDeliveryError::new(
+                        AlertDeliveryErrorKind::SoftBounceOrTransient,
+                        "SMTP relay temporarily unavailable",
+                        None,
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let store = StateStore::open_in_memory().unwrap();
+        let cfg = verified_cfg();
+        let t0 = Utc::now();
+        let key = AlertIncidentKind::AuthRequired.global_key();
+        let mut upd = AlertIncidentUpdate::new(
+            key.clone(),
+            AlertIncidentKind::AuthRequired,
+            None,
+            "Box auth expired",
+            "Re-login required",
+        );
+        upd.coalesce_secs_override = Some(0);
+        store.upsert_open_alert_incident(&upd, t0).unwrap();
+
+        let transport = Arc::new(ToggleTransport {
+            should_fail: AtomicBool::new(false),
+            attempts: AtomicUsize::new(0),
+        });
+
+        // 1. Initial alert email succeeds.
+        let initial = dispatch_due_alert_emails(
+            &store,
+            &cfg,
+            "lab-host",
+            Some(transport.clone()),
+            t0 + Duration::seconds(1),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            initial,
+            AlertDispatchOutcome::SentOpenDigest { .. }
+        ));
+        assert_eq!(transport.attempts.load(Ordering::SeqCst), 1);
+
+        // 2. Resolve the incident; retry_count and next_notify_at are reset so All Clear fires promptly.
+        let t_resolve = t0 + Duration::minutes(1);
+        assert!(store.resolve_alert_incident(&key, t_resolve).unwrap());
+        let pending = store.list_pending_resolved_alert_notifications().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].retry_count, 0);
+        assert_eq!(pending[0].next_notify_at, None);
+
+        // 3. Fail the first "Resolved / All Clear" delivery -> must back off for 5 minutes.
+        transport.should_fail.store(true, Ordering::SeqCst);
+        let fail1 =
+            dispatch_due_alert_emails(&store, &cfg, "lab-host", Some(transport.clone()), t_resolve)
+                .await
+                .unwrap();
+        assert!(matches!(fail1, AlertDispatchOutcome::DeliveryFailed { .. }));
+        assert_eq!(transport.attempts.load(Ordering::SeqCst), 2);
+
+        // Repeated ticks 15s, 60s, and 4m59s later MUST NOT re-attempt delivery!
+        for offset_secs in [15, 60, 299] {
+            let tick = dispatch_due_alert_emails(
+                &store,
+                &cfg,
+                "lab-host",
+                Some(transport.clone()),
+                t_resolve + Duration::seconds(offset_secs),
+            )
+            .await
+            .unwrap();
+            assert_eq!(tick, AlertDispatchOutcome::NothingDue);
+        }
+        assert_eq!(
+            transport.attempts.load(Ordering::SeqCst),
+            2,
+            "failed All Clear must back off instead of retrying every 15 seconds"
+        );
+
+        // 4. At +5m, retry fires once and backs off 15 minutes on second failure.
+        let t_retry1 = t_resolve + Duration::seconds(300);
+        let fail2 =
+            dispatch_due_alert_emails(&store, &cfg, "lab-host", Some(transport.clone()), t_retry1)
+                .await
+                .unwrap();
+        assert!(matches!(fail2, AlertDispatchOutcome::DeliveryFailed { .. }));
+        assert_eq!(transport.attempts.load(Ordering::SeqCst), 3);
+
+        let suppressed = dispatch_due_alert_emails(
+            &store,
+            &cfg,
+            "lab-host",
+            Some(transport.clone()),
+            t_retry1 + Duration::seconds(60),
+        )
+        .await
+        .unwrap();
+        assert_eq!(suppressed, AlertDispatchOutcome::NothingDue);
+
+        // 5. Once transport recovers after the 15-minute backoff, All Clear sends cleanly.
+        transport.should_fail.store(false, Ordering::SeqCst);
+        let sent = dispatch_due_alert_emails(
+            &store,
+            &cfg,
+            "lab-host",
+            Some(transport.clone()),
+            t_retry1 + Duration::seconds(900),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            sent,
+            AlertDispatchOutcome::SentResolvedAllClear { .. }
+        ));
+        assert_eq!(transport.attempts.load(Ordering::SeqCst), 4);
+        assert!(store
+            .list_pending_resolved_alert_notifications()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_rejected_uploads_email_emits_tailored_next_steps_per_reason() {
+        let now = Utc::now();
+        let cfg = verified_cfg();
+
+        let compose_for = |details: &str| {
+            let mut inc = make_incident(
+                "rejected_uploads:root:1",
+                AlertIncidentKind::RejectedUploads,
+                now,
+                -1,
+                false,
+            );
+            inc.details = details.to_string();
+            compose_alert_email_message_with_mode(
+                &cfg,
+                "lab-host",
+                std::slice::from_ref(&inc),
+                false,
+                None,
+                false,
+                now,
+            )
+            .body_text
+        };
+
+        // 1. Invalid Box Name
+        let body_invalid = compose_for("Examples: [Invalid Box Name] dir\\bad.txt");
+        assert!(body_invalid.contains("roots set-name-policy <ROOT> safe-map"));
+        assert!(!body_invalid.contains("set-oversized-policy"));
+        assert!(!body_invalid.contains("security filter"));
+
+        // 2. Case Collision
+        let body_case = compose_for("Examples: [Case Collision] Report.pdf");
+        assert!(body_case.contains("roots set-name-policy <ROOT> safe-map"));
+        assert!(!body_case.contains("set-oversized-policy"));
+
+        // 3. 413 File Size Limit — MUST NOT print backslash/case-collision hint!
+        let body_413 = compose_for("Examples: [413 File Size Limit] dataset.tar");
+        assert!(body_413.contains("roots set-oversized-policy <ROOT> split"));
+        assert!(!body_413.contains("set-name-policy"));
+        assert!(!body_413.contains("case-colliding"));
+        assert!(!body_413.contains("backslashes"));
+
+        // 4. 507 Quota Full
+        let body_507 = compose_for("Examples: [507 Quota Full] backup.bin");
+        assert!(body_507.contains("upgrade Box storage quota"));
+        assert!(body_507.contains("openboxsync activity --retry-failed"));
+        assert!(!body_507.contains("set-name-policy"));
+
+        // 5. 403 Read-Only
+        let body_ro = compose_for("Examples: [403 Read-Only] shared/notes.docx");
+        assert!(body_ro.contains("read-only shared folders"));
+        assert!(!body_ro.contains("security filter"));
+        assert!(!body_ro.contains("set-name-policy"));
+
+        // 6. 403 Security Filter — MUST NOT print backslash/case-collision hint!
+        let body_waf = compose_for("Examples: [403 Security Filter] vendor/licenseok/main.go");
+        assert!(body_waf.contains("Box edge security filter blocked the file"));
+        assert!(!body_waf.contains("set-name-policy"));
+        assert!(!body_waf.contains("case-colliding"));
+        assert!(!body_waf.contains("backslashes"));
+
+        // 7. 409 Name Conflict
+        let body_409 = compose_for("Examples: [409 Name Conflict] archive/report.pdf");
+        assert!(body_409.contains("conflicting existing item on Box"));
+        assert!(body_409.contains("openboxsync activity --retry-failed"));
+        assert!(!body_409.contains("set-name-policy"));
+
+        // 8. Legacy unlabelled details -> neutral generic fallback (no false name/case hint)
+        let body_legacy = compose_for("Examples: old_file.bin");
+        assert!(body_legacy.contains("Inspect skipped uploads"));
+        assert!(!body_legacy.contains("set-name-policy"));
+        assert!(!body_legacy.contains("backslashes"));
     }
 }

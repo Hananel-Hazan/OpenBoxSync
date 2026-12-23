@@ -82,6 +82,10 @@ enum DynamicWatchCmd {
 struct WatchedRootState {
     root_dir: PathBuf,
     root_dev: Option<u64>,
+    /// Root-level ignore filter (global ignore rules + SQLite exclusion rules + root `.boxignore`),
+    /// preserved separately from `boxignore_cache` so removing or replacing a subdirectory with
+    /// a cached `.boxignore` can rebuild `ignore_filter` without retaining stale subdirectory rules.
+    base_ignore: IgnoreFilter,
     ignore_filter: IgnoreFilter,
     /// Last observed contents of `.boxignore` files keyed by relative directory (`""` for root).
     boxignore_cache: HashMap<String, String>,
@@ -690,6 +694,7 @@ impl ActiveFolderWatcher {
                 WatchedRootState {
                     root_dir: watch_dir,
                     root_dev,
+                    base_ignore,
                     ignore_filter,
                     boxignore_cache,
                     skip_paths,
@@ -869,7 +874,9 @@ impl ActiveFolderWatcher {
             let Some(st) = guard.roots.get_mut(&root_id) else {
                 return 0;
             };
-            st.ignore_filter = build_effective_ignore_with_cache(&new_ignore, &st.boxignore_cache);
+            st.base_ignore = new_ignore.clone();
+            st.ignore_filter =
+                build_effective_ignore_with_cache(&st.base_ignore, &st.boxignore_cache);
             st.skip_paths = compute_skip_paths_for_root(root_id, raw_dir, &st.root_dir, roots);
             let stale: Vec<PathBuf> = st
                 .watched_dirs
@@ -950,6 +957,7 @@ impl ActiveFolderWatcher {
                 return 0;
             };
             let eff = build_effective_ignore_with_cache(&new_ignore, &st.boxignore_cache);
+            st.base_ignore = new_ignore.clone();
             st.ignore_filter = eff.clone();
             st.skip_paths = compute_skip_paths_for_root(root_id, raw_dir, &st.root_dir, roots);
             let stale: Vec<PathBuf> = st
@@ -1000,8 +1008,9 @@ impl ActiveFolderWatcher {
             if let Some(st) = guard.roots.get_mut(&root_id) {
                 if st.root_dir == root_dir {
                     st.boxignore_cache.extend(new_sub_bis);
+                    st.base_ignore = new_ignore.clone();
                     st.ignore_filter =
-                        build_effective_ignore_with_cache(&new_ignore, &st.boxignore_cache);
+                        build_effective_ignore_with_cache(&st.base_ignore, &st.boxignore_cache);
                 }
             }
         }
@@ -1177,6 +1186,7 @@ impl ActiveFolderWatcher {
             // reconciliation succeeds, so a preempted/retried relaxation never loses its baseline diff!
             let effective_ignore = build_effective_ignore_with_cache(&new_ignore, &working_cache);
 
+            st.base_ignore = new_ignore.clone();
             st.ignore_filter = effective_ignore.clone();
             st.skip_paths = compute_skip_paths_for_root(root_id, raw_dir, &st.root_dir, roots);
             let stale: Vec<PathBuf> = st
@@ -1215,6 +1225,7 @@ impl ActiveFolderWatcher {
             relaxed_dirs = vec![String::new()];
         }
 
+        #[cfg_attr(windows, allow(unused_mut))]
         let mut newly_watched_dirs = 0usize;
         if !relaxed_dirs.is_empty() {
             let live_mounts = MountTable::from_proc_mountinfo().ok();
@@ -1247,9 +1258,13 @@ impl ActiveFolderWatcher {
                 pending_cache_updates.entry(k).or_insert(Some(v));
             }
 
+            // Windows uses a single root-level `RecursiveMode::Recursive` watch;
+            // never open per-subdirectory handles or track subdirectories in `watched_dirs`.
+            #[cfg(windows)]
+            let _ = &candidate_dirs;
+            #[cfg(not(windows))]
             if !candidate_dirs.is_empty() {
                 let mut added: Vec<PathBuf> = Vec::new();
-                #[cfg(not(windows))]
                 {
                     let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(ref mut w) = *w_guard {
@@ -1266,12 +1281,6 @@ impl ActiveFolderWatcher {
                             }
                         }
                     }
-                }
-                #[cfg(windows)]
-                {
-                    // Windows uses a single root-level `RecursiveMode::Recursive` watch;
-                    // never open per-subdirectory handles (which lock folders against rename/delete).
-                    added.extend(candidate_dirs);
                 }
                 if !added.is_empty() {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1772,7 +1781,7 @@ fn process_dynamic_watch_cmd(
             #[cfg(windows)]
             let _ = (&to_add, &mut added);
             if !added.is_empty() || !new_sub_bis.is_empty() {
-                let mut any_populated = false;
+                let mut inserted_dirs: Vec<PathBuf> = Vec::new();
                 {
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(live_st) = guard.roots.get_mut(&root_id) {
@@ -1784,17 +1793,18 @@ fn process_dynamic_watch_cmd(
                             for dir in &added {
                                 if !live_st.is_path_excluded_lexical(dir) {
                                     live_st.watched_dirs.insert(dir.clone());
-                                    if !any_populated && dir_has_non_ignored_entry(dir) {
-                                        any_populated = true;
-                                    }
+                                    inserted_dirs.push(dir.clone());
                                 }
                             }
                         }
                     }
                 }
-                // Close the `mkdir` -> immediate child file-write race window: if any newly
-                // watched subdir already has entries and the path isn't suppressed, trigger a
-                // scoped reconcile for that prefix.
+                // Run disk probes strictly outside `state.lock()` to avoid holding the watcher
+                // state mutex across `read_dir` syscalls while closing the `mkdir` -> immediate
+                // child file-write race window.
+                let any_populated = inserted_dirs
+                    .iter()
+                    .any(|dir| dir_has_non_ignored_entry(dir));
                 if any_populated {
                     let suppressed = {
                         let mut guard = suppression.lock().unwrap_or_else(|e| e.into_inner());
@@ -1854,6 +1864,33 @@ fn process_dynamic_watch_cmd(
                 }
             }
 
+            // 1b. Identify any cached subdirectory `.boxignore` entries under `norm_path` so a
+            //     deleted, moved-away, or replaced folder never leaves stale ignore rules behind.
+            let pruned_bi_keys: Vec<String> = relative_subpath_str(&root_st.root_dir, &norm_path)
+                .map(|rel| {
+                    let prefix_slash = format!("{rel}/");
+                    root_st
+                        .boxignore_cache
+                        .keys()
+                        .filter(|k| !k.is_empty() && (**k == rel || k.starts_with(&prefix_slash)))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let scan_ignore_owned = if pruned_bi_keys.is_empty() {
+                None
+            } else {
+                let mut trimmed_cache = root_st.boxignore_cache.clone();
+                for k in &pruned_bi_keys {
+                    trimmed_cache.remove(k);
+                }
+                Some(build_effective_ignore_with_cache(
+                    &root_st.base_ignore,
+                    &trimmed_cache,
+                ))
+            };
+            let scan_ignore = scan_ignore_owned.as_ref().unwrap_or(&root_st.ignore_filter);
+
             // 2. If `path` is a newly renamed-in directory, attach `NonRecursive` watches to it
             //    and all watchable subdirectories underneath it, and emit a deep dirty prefix so
             //    renaming a populated directory over an existing folder scans its subtree.
@@ -1861,7 +1898,7 @@ fn process_dynamic_watch_cmd(
                 &path,
                 &root_st.root_dir,
                 root_st.root_dev,
-                &root_st.ignore_filter,
+                scan_ignore,
                 &root_st.skip_paths,
                 live_mounts,
             );
@@ -1890,13 +1927,29 @@ fn process_dynamic_watch_cmd(
             #[cfg(windows)]
             let _ = (&discovered, &mut added);
 
-            if !stale.is_empty() || !added.is_empty() || !new_sub_bis.is_empty() {
+            if !stale.is_empty()
+                || !added.is_empty()
+                || !new_sub_bis.is_empty()
+                || !pruned_bi_keys.is_empty()
+            {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(live_st) = guard.roots.get_mut(&root_id) {
                     if live_st.root_dir == root_st.root_dir {
+                        let mut rebuild_ignore = false;
+                        for k in &pruned_bi_keys {
+                            if live_st.boxignore_cache.remove(k).is_some() {
+                                rebuild_ignore = true;
+                            }
+                        }
                         for (k, v) in new_sub_bis {
-                            live_st.ignore_filter.add_boxignore_file(&k, &v);
                             live_st.boxignore_cache.insert(k, v);
+                            rebuild_ignore = true;
+                        }
+                        if rebuild_ignore {
+                            live_st.ignore_filter = build_effective_ignore_with_cache(
+                                &live_st.base_ignore,
+                                &live_st.boxignore_cache,
+                            );
                         }
                         for s in stale {
                             live_st.watched_dirs.remove(&s);
@@ -3069,6 +3122,75 @@ mod tests {
         // Removing/pausing ActiveTwoWay roots drops the kernel inotify instance back to 0.
         watcher.sync_roots(&[backup_root]).unwrap();
         assert!(!watcher.has_live_inotify_instance());
+
+        watcher.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_removing_subdir_with_boxignore_prunes_stale_ignore_cache_rules() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root_dir = tmp.path().join("BoxPruneIgnore");
+        fs::create_dir_all(root_dir.join("sub/secret")).unwrap();
+        fs::write(root_dir.join("sub/.boxignore"), "secret/\n").unwrap();
+        fs::write(root_dir.join("sub/secret/old.txt"), b"ignored").unwrap();
+
+        let paths = openboxsync_core::paths::AppPaths::from_root(tmp.path().join("state"));
+        paths.ensure_dirs().unwrap();
+        let store = openboxsync_core::db::StateStore::open_in_app_paths(&paths).unwrap();
+        let mounts = MountTable::from_mount_points(["/"]);
+        let root = openboxsync_core::startup::initialize_sync_root(
+            &store,
+            &mounts,
+            "0",
+            "BoxPruneIgnore",
+            SyncMode::ActiveTwoWay,
+            &root_dir,
+            None,
+        )
+        .unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut watcher = ActiveFolderWatcher::start(Duration::from_millis(80), tx).unwrap();
+        watcher
+            .sync_roots_with_exclusions(std::slice::from_ref(&root), &HashMap::new())
+            .unwrap();
+
+        // Confirm `sub/secret` starts ignored by `sub/.boxignore`.
+        fs::write(root_dir.join("sub/secret/still_ignored.txt"), b"x").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(220), rx.recv())
+                .await
+                .is_err(),
+            "sub/secret must initially be ignored by sub/.boxignore"
+        );
+
+        // Remove `sub/` entirely -> `RefreshAfterRenameOrRemove` must prune `sub` from
+        // `boxignore_cache` and rebuild `ignore_filter` from `base_ignore`.
+        fs::remove_dir_all(root_dir.join("sub")).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        // Drain any follow-up removal notifications and let dynamic watch refresh finish.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        while rx.try_recv().is_ok() {}
+
+        // Recreate `sub/secret/` WITHOUT `.boxignore` and write a file inside it: the watcher
+        // must now detect it rather than silently ignoring it via stale cached rules!
+        fs::create_dir_all(root_dir.join("sub/secret")).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        while rx.try_recv().is_ok() {}
+        fs::write(root_dir.join("sub/secret/live.txt"), b"visible").unwrap();
+
+        let trig = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("expected watch trigger after stale subdir .boxignore was pruned")
+            .unwrap();
+        assert!(
+            trig.full_root_scan
+                || trig
+                    .dirty_prefixes
+                    .iter()
+                    .any(|p| p == "sub" || p == "sub/secret"),
+            "expected trigger covering sub/secret, got: {trig:?}"
+        );
 
         watcher.shutdown();
     }

@@ -781,3 +781,184 @@ async fn test_startup_boxpart_sweep_skips_boxignore_dirs_and_fast_reclaim_on_cle
     // Clean database with 0 freelist pages and tiny WAL performs 0-page fast startup reclaim.
     assert_eq!(store.reclaim_space_for_startup().unwrap(), 0);
 }
+
+#[tokio::test]
+async fn test_backup_upload_only_detached_marker_dev_mismatch_emits_unmounted_without_auto_heal() {
+    let tmp = TempDir::new().unwrap();
+    let app_home = tmp.path().join("OpenBoxSync.AppImage.home");
+    let real_home = tmp.path().join("real-home");
+    let backup_dir = tmp.path().join("external-backup");
+    fs::create_dir_all(&app_home).unwrap();
+    fs::create_dir_all(&real_home).unwrap();
+    fs::create_dir_all(&backup_dir).unwrap();
+
+    let paths = AppPaths::from_root(app_home);
+    paths.ensure_dirs().unwrap();
+    let mount_table = MountTable::from_mount_points([tmp.path().to_path_buf()]);
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("host-backup-mount-safety").unwrap();
+
+    let root = initialize_sync_root(
+        &store,
+        &mount_table,
+        "9001",
+        "ExternalBackup",
+        SyncMode::BackupUploadOnly,
+        &backup_dir,
+        None,
+    )
+    .unwrap();
+    // BackupUploadOnly must NEVER write `.openboxsync-root` inside `backup_dir`; it uses a detached marker.
+    assert!(!backup_dir.join(".openboxsync-root").exists());
+
+    // Simulate external drive unmounted leaving an empty mountpoint on a different device (`st_dev` changed).
+    let actual_dev = root
+        .expected_device_id
+        .expect("test filesystem must report a device id");
+    let original_drive_dev = actual_dev.wrapping_add(4242);
+    store
+        .update_sync_root_marker(
+            root.id,
+            &root.root_marker_uuid,
+            root.expected_mount_point.as_deref(),
+            Some(original_drive_dev),
+        )
+        .unwrap();
+
+    let env = make_env(
+        paths,
+        RealUserHome::from_path(real_home),
+        "host-backup-mount-safety",
+        mount_table,
+        None,
+    );
+    let report = StartupValidator::validate(&store, &env, None, None)
+        .await
+        .unwrap();
+    assert!(
+        report.healthy_roots.is_empty(),
+        "detached-marker BackupUploadOnly root with dev_mismatch must NOT be marked healthy"
+    );
+    match report.mode {
+        StartupMode::PausedNeedsRecovery(issues) => {
+            assert!(
+                issues.iter().any(|issue| matches!(
+                    issue,
+                    RecoveryIssue::SyncRootUnmounted { root_id, .. } if *root_id == root.id
+                )),
+                "expected RecoveryIssue::SyncRootUnmounted, got: {issues:?}"
+            );
+        }
+        other => panic!("expected PausedNeedsRecovery, got: {other:?}"),
+    }
+
+    // Stored `expected_device_id` must NOT have been overwritten with the fallback root filesystem device.
+    let after = store.get_sync_root(root.id).unwrap().unwrap();
+    assert_eq!(after.expected_device_id, Some(original_drive_dev));
+}
+
+#[tokio::test]
+async fn test_startup_validator_reports_sqlite_corrupt_error_as_db_integrity_failed() {
+    let tmp = TempDir::new().unwrap();
+    let app_home = tmp.path().join("OpenBoxSync.AppImage.home");
+    let real_home = tmp.path().join("real-home");
+    let sync_dir = real_home.join("Box");
+    fs::create_dir_all(&app_home).unwrap();
+    fs::create_dir_all(&sync_dir).unwrap();
+
+    let paths = AppPaths::from_root(app_home);
+    paths.ensure_dirs().unwrap();
+    let mount_table = MountTable::from_mount_points([tmp.path().to_path_buf()]);
+    let db_path = paths.db_path();
+
+    {
+        let store = StateStore::open_in_app_paths(&paths).unwrap();
+        store.set_initialized(true).unwrap();
+        store.set_machine_id("host-corrupt-test").unwrap();
+        let root = initialize_sync_root(
+            &store,
+            &mount_table,
+            "0",
+            "Box",
+            SyncMode::ActiveTwoWay,
+            &sync_dir,
+            None,
+        )
+        .unwrap();
+        // Populate enough rows so `tracked_items` spans dedicated pages outside page 1,
+        // then checkpoint WAL into the main DB file.
+        for idx in 0..80 {
+            store
+                .upsert_tracked_item(&openboxsync_core::db::TrackedItem {
+                    box_id: format!("file-{idx}"),
+                    sync_root_id: root.id,
+                    parent_box_id: Some("0".to_string()),
+                    item_type: openboxsync_core::db::ItemType::File,
+                    rel_path: format!("folder/payload_{idx:03}_{}.bin", "x".repeat(120)),
+                    name: format!("payload_{idx:03}.bin"),
+                    size: 1024,
+                    sha1: Some("a".repeat(40)),
+                    etag: Some("1".to_string()),
+                    remote_modified_at: None,
+                    local_mtime_ns: None,
+                    local_dev: None,
+                    local_ino: None,
+                    sync_state: openboxsync_core::db::SyncState::Synced,
+                    last_synced_at: None,
+                    updated_at: "2026-12-01T00:00:00Z".to_string(),
+                    remote_name: None,
+                })
+                .unwrap();
+        }
+        store
+            .mark_daemon_clean_shutdown("graceful_shutdown")
+            .unwrap();
+        let _ = store.reclaim_space().unwrap();
+    }
+
+    // Corrupt a high-numbered page in the main SQLite file (leaving page 1 and `meta` intact so
+    // `StateStore::open` and `inspect_previous_daemon_run()` succeed while `PRAGMA quick_check;`
+    // fails with `SQLITE_CORRUPT` or integrity error lines).
+    let mut bytes = fs::read(&db_path).unwrap();
+    let page_size = 4096usize;
+    assert!(
+        bytes.len() >= page_size * 4,
+        "expected multi-page sqlite db, got {} bytes",
+        bytes.len()
+    );
+    let corrupt_start = bytes.len() - page_size;
+    for b in &mut bytes[corrupt_start..corrupt_start + 256] {
+        *b = 0xFF;
+    }
+    fs::write(&db_path, &bytes).unwrap();
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    assert!(
+        store.quick_check().is_err(),
+        "corrupted page must fail quick_check"
+    );
+
+    let env = make_env(
+        paths,
+        RealUserHome::from_path(real_home),
+        "host-corrupt-test",
+        mount_table,
+        None,
+    );
+    let report = StartupValidator::validate(&store, &env, None, None)
+        .await
+        .unwrap();
+    assert!(!report.db_integrity_ok);
+    match report.mode {
+        StartupMode::PausedNeedsRecovery(issues) => {
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| matches!(issue, RecoveryIssue::DbIntegrityFailed(lines) if !lines.is_empty())),
+                "expected RecoveryIssue::DbIntegrityFailed, got: {issues:?}"
+            );
+        }
+        other => panic!("expected PausedNeedsRecovery, got: {other:?}"),
+    }
+}

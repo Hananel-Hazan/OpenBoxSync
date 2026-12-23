@@ -1,6 +1,9 @@
+use super::schema::normalize_db_path;
+use super::tracked::rel_path_prefix_bounds;
 use super::{
-    format_utc, ActivityLevel, BackupDeletePolicy, DbError, ExclusionRuleType, HydrationSettings,
-    NewActivityEntry, NewSyncRoot, RootScanPriority, StateStore, SyncMode, TransferRuntimeSettings,
+    format_utc, ActivityLevel, BackupDeletePolicy, DbError, ExclusionRuleType, NewActivityEntry,
+    RootScanPriority, StateStore, SyncMode, TransferRuntimeSettings,
+    MIN_LOW_FREQ_SCAN_INTERVAL_SECS,
 };
 use crate::ignore::{validate_user_ignore_pattern, IgnorePresetId};
 use crate::ipc::NotificationMode;
@@ -13,10 +16,11 @@ use crate::startup::{
     probe_fuse_available, resolve_existing_prefix, sync_root_paths_conflict,
 };
 use crate::updater::{
-    is_auto_update_check_enabled, set_auto_update_check_enabled, set_skipped_update_version,
-    skipped_update_version,
+    is_auto_update_check_enabled, skipped_update_version, SemVer, META_UPDATE_AUTO_CHECK_ENABLED,
+    META_UPDATE_SKIPPED_VERSION,
 };
 use chrono::Utc;
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -338,64 +342,18 @@ impl StateStore {
     }
 
     /// Applies runtime, desktop, notification, update, transfer, hydration, and global-ignore
-    /// preferences from a validated [`AppConfigSnapshot`] without touching sync roots or secrets.
+    /// preferences from a validated [`AppConfigSnapshot`] atomically in a single SQLite
+    /// transaction without touching sync roots or secrets.
     pub fn apply_runtime_preferences_from_snapshot(
         &self,
         paths: &AppPaths,
         snapshot: &AppConfigSnapshot,
     ) -> Result<(), DbError> {
-        if snapshot.snapshot_version != APP_CONFIG_SNAPSHOT_VERSION {
-            return Err(DbError::InvalidEnum(format!(
-                "unsupported AppConfigSnapshot version `{}` (expected `{APP_CONFIG_SNAPSHOT_VERSION}`)",
-                snapshot.snapshot_version
-            )));
-        }
-
-        let mut validated_patterns = Vec::with_capacity(snapshot.global_ignore_patterns.len());
-        for pat in &snapshot.global_ignore_patterns {
-            let trimmed = pat.trim();
-            if !trimmed.is_empty() {
-                let clean = validate_user_ignore_pattern(trimmed).map_err(|e| {
-                    DbError::InvalidEnum(format!("ignore pattern `{trimmed}`: {e}"))
-                })?;
-                validated_patterns.push(clean);
-            }
-        }
-
-        self.set_autostart_enabled_meta(snapshot.autostart_enabled)?;
-        self.set_desktop_shortcut_enabled_meta(snapshot.desktop_shortcut_enabled)?;
-        self.set_file_manager_badges_enabled_meta(snapshot.file_manager_badges_enabled)?;
-        self.set_pin_tray_icon_meta(snapshot.pin_tray_icon)?;
-        self.set_notification_mode_meta(snapshot.notification_mode)?;
-        self.set_default_shared_link_access_meta(snapshot.default_shared_link_access)?;
-        self.set_systemd_service_enabled_meta(snapshot.systemd_service_enabled)?;
-        set_auto_update_check_enabled(self, snapshot.auto_update_check_enabled)?;
-        set_skipped_update_version(self, snapshot.skipped_update_version.as_deref())?;
-        self.set_transfer_runtime_settings(&snapshot.transfer_settings)?;
-
-        let cache_dir = snapshot
-            .hydration
-            .custom_cache_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| paths.default_hydration_cache_dir());
-        self.save_hydration_settings(
-            paths,
-            &HydrationSettings {
-                cache_dir,
-                max_cache_bytes: snapshot.hydration.max_cache_bytes,
-                idle_evict_secs: snapshot.hydration.idle_evict_secs,
-                thumbnailer_guard_bytes: snapshot.hydration.thumbnailer_guard_bytes,
-            },
-        )?;
-
-        for &preset in IgnorePresetId::ALL {
-            let enabled = snapshot.enabled_ignore_presets.contains(&preset);
-            self.set_ignore_preset_enabled(preset, enabled)?;
-        }
-        self.replace_global_ignore_rules(&validated_patterns)?;
+        let mut conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        apply_runtime_preferences_tx(&tx, paths, snapshot, &now)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -461,6 +419,7 @@ impl StateStore {
         let state_root = paths.root();
         let mut root_plans: Vec<ConfigImportRootPlan> = Vec::new();
         let mut accepted_imported_paths: Vec<(String, SyncMode, PathBuf)> = Vec::new();
+        let mut accepted_imported_local_paths: Vec<(String, String)> = Vec::new();
         let mut seen_box_ids: HashSet<String> = HashSet::new();
 
         if include_roots {
@@ -469,12 +428,13 @@ impl StateStore {
                 let field_prefix = format!("roots[{idx}]");
                 let box_id = root.box_folder_id.trim();
                 let name = root.name.trim();
+                let raw_local_path = root.local_path.trim();
                 let eff_str = root
                     .local_override_path
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| root.local_path.trim());
+                    .unwrap_or(raw_local_path);
                 let eff_path = PathBuf::from(eff_str);
                 let mut root_has_error = false;
 
@@ -508,7 +468,7 @@ impl StateStore {
                     });
                 }
 
-                if eff_str.is_empty() || !eff_path.is_absolute() {
+                if raw_local_path.is_empty() || eff_str.is_empty() || !eff_path.is_absolute() {
                     root_has_error = true;
                     issues.push(ConfigImportValidationIssue {
                         severity: ConfigImportIssueSeverity::Error,
@@ -570,17 +530,32 @@ impl StateStore {
                         }
                     }
 
+                    for (prev_id, prev_local_path) in &accepted_imported_local_paths {
+                        if prev_local_path == raw_local_path {
+                            root_has_error = true;
+                            issues.push(ConfigImportValidationIssue {
+                                severity: ConfigImportIssueSeverity::Error,
+                                code: "duplicate_local_path_in_profile".to_string(),
+                                field: format!("{field_prefix}.local_path"),
+                                message: format!(
+                                    "Base local path `{raw_local_path}` for `{name}` duplicates another folder in the profile (`{prev_id}`)."
+                                ),
+                            });
+                        }
+                    }
+
                     for existing in &existing_roots {
                         if existing.box_folder_id == box_id {
                             continue;
                         }
                         let existing_eff = effective_sync_root_path(existing);
-                        if symmetric_root_paths_conflict(
+                        let overlapped = symmetric_root_paths_conflict(
                             root.sync_mode,
                             &eff_path,
                             existing.sync_mode,
                             existing_eff,
-                        ) {
+                        );
+                        if overlapped {
                             root_has_error = true;
                             issues.push(ConfigImportValidationIssue {
                                 severity: ConfigImportIssueSeverity::Error,
@@ -591,6 +566,18 @@ impl StateStore {
                                     eff_path.display(),
                                     existing.name,
                                     existing_eff.display()
+                                ),
+                            });
+                        }
+                        if !overlapped && existing.local_path == raw_local_path {
+                            root_has_error = true;
+                            issues.push(ConfigImportValidationIssue {
+                                severity: ConfigImportIssueSeverity::Error,
+                                code: "duplicate_local_path_with_existing_root".to_string(),
+                                field: format!("{field_prefix}.local_path"),
+                                message: format!(
+                                    "Base local path `{raw_local_path}` for `{name}` collides with existing synced folder `{}`.",
+                                    existing.name
                                 ),
                             });
                         }
@@ -674,6 +661,8 @@ impl StateStore {
                         root.sync_mode,
                         eff_path.clone(),
                     ));
+                    accepted_imported_local_paths
+                        .push((box_id.to_string(), raw_local_path.to_string()));
                     ConfigImportRootAction::UpdateExisting {
                         existing_root_id: existing.id,
                     }
@@ -683,6 +672,8 @@ impl StateStore {
                         root.sync_mode,
                         eff_path.clone(),
                     ));
+                    accepted_imported_local_paths
+                        .push((box_id.to_string(), raw_local_path.to_string()));
                     ConfigImportRootAction::CreateNew
                 };
 
@@ -700,6 +691,17 @@ impl StateStore {
                     action,
                 });
             }
+        }
+
+        if snapshot.hydration.max_cache_bytes == 0 {
+            issues.push(ConfigImportValidationIssue {
+                severity: ConfigImportIssueSeverity::Error,
+                code: "invalid_max_cache_bytes".to_string(),
+                field: "hydration.max_cache_bytes".to_string(),
+                message:
+                    "Hydration max cache size (`hydration.max_cache_bytes`) must be greater than 0."
+                        .to_string(),
+            });
         }
 
         // Validate custom hydration cache directory against state root and all effective sync roots.
@@ -792,93 +794,355 @@ impl StateStore {
             return Ok(report);
         }
 
-        self.apply_runtime_preferences_from_snapshot(paths, snapshot)?;
+        // Apply preferences, sync roots, per-root policies, and exclusion rules atomically inside
+        // a single `BEGIN IMMEDIATE ... COMMIT` SQLite transaction so any mid-import failure rolls
+        // back cleanly with zero partial mutations.
+        {
+            let mut conn = self.lock_conn();
+            let now = format_utc(Utc::now());
+            let mut refresh_split_hint = false;
+            let mut refresh_mapped_hint = false;
+            {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                apply_runtime_preferences_tx(&tx, paths, snapshot, &now)?;
 
-        if include_roots {
-            for root in &snapshot.roots {
-                let box_id = root.box_folder_id.trim();
-                let name = root.name.trim();
-                let local_path = root.local_path.trim();
-                let local_override = root
-                    .local_override_path
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                if include_roots {
+                    for root in &snapshot.roots {
+                        let box_id = root.box_folder_id.trim();
+                        let name = root.name.trim();
+                        let local_path = root.local_path.trim();
+                        let local_override = root
+                            .local_override_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
 
-                let target_root_id =
-                    if let Some(existing) = self.get_sync_root_by_box_folder_id(box_id)? {
-                        if existing.name != name {
-                            self.update_sync_root_name(existing.id, name)?;
+                        struct ExistingSyncRootTxRow {
+                            id: i64,
+                            name: String,
+                            sync_mode: SyncMode,
+                            local_path: String,
+                            local_override_path: Option<String>,
+                            expected_mount_point: Option<String>,
+                            expected_device_id: Option<i64>,
                         }
-                        if existing.sync_mode != root.sync_mode {
-                            self.update_sync_root_mode(existing.id, root.sync_mode)?;
-                        }
-                        if existing.local_path != local_path
-                            || existing.local_override_path.as_deref() != local_override
+
+                        let existing_row: Option<ExistingSyncRootTxRow> = tx
+                            .query_row(
+                                "SELECT id, name, sync_mode, local_path, local_override_path,
+                                        expected_mount_point, expected_device_id
+                                 FROM sync_roots
+                                 WHERE box_folder_id = ?1;",
+                                [box_id],
+                                |row| {
+                                    let mode_str: String = row.get(2)?;
+                                    Ok((
+                                        row.get::<_, i64>(0)?,
+                                        row.get::<_, String>(1)?,
+                                        mode_str,
+                                        row.get::<_, String>(3)?,
+                                        row.get::<_, Option<String>>(4)?,
+                                        row.get::<_, Option<String>>(5)?,
+                                        row.get::<_, Option<i64>>(6)?,
+                                    ))
+                                },
+                            )
+                            .optional()?
+                            .map(|(id, n, ms, lp, lop, emp, edev)| -> Result<_, DbError> {
+                                Ok(ExistingSyncRootTxRow {
+                                    id,
+                                    name: n,
+                                    sync_mode: SyncMode::parse(&ms)?,
+                                    local_path: lp,
+                                    local_override_path: lop,
+                                    expected_mount_point: emp,
+                                    expected_device_id: edev,
+                                })
+                            })
+                            .transpose()?;
+
+                        let mut preserved_safety_box_item_ids: Vec<String> = Vec::new();
+                        let target_root_id = if let Some(ExistingSyncRootTxRow {
+                            id: existing_id,
+                            name: existing_name,
+                            sync_mode: existing_mode,
+                            local_path: existing_local_path,
+                            local_override_path: existing_local_override,
+                            expected_mount_point: existing_expected_mp,
+                            expected_device_id: existing_expected_dev,
+                        }) = existing_row
                         {
-                            self.update_sync_root_paths(
-                                existing.id,
-                                local_path,
-                                local_override,
-                                existing.expected_mount_point.as_deref(),
-                                existing.expected_device_id,
+                            if existing_name != name {
+                                tx.execute(
+                                    "UPDATE sync_roots SET name = ?1, updated_at = ?2 WHERE id = ?3;",
+                                    params![name, now, existing_id],
+                                )?;
+                            }
+                            if existing_mode != root.sync_mode {
+                                tx.execute(
+                                    "UPDATE sync_roots SET sync_mode = ?1, updated_at = ?2 WHERE id = ?3;",
+                                    params![root.sync_mode.as_str(), now, existing_id],
+                                )?;
+                                if existing_mode == SyncMode::BackupUploadOnly
+                                    && root.sync_mode != SyncMode::BackupUploadOnly
+                                {
+                                    let _ = tx.execute(
+                                        "DELETE FROM meta WHERE key IN (?1, ?2, ?3);",
+                                        params![
+                                            format!("oversized_file_policy:{existing_id}"),
+                                            format!("incompatible_name_policy:{existing_id}"),
+                                            format!("pending_namemap_parents:{existing_id}"),
+                                        ],
+                                    )?;
+                                    if self.may_have_split_backups.may_have() {
+                                        let split_folder_ids: Vec<String> = {
+                                            let mut stmt = tx.prepare_cached(
+                                                "SELECT split_folder_box_id FROM split_backups WHERE sync_root_id = ?1;",
+                                            )?;
+                                            let rows = stmt.query_map([existing_id], |r| {
+                                                r.get::<_, String>(0)
+                                            })?;
+                                            rows.collect::<Result<Vec<_>, _>>()?
+                                        };
+                                        if !split_folder_ids.is_empty() {
+                                            let mut del_tracked = tx.prepare_cached(
+                                                "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
+                                            )?;
+                                            let mut ins_excl = tx.prepare_cached(
+                                                "INSERT OR IGNORE INTO exclusion_rules (sync_root_id, rule_type, pattern, created_at)
+                                                 VALUES (?1, 'box_item_id', ?2, ?3);",
+                                            )?;
+                                            for folder_id in &split_folder_ids {
+                                                let _ = del_tracked
+                                                    .execute(params![folder_id, existing_id])?;
+                                                let _ = ins_excl.execute(params![
+                                                    existing_id,
+                                                    folder_id,
+                                                    now
+                                                ])?;
+                                                preserved_safety_box_item_ids
+                                                    .push(folder_id.clone());
+                                            }
+                                            let removed = tx.execute(
+                                                "DELETE FROM split_backups WHERE sync_root_id = ?1;",
+                                                [existing_id],
+                                            )?;
+                                            let _ = tx.execute(
+                                                "DELETE FROM transfer_sessions
+                                                 WHERE sync_root_id = ?1 AND instr(rel_path, '#split:') > 0;",
+                                                [existing_id],
+                                            )?;
+                                            if removed > 0 {
+                                                refresh_split_hint = true;
+                                            }
+                                        }
+                                    }
+                                    if self.may_have_mapped_names.may_have() {
+                                        let mapped_items: Vec<(String, String, String)> = {
+                                            let mut stmt = tx.prepare_cached(
+                                                "SELECT box_id, item_type, rel_path
+                                                 FROM tracked_items
+                                                 WHERE sync_root_id = ?1 AND remote_name IS NOT NULL;",
+                                            )?;
+                                            let rows = stmt.query_map([existing_id], |r| {
+                                                Ok((
+                                                    r.get::<_, String>(0)?,
+                                                    r.get::<_, String>(1)?,
+                                                    r.get::<_, String>(2)?,
+                                                ))
+                                            })?;
+                                            rows.collect::<Result<Vec<_>, _>>()?
+                                        };
+                                        if !mapped_items.is_empty() {
+                                            let mut del_exact = tx.prepare_cached(
+                                                "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
+                                            )?;
+                                            let mut del_desc = tx.prepare_cached(
+                                                "DELETE FROM tracked_items
+                                                 WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                                            )?;
+                                            let mut ins_excl = tx.prepare_cached(
+                                                "INSERT OR IGNORE INTO exclusion_rules (sync_root_id, rule_type, pattern, created_at)
+                                                 VALUES (?1, 'box_item_id', ?2, ?3);",
+                                            )?;
+                                            for (item_box_id, item_type_s, rel_path) in
+                                                &mapped_items
+                                            {
+                                                let _ = ins_excl.execute(params![
+                                                    existing_id,
+                                                    item_box_id,
+                                                    now
+                                                ])?;
+                                                preserved_safety_box_item_ids
+                                                    .push(item_box_id.clone());
+                                                let _ = del_exact
+                                                    .execute(params![item_box_id, existing_id])?;
+                                                if item_type_s == "folder" {
+                                                    if let Some((_, lower, upper)) =
+                                                        rel_path_prefix_bounds(rel_path)
+                                                    {
+                                                        let _ = del_desc.execute(params![
+                                                            existing_id,
+                                                            lower,
+                                                            upper
+                                                        ])?;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        refresh_mapped_hint = true;
+                                    }
+                                }
+                            }
+                            if existing_local_path != local_path
+                                || existing_local_override.as_deref() != local_override
+                            {
+                                tx.execute(
+                                    "UPDATE sync_roots
+                                     SET local_path = ?1,
+                                         local_override_path = ?2,
+                                         expected_mount_point = ?3,
+                                         expected_device_id = ?4,
+                                         updated_at = ?5
+                                     WHERE id = ?6;",
+                                    params![
+                                        local_path,
+                                        local_override,
+                                        existing_expected_mp.as_deref(),
+                                        existing_expected_dev,
+                                        now,
+                                        existing_id
+                                    ],
+                                )?;
+                            }
+                            tx.execute(
+                                "UPDATE sync_roots SET enabled = ?1, updated_at = ?2 WHERE id = ?3;",
+                                params![if root.enabled { 1 } else { 0 }, now, existing_id],
+                            )?;
+                            report.roots_updated += 1;
+                            existing_id
+                        } else {
+                            let new_uuid = uuid::Uuid::new_v4().to_string();
+                            tx.execute(
+                                "INSERT INTO sync_roots (
+                                    box_folder_id, name, sync_mode, local_path, local_override_path,
+                                    root_marker_uuid, expected_mount_point, expected_device_id, enabled,
+                                    last_full_scan_at, created_at, updated_at
+                                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, NULL, ?8, ?8);",
+                                params![
+                                    box_id,
+                                    name,
+                                    root.sync_mode.as_str(),
+                                    local_path,
+                                    local_override,
+                                    new_uuid,
+                                    if root.enabled { 1 } else { 0 },
+                                    now,
+                                ],
+                            )?;
+                            report.roots_created += 1;
+                            tx.last_insert_rowid()
+                        };
+
+                        let prio_key = format!("root_scan_priority:{target_root_id}");
+                        match root.scan_priority {
+                            RootScanPriority::Normal => delete_meta_tx(&tx, &prio_key)?,
+                            other => set_meta_tx(&tx, &prio_key, other.as_str(), &now)?,
+                        }
+                        let del_pol_key = format!("backup_delete_policy:{target_root_id}");
+                        match root.backup_delete_policy {
+                            BackupDeletePolicy::MirrorWithGuard => {
+                                delete_meta_tx(&tx, &del_pol_key)?
+                            }
+                            other => set_meta_tx(&tx, &del_pol_key, &other.as_meta_string(), &now)?,
+                        }
+                        let effective_oversized = if root.sync_mode == SyncMode::BackupUploadOnly {
+                            root.oversized_file_policy
+                        } else {
+                            OversizedFilePolicy::Skip
+                        };
+                        let oversized_key = format!("oversized_file_policy:{target_root_id}");
+                        match effective_oversized {
+                            OversizedFilePolicy::Skip => delete_meta_tx(&tx, &oversized_key)?,
+                            other => {
+                                set_meta_tx(&tx, &oversized_key, &other.as_meta_string(), &now)?
+                            }
+                        }
+                        let effective_name_policy = if root.sync_mode == SyncMode::BackupUploadOnly
+                        {
+                            root.incompatible_name_policy
+                        } else {
+                            IncompatibleNamePolicy::Skip
+                        };
+                        let name_pol_key = format!("incompatible_name_policy:{target_root_id}");
+                        match effective_name_policy {
+                            IncompatibleNamePolicy::Skip => delete_meta_tx(&tx, &name_pol_key)?,
+                            other => set_meta_tx(&tx, &name_pol_key, other.as_meta_string(), &now)?,
+                        }
+
+                        // Synchronize exclusion rules cleanly for this root inside the same transaction,
+                        // preserving any safety `box_item_id` exclusions auto-inserted during a
+                        // `BackupUploadOnly -> non-backup` mode transition so split/mapped Box
+                        // artifacts are never downloaded onto disk.
+                        let mut desired_rules: Vec<(ExclusionRuleType, String)> = root
+                            .exclusion_rules
+                            .iter()
+                            .filter_map(|r| {
+                                let p = r.pattern.trim();
+                                (!p.is_empty()).then(|| (r.rule_type, p.to_string()))
+                            })
+                            .collect();
+                        for safety_id in preserved_safety_box_item_ids {
+                            if !desired_rules.iter().any(|(rt, pat)| {
+                                *rt == ExclusionRuleType::BoxItemId && pat == &safety_id
+                            }) {
+                                desired_rules.push((ExclusionRuleType::BoxItemId, safety_id));
+                            }
+                        }
+                        let existing_rules: Vec<(i64, ExclusionRuleType, String)> = {
+                            let mut stmt = tx.prepare_cached(
+                                "SELECT id, rule_type, pattern
+                                 FROM exclusion_rules
+                                 WHERE sync_root_id = ?1;",
+                            )?;
+                            let mut rows = stmt.query([target_root_id])?;
+                            let mut out = Vec::new();
+                            while let Some(r) = rows.next()? {
+                                let rt_s: String = r.get(1)?;
+                                out.push((
+                                    r.get::<_, i64>(0)?,
+                                    ExclusionRuleType::parse(&rt_s)?,
+                                    r.get::<_, String>(2)?,
+                                ));
+                            }
+                            out
+                        };
+                        for (old_id, old_rt, old_pat) in existing_rules {
+                            if !desired_rules
+                                .iter()
+                                .any(|(rt, pat)| *rt == old_rt && pat == &old_pat)
+                            {
+                                tx.execute("DELETE FROM exclusion_rules WHERE id = ?1;", [old_id])?;
+                            }
+                        }
+                        for (rt, pat) in desired_rules {
+                            tx.execute(
+                                "INSERT INTO exclusion_rules (sync_root_id, rule_type, pattern, created_at)
+                                 VALUES (?1, ?2, ?3, ?4)
+                                 ON CONFLICT(sync_root_id, rule_type, pattern) DO NOTHING;",
+                                params![target_root_id, rt.as_str(), pat, now],
                             )?;
                         }
-                        self.set_sync_root_enabled(existing.id, root.enabled)?;
-                        report.roots_updated += 1;
-                        existing.id
-                    } else {
-                        let created = self.insert_sync_root(&NewSyncRoot {
-                            box_folder_id: box_id.to_string(),
-                            name: name.to_string(),
-                            sync_mode: root.sync_mode,
-                            local_path: local_path.to_string(),
-                            local_override_path: local_override.map(ToString::to_string),
-                            root_marker_uuid: uuid::Uuid::new_v4().to_string(),
-                            expected_mount_point: None,
-                            expected_device_id: None,
-                            enabled: root.enabled,
-                        })?;
-                        report.roots_created += 1;
-                        created.id
-                    };
-
-                self.set_root_scan_priority(target_root_id, root.scan_priority)?;
-                self.set_root_backup_delete_policy(target_root_id, root.backup_delete_policy)?;
-                let effective_oversized = if root.sync_mode == SyncMode::BackupUploadOnly {
-                    root.oversized_file_policy
-                } else {
-                    OversizedFilePolicy::Skip
-                };
-                self.set_root_oversized_file_policy(target_root_id, effective_oversized)?;
-                let effective_name_policy = if root.sync_mode == SyncMode::BackupUploadOnly {
-                    root.incompatible_name_policy
-                } else {
-                    IncompatibleNamePolicy::Skip
-                };
-                self.set_root_incompatible_name_policy(target_root_id, effective_name_policy)?;
-
-                // Synchronize exclusion rules cleanly for this root.
-                let desired_rules: Vec<(ExclusionRuleType, String)> = root
-                    .exclusion_rules
-                    .iter()
-                    .filter_map(|r| {
-                        let p = r.pattern.trim();
-                        (!p.is_empty()).then(|| (r.rule_type, p.to_string()))
-                    })
-                    .collect();
-                let existing_rules = self.list_exclusion_rules(target_root_id)?;
-                for old in existing_rules {
-                    if !desired_rules
-                        .iter()
-                        .any(|(rt, pat)| *rt == old.rule_type && pat == &old.pattern)
-                    {
-                        let _ = self.remove_exclusion_rule(old.id)?;
                     }
                 }
-                for (rt, pat) in desired_rules {
-                    let _ = self.add_exclusion_rule(target_root_id, rt, &pat)?;
-                }
+
+                tx.commit()?;
+            }
+            if refresh_split_hint {
+                self.refresh_split_backups_hint_under_writer_lock(&conn);
+            }
+            if refresh_mapped_hint {
+                self.refresh_mapped_names_hint_under_writer_lock(&conn);
             }
         }
 
@@ -903,8 +1167,200 @@ impl StateStore {
     }
 }
 
+fn set_meta_tx(tx: &Transaction<'_>, key: &str, value: &str, now: &str) -> Result<(), DbError> {
+    tx.execute(
+        "INSERT INTO meta (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;",
+        params![key, value, now],
+    )?;
+    Ok(())
+}
+
+fn delete_meta_tx(tx: &Transaction<'_>, key: &str) -> Result<(), DbError> {
+    tx.execute("DELETE FROM meta WHERE key = ?1;", [key])?;
+    Ok(())
+}
+
+fn apply_runtime_preferences_tx(
+    tx: &Transaction<'_>,
+    paths: &AppPaths,
+    snapshot: &AppConfigSnapshot,
+    now: &str,
+) -> Result<(), DbError> {
+    if snapshot.snapshot_version != APP_CONFIG_SNAPSHOT_VERSION {
+        return Err(DbError::InvalidEnum(format!(
+            "unsupported AppConfigSnapshot version `{}` (expected `{APP_CONFIG_SNAPSHOT_VERSION}`)",
+            snapshot.snapshot_version
+        )));
+    }
+    if snapshot.hydration.max_cache_bytes == 0 {
+        return Err(DbError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "max_cache_bytes must be greater than 0",
+        )));
+    }
+
+    let mut validated_patterns = Vec::with_capacity(snapshot.global_ignore_patterns.len());
+    for pat in &snapshot.global_ignore_patterns {
+        let trimmed = pat.trim();
+        if !trimmed.is_empty() {
+            let clean = validate_user_ignore_pattern(trimmed)
+                .map_err(|e| DbError::InvalidEnum(format!("ignore pattern `{trimmed}`: {e}")))?;
+            validated_patterns.push(clean);
+        }
+    }
+
+    let clamped_interval = snapshot
+        .transfer_settings
+        .low_freq_scan_interval_secs
+        .max(MIN_LOW_FREQ_SCAN_INTERVAL_SECS);
+    let normalized_pacing = snapshot
+        .transfer_settings
+        .pacing
+        .clone()
+        .normalized()
+        .map_err(|msg| DbError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)))?;
+    let pacing_json = serde_json::to_string(&normalized_pacing)
+        .map_err(|e| DbError::Io(std::io::Error::other(e.to_string())))?;
+
+    let bool_str = |b: bool| if b { "true" } else { "false" };
+    set_meta_tx(
+        tx,
+        "autostart_enabled",
+        bool_str(snapshot.autostart_enabled),
+        now,
+    )?;
+    set_meta_tx(
+        tx,
+        "desktop_shortcut_enabled",
+        bool_str(snapshot.desktop_shortcut_enabled),
+        now,
+    )?;
+    set_meta_tx(
+        tx,
+        "file_manager_badges_enabled",
+        bool_str(snapshot.file_manager_badges_enabled),
+        now,
+    )?;
+    set_meta_tx(tx, "pin_tray_icon", bool_str(snapshot.pin_tray_icon), now)?;
+    set_meta_tx(
+        tx,
+        "notification_mode",
+        snapshot.notification_mode.as_str(),
+        now,
+    )?;
+    set_meta_tx(
+        tx,
+        "default_shared_link_access",
+        snapshot.default_shared_link_access.as_box_api_str(),
+        now,
+    )?;
+    set_meta_tx(
+        tx,
+        "systemd_service_enabled",
+        bool_str(snapshot.systemd_service_enabled),
+        now,
+    )?;
+    set_meta_tx(
+        tx,
+        META_UPDATE_AUTO_CHECK_ENABLED,
+        bool_str(snapshot.auto_update_check_enabled),
+        now,
+    )?;
+    match snapshot
+        .skipped_update_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            SemVer::parse(s)
+                .map(|v| v.normalized_string())
+                .unwrap_or_else(|_| s.trim_start_matches(['v', 'V']).to_string())
+        }) {
+        Some(norm) => set_meta_tx(tx, META_UPDATE_SKIPPED_VERSION, &norm, now)?,
+        None => delete_meta_tx(tx, META_UPDATE_SKIPPED_VERSION)?,
+    }
+
+    set_meta_tx(
+        tx,
+        "max_upload_kbps",
+        &snapshot.transfer_settings.max_upload_kbps.to_string(),
+        now,
+    )?;
+    set_meta_tx(
+        tx,
+        "max_download_kbps",
+        &snapshot.transfer_settings.max_download_kbps.to_string(),
+        now,
+    )?;
+    set_meta_tx(
+        tx,
+        "low_freq_scan_interval_secs",
+        &clamped_interval.to_string(),
+        now,
+    )?;
+    set_meta_tx(tx, "transfer_pacing_policy_json", &pacing_json, now)?;
+
+    let cache_dir = snapshot
+        .hydration
+        .custom_cache_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths.default_hydration_cache_dir());
+    let default_dir = normalize_db_path(&paths.default_hydration_cache_dir());
+    let chosen_dir = normalize_db_path(&cache_dir);
+    if chosen_dir == default_dir {
+        delete_meta_tx(tx, "hydration_cache_dir")?;
+    } else {
+        set_meta_tx(tx, "hydration_cache_dir", &cache_dir.to_string_lossy(), now)?;
+    }
+    set_meta_tx(
+        tx,
+        "hydration_max_cache_bytes",
+        &snapshot.hydration.max_cache_bytes.to_string(),
+        now,
+    )?;
+    set_meta_tx(
+        tx,
+        "hydration_idle_evict_secs",
+        &snapshot.hydration.idle_evict_secs.to_string(),
+        now,
+    )?;
+    set_meta_tx(
+        tx,
+        "hydration_thumbnailer_guard_bytes",
+        &snapshot.hydration.thumbnailer_guard_bytes.to_string(),
+        now,
+    )?;
+
+    for &preset in IgnorePresetId::ALL {
+        let enabled = snapshot.enabled_ignore_presets.contains(&preset);
+        tx.execute(
+            "INSERT INTO global_ignore_presets (preset_id, enabled, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(preset_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at;",
+            params![preset.as_str(), if enabled { 1i64 } else { 0i64 }, now],
+        )?;
+    }
+
+    tx.execute("DELETE FROM global_ignore_rules;", [])?;
+    for pat in &validated_patterns {
+        tx.execute(
+            "INSERT INTO global_ignore_rules (pattern, enabled, created_at)
+             VALUES (?1, 1, ?2)
+             ON CONFLICT(pattern) DO NOTHING;",
+            params![pat, now],
+        )?;
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::NewSyncRoot;
     use super::*;
     use tempfile::TempDir;
 
@@ -1191,5 +1647,205 @@ mod tests {
             .roots
             .iter()
             .all(|r| r.incompatible_name_policy == IncompatibleNamePolicy::Skip));
+    }
+
+    #[test]
+    fn test_config_snapshot_validates_zero_max_cache_local_path_unique_and_rolls_back_atomically() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("state"));
+        paths.ensure_dirs().unwrap();
+        let store = StateStore::open_in_app_paths(&paths).unwrap();
+
+        let existing_base = tmp.path().join("existing_base");
+        let existing_override = tmp.path().join("existing_override");
+        let new_override = tmp.path().join("new_override");
+        let clean_root_dir = tmp.path().join("clean_root");
+        std::fs::create_dir_all(&existing_base).unwrap();
+        std::fs::create_dir_all(&existing_override).unwrap();
+        std::fs::create_dir_all(&new_override).unwrap();
+        std::fs::create_dir_all(&clean_root_dir).unwrap();
+
+        store.set_autostart_enabled_meta(false).unwrap();
+        store
+            .insert_sync_root(&super::super::NewSyncRoot {
+                box_folder_id: "box-existing".to_string(),
+                name: "Existing".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: existing_base.display().to_string(),
+                local_override_path: Some(existing_override.display().to_string()),
+                root_marker_uuid: "uuid-existing".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        // 1. `max_cache_bytes: 0` fails `dry_run` AND leaves SQLite untouched on apply.
+        let mut zero_cache_snap = store.export_config_snapshot(&paths).unwrap();
+        zero_cache_snap.autostart_enabled = true;
+        zero_cache_snap.hydration.max_cache_bytes = 0;
+
+        let dry = store
+            .validate_and_import_config_snapshot(&paths, &zero_cache_snap, true, true)
+            .unwrap();
+        assert!(!dry.valid);
+        assert!(!dry.applied);
+        assert!(dry
+            .issues
+            .iter()
+            .any(|i| i.code == "invalid_max_cache_bytes"));
+
+        let apply_zero = store
+            .validate_and_import_config_snapshot(&paths, &zero_cache_snap, false, true)
+            .unwrap();
+        assert!(!apply_zero.valid);
+        assert!(!apply_zero.applied);
+        assert!(!store.autostart_enabled().unwrap());
+
+        // Direct `apply_runtime_preferences_from_snapshot` with `max_cache_bytes: 0` also rolls back atomically.
+        assert!(store
+            .apply_runtime_preferences_from_snapshot(&paths, &zero_cache_snap)
+            .is_err());
+        assert!(!store.autostart_enabled().unwrap());
+
+        // 2. Hidden `sync_roots.local_path` UNIQUE collision (different `local_override_path`) is
+        //    rejected during validation with zero DB mutations.
+        let mut dup_local_snap = store.export_config_snapshot(&paths).unwrap();
+        dup_local_snap.autostart_enabled = true;
+        dup_local_snap.roots.push(RootConfigSnapshot {
+            box_folder_id: "box-colliding".to_string(),
+            name: "Colliding".to_string(),
+            sync_mode: SyncMode::ActiveTwoWay,
+            local_path: existing_base.display().to_string(),
+            local_override_path: Some(new_override.display().to_string()),
+            enabled: true,
+            scan_priority: RootScanPriority::Normal,
+            backup_delete_policy: BackupDeletePolicy::MirrorWithGuard,
+            oversized_file_policy: OversizedFilePolicy::Skip,
+            incompatible_name_policy: IncompatibleNamePolicy::Skip,
+            exclusion_rules: Vec::new(),
+        });
+        let dup_rep = store
+            .validate_and_import_config_snapshot(&paths, &dup_local_snap, false, true)
+            .unwrap();
+        assert!(!dup_rep.valid);
+        assert!(!dup_rep.applied);
+        assert!(dup_rep
+            .issues
+            .iter()
+            .any(|i| i.code == "duplicate_local_path_with_existing_root"));
+        assert!(!store.autostart_enabled().unwrap());
+        assert!(store
+            .get_sync_root_by_box_folder_id("box-colliding")
+            .unwrap()
+            .is_none());
+
+        // 3. A mid-import failure inside the apply transaction rolls back BOTH preferences and
+        //    newly created roots completely (zero partial mutations!).
+        let mut atomic_snap = store.export_config_snapshot(&paths).unwrap();
+        atomic_snap.autostart_enabled = true;
+        atomic_snap.roots.push(RootConfigSnapshot {
+            box_folder_id: "box-atomic".to_string(),
+            name: "AtomicRoot".to_string(),
+            sync_mode: SyncMode::ActiveTwoWay,
+            local_path: clean_root_dir.display().to_string(),
+            local_override_path: None,
+            enabled: true,
+            scan_priority: RootScanPriority::High,
+            backup_delete_policy: BackupDeletePolicy::MirrorWithGuard,
+            oversized_file_policy: OversizedFilePolicy::Skip,
+            incompatible_name_policy: IncompatibleNamePolicy::Skip,
+            exclusion_rules: vec![RootExclusionRuleSnapshot {
+                rule_type: ExclusionRuleType::RelPath,
+                pattern: "secret/tmp".to_string(),
+            }],
+        });
+        // Force failure at the very last step (inserting exclusion rules) to prove full rollback.
+        {
+            let conn = rusqlite::Connection::open(paths.db_path()).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_excl_insert BEFORE INSERT ON exclusion_rules
+                 BEGIN SELECT RAISE(ABORT, 'simulated mid-import failure'); END;",
+            )
+            .unwrap();
+        }
+        assert!(store
+            .validate_and_import_config_snapshot(&paths, &atomic_snap, false, true)
+            .is_err());
+        assert!(
+            !store.autostart_enabled().unwrap(),
+            "preference writes must roll back when a later root/rule insert fails"
+        );
+        assert!(
+            store
+                .get_sync_root_by_box_folder_id("box-atomic")
+                .unwrap()
+                .is_none(),
+            "newly inserted sync root must roll back when exclusion rule insert fails"
+        );
+
+        // 4. Converting an existing BackupUploadOnly root to ActiveTwoWay via snapshot import
+        //    must preserve auto-inserted `box_item_id` safety exclusions for split/mapped items.
+        {
+            let conn = rusqlite::Connection::open(paths.db_path()).unwrap();
+            conn.execute_batch("DROP TRIGGER fail_excl_insert;")
+                .unwrap();
+        }
+        let backup_dir = tmp.path().join("BackupToTwoWay");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        let backup_root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "box-b2tw".to_string(),
+                name: "BackupToTwoWay".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: backup_dir.display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-b2tw".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let now_s = format_utc(Utc::now());
+        store
+            .upsert_tracked_item(&crate::db::TrackedItem {
+                box_id: "box-mapped-file-1".to_string(),
+                sync_root_id: backup_root.id,
+                parent_box_id: Some("box-b2tw".to_string()),
+                item_type: crate::db::ItemType::File,
+                rel_path: "trailing .txt".to_string(),
+                name: "trailing .txt".to_string(),
+                size: 12,
+                sha1: Some("a".repeat(40)),
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now_s.clone()),
+                local_mtime_ns: Some(1_000),
+                local_dev: None,
+                local_ino: None,
+                sync_state: crate::db::SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s,
+                remote_name: Some("trailing.obs-name-12345678.txt".to_string()),
+            })
+            .unwrap();
+        let mut convert_snap = store.export_config_snapshot(&paths).unwrap();
+        let target_cfg = convert_snap
+            .roots
+            .iter_mut()
+            .find(|r| r.box_folder_id == "box-b2tw")
+            .unwrap();
+        target_cfg.sync_mode = SyncMode::ActiveTwoWay;
+        target_cfg.exclusion_rules.clear();
+        let conv_rep = store
+            .validate_and_import_config_snapshot(&paths, &convert_snap, false, true)
+            .unwrap();
+        assert!(conv_rep.valid && conv_rep.applied);
+        let rules = store.list_exclusion_rules(backup_root.id).unwrap();
+        assert!(
+            rules.iter().any(|r| {
+                r.rule_type == ExclusionRuleType::BoxItemId && r.pattern == "box-mapped-file-1"
+            }),
+            "auto-inserted box_item_id safety exclusion must survive snapshot exclusion sync: {rules:?}"
+        );
     }
 }

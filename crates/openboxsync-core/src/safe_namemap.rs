@@ -611,6 +611,8 @@ fn merge_active_existing_namemap_entries(
     merged
 }
 
+const MAX_NAMEMAP_PRECONDITION_RETRIES: usize = 2;
+
 async fn upload_updated_namemap_version(
     client: &BoxApiClient,
     sidecar: &BoxEntry,
@@ -652,34 +654,17 @@ async fn upload_updated_namemap_version(
     let payload_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| {
         SafeNameMapError::InvalidManifest(format!("failed to serialize name map: {e}"))
     })?;
-    let uploaded = match run_cancellable_namemap_api(
+    let uploaded = run_cancellable_namemap_api(
         cancel,
         client.upload_file_version(
             &sidecar.id,
             BACKUP_NAMEMAP_FILENAME,
-            bytes::Bytes::from(payload_bytes.clone()),
+            bytes::Bytes::from(payload_bytes),
             sidecar.etag.as_deref(),
             None,
         ),
     )
-    .await
-    {
-        Ok(e) => e,
-        Err(SafeNameMapError::Api(BoxApiError::PreconditionFailed { .. })) => {
-            run_cancellable_namemap_api(
-                cancel,
-                client.upload_file_version(
-                    &sidecar.id,
-                    BACKUP_NAMEMAP_FILENAME,
-                    bytes::Bytes::from(payload_bytes),
-                    None,
-                    None,
-                ),
-            )
-            .await?
-        }
-        Err(err) => return Err(err),
-    };
+    .await?;
     Ok(SidecarSyncOutcome::Uploaded {
         box_file_id: uploaded.id,
         entries: merged_entries.len(),
@@ -700,14 +685,6 @@ async fn trash_validated_namemap_sidecar(
         Ok(()) | Err(SafeNameMapError::Api(BoxApiError::NotFound(_))) => {
             Ok(SidecarSyncOutcome::TrashedEmpty)
         }
-        Err(SafeNameMapError::Api(BoxApiError::PreconditionFailed { .. })) => {
-            match run_cancellable_namemap_api(cancel, client.delete_file(&sidecar.id, None)).await {
-                Ok(()) | Err(SafeNameMapError::Api(BoxApiError::NotFound(_))) => {
-                    Ok(SidecarSyncOutcome::TrashedEmpty)
-                }
-                Err(err) => Err(err),
-            }
-        }
         Err(err) => Err(err),
     }
 }
@@ -718,7 +695,9 @@ async fn trash_validated_namemap_sidecar(
 ///   is not a valid OpenBoxSync name-map manifest.
 /// - Preserves valid sidecar mappings for still-active Box items (such as `KeepOnBox` archival
 ///   entries) while pruning entries whose Box items were deleted or renamed away.
-/// - Uploads/updates atomically via Box file version upload when merged entries are non-empty.
+/// - Uploads/updates atomically via Box file version upload with strict `If-Match` ETag
+///   re-merge retries on `412 PreconditionFailed` (never blindly overwriting or trashing with
+///   `etag = None`).
 /// - Trashes `.openboxsync-namemap.json` automatically once merged entries become empty.
 pub async fn sync_box_folder_namemap(
     client: &BoxApiClient,
@@ -731,16 +710,22 @@ pub async fn sync_box_folder_namemap(
     if cancel.is_some_and(CancelSignal::is_cancelled) {
         return Err(SafeNameMapError::Cancelled);
     }
-    let local_colliding_name: Option<String> = parent_local_dir.and_then(|local_dir| {
+    let local_colliding_name: Option<String> = if let Some(local_dir) = parent_local_dir {
         let dir_os = crate::platform::to_os_fs_path(local_dir);
-        let rd = std::fs::read_dir(&dir_os).ok()?;
-        rd.flatten().find_map(|ent| {
-            ent.file_name()
-                .to_str()
-                .filter(|n| is_reserved_namemap_filename(n))
-                .map(str::to_string)
+        tokio::task::spawn_blocking(move || {
+            let rd = std::fs::read_dir(&dir_os).ok()?;
+            rd.flatten().find_map(|ent| {
+                ent.file_name()
+                    .to_str()
+                    .filter(|n| is_reserved_namemap_filename(n))
+                    .map(str::to_string)
+            })
         })
-    });
+        .await
+        .map_err(|e| SafeNameMapError::Io(io::Error::other(e.to_string())))?
+    } else {
+        None
+    };
     if let Some(colliding_name) = local_colliding_name {
         if !expected_entries.is_empty() {
             return Err(SafeNameMapError::LocalSidecarCollision {
@@ -751,96 +736,86 @@ pub async fn sync_box_folder_namemap(
         return Ok(SidecarSyncOutcome::Unchanged);
     }
 
-    let entries =
-        run_cancellable_namemap_api(cancel, client.list_all_folder_items(parent_box_id)).await?;
+    for attempt in 0..=MAX_NAMEMAP_PRECONDITION_RETRIES {
+        let entries =
+            run_cancellable_namemap_api(cancel, client.list_all_folder_items(parent_box_id))
+                .await?;
 
-    let mut existing_sidecar: Option<BoxEntry> = None;
-    let mut active_child_names_lower: HashSet<String> = HashSet::new();
-    for entry in entries {
-        if entry.item_status.as_deref().is_some_and(|s| s != "active") {
-            continue;
-        }
-        if is_reserved_namemap_filename(&entry.name) {
-            if existing_sidecar.is_none() {
-                existing_sidecar = Some(entry);
+        let mut existing_sidecar: Option<BoxEntry> = None;
+        let mut active_child_names_lower: HashSet<String> = HashSet::new();
+        for entry in entries {
+            if entry.item_status.as_deref().is_some_and(|s| s != "active") {
+                continue;
             }
-        } else {
-            active_child_names_lower.insert(entry.name.to_lowercase());
-        }
-    }
-
-    if let Some(sidecar) = existing_sidecar {
-        return upload_updated_namemap_version(
-            client,
-            &sidecar,
-            parent_box_id,
-            expected_entries,
-            &active_child_names_lower,
-            cancel,
-        )
-        .await;
-    }
-
-    if expected_entries.is_empty() {
-        return Ok(SidecarSyncOutcome::Unchanged);
-    }
-
-    let manifest = BackupNameMapManifest::new(expected_entries.clone());
-    manifest.validate_strict()?;
-    let payload_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| {
-        SafeNameMapError::InvalidManifest(format!("failed to serialize name map: {e}"))
-    })?;
-
-    match run_cancellable_namemap_api(
-        cancel,
-        client.upload_new_file(
-            parent_box_id,
-            BACKUP_NAMEMAP_FILENAME,
-            bytes::Bytes::from(payload_bytes),
-            None,
-        ),
-    )
-    .await
-    {
-        Ok(uploaded) => Ok(SidecarSyncOutcome::Uploaded {
-            box_file_id: uploaded.id,
-            entries: expected_entries.len(),
-        }),
-        Err(SafeNameMapError::Api(api_err)) if api_err.is_item_name_in_use() => {
-            // Concurrent creation race: re-list and validate the existing Box item before
-            // deciding whether to update it (never blindly overwrite a user file).
-            let refreshed =
-                run_cancellable_namemap_api(cancel, client.list_all_folder_items(parent_box_id))
-                    .await?;
-            let mut racing_sidecar: Option<BoxEntry> = None;
-            let mut refreshed_active_lower: HashSet<String> = HashSet::new();
-            for entry in refreshed {
-                if entry.item_status.as_deref().is_some_and(|s| s != "active") {
-                    continue;
+            if is_reserved_namemap_filename(&entry.name) {
+                if existing_sidecar.is_none() {
+                    existing_sidecar = Some(entry);
                 }
-                if is_reserved_namemap_filename(&entry.name) {
-                    if racing_sidecar.is_none() {
-                        racing_sidecar = Some(entry);
-                    }
-                } else {
-                    refreshed_active_lower.insert(entry.name.to_lowercase());
-                }
+            } else {
+                active_child_names_lower.insert(entry.name.to_lowercase());
             }
-            let Some(sidecar) = racing_sidecar else {
-                return Err(SafeNameMapError::Api(api_err));
-            };
-            upload_updated_namemap_version(
+        }
+
+        if let Some(sidecar) = existing_sidecar {
+            match upload_updated_namemap_version(
                 client,
                 &sidecar,
                 parent_box_id,
                 expected_entries,
-                &refreshed_active_lower,
+                &active_child_names_lower,
                 cancel,
             )
             .await
+            {
+                Ok(outcome) => return Ok(outcome),
+                Err(SafeNameMapError::Api(BoxApiError::PreconditionFailed { .. }))
+                    if attempt < MAX_NAMEMAP_PRECONDITION_RETRIES =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        Err(err) => Err(err),
+
+        if expected_entries.is_empty() {
+            return Ok(SidecarSyncOutcome::Unchanged);
+        }
+
+        let manifest = BackupNameMapManifest::new(expected_entries.clone());
+        manifest.validate_strict()?;
+        let payload_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| {
+            SafeNameMapError::InvalidManifest(format!("failed to serialize name map: {e}"))
+        })?;
+
+        match run_cancellable_namemap_api(
+            cancel,
+            client.upload_new_file(
+                parent_box_id,
+                BACKUP_NAMEMAP_FILENAME,
+                bytes::Bytes::from(payload_bytes),
+                None,
+            ),
+        )
+        .await
+        {
+            Ok(uploaded) => {
+                return Ok(SidecarSyncOutcome::Uploaded {
+                    box_file_id: uploaded.id,
+                    entries: expected_entries.len(),
+                });
+            }
+            Err(SafeNameMapError::Api(api_err))
+                if api_err.is_item_name_in_use() && attempt < MAX_NAMEMAP_PRECONDITION_RETRIES =>
+            {
+                // Concurrent creation race: re-list, validate, and merge the racing sidecar on
+                // the next iteration instead of blindly overwriting a user file.
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
     }
+
+    unreachable!("bounded namemap sync retry loop always returns on final attempt")
 }
 
 /// Default [`BackupFolderNameDecoder`] for `openboxsync restore`:

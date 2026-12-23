@@ -3643,3 +3643,307 @@ async fn test_split_backup_mode_switch_reverse_collision_manifest_security_and_s
         "mode switch must exclude split folder box_id from two-way sync: {rules:?}"
     );
 }
+
+/// 11. Split-backup cancel responsiveness + fallback whole-file hash part verification:
+///    - Cancelling `CancelSignal` while a multi-part upload is blocked mid-part aborts promptly
+///      with `SplitBackupError::Cancelled` instead of hanging until the HTTP request completes.
+///    - When the streaming whole-file digest context is unavailable (`whole_sha256_ctx.is_none()`,
+///      e.g. after a dynamic part-size step-down) and a part's bytes change silently in-place
+///      (preserving exact size & mtime) before `MANIFEST.json` commit, the fallback whole-file
+///      hash pass detects the per-part SHA-256 mismatch and re-uploads the mismatched part so
+///      Box parts and `MANIFEST.json` stay 100% consistent!
+#[tokio::test]
+async fn test_split_backup_cancel_responsiveness_and_fallback_whole_hash_part_verification() {
+    use openboxsync_core::queue::CancelSignal;
+    use openboxsync_core::split_backup::{upload_split_backup, SplitBackupUploadRequest};
+    use wiremock::matchers::{method, path};
+
+    // --- Part A: Cancel aborts in-flight split part promptly ---
+    {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/2.0/folders"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "id": "fld-split-slow",
+                "type": "folder",
+                "name": "slow.bin.openboxsync-split",
+                "etag": "0",
+                "item_status": "active",
+                "parent": { "id": "0", "type": "folder" }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/fld-split-slow/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "entries": [] })))
+            .mount(&server)
+            .await;
+        // Delay the part upload by 10 seconds to simulate a slow multi-GB part transfer.
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/files/content"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_delay(Duration::from_secs(10))
+                    .set_body_json(json!({ "entries": [] })),
+            )
+            .mount(&server)
+            .await;
+
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let sync_dir = tmp.path().join("BackupSlow");
+        fs::create_dir_all(&sync_dir).unwrap();
+        let mounts = MountTable::from_mount_points(["/"]);
+        let root = initialize_sync_root(
+            &store,
+            &mounts,
+            "0",
+            "Slow",
+            SyncMode::BackupUploadOnly,
+            &sync_dir,
+            None,
+        )
+        .unwrap();
+        let file_path = sync_dir.join("slow.bin");
+        fs::write(&file_path, deterministic_bytes(300 * KIB as usize, 1001)).unwrap();
+
+        let client = BoxApiClient::new(
+            Arc::new(StaticStressAuth),
+            BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                max_retries: 0,
+                base_retry_delay: Duration::from_millis(1),
+                request_timeout: Duration::from_secs(15),
+            },
+        )
+        .unwrap();
+        let cancel = CancelSignal::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let res = upload_split_backup(
+            &client,
+            &store,
+            &SplitBackupUploadRequest {
+                sync_root_id: root.id,
+                rel_path: "slow.bin",
+                parent_folder_id: "0",
+                original_name: "slow.bin",
+                effective_box_name: "slow.bin",
+                local_path: &file_path,
+                trust_inodes: true,
+                content_modified_at: None,
+                effective_max_upload_size: Some(200 * KIB),
+                policy: OversizedFilePolicy::Split {
+                    part_size_bytes: Some(128 * KIB),
+                },
+                cancel: Some(&cancel),
+                yield_probe: None,
+            },
+            &TransferConfig::default(),
+        )
+        .await;
+        assert!(
+            matches!(res, Err(SplitBackupError::Cancelled)),
+            "in-flight split part must abort with Cancelled, got {res:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "split part cancel took {:?}; expected prompt abort well under 10s server delay",
+            started.elapsed()
+        );
+    }
+
+    // --- Part B: Fallback whole-file hash verifies every part SHA-256 before MANIFEST commit ---
+    {
+        struct InPlaceMutateResponder {
+            inner: SplitBoxResponder,
+            local_file: PathBuf,
+            mutated_once: std::sync::atomic::AtomicBool,
+            new_first_part_bytes: Vec<u8>,
+        }
+
+        impl Respond for InPlaceMutateResponder {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let resp = self.inner.respond(req);
+                // Right after `part_0002.bin` commits (while `whole_sha256_ctx` is None because
+                // `part_0001.bin` went through chunked version upload / `/plan` on a pre-existing
+                // stale part file with NO `MANIFEST.json` and NO SQLite `split_backups` row ->
+                // `!needs_resume_verify && whole_sha256_ctx.is_none()`!), silently mutate the
+                // first bytes of `local_file` in-place while restoring its exact original mtime.
+                if req.method.as_str() == "POST" && req.url.path().ends_with("/commit") {
+                    let mut should_mutate = false;
+                    {
+                        let st = self.inner.state.lock().unwrap();
+                        if st.files.values().any(|f| f.name == "part_0002.bin") {
+                            should_mutate = true;
+                        }
+                    }
+                    if should_mutate
+                        && !self
+                            .mutated_once
+                            .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let orig_mtime =
+                            fs::metadata(&self.local_file).unwrap().modified().unwrap();
+                        let mut full = fs::read(&self.local_file).unwrap();
+                        let n = self.new_first_part_bytes.len().min(full.len());
+                        full[..n].copy_from_slice(&self.new_first_part_bytes[..n]);
+                        fs::write(&self.local_file, &full).unwrap();
+                        let f = fs::OpenOptions::new()
+                            .write(true)
+                            .open(&self.local_file)
+                            .unwrap();
+                        f.set_modified(orig_mtime).unwrap();
+                    }
+                }
+                resp
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let sync_dir = tmp.path().join("BackupVerify");
+        fs::create_dir_all(&sync_dir).unwrap();
+        let file_path = sync_dir.join("mutated_fallback.bin");
+        let original_bytes = deterministic_bytes(200 * KIB as usize, 2002);
+        fs::write(&file_path, &original_bytes).unwrap();
+
+        let state = Arc::new(Mutex::new(SplitBoxState::new(
+            "0",
+            Some(256 * KIB),
+            Some(256 * KIB),
+        )));
+        // Pre-seed the split folder with an older `part_0001.bin` (and NO `MANIFEST.json`, NO
+        // SQLite `split_backups` row) so `upload_split_backup` runs with `needs_resume_verify == false`
+        // AND uploads `part_0001.bin` via chunked version upload (`/plan`), dropping
+        // `whole_sha256_ctx` to `None`!
+        {
+            let mut st = state.lock().unwrap();
+            st.folders.insert(
+                "fld-pre-split".to_string(),
+                MockBoxFolder {
+                    id: "fld-pre-split".to_string(),
+                    name: format!("mutated_fallback.bin{SPLIT_BACKUP_FOLDER_SUFFIX}"),
+                    parent_id: Some("0".to_string()),
+                    etag: 1,
+                },
+            );
+            let old_part1 = vec![0x11u8; 128 * KIB as usize];
+            st.files.insert(
+                "file-old-p1".to_string(),
+                MockBoxFile {
+                    id: "file-old-p1".to_string(),
+                    name: "part_0001.bin".to_string(),
+                    parent_id: "fld-pre-split".to_string(),
+                    bytes: Arc::new(old_part1.clone()),
+                    sha1: sha1_hex(&old_part1),
+                    etag: 1,
+                },
+            );
+        }
+
+        let server = MockServer::start().await;
+        let inner = SplitBoxResponder::new(Arc::clone(&state), server.uri());
+        let patched_head = vec![0xA5u8; 4096];
+        Mock::given(any())
+            .respond_with(InPlaceMutateResponder {
+                inner,
+                local_file: file_path.clone(),
+                mutated_once: std::sync::atomic::AtomicBool::new(false),
+                new_first_part_bytes: patched_head,
+            })
+            .mount(&server)
+            .await;
+
+        let store = Arc::new(StateStore::open_in_memory().unwrap());
+        let mounts = MountTable::from_mount_points(["/"]);
+        let root = initialize_sync_root(
+            &store,
+            &mounts,
+            "0",
+            "Verify",
+            SyncMode::BackupUploadOnly,
+            &sync_dir,
+            None,
+        )
+        .unwrap();
+        let client = BoxApiClient::new(
+            Arc::new(StaticStressAuth),
+            BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                max_retries: 0,
+                base_retry_delay: Duration::from_millis(1),
+                request_timeout: Duration::from_secs(10),
+            },
+        )
+        .unwrap();
+
+        let tcfg = TransferConfig {
+            chunked_threshold_bytes: 64 * KIB,
+            ..TransferConfig::default()
+        };
+
+        let out = upload_split_backup(
+            &client,
+            &store,
+            &SplitBackupUploadRequest {
+                sync_root_id: root.id,
+                rel_path: "mutated_fallback.bin",
+                parent_folder_id: "0",
+                original_name: "mutated_fallback.bin",
+                effective_box_name: "mutated_fallback.bin",
+                local_path: &file_path,
+                trust_inodes: true,
+                content_modified_at: None,
+                effective_max_upload_size: Some(256 * KIB),
+                policy: OversizedFilePolicy::Split {
+                    part_size_bytes: Some(128 * KIB),
+                },
+                cancel: None,
+                yield_probe: None,
+            },
+            &tcfg,
+        )
+        .await
+        .expect("fallback whole-hash verification must detect & repair mismatched part before MANIFEST commit");
+
+        let split_folder_box_id = match out {
+            openboxsync_core::split_backup::SplitBackupUploadOutcome::Committed {
+                split_folder_box_id,
+                ..
+            } => split_folder_box_id,
+            other => panic!("expected Committed split backup outcome, got {other:?}"),
+        };
+
+        // Restore from Box into a fresh path: if `part_0001.bin` had NOT been re-uploaded after
+        // the silent in-place mutation, `restore_split_backup` would fail SHA-256 verification!
+        let restored_path = tmp.path().join("restored_mutated_fallback.bin");
+        let restore_rep = restore_split_backup(
+            Some(&client),
+            &SplitRestoreOptions {
+                source: SplitRestoreSource::BoxFolder {
+                    folder_id: split_folder_box_id,
+                },
+                output_path: Some(restored_path.clone()),
+                verify_only: false,
+                overwrite: true,
+                cancel: None,
+            },
+        )
+        .await
+        .expect("restored file must match committed MANIFEST.json with 100% SHA-256 integrity");
+        assert!(restore_rep.verified_ok);
+        let expected_final = fs::read(&file_path).unwrap();
+        assert_eq!(
+            fs::read(&restored_path).unwrap(),
+            expected_final,
+            "re-uploaded part_0001 must match the final bytes committed in MANIFEST.json"
+        );
+    }
+}

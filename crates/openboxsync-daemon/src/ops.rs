@@ -315,7 +315,7 @@ pub struct OperationCoordinator {
     store: Arc<StateStore>,
     wake_notify: Notify,
     active: StdMutex<Option<ActiveOperationState>>,
-    waiters: StdMutex<HashMap<i64, oneshot::Sender<IpcResponse>>>,
+    waiters: StdMutex<HashMap<String, oneshot::Sender<IpcResponse>>>,
     seq: AtomicU64,
 }
 
@@ -347,10 +347,7 @@ impl OperationCoordinator {
             .store
             .reset_interrupted_pending_operations_on_startup()
             .unwrap_or(0);
-        let reset_dirty = self
-            .store
-            .reset_uploading_dirty_staging_to_pending()
-            .unwrap_or(0);
+        let reset_dirty = self.store.reset_interrupted_dirty_uploads().unwrap_or(0);
 
         // If any Online-Only dirty staging files are pending upload (either newly reset from
         // `uploading` or already `pending_upload`), ensure a durable FlushOnlineDirty op exists.
@@ -674,26 +671,42 @@ impl OperationCoordinator {
         let new_op = NewPendingOperation {
             priority,
             op_kind: payload.op_kind().to_string(),
-            dedup_key: unique_dedup,
+            dedup_key: unique_dedup.clone(),
             sync_root_id: payload.sync_root_id(),
             label,
             payload_json: payload.to_json(),
         };
 
-        let row = match self.store.enqueue_pending_operation(&new_op) {
-            Ok(r) => r,
-            Err(err) => {
-                return IpcResponse::Error {
-                    code: "db_error".to_string(),
-                    message: format!("Failed to persist operation: {err}"),
-                };
+        // Register the waiter keyed by `unique_dedup` BEFORE committing to SQLite so an
+        // already-awake coordinator loop can never claim, execute, and resolve the operation
+        // before the waiter entry exists (preventing lost-wakeup IPC hangs).
+        struct WaiterCleanupGuard<'a> {
+            waiters: &'a StdMutex<HashMap<String, oneshot::Sender<IpcResponse>>>,
+            dedup_key: String,
+        }
+
+        impl Drop for WaiterCleanupGuard<'_> {
+            fn drop(&mut self) {
+                let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+                w.remove(&self.dedup_key);
             }
-        };
+        }
 
         let (tx, rx) = oneshot::channel();
         {
             let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            w.insert(row.id, tx);
+            w.insert(unique_dedup.clone(), tx);
+        }
+        let _cleanup_guard = WaiterCleanupGuard {
+            waiters: &self.waiters,
+            dedup_key: unique_dedup,
+        };
+
+        if let Err(err) = self.store.enqueue_pending_operation(&new_op) {
+            return IpcResponse::Error {
+                code: "db_error".to_string(),
+                message: format!("Failed to persist operation: {err}"),
+            };
         }
 
         // If a lower-priority background op is running right now, preempt it immediately!
@@ -842,21 +855,21 @@ impl OperationCoordinator {
         }
     }
 
-    /// Delivers an `IpcResponse` to the live IPC caller waiting on `op_id` (if still connected).
-    pub fn resolve_waiter(&self, op_id: i64, resp: IpcResponse) {
+    /// Delivers an `IpcResponse` to the live IPC caller waiting on `dedup_key` (if still connected).
+    pub fn resolve_waiter(&self, dedup_key: &str, resp: IpcResponse) {
         let tx = {
             let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-            w.remove(&op_id)
+            w.remove(dedup_key)
         };
         if let Some(sender) = tx {
             let _ = sender.send(resp);
         }
     }
 
-    /// Returns whether an IPC caller is currently awaiting `op_id`.
-    pub fn has_live_waiter(&self, op_id: i64) -> bool {
+    /// Returns whether an IPC caller is currently awaiting `dedup_key`.
+    pub fn has_live_waiter(&self, dedup_key: &str) -> bool {
         let w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-        w.contains_key(&op_id)
+        w.contains_key(dedup_key)
     }
 
     /// Returns a lock-free snapshot of the currently running operation for `DaemonStatus`.

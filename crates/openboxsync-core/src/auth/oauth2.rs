@@ -35,6 +35,26 @@ pub const COMPILE_TIME_DEFAULT_CLIENT_SECRET: Option<&str> =
 
 const REFRESH_MARGIN_SECS: i64 = 120;
 const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
+const DEFAULT_OAUTH2_TOKENS_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn oauth2_tokens_lock_path(tokens_path: &Path) -> PathBuf {
+    let mut os = tokens_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+async fn acquire_oauth2_tokens_lock(
+    tokens_path: &Path,
+) -> Result<crate::platform::AdvisoryFileLock, AuthError> {
+    let lock_path = oauth2_tokens_lock_path(tokens_path);
+    tokio::time::timeout(
+        DEFAULT_OAUTH2_TOKENS_LOCK_TIMEOUT,
+        crate::platform::AdvisoryFileLock::acquire_exclusive(&lock_path, None),
+    )
+    .await
+    .map_err(|_| AuthError::LoginTimedOut(DEFAULT_OAUTH2_TOKENS_LOCK_TIMEOUT.as_secs().max(1)))?
+    .map_err(AuthError::Io)
+}
 
 /// Trims leading/trailing whitespace and removes matching surrounding quotes (`"..."`, `'...'`, `` `...` ``)
 /// from pasted OAuth credentials or URLs.
@@ -436,9 +456,10 @@ impl NativeOAuth2Provider {
             ("redirect_uri", self.config.redirect_uri.as_str()),
         ];
         let tokens = self.post_token_form(&token_params).await?;
-        tokens.save(&self.tokens_path)?;
         {
             let mut guard = self.state.lock().await;
+            let _file_lock = acquire_oauth2_tokens_lock(&self.tokens_path).await?;
+            tokens.save(&self.tokens_path)?;
             guard.tokens = Some(tokens.clone());
             guard.refresh_cooldown_until = None;
         }
@@ -634,9 +655,10 @@ impl NativeOAuth2Provider {
                 res = self.post_token_form(&token_params) => res?,
             };
 
-            tokens.save(&self.tokens_path)?;
             {
                 let mut guard = self.state.lock().await;
+                let _file_lock = acquire_oauth2_tokens_lock(&self.tokens_path).await?;
+                tokens.save(&self.tokens_path)?;
                 guard.tokens = Some(tokens.clone());
                 guard.refresh_cooldown_until = None;
             }
@@ -679,9 +701,38 @@ impl NativeOAuth2Provider {
         })
     }
 
-    /// Performs token refresh while holding the single-flight `state` mutex so
-    /// Box's single-use rotating refresh token is never spent concurrently twice.
-    async fn refresh_locked(&self, state: &mut OAuth2TokenState) -> Result<String, AuthError> {
+    /// Performs token refresh while holding both the single-flight `state` mutex and a
+    /// cross-process advisory file lock (`<tokens_path>.lock`) so Box's single-use rotating
+    /// refresh token is never spent concurrently twice across processes or tasks.
+    async fn refresh_locked(
+        &self,
+        state: &mut OAuth2TokenState,
+        failed_token: Option<&str>,
+    ) -> Result<String, AuthError> {
+        let _file_lock = acquire_oauth2_tokens_lock(&self.tokens_path).await?;
+
+        // Re-read tokens from disk under the cross-process lock: a peer process may have
+        // already rotated the single-use refresh token while we were waiting.
+        if let Some(disk_tokens) = StoredOAuth2Tokens::load(&self.tokens_path)? {
+            let rotated_on_disk = state.tokens.as_ref().is_none_or(|cur| {
+                cur.refresh_token != disk_tokens.refresh_token
+                    || cur.access_token != disk_tokens.access_token
+            });
+            let matches_failed =
+                failed_token.is_some_and(|failed| disk_tokens.access_token == failed);
+            if rotated_on_disk
+                && !matches_failed
+                && !disk_tokens.is_expiring_within(STILL_VALID_FALLBACK_MIN_SECS)
+            {
+                let access = disk_tokens.access_token.clone();
+                state.tokens = Some(disk_tokens);
+                state.refresh_cooldown_until = None;
+                return Ok(access);
+            }
+            // Refresh using the newest on-disk refresh token rather than a stale in-memory copy.
+            state.tokens = Some(disk_tokens);
+        }
+
         let refresh_token = state
             .tokens
             .as_ref()
@@ -748,7 +799,7 @@ impl AuthProvider for NativeOAuth2Provider {
             }
         }
 
-        match self.refresh_locked(&mut guard).await {
+        match self.refresh_locked(&mut guard, None).await {
             Ok(tok) => Ok(tok),
             Err(err) if err.is_transient() => {
                 if let Some(fallback) = still_valid_fallback {
@@ -779,7 +830,7 @@ impl AuthProvider for NativeOAuth2Provider {
         if guard.tokens.is_none() {
             guard.tokens = StoredOAuth2Tokens::load(&self.tokens_path)?;
         }
-        self.refresh_locked(&mut guard).await
+        self.refresh_locked(&mut guard, None).await
     }
 
     async fn force_refresh_if_matches(&self, failed_token: &str) -> Result<String, AuthError> {
@@ -794,7 +845,7 @@ impl AuthProvider for NativeOAuth2Provider {
                 return Ok(current.access_token.clone());
             }
         }
-        self.refresh_locked(&mut guard).await
+        self.refresh_locked(&mut guard, Some(failed_token)).await
     }
 
     async fn is_authenticated(&self) -> bool {
@@ -1546,5 +1597,76 @@ mod tests {
             message: "invalid_grant".to_string()
         }
         .is_transient());
+    }
+
+    #[tokio::test]
+    async fn test_oauth2_cross_process_file_lock_adopts_rotated_token_without_respend() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let tmp = TempDir::new().unwrap();
+        let server = MockServer::start().await;
+        let refresh_hits = Arc::new(AtomicUsize::new(0));
+        let refresh_hits_srv = Arc::clone(&refresh_hits);
+
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(move |_req: &wiremock::Request| {
+                let n = refresh_hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(60))
+                    .set_body_json(serde_json::json!({
+                        "access_token": format!("rotated-access-{n}"),
+                        "refresh_token": format!("rotated-refresh-{n}"),
+                        "expires_in": 3600,
+                        "token_type": "bearer"
+                    }))
+            })
+            .mount(&server)
+            .await;
+
+        let tok_path = tmp.path().join("shared_tokens.json");
+        StoredOAuth2Tokens {
+            access_token: "expired-access".to_string(),
+            refresh_token: "single-use-refresh-1".to_string(),
+            expires_in: 3600,
+            obtained_at: Utc::now().timestamp() - 7200,
+            token_type: "bearer".to_string(),
+        }
+        .save(&tok_path)
+        .unwrap();
+
+        // Two distinct `NativeOAuth2Provider` instances sharing `tok_path` simulate two OS
+        // processes racing to refresh Box's single-use rotating refresh token concurrently.
+        let proc_a = Arc::new(
+            NativeOAuth2Provider::new(test_config(&server), tok_path.clone())
+                .unwrap()
+                .with_retry_base_delay(Duration::from_millis(5)),
+        );
+        let proc_b = Arc::new(
+            NativeOAuth2Provider::new(test_config(&server), tok_path.clone())
+                .unwrap()
+                .with_retry_base_delay(Duration::from_millis(5)),
+        );
+
+        let (res_a, res_b) = tokio::join!(proc_a.access_token(), proc_b.access_token());
+        assert_eq!(res_a.unwrap(), "rotated-access-1");
+        assert_eq!(res_b.unwrap(), "rotated-access-1");
+        assert_eq!(
+            refresh_hits.load(Ordering::SeqCst),
+            1,
+            "cross-process advisory lock must serialize refresh and adopt rotated disk token"
+        );
+
+        // Concurrent 401 `force_refresh_if_matches` across both processes also hits Box once.
+        let (r401_a, r401_b) = tokio::join!(
+            proc_a.force_refresh_if_matches("rotated-access-1"),
+            proc_b.force_refresh_if_matches("rotated-access-1"),
+        );
+        assert_eq!(r401_a.unwrap(), "rotated-access-2");
+        assert_eq!(r401_b.unwrap(), "rotated-access-2");
+        assert_eq!(
+            refresh_hits.load(Ordering::SeqCst),
+            2,
+            "second peer process must adopt rotated token on disk after 401 without re-spending refresh token"
+        );
     }
 }

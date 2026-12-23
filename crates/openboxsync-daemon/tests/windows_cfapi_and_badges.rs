@@ -479,3 +479,67 @@ async fn test_windows_real_cfapi_placeholder_hydration_pin_dehydrate_and_clean_u
     assert!(manager.unmount_root(root.id).await.unwrap());
     assert!(!manager.is_mounted(root.id).await);
 }
+
+#[test]
+fn test_badge_extensions_poll_cap_dead_code_and_dolphin_epoch_cap() {
+    let py_src = openboxsync_core::badges::EMBEDDED_PYTHON_BADGES_EXT;
+    assert!(
+        !py_src.contains("def convert_subtree_mode"),
+        "dead convert_subtree_mode helper must be removed from Python extension"
+    );
+    assert!(
+        py_src.contains("prev_polls = existing[1] if existing is not None else 0"),
+        "_track_syncing_file_info must preserve existing poll count so the 180-poll cap is reachable"
+    );
+
+    let cpp_src = openboxsync_core::badges::EMBEDDED_DOLPHIN_CPP;
+    assert!(
+        cpp_src.contains("eagerAdded < kMaxLiveWatchPaths"),
+        "Dolphin epochChanged handler must cap eager re-queries at kMaxLiveWatchPaths"
+    );
+}
+
+#[test]
+fn test_cfapi_fallback_identity_and_progress_cleanup_contract() {
+    use openboxsync_core::virtual_fs::HydrationProgressTracker;
+
+    // Long relative path forces CfFileIdentity Fallback 2 (clearing `rel_path` to stay <= 4 KiB).
+    let deep_rel = format!("{}/report.pdf", "nested_segment".repeat(310));
+    let ident = CfFileIdentity::file(
+        1,
+        "f-deep-1",
+        "p-deep-1",
+        &deep_rel,
+        12_345,
+        Some("etag-9".to_string()),
+        None,
+        None,
+    );
+    let encoded = ident.encode();
+    assert!(encoded.len() <= openboxsync_core::virtual_fs::CF_MAX_FILE_IDENTITY_BYTES);
+    let decoded = CfFileIdentity::decode(&encoded).expect("decoded identity");
+    assert_eq!(decoded.box_id, "f-deep-1");
+    assert!(decoded.rel_path.is_empty());
+
+    // Progress tracker reports `is_in_progress` strictly while `active_reads > 0`, and once
+    // Windows CfApi finishes (`finish_read_scope == 0`) and calls `remove`, cancelled entries are
+    // cleared so subsequent reads succeed cleanly without permanent cancellation error.
+    let tracker = HydrationProgressTracker::new();
+    let mut spec = decoded.to_remote_file_spec().unwrap();
+    spec.rel_path = "fallback_live/report.pdf".to_string();
+    let (_rx, _) = tracker
+        .begin_or_join_read(&spec, Duration::from_secs(2))
+        .unwrap();
+    assert!(tracker.is_in_progress(&spec.box_file_id));
+    assert!(tracker.cancel_file(&spec.box_file_id).is_some());
+    assert_eq!(tracker.finish_read_scope(&spec.box_file_id), 0);
+    tracker.remove(&spec.box_file_id);
+    // Subsequent read succeeds cleanly without permanent cancellation error.
+    let (_rx2, _) = tracker
+        .begin_or_join_read(&spec, Duration::from_secs(2))
+        .unwrap();
+    assert!(tracker.is_in_progress(&spec.box_file_id));
+    assert_eq!(tracker.finish_read_scope(&spec.box_file_id), 0);
+    assert!(!tracker.is_in_progress(&spec.box_file_id));
+    tracker.remove(&spec.box_file_id);
+}

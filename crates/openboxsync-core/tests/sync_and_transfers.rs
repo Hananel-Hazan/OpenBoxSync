@@ -481,7 +481,7 @@ async fn test_resumable_boxpart_download_range_if_range_and_sha1_mismatch() {
     Mock::given(method("GET"))
         .and(path("/2.0/files/dl-1/content"))
         .and(header("range", "bytes=100-"))
-        .and(header("if-range", "etag-dl-1"))
+        .and(header("if-range", "\"etag-dl-1\""))
         .respond_with(
             ResponseTemplate::new(206)
                 .insert_header("Content-Range", "bytes 100-255/256")
@@ -5698,5 +5698,975 @@ async fn test_transfer_batch_aborts_early_on_consecutive_outage_errors() {
     assert!(
         (5..20).contains(&total_attempts),
         "expected batch to abort early after ~5 consecutive 503 failures instead of hammering all 40 files; got {total_attempts}"
+    );
+}
+
+#[tokio::test]
+async fn test_local_folder_delete_preserves_relpath_excluded_subfolder_and_handles_folder_not_empty(
+) {
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let proj_dir = sync_dir.join("Projects");
+    let sub_dir = proj_dir.join("Sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let f1 = proj_dir.join("top.txt");
+    let f2 = sub_dir.join("a.txt");
+    let f3 = sub_dir.join("b.txt");
+    fs::write(&f1, b"top-payload").unwrap();
+    fs::write(&f2, b"sub-a-payload").unwrap();
+    fs::write(&f3, b"sub-b-payload").unwrap();
+
+    let now = format_utc(Utc::now());
+    let mk_tracked = |box_id: &str,
+                      parent_box_id: &str,
+                      item_type: ItemType,
+                      rel_path: &str,
+                      name: &str,
+                      bytes: &[u8],
+                      etag: &str| TrackedItem {
+        box_id: box_id.to_string(),
+        sync_root_id: root.id,
+        parent_box_id: Some(parent_box_id.to_string()),
+        item_type,
+        rel_path: rel_path.to_string(),
+        name: name.to_string(),
+        size: bytes.len() as i64,
+        sha1: (item_type == ItemType::File).then(|| hex::encode(Sha1::digest(bytes))),
+        etag: Some(etag.to_string()),
+        remote_modified_at: None,
+        local_mtime_ns: Some(100),
+        local_dev: None,
+        local_ino: None,
+        sync_state: SyncState::Synced,
+        last_synced_at: Some(now.clone()),
+        updated_at: now.clone(),
+        remote_name: None,
+    };
+
+    store
+        .bulk_upsert_tracked_items(&[
+            mk_tracked(
+                "fld-proj",
+                "0",
+                ItemType::Folder,
+                "Projects",
+                "Projects",
+                b"",
+                "e-proj",
+            ),
+            mk_tracked(
+                "fld-sub",
+                "fld-proj",
+                ItemType::Folder,
+                "Projects/Sub",
+                "Sub",
+                b"",
+                "e-sub",
+            ),
+            mk_tracked(
+                "file-top",
+                "fld-proj",
+                ItemType::File,
+                "Projects/top.txt",
+                "top.txt",
+                b"top-payload",
+                "e-top",
+            ),
+            mk_tracked(
+                "file-a",
+                "fld-sub",
+                ItemType::File,
+                "Projects/Sub/a.txt",
+                "a.txt",
+                b"sub-a-payload",
+                "e-a",
+            ),
+            mk_tracked(
+                "file-b",
+                "fld-sub",
+                ItemType::File,
+                "Projects/Sub/b.txt",
+                "b.txt",
+                b"sub-b-payload",
+                "e-b",
+            ),
+        ])
+        .unwrap();
+
+    // Deselect `Projects/Secret` via RelPath exclusion rule (must NEVER be trashed on Box when
+    // the user deletes local `Projects/`!).
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::RelPath, "Projects/Secret")
+        .unwrap();
+
+    // User deletes local `Projects/` completely.
+    fs::remove_dir_all(&proj_dir).unwrap();
+
+    let server = MockServer::start().await;
+    // Root listing returns `Projects` -> `top.txt`, `Sub`, `Secret` (excluded).
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "fld-proj", "type": "folder", "name": "Projects",
+                "etag": "e-proj", "item_status": "active", "parent": { "id": "0", "type": "folder" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-proj/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                {
+                    "id": "file-top", "type": "file", "name": "top.txt", "size": 11,
+                    "sha1": hex::encode(Sha1::digest(b"top-payload")), "etag": "e-top",
+                    "item_status": "active", "parent": { "id": "fld-proj", "type": "folder" }
+                },
+                {
+                    "id": "fld-sub", "type": "folder", "name": "Sub",
+                    "etag": "e-sub", "item_status": "active", "parent": { "id": "fld-proj", "type": "folder" }
+                },
+                {
+                    "id": "fld-secret", "type": "folder", "name": "Secret",
+                    "etag": "e-secret", "item_status": "active", "parent": { "id": "fld-proj", "type": "folder" }
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-sub/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                {
+                    "id": "file-a", "type": "file", "name": "a.txt", "size": 13,
+                    "sha1": hex::encode(Sha1::digest(b"sub-a-payload")), "etag": "e-a",
+                    "item_status": "active", "parent": { "id": "fld-sub", "type": "folder" }
+                },
+                {
+                    "id": "file-b", "type": "file", "name": "b.txt", "size": 13,
+                    "sha1": hex::encode(Sha1::digest(b"sub-b-payload")), "etag": "e-b",
+                    "item_status": "active", "parent": { "id": "fld-sub", "type": "folder" }
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    // `fld-proj` encloses `Projects/Secret`, so DELETE on `fld-proj` MUST NEVER be called!
+    Mock::given(method("DELETE"))
+        .and(path("/2.0/folders/fld-proj"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    // `fld-secret` is excluded, so DELETE on `fld-secret` MUST NEVER be called!
+    Mock::given(method("DELETE"))
+        .and(path("/2.0/folders/fld-secret"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    // Tracked files inside `Projects` and `Projects/Sub` ARE deleted individually.
+    for fid in ["file-top", "file-a", "file-b"] {
+        Mock::given(method("DELETE"))
+            .and(path(format!("/2.0/files/{fid}")))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    // `fld-sub` MUST be deleted ONLY with `recursive=false` (never `recursive=true`!), and
+    // returning `400 folder_not_empty` (simulating a remote-only untracked child on Box) must be
+    // handled cleanly by untracking locally and preserving `fld-sub` on Box.
+    Mock::given(method("DELETE"))
+        .and(path("/2.0/folders/fld-sub"))
+        .and(query_param("recursive", "false"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "type": "error",
+            "status": 400,
+            "code": "folder_not_empty",
+            "message": "Folder is not empty"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Any recursive=true delete on `fld-sub` must NEVER happen!
+    Mock::given(method("DELETE"))
+        .and(path("/2.0/folders/fld-sub"))
+        .and(query_param("recursive", "true"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    // Add a `Glob` exclusion rule? No — test pure `RelPath` here, which disables recursive fast
+    // path on `Projects`, deletes `Projects/Sub`'s tracked files, and calls `recursive=false` on
+    // `Projects/Sub`! (Note: `Projects/Sub` has 2 deleted files, so to exercise the per-item
+    // `recursive=false` path on `fld-sub` specifically, add a `BoxItemId` rule or keep only 1
+    // deleted file in `Sub` — wait: let's add a `BoxItemId` exclusion rule for `fld-secret` too,
+    // just like real selective-sync deselect does, OR verify both!)
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::BoxItemId, "fld-secret")
+        .unwrap();
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let rep = engine.reconcile_and_sync_root(&root, true).await.unwrap();
+    assert!(
+        matches!(
+            rep,
+            SyncRunReport::Completed {
+                remote_deletes: 3,
+                ..
+            }
+        ),
+        "expected only the 3 tracked files to be deleted on Box while both protected/non-empty folders are preserved, got {rep:?}"
+    );
+    assert_eq!(
+        store.count_tracked_items_for_root(root.id).unwrap(),
+        0,
+        "all locally deleted items must be cleanly untracked after preserving non-empty/protected Box folders"
+    );
+}
+
+#[tokio::test]
+async fn test_remote_rename_same_local_rename_local_delete_and_destination_collision() {
+    use openboxsync_core::reconciler::{
+        reconcile_three_way, LocalSnapshotEntry, ReconcileOutcome, RemoteSnapshotEntry, SyncAction,
+    };
+
+    let policy = test_policy();
+    let now = format_utc(Utc::now());
+    let sha_a = hex::encode(Sha1::digest(b"file-a-content"));
+    let sha_b_diff = hex::encode(Sha1::digest(b"different-local-b-content"));
+
+    // --- Trigger A1: Both sides renamed `dirA -> dirB` (and `dirA/note.txt -> dirB/note.txt`) ---
+    let base_a1 = vec![
+        TrackedItem {
+            box_id: "fld-1".to_string(),
+            sync_root_id: 1,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: "dirA".to_string(),
+            name: "dirA".to_string(),
+            size: 0,
+            sha1: None,
+            etag: Some("1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: Some(10),
+            local_dev: Some(1),
+            local_ino: Some(100),
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+            remote_name: None,
+        },
+        TrackedItem {
+            box_id: "file-1".to_string(),
+            sync_root_id: 1,
+            parent_box_id: Some("fld-1".to_string()),
+            item_type: ItemType::File,
+            rel_path: "dirA/note.txt".to_string(),
+            name: "note.txt".to_string(),
+            size: 14,
+            sha1: Some(sha_a.clone()),
+            etag: Some("1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: Some(20),
+            local_dev: Some(1),
+            local_ino: Some(101),
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+            remote_name: None,
+        },
+    ];
+    let local_a1 = vec![
+        LocalSnapshotEntry {
+            rel_path: "dirB".to_string(),
+            name: "dirB".to_string(),
+            item_type: ItemType::Folder,
+            size: 0,
+            mtime_ns: 10,
+            dev: Some(1),
+            ino: Some(100),
+            sha1: None,
+            remote_name: None,
+        },
+        LocalSnapshotEntry {
+            rel_path: "dirB/note.txt".to_string(),
+            name: "note.txt".to_string(),
+            item_type: ItemType::File,
+            size: 14,
+            mtime_ns: 20,
+            dev: Some(1),
+            ino: Some(101),
+            sha1: Some(sha_a.clone()),
+            remote_name: None,
+        },
+    ];
+    let remote_a1 = vec![
+        RemoteSnapshotEntry {
+            box_id: "fld-1".to_string(),
+            parent_box_id: Some("0".to_string()),
+            rel_path: "dirB".to_string(),
+            name: "dirB".to_string(),
+            item_type: ItemType::Folder,
+            size: 0,
+            sha1: None,
+            etag: Some("2".to_string()),
+            modified_at: None,
+            content_modified_at: None,
+        },
+        RemoteSnapshotEntry {
+            box_id: "file-1".to_string(),
+            parent_box_id: Some("fld-1".to_string()),
+            rel_path: "dirB/note.txt".to_string(),
+            name: "note.txt".to_string(),
+            item_type: ItemType::File,
+            size: 14,
+            sha1: Some(sha_a.clone()),
+            etag: Some("1".to_string()),
+            modified_at: None,
+            content_modified_at: None,
+        },
+    ];
+    let ReconcileOutcome::Planned { actions: acts_a1 } =
+        reconcile_three_way(1, &base_a1, Some(&local_a1), &remote_a1, &policy, |_| None)
+    else {
+        panic!("expected Planned");
+    };
+    assert!(
+        acts_a1
+            .iter()
+            .all(|a| matches!(a, SyncAction::AdoptExisting { .. })),
+        "both-sides identical rename dirA -> dirB must emit strictly AdoptExisting (zero DeleteRemote / CreateRemoteFolder), got {acts_a1:?}"
+    );
+    assert_eq!(acts_a1.len(), 2);
+
+    // --- Trigger A2: Remote renamed `dirA -> dirB` + `dirA/note.txt -> dirB/note.txt`, while local deleted `dirA` ---
+    let ReconcileOutcome::Planned { actions: acts_a2 } =
+        reconcile_three_way(1, &base_a1, Some(&[]), &remote_a1, &policy, |_| None)
+    else {
+        panic!("expected Planned");
+    };
+    assert!(
+        !acts_a2
+            .iter()
+            .any(|a| matches!(a, SyncAction::DeleteRemote { .. })),
+        "remote rename + local delete of old path must NEVER emit DeleteRemote against the moved Box IDs: {acts_a2:?}"
+    );
+    assert!(acts_a2.iter().any(|a| matches!(
+        a,
+        SyncAction::CreateLocalFolder { remote } if remote.rel_path == "dirB" && remote.box_id == "fld-1"
+    )));
+    assert!(acts_a2.iter().any(|a| matches!(
+        a,
+        SyncAction::DownloadFile { remote } if remote.rel_path == "dirB/note.txt" && remote.box_id == "file-1"
+    )));
+
+    // --- Trigger B: Remote renamed `a.txt -> b.txt` while local ALSO has a different `b.txt` ---
+    let base_b = vec![TrackedItem {
+        box_id: "file-a".to_string(),
+        sync_root_id: 1,
+        parent_box_id: Some("0".to_string()),
+        item_type: ItemType::File,
+        rel_path: "a.txt".to_string(),
+        name: "a.txt".to_string(),
+        size: 14,
+        sha1: Some(sha_a.clone()),
+        etag: Some("1".to_string()),
+        remote_modified_at: None,
+        local_mtime_ns: Some(20),
+        local_dev: Some(1),
+        local_ino: Some(200),
+        sync_state: SyncState::Synced,
+        last_synced_at: Some(now.clone()),
+        updated_at: now,
+        remote_name: None,
+    }];
+    let local_b = vec![LocalSnapshotEntry {
+        rel_path: "b.txt".to_string(),
+        name: "b.txt".to_string(),
+        item_type: ItemType::File,
+        size: 25,
+        mtime_ns: 30,
+        dev: Some(1),
+        ino: Some(201),
+        sha1: Some(sha_b_diff),
+        remote_name: None,
+    }];
+    let remote_b = vec![RemoteSnapshotEntry {
+        box_id: "file-a".to_string(),
+        parent_box_id: Some("0".to_string()),
+        rel_path: "b.txt".to_string(),
+        name: "b.txt".to_string(),
+        item_type: ItemType::File,
+        size: 14,
+        sha1: Some(sha_a),
+        etag: Some("2".to_string()),
+        modified_at: None,
+        content_modified_at: None,
+    }];
+    let ReconcileOutcome::Planned { actions: acts_b } =
+        reconcile_three_way(1, &base_b, Some(&local_b), &remote_b, &policy, |_| None)
+    else {
+        panic!("expected Planned");
+    };
+    assert_eq!(
+        acts_b.len(),
+        1,
+        "remote file rename a.txt -> b.txt colliding with local b.txt must emit exactly one conflict action (never DownloadFile + UploadNewFile): {acts_b:?}"
+    );
+    assert!(matches!(
+        &acts_b[0],
+        SyncAction::ResolveSmallConflict { box_id, rel_path, .. } if box_id == "file-a" && rel_path == "b.txt"
+    ));
+}
+
+#[tokio::test]
+async fn test_scoped_remote_events_fallback_downloads_remote_changes_and_preserves_warnings() {
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    let sub_dir = sync_dir.join("Sub");
+    let other_dir = sync_dir.join("Other");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::create_dir_all(&other_dir).unwrap();
+
+    // Create `Sub/moved.txt`, record its `(dev, ino)` in SQLite, then move it locally to
+    // `Other/moved.txt` so scoped reconciliation on `Sub` triggers `should_fallback_for_scoped_deletes`.
+    let moved_bytes = b"moved-across-folders-content";
+    let moved_sha1 = hex::encode(Sha1::digest(moved_bytes));
+    let src_path = sub_dir.join("moved.txt");
+    fs::write(&src_path, moved_bytes).unwrap();
+    let (m_dev, m_ino) = dev_ino_for_path(&src_path);
+    let m_mtime = fs::symlink_metadata(&src_path)
+        .ok()
+        .and_then(|m| openboxsync_core::transfers::metadata_mtime_ns(&m));
+    let dst_path = other_dir.join("moved.txt");
+    fs::rename(&src_path, &dst_path).unwrap();
+
+    let now = format_utc(Utc::now());
+    store
+        .bulk_upsert_tracked_items(&[
+            TrackedItem {
+                box_id: "fld-sub".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "Sub".to_string(),
+                name: "Sub".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(10),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+                remote_name: None,
+            },
+            TrackedItem {
+                box_id: "fld-other".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "Other".to_string(),
+                name: "Other".to_string(),
+                size: 0,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(10),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+                remote_name: None,
+            },
+            TrackedItem {
+                box_id: "file-moved".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("fld-sub".to_string()),
+                item_type: ItemType::File,
+                rel_path: "Sub/moved.txt".to_string(),
+                name: "moved.txt".to_string(),
+                size: moved_bytes.len() as i64,
+                sha1: Some(moved_sha1.clone()),
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: m_mtime,
+                local_dev: m_dev,
+                local_ino: m_ino,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now,
+                remote_name: None,
+            },
+        ])
+        .unwrap();
+    store
+        .set_meta("event_stream_position", "pos-initial")
+        .unwrap();
+
+    // On POSIX, also create a trailing-space invalid filename inside `Other/` and verify
+    // scoped remote events preserve `InvalidName` warnings instead of wiping them.
+    #[cfg(not(windows))]
+    {
+        fs::write(other_dir.join("bad_name "), b"invalid-trailing-space").unwrap();
+    }
+
+    let remote_new_bytes = b"brand-new-remote-file-in-sub";
+    let remote_new_sha1 = hex::encode(Sha1::digest(remote_new_bytes));
+
+    let server = MockServer::start().await;
+    // `/2.0/events` returns a remote ITEM_UPLOAD inside `Sub` (`fld-sub`).
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "next_stream_position": "pos-after-upload",
+            "entries": [{
+                "event_id": "evt-new-sub",
+                "event_type": "ITEM_UPLOAD",
+                "source": {
+                    "id": "file-from-box",
+                    "type": "file",
+                    "name": "from_box.txt",
+                    "parent": { "id": "fld-sub", "type": "folder" }
+                }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                { "id": "fld-sub", "type": "folder", "name": "Sub", "etag": "1", "item_status": "active", "parent": { "id": "0", "type": "folder" } },
+                { "id": "fld-other", "type": "folder", "name": "Other", "etag": "1", "item_status": "active", "parent": { "id": "0", "type": "folder" } }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-sub/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                {
+                    "id": "file-moved", "type": "file", "name": "moved.txt",
+                    "size": moved_bytes.len(), "sha1": moved_sha1, "etag": "1",
+                    "item_status": "active", "parent": { "id": "fld-sub", "type": "folder" }
+                },
+                {
+                    "id": "file-from-box", "type": "file", "name": "from_box.txt",
+                    "size": remote_new_bytes.len(), "sha1": remote_new_sha1, "etag": "1",
+                    "item_status": "active", "parent": { "id": "fld-sub", "type": "folder" }
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-other/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+    // Full reconciliation fallback must move `file-moved` from `fld-sub` -> `fld-other` AND
+    // download `file-from-box` into `Sub/from_box.txt`!
+    Mock::given(method("PUT"))
+        .and(path("/2.0/files/file-moved"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "file-moved", "type": "file", "name": "moved.txt",
+            "size": moved_bytes.len(), "sha1": moved_sha1, "etag": "2",
+            "item_status": "active", "parent": { "id": "fld-other", "type": "folder" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/file-from-box/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(remote_new_bytes.to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let rep = engine.apply_remote_events(&root).await.unwrap();
+    assert!(matches!(rep, SyncRunReport::Completed { .. }));
+    assert_eq!(
+        fs::read(sub_dir.join("from_box.txt")).unwrap(),
+        remote_new_bytes,
+        "scoped event fallback must run full remote+local reconcile so remote file is downloaded, not dropped"
+    );
+    assert_eq!(
+        store
+            .get_tracked_item_by_box_id("file-moved")
+            .unwrap()
+            .unwrap()
+            .rel_path,
+        "Other/moved.txt"
+    );
+
+    // On POSIX, verify a subsequent scoped event on `Other` preserves `InvalidName` warning for
+    // `Other/bad_name ` instead of wiping it!
+    #[cfg(not(windows))]
+    {
+        let rej_before = store
+            .get_rejected_upload(root.id, "Other/bad_name ")
+            .unwrap()
+            .expect("full scan should record InvalidName warning for Other/bad_name ");
+        assert_eq!(
+            rej_before.reason,
+            openboxsync_core::db::UploadRejectionReason::InvalidName
+        );
+        let scoped_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/events"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "next_stream_position": "pos-after-other",
+                "entries": [{
+                    "event_id": "evt-other-touch",
+                    "event_type": "ITEM_MODIFY",
+                    "source": {
+                        "id": "file-moved",
+                        "type": "file",
+                        "name": "moved.txt",
+                        "parent": { "id": "fld-other", "type": "folder" }
+                    }
+                }]
+            })))
+            .mount(&scoped_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/fld-other/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [{
+                    "id": "file-moved", "type": "file", "name": "moved.txt",
+                    "size": moved_bytes.len(), "sha1": moved_sha1, "etag": "2",
+                    "item_status": "active", "parent": { "id": "fld-other", "type": "folder" }
+                }]
+            })))
+            .mount(&scoped_server)
+            .await;
+        let scoped_engine = make_engine(&scoped_server, store.clone(), test_policy());
+        scoped_engine.apply_remote_events(&root).await.unwrap();
+        let rej_after = store
+            .get_rejected_upload(root.id, "Other/bad_name ")
+            .unwrap()
+            .expect("scoped remote event must preserve InvalidName rejection warning");
+        assert_eq!(
+            rej_after.reason,
+            openboxsync_core::db::UploadRejectionReason::InvalidName
+        );
+    }
+
+    // Verify `reconcile_subtree_from_box` on a readable subtree does NOT wipe a root-wide
+    // `unreadable_scan_dirs` alert incident belonging to a sibling folder!
+    // (`record_unreadable_scan_dirs_pass` opens the alert on >= 2 consecutive scan passes.)
+    let _ =
+        store.record_unreadable_scan_dirs_pass(root.id, &["LockedSibling".to_string()], Utc::now());
+    let _ =
+        store.record_unreadable_scan_dirs_pass(root.id, &["LockedSibling".to_string()], Utc::now());
+    let incidents_before = store.list_open_alert_incidents().unwrap();
+    assert!(
+        incidents_before.iter().any(|i| {
+            i.kind == openboxsync_core::alerts::AlertIncidentKind::UnreadableScanDirs
+                && i.sync_root_id == Some(root.id)
+        }),
+        "expected open unreadable_scan_dirs incident before subtree reconcile"
+    );
+    let subtree_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-sub"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "fld-sub", "type": "folder", "name": "Sub",
+            "etag": "1", "item_status": "active",
+            "parent": { "id": "0", "type": "folder" }
+        })))
+        .mount(&subtree_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-sub/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "file-from-box", "type": "file", "name": "from_box.txt",
+                "size": remote_new_bytes.len(), "sha1": remote_new_sha1, "etag": "1",
+                "item_status": "active", "parent": { "id": "fld-sub", "type": "folder" }
+            }]
+        })))
+        .mount(&subtree_server)
+        .await;
+    let subtree_engine = make_engine(&subtree_server, store.clone(), test_policy());
+    let _ = subtree_engine
+        .reconcile_subtree_from_box(&root, "Sub", true)
+        .await
+        .unwrap();
+    let incidents_after = store.list_open_alert_incidents().unwrap();
+    assert!(
+        incidents_after.iter().any(|i| {
+            i.kind == openboxsync_core::alerts::AlertIncidentKind::UnreadableScanDirs
+                && i.sync_root_id == Some(root.id)
+        }),
+        "scoped reconcile_subtree_from_box must NOT clear root-wide unreadable_scan_dirs alert"
+    );
+}
+
+#[tokio::test]
+async fn test_local_moves_extracted_descendant_vacancy_chain_and_cyclic_swap() {
+    let tmp = TempDir::new().unwrap();
+    let (store, root, sync_dir) = setup_root(&tmp, SyncMode::ActiveTwoWay);
+
+    // Create local state before remote moves:
+    // 1. Extracted descendant: `A/sub/child.txt` + `A/keep.txt` -> Box moves `A -> X` and `A/sub -> sub`
+    // 2. Vacancy chain: `ChainA/a.txt`, `ChainB/b.txt` -> Box moves `ChainB -> ChainC`, `ChainA -> ChainB`
+    // 3. 2-cycle folder swap: `SwapP/p.txt`, `SwapQ/q.txt` -> Box swaps `SwapP <-> SwapQ`
+    // 4. 2-cycle file swap: `f1.txt`, `f2.txt` -> Box swaps `f1.txt <-> f2.txt`
+    fs::create_dir_all(sync_dir.join("A/sub")).unwrap();
+    fs::create_dir_all(sync_dir.join("ChainA")).unwrap();
+    fs::create_dir_all(sync_dir.join("ChainB")).unwrap();
+    fs::create_dir_all(sync_dir.join("SwapP")).unwrap();
+    fs::create_dir_all(sync_dir.join("SwapQ")).unwrap();
+
+    let files = [
+        (
+            "A/keep.txt",
+            "file-a-keep",
+            "fld-a",
+            b"keep-in-x".as_slice(),
+        ),
+        (
+            "A/sub/child.txt",
+            "file-a-child",
+            "fld-a-sub",
+            b"extracted-sub".as_slice(),
+        ),
+        ("ChainA/a.txt", "file-ca", "fld-ca", b"chain-a".as_slice()),
+        ("ChainB/b.txt", "file-cb", "fld-cb", b"chain-b".as_slice()),
+        ("SwapP/p.txt", "file-sp", "fld-sp", b"payload-p".as_slice()),
+        ("SwapQ/q.txt", "file-sq", "fld-sq", b"payload-q".as_slice()),
+        ("f1.txt", "file-f1", "0", b"file-one".as_slice()),
+        ("f2.txt", "file-f2", "0", b"file-two".as_slice()),
+    ];
+    let now = format_utc(Utc::now());
+    let mut tracked = vec![];
+    for (rel, fid, pid) in [
+        ("A", "fld-a", "0"),
+        ("A/sub", "fld-a-sub", "fld-a"),
+        ("ChainA", "fld-ca", "0"),
+        ("ChainB", "fld-cb", "0"),
+        ("SwapP", "fld-sp", "0"),
+        ("SwapQ", "fld-sq", "0"),
+    ] {
+        let name = rel.rsplit('/').next().unwrap();
+        tracked.push(TrackedItem {
+            box_id: fid.to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some(pid.to_string()),
+            item_type: ItemType::Folder,
+            rel_path: rel.to_string(),
+            name: name.to_string(),
+            size: 0,
+            sha1: None,
+            etag: Some("1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: Some(10),
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+            remote_name: None,
+        });
+    }
+    for (rel, fid, pid, bytes) in files {
+        let p = sync_dir.join(rel);
+        fs::write(&p, bytes).unwrap();
+        let mtime = fs::symlink_metadata(&p)
+            .ok()
+            .and_then(|m| openboxsync_core::transfers::metadata_mtime_ns(&m));
+        let (dev, ino) = dev_ino_for_path(&p);
+        let name = rel.rsplit('/').next().unwrap();
+        tracked.push(TrackedItem {
+            box_id: fid.to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some(pid.to_string()),
+            item_type: ItemType::File,
+            rel_path: rel.to_string(),
+            name: name.to_string(),
+            size: bytes.len() as i64,
+            sha1: Some(hex::encode(Sha1::digest(bytes))),
+            etag: Some("1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: mtime,
+            local_dev: dev,
+            local_ino: ino,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+            remote_name: None,
+        });
+    }
+    store.bulk_upsert_tracked_items(&tracked).unwrap();
+
+    // Mock Box returning the moved/swapped remote tree (0 downloads expected!).
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                { "id": "fld-a", "type": "folder", "name": "X", "etag": "2", "item_status": "active", "parent": { "id": "0", "type": "folder" } },
+                { "id": "fld-a-sub", "type": "folder", "name": "sub", "etag": "2", "item_status": "active", "parent": { "id": "0", "type": "folder" } },
+                { "id": "fld-cb", "type": "folder", "name": "ChainC", "etag": "2", "item_status": "active", "parent": { "id": "0", "type": "folder" } },
+                { "id": "fld-ca", "type": "folder", "name": "ChainB", "etag": "2", "item_status": "active", "parent": { "id": "0", "type": "folder" } },
+                { "id": "fld-sp", "type": "folder", "name": "SwapQ", "etag": "2", "item_status": "active", "parent": { "id": "0", "type": "folder" } },
+                { "id": "fld-sq", "type": "folder", "name": "SwapP", "etag": "2", "item_status": "active", "parent": { "id": "0", "type": "folder" } },
+                { "id": "file-f1", "type": "file", "name": "f2.txt", "size": 8, "sha1": hex::encode(Sha1::digest(b"file-one")), "etag": "1", "item_status": "active", "parent": { "id": "0", "type": "folder" } },
+                { "id": "file-f2", "type": "file", "name": "f1.txt", "size": 8, "sha1": hex::encode(Sha1::digest(b"file-two")), "etag": "1", "item_status": "active", "parent": { "id": "0", "type": "folder" } }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "file-a-keep", "type": "file", "name": "keep.txt", "size": 9,
+                "sha1": hex::encode(Sha1::digest(b"keep-in-x")), "etag": "1",
+                "item_status": "active", "parent": { "id": "fld-a", "type": "folder" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-a-sub/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "file-a-child", "type": "file", "name": "child.txt", "size": 13,
+                "sha1": hex::encode(Sha1::digest(b"extracted-sub")), "etag": "1",
+                "item_status": "active", "parent": { "id": "fld-a-sub", "type": "folder" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-ca/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "file-ca", "type": "file", "name": "a.txt", "size": 7,
+                "sha1": hex::encode(Sha1::digest(b"chain-a")), "etag": "1",
+                "item_status": "active", "parent": { "id": "fld-ca", "type": "folder" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-cb/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "file-cb", "type": "file", "name": "b.txt", "size": 7,
+                "sha1": hex::encode(Sha1::digest(b"chain-b")), "etag": "1",
+                "item_status": "active", "parent": { "id": "fld-cb", "type": "folder" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-sp/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "file-sp", "type": "file", "name": "p.txt", "size": 9,
+                "sha1": hex::encode(Sha1::digest(b"payload-p")), "etag": "1",
+                "item_status": "active", "parent": { "id": "fld-sp", "type": "folder" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/fld-sq/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "file-sq", "type": "file", "name": "q.txt", "size": 9,
+                "sha1": hex::encode(Sha1::digest(b"payload-q")), "etag": "1",
+                "item_status": "active", "parent": { "id": "fld-sq", "type": "folder" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(&server, store.clone(), test_policy());
+    let rep = engine.reconcile_and_sync_root(&root, true).await.unwrap();
+    assert!(
+        matches!(rep, SyncRunReport::Completed { downloads: 0, .. }),
+        "all local moves/extractions/chains/swaps must complete with 0 re-downloads, got {rep:?}"
+    );
+
+    assert!(!sync_dir.join("A").exists());
+    assert!(!sync_dir.join("X/sub").exists());
+    assert_eq!(fs::read(sync_dir.join("X/keep.txt")).unwrap(), b"keep-in-x");
+    assert_eq!(
+        fs::read(sync_dir.join("sub/child.txt")).unwrap(),
+        b"extracted-sub"
+    );
+    assert!(!sync_dir.join("ChainA").exists());
+    assert_eq!(fs::read(sync_dir.join("ChainB/a.txt")).unwrap(), b"chain-a");
+    assert_eq!(fs::read(sync_dir.join("ChainC/b.txt")).unwrap(), b"chain-b");
+    assert_eq!(
+        fs::read(sync_dir.join("SwapQ/p.txt")).unwrap(),
+        b"payload-p"
+    );
+    assert_eq!(
+        fs::read(sync_dir.join("SwapP/q.txt")).unwrap(),
+        b"payload-q"
+    );
+    assert_eq!(fs::read(sync_dir.join("f2.txt")).unwrap(), b"file-one");
+    assert_eq!(fs::read(sync_dir.join("f1.txt")).unwrap(), b"file-two");
+
+    assert_eq!(
+        store
+            .get_tracked_item_by_box_id("fld-a-sub")
+            .unwrap()
+            .unwrap()
+            .rel_path,
+        "sub"
+    );
+    assert_eq!(
+        store
+            .get_tracked_item_by_box_id("fld-sp")
+            .unwrap()
+            .unwrap()
+            .rel_path,
+        "SwapQ"
+    );
+    assert_eq!(
+        store
+            .get_tracked_item_by_box_id("fld-sq")
+            .unwrap()
+            .unwrap()
+            .rel_path,
+        "SwapP"
+    );
+    assert_eq!(
+        store
+            .get_tracked_item_by_box_id("file-f1")
+            .unwrap()
+            .unwrap()
+            .rel_path,
+        "f2.txt"
+    );
+    assert_eq!(
+        store
+            .get_tracked_item_by_box_id("file-f2")
+            .unwrap()
+            .unwrap()
+            .rel_path,
+        "f1.txt"
     );
 }
