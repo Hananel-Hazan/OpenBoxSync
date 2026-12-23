@@ -16,7 +16,7 @@ use openboxsync_core::transfers::parse_rfc3339_to_system_time;
 use openboxsync_core::virtual_fs::{
     current_unix_ns, join_rel, normalize_rel, split_parent_and_name, NodeBacking,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -231,6 +231,16 @@ impl OnlineOnlyFs {
     }
 
     pub(crate) async fn apply_box_events(&self, events: &[BoxEvent], full_invalidation: bool) {
+        self.apply_box_events_inner(events, full_invalidation, true)
+            .await;
+    }
+
+    pub(crate) async fn apply_box_events_inner(
+        &self,
+        events: &[BoxEvent],
+        full_invalidation: bool,
+        invalidate_shared_hydration: bool,
+    ) {
         if full_invalidation {
             self.refresh_overlay();
             let (neg_invals, dir_inos) = {
@@ -242,136 +252,153 @@ impl OnlineOnlyFs {
             self.await_kernel_invalidations(neg_invals, dir_inos).await;
             return;
         }
+        if events.is_empty() {
+            return;
+        }
 
-        let mut folders_to_invalidate: HashSet<String> = HashSet::new();
-        let mut invalidate_all = false;
-        let mut updated_files: Vec<(String, Option<String>)> = Vec::new();
-        let mut deleted_box_ids: Vec<String> = Vec::new();
-        let mut event_names_by_parent_box_id: Vec<(String, String)> = Vec::new();
+        // Invalidate clean block cache once per unique file ID when called directly (skipped when
+        // `OnlineOnlyMountManager::apply_remote_events` already invalidated the shared pool).
+        if invalidate_shared_hydration && self.hydration.has_cached_clean_blocks() {
+            let mut unique_files: HashMap<&str, Option<&str>> = HashMap::new();
+            for ev in events {
+                if let Some(ref src) = ev.source {
+                    if src.item_type == "file" && !src.id.is_empty() {
+                        unique_files.insert(src.id.as_str(), src.etag.as_deref());
+                    }
+                }
+            }
+            for (file_id, new_etag) in unique_files {
+                self.hydration
+                    .invalidate_file_blocks_except_etag(file_id, new_etag);
+            }
+        }
 
+        // Snapshot pinned rows ONCE (1 RwLock read instead of `events.len()` locks) so unpinned
+        // mounts skip all per-event overlay lookups in O(1).
+        let (_, _, pinned_rows) = self.overlay.snapshot_by_prefix("");
+        if !pinned_rows.is_empty() {
+            let pinned_files: HashMap<&str, &openboxsync_core::db::PinnedItem> = pinned_rows
+                .iter()
+                .filter(|p| p.item_type == ItemType::File && !p.box_id.is_empty())
+                .map(|p| (p.box_id.as_str(), p))
+                .collect();
+            if !pinned_files.is_empty() {
+                let mut overlay_mutated = false;
+                for ev in events {
+                    let Some(ref src) = ev.source else {
+                        continue;
+                    };
+                    if src.item_type != "file" || src.id.is_empty() || src.etag.is_none() {
+                        continue;
+                    }
+                    if let Some(&pin) = pinned_files.get(src.id.as_str()) {
+                        if pin.expected_etag != src.etag
+                            && self
+                                .overlay
+                                .get_file_overlay(&src.id, &pin.rel_path)
+                                .0
+                                .is_none()
+                        {
+                            let _ = self.store.update_pinned_item_hydration(
+                                self.root.id,
+                                &src.id,
+                                pin.pinned_path.as_deref(),
+                                pin.expected_size.map(|v| v.max(0) as u64),
+                                None,
+                                src.etag.as_deref(),
+                                false,
+                            );
+                            overlay_mutated = true;
+                        }
+                    }
+                }
+                if overlay_mutated {
+                    self.refresh_overlay();
+                }
+            }
+        }
+
+        // Single-pass `meta.lock().await`: skip unrelated events in O(1) with zero String clones
+        // or HashSet allocations when neither `src.id` nor `src.parent.id` exists in `by_box_id`.
+        let mut entry_invals: Vec<(u64, String)> = Vec::new();
+        let mut inode_invals: Vec<u64> = Vec::new();
         {
-            let meta = self.meta.lock().await;
+            let mut meta = self.meta.lock().await;
+            let mut invalidate_all = false;
+            let mut folders_to_invalidate_inos: HashSet<u64> = HashSet::new();
+
             for ev in events {
                 let Some(ref src) = ev.source else {
                     invalidate_all = true;
                     break;
                 };
+                let src_ino = if !src.id.is_empty() {
+                    meta.by_box_id.get(&src.id).copied()
+                } else {
+                    None
+                };
+                let parent_ino = src
+                    .parent
+                    .as_ref()
+                    .filter(|p| !p.id.is_empty())
+                    .and_then(|p| meta.by_box_id.get(&p.id).copied());
+
+                if src_ino.is_none() && parent_ino.is_none() {
+                    continue;
+                }
+
                 let is_remove_event = ev.event_type.contains("TRASH")
                     || ev.event_type.contains("DELETE")
                     || src.item_status.as_deref().is_some_and(|s| s != "active");
-                if is_remove_event && !src.id.is_empty() {
-                    deleted_box_ids.push(src.id.clone());
-                }
-                if let Some(ref p) = src.parent {
-                    if !p.id.is_empty() {
-                        folders_to_invalidate.insert(p.id.clone());
-                        if !src.name.is_empty() {
-                            event_names_by_parent_box_id.push((p.id.clone(), src.name.clone()));
-                        }
+
+                if let Some(p_ino) = parent_ino {
+                    folders_to_invalidate_inos.insert(p_ino);
+                    if !src.name.is_empty() {
+                        meta.negative_cache.remove(&(p_ino, src.name.clone()));
+                        entry_invals.push((p_ino, src.name.clone()));
                     }
                 }
-                if src.item_type == "folder" {
-                    if !src.id.is_empty() {
-                        folders_to_invalidate.insert(src.id.clone());
-                        if let Some(&ino) = meta.by_box_id.get(&src.id) {
-                            if let Some(rec) = meta.get(ino) {
-                                if let Some(parent_rec) = meta.get(rec.parent_ino) {
-                                    if let NodeBacking::RemoteFolder { ref box_id, .. } =
-                                        parent_rec.backing
-                                    {
-                                        folders_to_invalidate.insert(box_id.clone());
-                                    }
-                                }
+
+                if let Some(ino) = src_ino {
+                    let rec_info = meta.get(ino).map(|r| (r.parent_ino, r.name.clone()));
+                    if let Some((rec_parent_ino, rec_name)) = rec_info {
+                        if (src.item_type == "folder" || src.item_type == "file")
+                            && meta.get(rec_parent_ino).is_some_and(|pr| {
+                                matches!(pr.backing, NodeBacking::RemoteFolder { .. })
+                            })
+                        {
+                            folders_to_invalidate_inos.insert(rec_parent_ino);
+                        }
+                        if src.item_type == "folder" {
+                            folders_to_invalidate_inos.insert(ino);
+                        }
+                        let mut removed = false;
+                        if is_remove_event {
+                            if !rec_name.is_empty() {
+                                entry_invals.push((rec_parent_ino, rec_name.clone()));
+                            }
+                            removed = meta.remove_inode_if_safe(ino);
+                            if removed {
+                                folders_to_invalidate_inos.remove(&ino);
+                            }
+                        }
+                        if src.item_type == "file" && !removed {
+                            inode_invals.push(ino);
+                            if !is_remove_event && !rec_name.is_empty() {
+                                entry_invals.push((rec_parent_ino, rec_name));
                             }
                         }
                     }
-                } else if src.item_type == "file" && !src.id.is_empty() {
-                    updated_files.push((src.id.clone(), src.etag.clone()));
-                    if let Some(&ino) = meta.by_box_id.get(&src.id) {
-                        if let Some(rec) = meta.get(ino) {
-                            if let Some(parent_rec) = meta.get(rec.parent_ino) {
-                                if let NodeBacking::RemoteFolder { ref box_id, .. } =
-                                    parent_rec.backing
-                                {
-                                    folders_to_invalidate.insert(box_id.clone());
-                                }
-                            }
-                        }
-                    }
                 }
             }
-        }
 
-        let mut overlay_mutated = false;
-        for (file_id, new_etag) in &updated_files {
-            self.hydration
-                .invalidate_file_blocks_except_etag(file_id, new_etag.as_deref());
-            if let Some(pin) = self.overlay.get_pinned_by_box_id(file_id) {
-                if pin.item_type == ItemType::File
-                    && new_etag.is_some()
-                    && pin.expected_etag != *new_etag
-                    && self
-                        .overlay
-                        .get_file_overlay(file_id, &pin.rel_path)
-                        .0
-                        .is_none()
-                {
-                    let _ = self.store.update_pinned_item_hydration(
-                        self.root.id,
-                        file_id,
-                        pin.pinned_path.as_deref(),
-                        pin.expected_size.map(|v| v.max(0) as u64),
-                        None,
-                        new_etag.as_deref(),
-                        false,
-                    );
-                    overlay_mutated = true;
-                }
-            }
-        }
-        if overlay_mutated {
-            self.refresh_overlay();
-        }
-
-        let mut entry_invals: Vec<(u64, String)> = Vec::new();
-        let mut inode_invals: Vec<u64> = Vec::new();
-        {
-            let mut meta = self.meta.lock().await;
-            for bid in &deleted_box_ids {
-                if let Some(&ino) = meta.by_box_id.get(bid) {
-                    if let Some(rec) = meta.get(ino) {
-                        if !rec.name.is_empty() {
-                            entry_invals.push((rec.parent_ino, rec.name.clone()));
-                        }
-                    }
-                    meta.remove_inode_if_safe(ino);
-                }
-            }
-            for (file_id, _) in &updated_files {
-                if let Some(&ino) = meta.by_box_id.get(file_id) {
-                    inode_invals.push(ino);
-                    if let Some(rec) = meta.get(ino) {
-                        if !rec.name.is_empty() {
-                            entry_invals.push((rec.parent_ino, rec.name.clone()));
-                        }
-                    }
-                }
-            }
-            for (parent_bid, child_name) in event_names_by_parent_box_id {
-                if let Some(&p_ino) = meta.by_box_id.get(&parent_bid) {
-                    meta.negative_cache.remove(&(p_ino, child_name.clone()));
-                    entry_invals.push((p_ino, child_name));
-                }
-            }
             if invalidate_all {
                 inode_invals.extend(meta.dir_cache.keys().copied());
                 entry_invals.extend(meta.invalidate_all_dirs());
             } else {
-                for fid in folders_to_invalidate {
-                    if let Some(&d_ino) = meta.by_box_id.get(&fid) {
-                        inode_invals.push(d_ino);
-                    }
-                    entry_invals.extend(meta.invalidate_folder_by_box_id(&fid));
+                for d_ino in folders_to_invalidate_inos {
+                    inode_invals.push(d_ino);
+                    entry_invals.extend(meta.invalidate_folder_by_ino(d_ino));
                 }
             }
         }

@@ -15,6 +15,7 @@ use crate::transfers::{
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::cache::{
@@ -242,190 +243,224 @@ impl HydrationCacheManager {
         // Finalize strictly under `migration_lock -> write_staging_lock` so concurrent
         // opens, writes, renames, folder renames, or atomic-save replacements can NEVER
         // have their live staging file unlinked or SQLite dirty row deleted out from under them.
-        let _mig_guard = self.migration_lock.read().await;
-        let _stg_guard = self.write_staging_lock.lock().await;
+        let mut should_reclaim_space = false;
+        {
+            let _mig_guard = self.migration_lock.read().await;
+            let _stg_guard = self.write_staging_lock.lock().await;
 
-        let current_by_rel = self
-            .store
-            .get_dirty_staging_by_rel_path(dirty.sync_root_id, norm_rel)?;
-        let current_by_id = self.store.get_dirty_staging_by_id(dirty.id)?;
+            let current_by_rel = self
+                .store
+                .get_dirty_staging_by_rel_path(dirty.sync_root_id, norm_rel)?;
+            let current_by_id = self.store.get_dirty_staging_by_id(dirty.id)?;
 
-        match current_by_rel {
-            Some(cur) if cur.id == dirty.id && cur.staging_path == dirty.staging_path => {
-                let cur_writers = self.writer_count(dirty.sync_root_id, norm_rel);
-                let cur_seq = self.dirty_seq(dirty.sync_root_id, norm_rel);
-                let cur_meta = fs::metadata(&stg_path).ok();
-                let mutated_during_upload = cur_writers > 0
-                    || cur_seq != start_seq
-                    || cur_meta.as_ref().is_none_or(|m| {
-                        m.len() != disk_size
-                            || metadata_mtime_ns(m).unwrap_or(disk_mtime_ns) != disk_mtime_ns
-                    });
+            match current_by_rel {
+                Some(cur) if cur.id == dirty.id && cur.staging_path == dirty.staging_path => {
+                    let cur_writers = self.writer_count(dirty.sync_root_id, norm_rel);
+                    let cur_seq = self.dirty_seq(dirty.sync_root_id, norm_rel);
+                    let cur_meta = fs::metadata(&stg_path).ok();
+                    let mutated_during_upload = cur_writers > 0
+                        || cur_seq != start_seq
+                        || cur_meta.as_ref().is_none_or(|m| {
+                            m.len() != disk_size
+                                || metadata_mtime_ns(m).unwrap_or(disk_mtime_ns) != disk_mtime_ns
+                        });
 
-                if mutated_during_upload {
-                    let new_size = cur_meta.as_ref().map(|m| m.len()).unwrap_or(disk_size);
-                    let new_mtime = cur_meta
-                        .as_ref()
-                        .and_then(metadata_mtime_ns)
-                        .unwrap_or(disk_mtime_ns);
-                    self.store.upsert_dirty_staging_file(&NewDirtyStagingFile {
-                        sync_root_id: dirty.sync_root_id,
-                        rel_path: dirty.rel_path,
-                        parent_box_id: dirty.parent_box_id,
-                        box_file_id: Some(up.entry.id.clone()),
-                        base_etag: up.entry.etag.clone(),
-                        base_sha1: Some(up.file_sha1_hex.clone()),
-                        content_modified_at: format_mtime_ns_rfc3339(new_mtime),
-                        staging_path: dirty.staging_path,
-                        size: new_size,
-                        local_mtime_ns: new_mtime,
-                        dirty_state: DirtyStagingState::PendingUpload,
-                        rejection_reason: None,
-                        last_error: None,
-                    })?;
-                } else {
-                    let settings = self.settings.read().await.clone();
-                    let strict_perms = is_path_inside(&settings.cache_dir, self.app_paths.root());
-
-                    self.store.delete_dirty_staging_file(dirty.id)?;
-                    if self
-                        .store
-                        .get_pinned_item_by_box_id(dirty.sync_root_id, &up.entry.id)?
-                        .is_some()
-                    {
-                        let pin_path = pinned_subdir(&settings.cache_dir).join(format!(
-                            "{}_{}.pin",
-                            dirty.sync_root_id,
-                            sanitize_id(&up.entry.id)
-                        ));
-                        let _ = move_file_with_fallback(&stg_path, &pin_path, strict_perms);
-                        let _ = self.store.update_pinned_item_hydration(
-                            dirty.sync_root_id,
-                            &up.entry.id,
-                            Some(&pin_path.to_string_lossy()),
-                            Some(disk_size),
-                            Some(&up.file_sha1_hex),
-                            up.entry.etag.as_deref(),
-                            pin_path.is_file(),
-                        );
+                    if mutated_during_upload {
+                        let new_size = cur_meta.as_ref().map(|m| m.len()).unwrap_or(disk_size);
+                        let new_mtime = cur_meta
+                            .as_ref()
+                            .and_then(metadata_mtime_ns)
+                            .unwrap_or(disk_mtime_ns);
+                        self.store.upsert_dirty_staging_file(&NewDirtyStagingFile {
+                            sync_root_id: dirty.sync_root_id,
+                            rel_path: dirty.rel_path,
+                            parent_box_id: dirty.parent_box_id,
+                            box_file_id: Some(up.entry.id.clone()),
+                            base_etag: up.entry.etag.clone(),
+                            base_sha1: Some(up.file_sha1_hex.clone()),
+                            content_modified_at: format_mtime_ns_rfc3339(new_mtime),
+                            staging_path: dirty.staging_path,
+                            size: new_size,
+                            local_mtime_ns: new_mtime,
+                            dirty_state: DirtyStagingState::PendingUpload,
+                            rejection_reason: None,
+                            last_error: None,
+                        })?;
                     } else {
-                        self.remove_staging_path_if_unreferenced(&dirty.staging_path);
-                    }
+                        let settings = self.settings.read().await.clone();
+                        let strict_perms =
+                            is_path_inside(&settings.cache_dir, self.app_paths.root());
 
-                    self.clear_dirty_seq_if_idle(dirty.sync_root_id, norm_rel);
-                    let _ = self.store.reclaim_space();
-                }
-            }
-            Some(cur) => {
-                // An atomic save (`adopt_scratch_into_dirty_staging`), copy-on-write edit
-                // fork, or rename replaced the staging file at `norm_rel` while our upload
-                // was in flight. Preserve the newer staging file, update its Box target
-                // metadata so the next upload cleanly versions on top of `up.entry`, and
-                // only unlink our old `stg_path` if no SQLite row references it!
-                self.retarget_dirty_row_to_uploaded(cur, &up)?;
-                self.remove_staging_path_if_unreferenced(&dirty.staging_path);
-            }
-            None => {
-                if let Some(rebound) = current_by_id {
-                    // Row `dirty.id` was rebound to another `rel_path` (file rename or
-                    // enclosing folder rename) while our upload was in flight.
-                    let same_box_destination = rebound.parent_box_id == dirty.parent_box_id
-                        && rel_leaf_name(&rebound.rel_path) == rel_leaf_name(&dirty.rel_path);
-                    if same_box_destination {
-                        // Enclosing folder rename: Box kept the exact same `parent_box_id`
-                        // and filename, so `up.entry` landed at the right remote path!
-                        let _ = self
+                        self.store.delete_dirty_staging_file(dirty.id)?;
+                        if self
                             .store
-                            .delete_rejected_upload(rebound.sync_root_id, &rebound.rel_path);
-                        if rebound.staging_path == dirty.staging_path {
-                            let cur_writers =
-                                self.writer_count(rebound.sync_root_id, &rebound.rel_path);
-                            let cur_meta = fs::metadata(&stg_path).ok();
-                            let mutated = cur_writers > 0
-                                || rebound.dirty_state != DirtyStagingState::Uploading
-                                || cur_meta.as_ref().is_none_or(|m| {
-                                    m.len() != disk_size
-                                        || metadata_mtime_ns(m).unwrap_or(disk_mtime_ns)
-                                            != disk_mtime_ns
-                                });
-                            if mutated {
-                                let new_size =
-                                    cur_meta.as_ref().map(|m| m.len()).unwrap_or(disk_size);
-                                let new_mtime = cur_meta
-                                    .as_ref()
-                                    .and_then(metadata_mtime_ns)
-                                    .unwrap_or(disk_mtime_ns);
-                                self.store.upsert_dirty_staging_file(&NewDirtyStagingFile {
-                                    sync_root_id: rebound.sync_root_id,
-                                    rel_path: rebound.rel_path,
-                                    parent_box_id: rebound.parent_box_id,
-                                    box_file_id: Some(up.entry.id.clone()),
-                                    base_etag: up.entry.etag.clone(),
-                                    base_sha1: Some(up.file_sha1_hex.clone()),
-                                    content_modified_at: format_mtime_ns_rfc3339(new_mtime),
-                                    staging_path: rebound.staging_path,
-                                    size: new_size,
-                                    local_mtime_ns: new_mtime,
-                                    dirty_state: DirtyStagingState::PendingUpload,
-                                    rejection_reason: None,
-                                    last_error: None,
-                                })?;
-                            } else {
-                                let settings = self.settings.read().await.clone();
-                                let strict_perms =
-                                    is_path_inside(&settings.cache_dir, self.app_paths.root());
-                                self.store.delete_dirty_staging_file(rebound.id)?;
-                                if self
-                                    .store
-                                    .get_pinned_item_by_box_id(rebound.sync_root_id, &up.entry.id)?
-                                    .is_some()
-                                {
-                                    let pin_path =
-                                        pinned_subdir(&settings.cache_dir).join(format!(
-                                            "{}_{}.pin",
-                                            rebound.sync_root_id,
-                                            sanitize_id(&up.entry.id)
-                                        ));
-                                    let _ =
-                                        move_file_with_fallback(&stg_path, &pin_path, strict_perms);
-                                    let _ = self.store.update_pinned_item_hydration(
-                                        rebound.sync_root_id,
-                                        &up.entry.id,
-                                        Some(&pin_path.to_string_lossy()),
-                                        Some(disk_size),
-                                        Some(&up.file_sha1_hex),
-                                        up.entry.etag.as_deref(),
-                                        pin_path.is_file(),
-                                    );
+                            .get_pinned_item_by_box_id(dirty.sync_root_id, &up.entry.id)?
+                            .is_some()
+                        {
+                            let pin_path = pinned_subdir(&settings.cache_dir).join(format!(
+                                "{}_{}.pin",
+                                dirty.sync_root_id,
+                                sanitize_id(&up.entry.id)
+                            ));
+                            let stg_io = stg_path.clone();
+                            let pin_io = pin_path.clone();
+                            let pin_exists = tokio::task::spawn_blocking(move || {
+                                let _ = move_file_with_fallback(&stg_io, &pin_io, strict_perms);
+                                pin_io.is_file()
+                            })
+                            .await
+                            .unwrap_or(false);
+                            let _ = self.store.update_pinned_item_hydration(
+                                dirty.sync_root_id,
+                                &up.entry.id,
+                                Some(&pin_path.to_string_lossy()),
+                                Some(disk_size),
+                                Some(&up.file_sha1_hex),
+                                up.entry.etag.as_deref(),
+                                pin_exists,
+                            );
+                        } else {
+                            self.remove_staging_path_if_unreferenced(&dirty.staging_path);
+                        }
+
+                        self.clear_dirty_seq_if_idle(dirty.sync_root_id, norm_rel);
+                        should_reclaim_space = true;
+                    }
+                }
+                Some(cur) => {
+                    // An atomic save (`adopt_scratch_into_dirty_staging`), copy-on-write edit
+                    // fork, or rename replaced the staging file at `norm_rel` while our upload
+                    // was in flight. Preserve the newer staging file, update its Box target
+                    // metadata so the next upload cleanly versions on top of `up.entry`, and
+                    // only unlink our old `stg_path` if no SQLite row references it!
+                    self.retarget_dirty_row_to_uploaded(cur, &up)?;
+                    self.remove_staging_path_if_unreferenced(&dirty.staging_path);
+                }
+                None => {
+                    if let Some(rebound) = current_by_id {
+                        // Row `dirty.id` was rebound to another `rel_path` (file rename or
+                        // enclosing folder rename) while our upload was in flight.
+                        let same_box_destination = rebound.parent_box_id == dirty.parent_box_id
+                            && rel_leaf_name(&rebound.rel_path) == rel_leaf_name(&dirty.rel_path);
+                        if same_box_destination {
+                            // Enclosing folder rename: Box kept the exact same `parent_box_id`
+                            // and filename, so `up.entry` landed at the right remote path!
+                            let _ = self
+                                .store
+                                .delete_rejected_upload(rebound.sync_root_id, &rebound.rel_path);
+                            if rebound.staging_path == dirty.staging_path {
+                                let cur_writers =
+                                    self.writer_count(rebound.sync_root_id, &rebound.rel_path);
+                                let cur_meta = fs::metadata(&stg_path).ok();
+                                let mutated = cur_writers > 0
+                                    || rebound.dirty_state != DirtyStagingState::Uploading
+                                    || cur_meta.as_ref().is_none_or(|m| {
+                                        m.len() != disk_size
+                                            || metadata_mtime_ns(m).unwrap_or(disk_mtime_ns)
+                                                != disk_mtime_ns
+                                    });
+                                if mutated {
+                                    let new_size =
+                                        cur_meta.as_ref().map(|m| m.len()).unwrap_or(disk_size);
+                                    let new_mtime = cur_meta
+                                        .as_ref()
+                                        .and_then(metadata_mtime_ns)
+                                        .unwrap_or(disk_mtime_ns);
+                                    self.store.upsert_dirty_staging_file(&NewDirtyStagingFile {
+                                        sync_root_id: rebound.sync_root_id,
+                                        rel_path: rebound.rel_path,
+                                        parent_box_id: rebound.parent_box_id,
+                                        box_file_id: Some(up.entry.id.clone()),
+                                        base_etag: up.entry.etag.clone(),
+                                        base_sha1: Some(up.file_sha1_hex.clone()),
+                                        content_modified_at: format_mtime_ns_rfc3339(new_mtime),
+                                        staging_path: rebound.staging_path,
+                                        size: new_size,
+                                        local_mtime_ns: new_mtime,
+                                        dirty_state: DirtyStagingState::PendingUpload,
+                                        rejection_reason: None,
+                                        last_error: None,
+                                    })?;
                                 } else {
-                                    self.remove_staging_path_if_unreferenced(&dirty.staging_path);
+                                    let settings = self.settings.read().await.clone();
+                                    let strict_perms =
+                                        is_path_inside(&settings.cache_dir, self.app_paths.root());
+                                    self.store.delete_dirty_staging_file(rebound.id)?;
+                                    if self
+                                        .store
+                                        .get_pinned_item_by_box_id(
+                                            rebound.sync_root_id,
+                                            &up.entry.id,
+                                        )?
+                                        .is_some()
+                                    {
+                                        let pin_path =
+                                            pinned_subdir(&settings.cache_dir).join(format!(
+                                                "{}_{}.pin",
+                                                rebound.sync_root_id,
+                                                sanitize_id(&up.entry.id)
+                                            ));
+                                        let stg_io = stg_path.clone();
+                                        let pin_io = pin_path.clone();
+                                        let pin_exists = tokio::task::spawn_blocking(move || {
+                                            let _ = move_file_with_fallback(
+                                                &stg_io,
+                                                &pin_io,
+                                                strict_perms,
+                                            );
+                                            pin_io.is_file()
+                                        })
+                                        .await
+                                        .unwrap_or(false);
+                                        let _ = self.store.update_pinned_item_hydration(
+                                            rebound.sync_root_id,
+                                            &up.entry.id,
+                                            Some(&pin_path.to_string_lossy()),
+                                            Some(disk_size),
+                                            Some(&up.file_sha1_hex),
+                                            up.entry.etag.as_deref(),
+                                            pin_exists,
+                                        );
+                                    } else {
+                                        self.remove_staging_path_if_unreferenced(
+                                            &dirty.staging_path,
+                                        );
+                                    }
+                                    self.clear_dirty_seq_if_idle(
+                                        rebound.sync_root_id,
+                                        &rebound.rel_path,
+                                    );
+                                    should_reclaim_space = true;
                                 }
-                                self.clear_dirty_seq_if_idle(
-                                    rebound.sync_root_id,
-                                    &rebound.rel_path,
-                                );
-                                let _ = self.store.reclaim_space();
+                            } else {
+                                // Rebound row already forked to a newer `.stg` file; update its
+                                // Box target metadata and drop only our superseded `stg_path`.
+                                self.retarget_dirty_row_to_uploaded(rebound, &up)?;
+                                self.remove_staging_path_if_unreferenced(&dirty.staging_path);
                             }
                         } else {
-                            // Rebound row already forked to a newer `.stg` file; update its
-                            // Box target metadata and drop only our superseded `stg_path`.
-                            self.retarget_dirty_row_to_uploaded(rebound, &up)?;
+                            // File was renamed/moved to a different filename or folder while
+                            // uploading: NEVER unlink `stg_path` if `rebound` still owns it!
+                            if rebound.box_file_id.as_deref() == Some(up.entry.id.as_str()) {
+                                self.retarget_dirty_row_to_uploaded(rebound, &up)?;
+                            }
                             self.remove_staging_path_if_unreferenced(&dirty.staging_path);
                         }
                     } else {
-                        // File was renamed/moved to a different filename or folder while
-                        // uploading: NEVER unlink `stg_path` if `rebound` still owns it!
-                        if rebound.box_file_id.as_deref() == Some(up.entry.id.as_str()) {
-                            self.retarget_dirty_row_to_uploaded(rebound, &up)?;
-                        }
+                        // Row was deleted/unlinked while uploading.
                         self.remove_staging_path_if_unreferenced(&dirty.staging_path);
                     }
-                } else {
-                    // Row was deleted/unlinked while uploading.
-                    self.remove_staging_path_if_unreferenced(&dirty.staging_path);
+                    self.clear_dirty_seq_if_idle(dirty.sync_root_id, norm_rel);
                 }
-                self.clear_dirty_seq_if_idle(dirty.sync_root_id, norm_rel);
             }
+        }
+
+        if should_reclaim_space {
+            let store = Arc::clone(&self.store);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = store.reclaim_space();
+            })
+            .await;
         }
 
         Ok(DirtyFlushOutcome::Uploaded {
@@ -852,6 +887,7 @@ impl HydrationCacheManager {
                 if let Some(ref bid) = snapshot.dirty.box_file_id {
                     self.invalidate_file_blocks_except_etag(bid, None);
                 }
+                let mut should_reclaim_space = false;
                 {
                     let _mig_guard = self.migration_lock.read().await;
                     let _stg_guard = self.write_staging_lock.lock().await;
@@ -867,7 +903,7 @@ impl HydrationCacheManager {
                                 snapshot.dirty.sync_root_id,
                                 &snapshot.dirty.rel_path,
                             );
-                            let _ = self.store.reclaim_space();
+                            should_reclaim_space = true;
                         }
                         Some(cur)
                             if cur.id == snapshot.dirty.id
@@ -897,6 +933,13 @@ impl HydrationCacheManager {
                             );
                         }
                     }
+                }
+                if should_reclaim_space {
+                    let store = Arc::clone(&self.store);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = store.reclaim_space();
+                    })
+                    .await;
                 }
                 let msg = format!(
                     "Remote version changed on Box; uploaded local edits as '{conflict_rel}' and refreshed '{}'",

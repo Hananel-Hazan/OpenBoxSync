@@ -1,8 +1,12 @@
-use chrono::Utc;
+use chrono::{Duration, Utc};
+use openboxsync_core::alerts::{AlertIncidentKind, AlertIncidentUpdate};
 use openboxsync_core::db::{
-    format_utc, FolderSubtreeRelocation, ItemType, NewSyncRoot, StateStore, SyncMode, SyncState,
-    TrackedItem,
+    format_utc, DirtyStagingState, FolderSubtreeRelocation, ItemType, NewDirtyStagingFile,
+    NewPendingOperation, NewPinnedItem, NewRejectedUpload, NewSyncRoot, StateStore, SyncMode,
+    SyncState, TrackedItem, UploadRejectionReason, OP_PRIORITY_INCREMENTAL_SYNC,
 };
+use openboxsync_core::ignore::IgnoreFilter;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
@@ -23,17 +27,47 @@ fn assert_uses_index_without_full_table_scan(store: &StateStore, label: &str, sq
         "query `{label}` did not use an indexed SEARCH! Plan: {joined}"
     );
     for forbidden in [
+        "SCAN META",
         "SCAN TRACKED_ITEMS",
         "SCAN TRANSFER_SESSIONS",
         "SCAN REJECTED_UPLOADS",
         "SCAN PINNED_ITEMS",
         "SCAN DIRTY_STAGING_FILES",
+        "SCAN ACTIVITY_LOG",
+        "SCAN PENDING_OPERATIONS",
+        "SCAN SPLIT_BACKUPS",
+        "SCAN ALERT_INCIDENTS",
     ] {
         assert!(
             !upper.contains(forbidden),
             "query `{label}` degraded to a full-table `{forbidden}`! Plan: {joined}"
         );
     }
+}
+
+fn assert_query_plan_contains_without_temp_btree(
+    store: &StateStore,
+    label: &str,
+    sql: &str,
+    required_substr: &str,
+) {
+    let plan = store
+        .explain_query_plan(sql)
+        .unwrap_or_else(|e| panic!("EXPLAIN QUERY PLAN failed for `{label}`: {e}"));
+    assert!(
+        !plan.is_empty(),
+        "expected non-empty query plan for `{label}`"
+    );
+    let joined = plan.join(" | ");
+    let upper = joined.to_ascii_uppercase();
+    assert!(
+        upper.contains(&required_substr.to_ascii_uppercase()),
+        "query `{label}` did not contain `{required_substr}`! Plan: {joined}"
+    );
+    assert!(
+        !upper.contains("TEMP B-TREE"),
+        "query `{label}` unexpectedly used a TEMP B-TREE! Plan: {joined}"
+    );
 }
 
 #[test]
@@ -201,10 +235,664 @@ fn test_critical_sqlite_queries_never_degrade_to_full_table_scan() {
              FROM tracked_items
              WHERE sync_root_id = 1;",
         ),
+        (
+            "list_meta_by_prefix_range_seek",
+            "SELECT key, value
+             FROM meta
+             WHERE key >= 'cb_test:' AND key < 'cb_test;'
+             ORDER BY key ASC;",
+        ),
+        (
+            "recent_activity_by_categories_single",
+            "SELECT id, created_at, level, category, sync_root_id, box_id, rel_path, message, details_json
+             FROM activity_log
+             WHERE category IN ('sync')
+             ORDER BY id DESC
+             LIMIT 50;",
+        ),
+        (
+            "recent_activity_by_categories_multi",
+            "SELECT id, created_at, level, category, sync_root_id, box_id, rel_path, message, details_json
+             FROM activity_log
+             WHERE category IN ('sync', 'file_uploaded')
+             ORDER BY id DESC
+             LIMIT 50;",
+        ),
+        (
+            "claim_next_pending_op",
+            "SELECT id FROM pending_operations
+             WHERE priority >= -2147483648
+               AND priority <= 5
+               AND status IN ('queued', 'preempted')
+               AND (not_before IS NULL OR not_before <= '2026-12-23T00:00:00Z')
+             ORDER BY priority ASC,
+                      CASE status WHEN 'preempted' THEN 0 ELSE 1 END ASC,
+                      id ASC
+             LIMIT 1;",
+        ),
+        (
+            "transfer_sessions_by_root_after_dropping_redundant_idx",
+            "SELECT rel_path, expires_at FROM transfer_sessions WHERE sync_root_id = 1;",
+        ),
+        (
+            "rejected_uploads_by_root_after_dropping_redundant_idx",
+            "SELECT rel_path, message
+             FROM rejected_uploads
+             WHERE sync_root_id = 1
+             ORDER BY rel_path ASC;",
+        ),
+        (
+            "split_backups_by_root_after_dropping_redundant_idx",
+            "SELECT id, rel_path
+             FROM split_backups
+             WHERE sync_root_id = 1
+             ORDER BY rel_path ASC;",
+        ),
+        (
+            "split_backups_exact_root_rel_path",
+            "SELECT id, rel_path
+             FROM split_backups
+             WHERE sync_root_id = 1 AND rel_path = 'Datasets/big.tar';",
+        ),
+        (
+            "split_backups_by_folder_box_id",
+            "SELECT id, rel_path
+             FROM split_backups
+             WHERE split_folder_box_id = 'split-dir-001';",
+        ),
+        (
+            "tracked_remote_name_partial_index_by_root",
+            "SELECT rel_path, remote_name
+             FROM tracked_items
+             WHERE sync_root_id = 1 AND remote_name IS NOT NULL;",
+        ),
+        (
+            "tracked_remote_name_partial_index_by_parent",
+            "SELECT box_id, rel_path, remote_name
+             FROM tracked_items
+             WHERE sync_root_id = 1 AND parent_box_id = 'dir_001' AND remote_name IS NOT NULL;",
+        ),
+        (
+            "alert_incidents_open_due",
+            "SELECT incident_key
+             FROM alert_incidents
+             WHERE status = 'open' AND next_notify_at <= '2026-12-23T00:00:00Z';",
+        ),
+        (
+            "list_direct_tracked_subfolders_by_parent",
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at, remote_name
+             FROM tracked_items
+             WHERE parent_box_id = 'dir_001' AND sync_root_id = 1 AND item_type = 'folder'
+             ORDER BY name ASC;",
+        ),
+        (
+            "rebind_dirty_staging_exact",
+            "SELECT id, rel_path FROM dirty_staging_files
+             WHERE sync_root_id = 1 AND rel_path = 'Dept'
+             ORDER BY id ASC;",
+        ),
+        (
+            "rebind_dirty_staging_prefix_range",
+            "SELECT id, rel_path FROM dirty_staging_files
+             WHERE sync_root_id = 1 AND rel_path >= 'Dept/' AND rel_path < 'Dept0'
+             ORDER BY rel_path ASC, id ASC;",
+        ),
+        (
+            "rebind_pinned_items_exact",
+            "SELECT id, rel_path FROM pinned_items
+             WHERE sync_root_id = 1 AND rel_path = 'Dept'
+             ORDER BY id ASC;",
+        ),
+        (
+            "rebind_pinned_items_prefix_range",
+            "SELECT id, rel_path FROM pinned_items
+             WHERE sync_root_id = 1 AND rel_path >= 'Dept/' AND rel_path < 'Dept0'
+             ORDER BY rel_path ASC, id ASC;",
+        ),
+        (
+            "count_queued_pending_operations_covering_index",
+            "SELECT COUNT(*) FROM pending_operations WHERE status IN ('queued', 'preempted');",
+        ),
+        (
+            "has_pending_operation_with_priority_lte_covering_index",
+            "SELECT 1 FROM pending_operations
+             WHERE priority <= 5 AND status IN ('queued', 'preempted')
+             LIMIT 1;",
+        ),
+        (
+            "next_pending_operation_not_before_indexed",
+            "SELECT MIN(not_before) FROM pending_operations
+             WHERE priority <= 5
+               AND status IN ('queued', 'preempted')
+               AND not_before IS NOT NULL;",
+        ),
+        (
+            "relocate_rejected_uploads_prefix_range",
+            "UPDATE OR REPLACE rejected_uploads
+             SET rel_path = 'New/' || substr(rel_path, 6), updated_at = '2026-12-23T00:00:00Z'
+             WHERE sync_root_id = 1 AND rel_path >= 'Dept/' AND rel_path < 'Dept0';",
+        ),
+        (
+            "relocate_split_backups_prefix_range",
+            "UPDATE OR REPLACE split_backups
+             SET rel_path = 'New/' || substr(rel_path, 6), updated_at = '2026-12-23T00:00:00Z'
+             WHERE sync_root_id = 1 AND rel_path >= 'Dept/' AND rel_path < 'Dept0';",
+        ),
+        (
+            "relocate_exclusion_rules_prefix_range",
+            "UPDATE OR IGNORE exclusion_rules
+             SET pattern = 'New/' || substr(pattern, 6)
+             WHERE sync_root_id = 1 AND rule_type = 'rel_path' AND pattern >= 'Dept/' AND pattern < 'Dept0';",
+        ),
     ];
 
     for (label, sql) in hot_queries {
         assert_uses_index_without_full_table_scan(&store, label, sql);
+    }
+
+    // Order-only queries and no-temp-B-tree guards for specific indexes.
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "list_meta_by_prefix_no_temp_btree",
+        "SELECT key, value FROM meta WHERE key >= 'cb_test:' AND key < 'cb_test;' ORDER BY key ASC;",
+        "SEARCH meta USING INDEX sqlite_autoindex_meta_1",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "recent_activity_by_categories_single_no_temp_btree",
+        "SELECT id, created_at, level, category, sync_root_id, box_id, rel_path, message, details_json
+         FROM activity_log
+         WHERE category IN ('sync')
+         ORDER BY id DESC
+         LIMIT 50;",
+        "idx_activity_log_category_id",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "list_recent_rejected_uploads_uses_updated_index_no_temp_btree",
+        "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                signature, message, created_at, updated_at
+         FROM rejected_uploads
+         ORDER BY updated_at DESC, id DESC
+         LIMIT 50;",
+        "idx_rejected_uploads_updated",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "list_direct_tracked_subfolders_by_parent_no_temp_btree",
+        "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                sync_state, last_synced_at, updated_at, remote_name
+         FROM tracked_items
+         WHERE parent_box_id = 'dir_001' AND sync_root_id = 1 AND item_type = 'folder'
+         ORDER BY name ASC;",
+        "idx_tracked_items_parent_v3",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "tracked_remote_name_partial_index_used",
+        "SELECT rel_path, remote_name FROM tracked_items WHERE sync_root_id = 1 AND remote_name IS NOT NULL;",
+        "idx_tracked_items_remote_name",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "alert_incidents_due_uses_status_next_index",
+        "SELECT incident_key FROM alert_incidents WHERE status = 'open' AND next_notify_at <= '2026-12-23T00:00:00Z';",
+        "idx_alert_incidents_status_next",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "rejected_uploads_by_root_uses_unique_index_no_temp_btree",
+        "SELECT rel_path, message FROM rejected_uploads WHERE sync_root_id = 1 ORDER BY rel_path ASC;",
+        "sqlite_autoindex_rejected_uploads_1",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "split_backups_by_root_uses_unique_index_no_temp_btree",
+        "SELECT id, rel_path FROM split_backups WHERE sync_root_id = 1 ORDER BY rel_path ASC;",
+        "sqlite_autoindex_split_backups_1",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "transfer_sessions_by_root_uses_composite_index",
+        "SELECT rel_path, expires_at FROM transfer_sessions WHERE sync_root_id = 1;",
+        "idx_transfer_sessions_root_rel",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "rebind_dirty_staging_prefix_no_temp_btree",
+        "SELECT id, rel_path FROM dirty_staging_files
+         WHERE sync_root_id = 1 AND rel_path >= 'Dept/' AND rel_path < 'Dept0'
+         ORDER BY rel_path ASC;",
+        "sqlite_autoindex_dirty_staging_files_1",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "count_queued_pending_operations_uses_status_sched_index",
+        "SELECT COUNT(*) FROM pending_operations WHERE status IN ('queued', 'preempted');",
+        "idx_pending_ops_status_sched",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "has_pending_operation_with_priority_lte_uses_status_sched_index",
+        "SELECT 1 FROM pending_operations
+         WHERE priority <= 5 AND status IN ('queued', 'preempted')
+         LIMIT 1;",
+        "idx_pending_ops_status_sched",
+    );
+}
+
+#[test]
+fn test_alert_resolve_noop_never_poisons_hint_subfolders_by_parent_parity_and_v6_migration() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("hints_and_migration.sqlite");
+    let store = StateStore::open(&db_path).unwrap();
+    let now = Utc::now();
+
+    // 1. Fresh empty DB starts with all empty-table hints false; resolve no-ops MUST NEVER poison
+    //    `may_have_pending_alert_work()` back to true!
+    assert!(!store.may_have_pending_alert_work());
+    assert!(!store.may_have_rejected_uploads());
+    assert!(!store.may_have_pinned_items());
+    assert!(!store.may_have_any_dirty_staging());
+    assert!(!store.may_have_dirty_staging());
+    assert!(!store.may_have_pending_operations());
+
+    assert!(!store.resolve_alert_incident("daemon_error", now).unwrap());
+    assert!(
+        !store.may_have_pending_alert_work(),
+        "0-row resolve_alert_incident must never poison alert hint to true"
+    );
+    assert_eq!(
+        store
+            .resolve_alert_incidents_by_prefix_except("sync_failure:", &HashSet::new(), now)
+            .unwrap(),
+        0
+    );
+    assert!(
+        !store.may_have_pending_alert_work(),
+        "0-row resolve_alert_incidents_by_prefix_except must never poison alert hint to true"
+    );
+
+    // Open an un-emailed incident, verify 0-row resolve of another key keeps hint true, then
+    // resolve the real incident and verify hint clears cleanly and stays false on repeated no-ops.
+    let key = AlertIncidentKind::DaemonError.global_key();
+    store
+        .upsert_open_alert_incident(
+            &AlertIncidentUpdate::new(
+                key.clone(),
+                AlertIncidentKind::DaemonError,
+                None,
+                "Disk full",
+                "Details",
+            ),
+            now,
+        )
+        .unwrap();
+    assert!(store.may_have_pending_alert_work());
+    assert!(!store.resolve_alert_incident("other_key", now).unwrap());
+    assert!(store.may_have_pending_alert_work());
+    assert_eq!(
+        store
+            .resolve_alert_incidents_by_prefix_except("unrelated:", &HashSet::new(), now)
+            .unwrap(),
+        0
+    );
+    assert!(store.may_have_pending_alert_work());
+
+    assert!(store.resolve_alert_incident(&key, now).unwrap());
+    assert!(
+        !store.may_have_pending_alert_work(),
+        "resolving the sole un-emailed open incident must clear alert hint to false"
+    );
+    assert!(!store.resolve_alert_incident(&key, now).unwrap());
+    assert!(!store.may_have_pending_alert_work());
+
+    // Open + deliver + resolve -> pending All Clear keeps hint true even when prefix resolve sees
+    // 0 open rows; once All Clear is marked sent, hint clears and stays false on no-op resolves.
+    store
+        .upsert_open_alert_incident(
+            &AlertIncidentUpdate::new(
+                key.clone(),
+                AlertIncidentKind::DaemonError,
+                None,
+                "Disk full again",
+                "Details 2",
+            ),
+            now,
+        )
+        .unwrap();
+    store
+        .mark_alert_incidents_delivered(std::slice::from_ref(&key), now + Duration::hours(24), now)
+        .unwrap();
+    assert!(store.resolve_alert_incident(&key, now).unwrap());
+    assert!(store.may_have_pending_alert_work());
+    assert_eq!(
+        store
+            .resolve_alert_incidents_by_prefix_except("daemon_error", &HashSet::new(), now)
+            .unwrap(),
+        0
+    );
+    assert!(store.may_have_pending_alert_work());
+    store
+        .mark_alert_incidents_resolved_notified(std::slice::from_ref(&key), now)
+        .unwrap();
+    assert!(!store.may_have_pending_alert_work());
+    assert!(!store.resolve_alert_incident(&key, now).unwrap());
+    assert!(!store.may_have_pending_alert_work());
+
+    // 2. Multi-handle same-file hint synchronization (simulates running daemon + test/helper
+    //    StateStore opening the same SQLite path in-process) + lifecycle clearing.
+    let root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "0".to_string(),
+            name: "MainBox".to_string(),
+            sync_mode: SyncMode::ActiveTwoWay,
+            local_path: tmp.path().join("MainBox").display().to_string(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-hints-parity".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+
+    let store2 = StateStore::open(&db_path).unwrap();
+    store2
+        .upsert_rejected_upload(&NewRejectedUpload {
+            sync_root_id: root.id,
+            rel_path: "docs/bad.bin".to_string(),
+            item_type: ItemType::File,
+            size: 123,
+            mtime_ns: 456,
+            reason: UploadRejectionReason::Forbidden,
+            message: "403 Forbidden".to_string(),
+        })
+        .unwrap();
+    assert!(store.may_have_rejected_uploads());
+    assert_eq!(store.count_rejected_uploads().unwrap(), 1);
+    assert!(store
+        .delete_rejected_upload(root.id, "docs/bad.bin")
+        .unwrap());
+    assert!(!store.may_have_rejected_uploads());
+    assert!(!store2.may_have_rejected_uploads());
+
+    store2
+        .upsert_pinned_item(&NewPinnedItem {
+            sync_root_id: root.id,
+            box_id: "pin-1".to_string(),
+            item_type: ItemType::File,
+            rel_path: "docs/keep.pdf".to_string(),
+            pinned_path: None,
+            expected_size: Some(42),
+            expected_sha1: None,
+            expected_etag: Some("1".to_string()),
+            hydrated: false,
+        })
+        .unwrap();
+    assert!(store.may_have_pinned_items());
+    assert!(store
+        .is_item_pinned(root.id, Some("pin-1"), "docs/keep.pdf")
+        .unwrap());
+    assert!(store
+        .delete_pinned_item_by_box_id(root.id, "pin-1")
+        .unwrap());
+    assert!(!store.may_have_pinned_items());
+
+    let dirty = store2
+        .upsert_dirty_staging_file(&NewDirtyStagingFile {
+            sync_root_id: root.id,
+            rel_path: "docs/offline.txt".to_string(),
+            parent_box_id: "0".to_string(),
+            box_file_id: None,
+            base_etag: None,
+            base_sha1: None,
+            content_modified_at: None,
+            staging_path: tmp.path().join("offline.stg").display().to_string(),
+            size: 10,
+            local_mtime_ns: 100,
+            dirty_state: DirtyStagingState::Rejected,
+            rejection_reason: Some(UploadRejectionReason::Forbidden),
+            last_error: Some("read-only".to_string()),
+        })
+        .unwrap();
+    assert!(store.may_have_any_dirty_staging());
+    assert!(!store.may_have_dirty_staging());
+    assert_eq!(store.list_dirty_staging_for_root(root.id).unwrap().len(), 1);
+    assert!(store.delete_dirty_staging_file(dirty.id).unwrap());
+    assert!(!store.may_have_any_dirty_staging());
+    assert!(!store.may_have_dirty_staging());
+
+    let op = store2
+        .enqueue_pending_operation(&NewPendingOperation {
+            priority: OP_PRIORITY_INCREMENTAL_SYNC,
+            op_kind: "local_watch_sync".to_string(),
+            dedup_key: "watch:1".to_string(),
+            sync_root_id: Some(root.id),
+            label: "Sync".to_string(),
+            payload_json: "{}".to_string(),
+        })
+        .unwrap();
+    assert!(store.may_have_pending_operations());
+    let claimed = store
+        .claim_next_pending_operation(OP_PRIORITY_INCREMENTAL_SYNC, now)
+        .unwrap()
+        .expect("should claim enqueued op");
+    assert_eq!(claimed.id, op.id);
+    // While running, queued count is 0, yet the table is still non-empty so hint stays true!
+    assert_eq!(store.count_queued_pending_operations().unwrap(), 0);
+    assert!(store.may_have_pending_operations());
+    store
+        .requeue_pending_operation_with_backoff(op.id, "retry", now + Duration::seconds(60))
+        .unwrap();
+    assert!(store
+        .claim_next_pending_operation(OP_PRIORITY_INCREMENTAL_SYNC, now)
+        .unwrap()
+        .is_none());
+    assert!(
+        store.may_have_pending_operations(),
+        "deferred backoff op must keep pending_operations hint true"
+    );
+    assert!(store.complete_pending_operation(op.id).unwrap());
+    assert!(!store.may_have_pending_operations());
+    drop(store2);
+
+    // 3. `list_meta_by_prefix` / `delete_meta_by_prefix` UTF-8 range bounds (ASCII, Unicode,
+    //    surrogate-adjacent `\u{D7FF}`, max scalar `\u{10FFFF}`, empty prefix).
+    store.set_meta("pfx:a", "1").unwrap();
+    store.set_meta("pfx:b", "2").unwrap();
+    store.set_meta("pfx;sibling", "keep").unwrap();
+    store.set_meta("תיקייה:1", "he1").unwrap();
+    store.set_meta("תיקייה;other", "he_keep").unwrap();
+    store.set_meta("\u{D7FF}x", "surr_adj").unwrap();
+    store.set_meta("\u{E000}x", "after_surr").unwrap();
+    store.set_meta("\u{10FFFF}tail", "max_cp").unwrap();
+    assert_eq!(
+        store.list_meta_by_prefix("pfx:").unwrap(),
+        vec![
+            ("pfx:a".to_string(), "1".to_string()),
+            ("pfx:b".to_string(), "2".to_string()),
+        ]
+    );
+    assert_eq!(
+        store.list_meta_by_prefix("תיקייה:").unwrap(),
+        vec![("תיקייה:1".to_string(), "he1".to_string())]
+    );
+    assert_eq!(
+        store.list_meta_by_prefix("\u{D7FF}").unwrap(),
+        vec![("\u{D7FF}x".to_string(), "surr_adj".to_string())]
+    );
+    assert_eq!(
+        store.list_meta_by_prefix("\u{10FFFF}").unwrap(),
+        vec![("\u{10FFFF}tail".to_string(), "max_cp".to_string())]
+    );
+    assert_eq!(store.delete_meta_by_prefix("pfx:").unwrap(), 2);
+    assert!(store.list_meta_by_prefix("pfx:").unwrap().is_empty());
+    assert_eq!(
+        store.get_meta("pfx;sibling").unwrap().as_deref(),
+        Some("keep")
+    );
+
+    // 4. `list_direct_tracked_subfolders_by_parent` 100% parity with `list_direct_tracked_subfolders`
+    //    including legacy `parent_box_id IS NULL` rows, nested grandchildren, files, and stale parent_box_id.
+    let now_s = format_utc(now);
+    let mk = |box_id: &str, parent: Option<&str>, ty: ItemType, rel: &str| TrackedItem {
+        box_id: box_id.to_string(),
+        sync_root_id: root.id,
+        parent_box_id: parent.map(str::to_string),
+        item_type: ty,
+        rel_path: rel.to_string(),
+        name: rel.rsplit('/').next().unwrap_or(rel).to_string(),
+        size: if ty == ItemType::File { 64 } else { 0 },
+        sha1: None,
+        etag: Some("1".to_string()),
+        remote_modified_at: None,
+        local_mtime_ns: None,
+        local_dev: None,
+        local_ino: None,
+        sync_state: SyncState::Synced,
+        last_synced_at: Some(now_s.clone()),
+        updated_at: now_s.clone(),
+        remote_name: None,
+    };
+    store
+        .bulk_upsert_tracked_items(&[
+            mk("dir-alpha", Some("0"), ItemType::Folder, "Alpha"),
+            mk("dir-beta-legacy", None, ItemType::Folder, "BetaLegacy"),
+            mk("dir-gamma", Some("0"), ItemType::Folder, "Gamma"),
+            mk("file-top", Some("0"), ItemType::File, "readme.txt"),
+            mk(
+                "dir-a-sub1",
+                Some("dir-alpha"),
+                ItemType::Folder,
+                "Alpha/Sub1",
+            ),
+            mk(
+                "dir-a-sub2-legacy",
+                None,
+                ItemType::Folder,
+                "Alpha/Sub2Legacy",
+            ),
+            mk(
+                "file-a-doc",
+                Some("dir-alpha"),
+                ItemType::File,
+                "Alpha/doc.txt",
+            ),
+            mk(
+                "dir-a-deep",
+                Some("dir-a-sub1"),
+                ItemType::Folder,
+                "Alpha/Sub1/Deep",
+            ),
+            mk(
+                "dir-a-deep-legacy",
+                None,
+                ItemType::Folder,
+                "Alpha/Sub1/DeepLegacy",
+            ),
+            // Stale/synthetic parent_box_id="0" on a nested path must NOT leak into root direct list.
+            mk(
+                "dir-stale-nested",
+                Some("0"),
+                ItemType::Folder,
+                "Gamma/NestedWithStaleParent",
+            ),
+        ])
+        .unwrap();
+
+    assert_eq!(
+        store
+            .list_direct_tracked_subfolders_by_parent(root.id, "0", "")
+            .unwrap(),
+        store.list_direct_tracked_subfolders(root.id, "").unwrap()
+    );
+    assert_eq!(
+        store
+            .list_direct_tracked_subfolders_by_parent(root.id, "dir-alpha", "Alpha")
+            .unwrap(),
+        store
+            .list_direct_tracked_subfolders(root.id, "Alpha")
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .list_direct_tracked_subfolders_by_parent(root.id, "dir-a-sub1", "Alpha/Sub1")
+            .unwrap(),
+        store
+            .list_direct_tracked_subfolders(root.id, "Alpha/Sub1")
+            .unwrap()
+    );
+
+    // 5. `preview_matching_tracked_items` with nested `.boxignore` overrides (`HashMap` ancestor walk).
+    let root_dir = tmp.path().join("MainBox");
+    fs::create_dir_all(root_dir.join("Alpha/Sub1")).unwrap();
+    fs::write(root_dir.join("Alpha/.boxignore"), "*.tmp\n").unwrap();
+    fs::write(root_dir.join("Alpha/Sub1/.boxignore"), "!keep.log\n").unwrap();
+    store
+        .bulk_upsert_tracked_items(&[
+            mk(
+                "f-log-drop",
+                Some("dir-a-sub1"),
+                ItemType::File,
+                "Alpha/Sub1/drop.log",
+            ),
+            mk(
+                "f-log-keep",
+                Some("dir-a-sub1"),
+                ItemType::File,
+                "Alpha/Sub1/keep.log",
+            ),
+        ])
+        .unwrap();
+    let mut draft = IgnoreFilter::empty();
+    draft.add_boxignore_file("", "*.log\n");
+    let preview = store
+        .preview_matching_tracked_items(&[(root.id, "MainBox".to_string(), draft)], 10)
+        .unwrap();
+    assert_eq!(preview.matched_files, 1);
+    assert_eq!(
+        preview.sample_paths,
+        vec!["Alpha/Sub1/drop.log".to_string()]
+    );
+
+    // 6. `migrate_v6_drop_redundant_indexes_if_needed` drops legacy redundant single-column indexes
+    //    on upgrade while preserving DB integrity and indexed query plans.
+    drop(store);
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_transfer_sessions_root ON transfer_sessions(sync_root_id);
+            CREATE INDEX IF NOT EXISTS idx_rejected_uploads_root ON rejected_uploads(sync_root_id);
+            CREATE INDEX IF NOT EXISTS idx_split_backups_root ON split_backups(sync_root_id);
+            ",
+        )
+        .unwrap();
+    }
+    let reopened = StateStore::open(&db_path).unwrap();
+    reopened.integrity_check().unwrap();
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let remaining: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index'
+                   AND name IN (
+                       'idx_transfer_sessions_root',
+                       'idx_rejected_uploads_root',
+                       'idx_split_backups_root'
+                   );",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "migrate_v6_drop_redundant_indexes_if_needed must drop all 3 redundant indexes"
+        );
     }
 }
 

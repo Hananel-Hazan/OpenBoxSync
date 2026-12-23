@@ -443,7 +443,7 @@ impl StateStore {
         let conn = self.lock_read_conn();
         let mut snap = DiskRootBadgeBatchSnapshot::default();
 
-        {
+        if self.may_have_transfer_sessions.may_have() {
             let mut stmt = conn.prepare_cached(
                 "SELECT rel_path, expires_at FROM transfer_sessions WHERE sync_root_id = ?1;",
             )?;
@@ -476,7 +476,7 @@ impl StateStore {
             }
         }
 
-        {
+        if self.may_have_rejected_uploads.may_have() {
             let mut stmt = conn.prepare_cached(
                 "SELECT rel_path, message
                  FROM rejected_uploads
@@ -659,6 +659,84 @@ impl StateStore {
                 }
             }
         }
+        Ok(out)
+    }
+
+    /// Lists direct tracked child **folders** of `dir_rel` (`""` for root-level folders) using
+    /// `idx_tracked_items_parent_v3(parent_box_id, sync_root_id, name)` (`O(direct_children)`
+    /// instead of scanning all descendant folders), plus any legacy `parent_box_id IS NULL` rows
+    /// via the sparse partial index `idx_tracked_items_null_parent`, sorted by `rel_path ASC`.
+    pub fn list_direct_tracked_subfolders_by_parent(
+        &self,
+        sync_root_id: i64,
+        parent_box_id: &str,
+        dir_rel: &str,
+    ) -> Result<Vec<TrackedItem>, DbError> {
+        let trimmed = dir_rel.trim_matches('/');
+        let conn = self.lock_read_conn();
+        let mut out = Vec::new();
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at, remote_name
+                 FROM tracked_items
+                 WHERE parent_box_id = ?1 AND sync_root_id = ?2 AND item_type = 'folder'
+                 ORDER BY name ASC;",
+            )?;
+            let mut rows = stmt.query(params![parent_box_id, sync_root_id])?;
+            while let Some(row) = rows.next()? {
+                let item = row_to_tracked_item(row)?;
+                let item_parent = item.rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                if item_parent == trimmed {
+                    out.push(item);
+                }
+            }
+        }
+
+        // Legacy fallback strictly on the sparse `WHERE parent_box_id IS NULL` partial index.
+        if let Some((_, lower, upper)) = rel_path_prefix_bounds(trimmed) {
+            let mut null_stmt = conn.prepare_cached(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at, remote_name
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1
+                   AND parent_box_id IS NULL
+                   AND item_type = 'folder'
+                   AND rel_path >= ?2
+                   AND rel_path < ?3
+                 ORDER BY rel_path ASC;",
+            )?;
+            let mut rows = null_stmt.query(params![sync_root_id, lower, upper])?;
+            while let Some(row) = rows.next()? {
+                let item = row_to_tracked_item(row)?;
+                let item_parent = item.rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                if item_parent == trimmed {
+                    out.push(item);
+                }
+            }
+        } else {
+            let mut null_stmt = conn.prepare_cached(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at, remote_name
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1
+                   AND parent_box_id IS NULL
+                   AND item_type = 'folder'
+                 ORDER BY rel_path ASC;",
+            )?;
+            let mut rows = null_stmt.query([sync_root_id])?;
+            while let Some(row) = rows.next()? {
+                let item = row_to_tracked_item(row)?;
+                if !item.rel_path.contains('/') {
+                    out.push(item);
+                }
+            }
+        }
+
+        out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         Ok(out)
     }
 
@@ -1135,7 +1213,7 @@ impl StateStore {
             return Ok(0);
         };
         let mut conn = self.lock_conn();
-        let removed = {
+        let (removed, split_removed, rejected_removed, sessions_removed) = {
             let tx = conn.transaction()?;
             let exact = tx.execute(
                 "DELETE FROM tracked_items WHERE sync_root_id = ?1 AND rel_path = ?2;",
@@ -1145,31 +1223,39 @@ impl StateStore {
                 "DELETE FROM tracked_items WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
                 params![sync_root_id, lower, upper],
             )?;
-            let _ = tx.execute(
-                "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                params![sync_root_id, trimmed],
-            )?;
-            let _ = tx.execute(
-                "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                params![sync_root_id, lower, upper],
-            )?;
-            let _ = tx.execute(
-                "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                params![sync_root_id, trimmed],
-            )?;
-            let _ = tx.execute(
-                "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                params![sync_root_id, lower, upper],
-            )?;
+            let mut rejected_removed = 0usize;
+            if self.may_have_rejected_uploads.may_have() {
+                rejected_removed += tx.execute(
+                    "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    params![sync_root_id, trimmed],
+                )?;
+                rejected_removed += tx.execute(
+                    "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                    params![sync_root_id, lower, upper],
+                )?;
+            }
+            let mut sessions_removed = 0usize;
+            if self.may_have_transfer_sessions.may_have() {
+                sessions_removed += tx.execute(
+                    "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    params![sync_root_id, trimmed],
+                )?;
+                sessions_removed += tx.execute(
+                    "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                    params![sync_root_id, lower, upper],
+                )?;
+            }
             let mut split_removed = 0usize;
             if self.may_have_split_backups.may_have() {
-                let split_sess_lo = format!("{trimmed}#split:");
-                let split_sess_hi = format!("{trimmed}#split;");
-                let _ = tx.execute(
-                    "DELETE FROM transfer_sessions
-                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                    params![sync_root_id, split_sess_lo, split_sess_hi],
-                )?;
+                if self.may_have_transfer_sessions.may_have() {
+                    let split_sess_lo = format!("{trimmed}#split:");
+                    let split_sess_hi = format!("{trimmed}#split;");
+                    sessions_removed += tx.execute(
+                        "DELETE FROM transfer_sessions
+                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                        params![sync_root_id, split_sess_lo, split_sess_hi],
+                    )?;
+                }
                 split_removed += tx.execute(
                     "DELETE FROM split_backups WHERE sync_root_id = ?1 AND rel_path = ?2;",
                     params![sync_root_id, trimmed],
@@ -1180,11 +1266,21 @@ impl StateStore {
                 )?;
             }
             tx.commit()?;
-            (exact + desc, split_removed)
+            (
+                exact + desc,
+                split_removed,
+                rejected_removed,
+                sessions_removed,
+            )
         };
-        let (removed, split_removed) = removed;
         if split_removed > 0 {
             self.refresh_split_backups_hint_under_writer_lock(&conn);
+        }
+        if rejected_removed > 0 {
+            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
+        }
+        if sessions_removed > 0 {
+            self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
         }
         if removed > 0 && self.may_have_mapped_names.may_have() {
             self.refresh_mapped_names_hint_under_writer_lock(&conn);
@@ -1490,66 +1586,180 @@ impl StateStore {
                 };
                 total_updated += descendants_updated;
 
-                // Keep any `rejected_uploads` rows under the moved folder aligned with the new prefix.
-                {
-                    let mut stmt = tx.prepare_cached(
-                        "UPDATE OR REPLACE rejected_uploads
-                         SET rel_path = CASE
-                             WHEN rel_path = ?1 THEN ?2
-                             ELSE ?3 || substr(rel_path, ?4)
-                         END,
-                             updated_at = ?5
-                         WHERE sync_root_id = ?6
-                           AND (rel_path = ?1 OR (rel_path >= ?7 AND rel_path < ?8));",
-                    )?;
-                    stmt.execute(params![
-                        from_trimmed,
-                        to_trimmed,
-                        to_slash,
-                        cut_char_idx,
-                        now,
-                        reloc.sync_root_id,
-                        from_lower,
-                        from_upper,
-                    ])?;
+                // Keep any `rejected_uploads` rows under the moved folder aligned with the new prefix
+                // using split exact + range indexed seeks on `UNIQUE(sync_root_id, rel_path)`.
+                let moving_into_own_subtree = to_trimmed.starts_with(&from_lower);
+                if self.may_have_rejected_uploads.may_have() {
+                    let exact_id: Option<i64> = tx
+                        .prepare_cached(
+                            "SELECT id FROM rejected_uploads
+                             WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                        )?
+                        .query_row(params![reloc.sync_root_id, from_trimmed], |r| r.get(0))
+                        .optional()?;
+                    let update_exact =
+                        |tx: &rusqlite::Transaction<'_>, eid: i64| -> Result<(), DbError> {
+                            tx.prepare_cached(
+                                "UPDATE OR REPLACE rejected_uploads
+                             SET rel_path = ?1, updated_at = ?2
+                             WHERE id = ?3;",
+                            )?
+                            .execute(params![to_trimmed, now, eid])?;
+                            Ok(())
+                        };
+                    let update_range = |tx: &rusqlite::Transaction<'_>| -> Result<(), DbError> {
+                        if let Some(eid) = exact_id {
+                            tx.prepare_cached(
+                                "UPDATE OR REPLACE rejected_uploads
+                                 SET rel_path = ?1 || substr(rel_path, ?2),
+                                     updated_at = ?3
+                                 WHERE sync_root_id = ?4
+                                   AND rel_path >= ?5
+                                   AND rel_path < ?6
+                                   AND id != ?7;",
+                            )?
+                            .execute(params![
+                                to_slash,
+                                cut_char_idx,
+                                now,
+                                reloc.sync_root_id,
+                                from_lower,
+                                from_upper,
+                                eid,
+                            ])?;
+                        } else {
+                            tx.prepare_cached(
+                                "UPDATE OR REPLACE rejected_uploads
+                                 SET rel_path = ?1 || substr(rel_path, ?2),
+                                     updated_at = ?3
+                                 WHERE sync_root_id = ?4
+                                   AND rel_path >= ?5
+                                   AND rel_path < ?6;",
+                            )?
+                            .execute(params![
+                                to_slash,
+                                cut_char_idx,
+                                now,
+                                reloc.sync_root_id,
+                                from_lower,
+                                from_upper,
+                            ])?;
+                        }
+                        Ok(())
+                    };
+                    if moving_into_own_subtree {
+                        update_range(&tx)?;
+                        if let Some(eid) = exact_id {
+                            update_exact(&tx, eid)?;
+                        }
+                    } else {
+                        if let Some(eid) = exact_id {
+                            update_exact(&tx, eid)?;
+                        }
+                        update_range(&tx)?;
+                    }
                 }
 
-                // Keep any `split_backups` rows under the moved folder aligned with the new prefix.
+                // Keep any `split_backups` rows under the moved folder aligned with the new prefix
+                // using split exact + range indexed seeks on `UNIQUE(sync_root_id, rel_path)`.
                 if self.may_have_split_backups.may_have() {
-                    let mut stmt = tx.prepare_cached(
-                        "UPDATE OR REPLACE split_backups
-                         SET rel_path = CASE
-                             WHEN rel_path = ?1 THEN ?2
-                             ELSE ?3 || substr(rel_path, ?4)
-                         END,
-                             updated_at = ?5
-                         WHERE sync_root_id = ?6
-                           AND (rel_path = ?1 OR (rel_path >= ?7 AND rel_path < ?8));",
-                    )?;
-                    stmt.execute(params![
-                        from_trimmed,
-                        to_trimmed,
-                        to_slash,
-                        cut_char_idx,
-                        now,
-                        reloc.sync_root_id,
-                        from_lower,
-                        from_upper,
-                    ])?;
+                    let exact_id: Option<i64> = tx
+                        .prepare_cached(
+                            "SELECT id FROM split_backups
+                             WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                        )?
+                        .query_row(params![reloc.sync_root_id, from_trimmed], |r| r.get(0))
+                        .optional()?;
+                    let update_exact =
+                        |tx: &rusqlite::Transaction<'_>, eid: i64| -> Result<(), DbError> {
+                            tx.prepare_cached(
+                                "UPDATE OR REPLACE split_backups
+                             SET rel_path = ?1, updated_at = ?2
+                             WHERE id = ?3;",
+                            )?
+                            .execute(params![to_trimmed, now, eid])?;
+                            Ok(())
+                        };
+                    let update_range = |tx: &rusqlite::Transaction<'_>| -> Result<(), DbError> {
+                        if let Some(eid) = exact_id {
+                            tx.prepare_cached(
+                                "UPDATE OR REPLACE split_backups
+                                 SET rel_path = ?1 || substr(rel_path, ?2),
+                                     updated_at = ?3
+                                 WHERE sync_root_id = ?4
+                                   AND rel_path >= ?5
+                                   AND rel_path < ?6
+                                   AND id != ?7;",
+                            )?
+                            .execute(params![
+                                to_slash,
+                                cut_char_idx,
+                                now,
+                                reloc.sync_root_id,
+                                from_lower,
+                                from_upper,
+                                eid,
+                            ])?;
+                        } else {
+                            tx.prepare_cached(
+                                "UPDATE OR REPLACE split_backups
+                                 SET rel_path = ?1 || substr(rel_path, ?2),
+                                     updated_at = ?3
+                                 WHERE sync_root_id = ?4
+                                   AND rel_path >= ?5
+                                   AND rel_path < ?6;",
+                            )?
+                            .execute(params![
+                                to_slash,
+                                cut_char_idx,
+                                now,
+                                reloc.sync_root_id,
+                                from_lower,
+                                from_upper,
+                            ])?;
+                        }
+                        Ok(())
+                    };
+                    if moving_into_own_subtree {
+                        update_range(&tx)?;
+                        if let Some(eid) = exact_id {
+                            update_exact(&tx, eid)?;
+                        }
+                    } else {
+                        if let Some(eid) = exact_id {
+                            update_exact(&tx, eid)?;
+                        }
+                        update_range(&tx)?;
+                    }
                 }
 
-                // Keep any `RelPath` exclusion rules under the moved folder aligned as well.
+                // Keep any `RelPath` exclusion rules under the moved folder aligned as well using
+                // split exact + range indexed seeks on `UNIQUE(sync_root_id, rule_type, pattern)`.
                 if let Some((_, to_lower, to_upper)) = rel_path_prefix_bounds(to_trimmed) {
-                    let mut stmt = tx.prepare_cached(
+                    tx.prepare_cached(
                         "DELETE FROM exclusion_rules
                          WHERE sync_root_id = ?1
                            AND rule_type = 'rel_path'
-                           AND (pattern = ?2 OR (pattern >= ?3 AND pattern < ?4))
-                           AND NOT (pattern = ?5 OR (pattern >= ?6 AND pattern < ?7));",
-                    )?;
-                    stmt.execute(params![
+                           AND pattern = ?2
+                           AND NOT (pattern = ?3 OR (pattern >= ?4 AND pattern < ?5));",
+                    )?
+                    .execute(params![
                         reloc.sync_root_id,
                         to_trimmed,
+                        from_trimmed,
+                        from_lower,
+                        from_upper,
+                    ])?;
+                    tx.prepare_cached(
+                        "DELETE FROM exclusion_rules
+                         WHERE sync_root_id = ?1
+                           AND rule_type = 'rel_path'
+                           AND pattern >= ?2
+                           AND pattern < ?3
+                           AND NOT (pattern = ?4 OR (pattern >= ?5 AND pattern < ?6));",
+                    )?
+                    .execute(params![
+                        reloc.sync_root_id,
                         to_lower,
                         to_upper,
                         from_trimmed,
@@ -1558,25 +1768,74 @@ impl StateStore {
                     ])?;
                 }
                 {
-                    let mut stmt = tx.prepare_cached(
-                        "UPDATE OR IGNORE exclusion_rules
-                         SET pattern = CASE
-                             WHEN pattern = ?1 THEN ?2
-                             ELSE ?3 || substr(pattern, ?4)
-                         END
-                         WHERE sync_root_id = ?5
-                           AND rule_type = 'rel_path'
-                           AND (pattern = ?1 OR (pattern >= ?6 AND pattern < ?7));",
-                    )?;
-                    stmt.execute(params![
-                        from_trimmed,
-                        to_trimmed,
-                        to_slash,
-                        cut_char_idx,
-                        reloc.sync_root_id,
-                        from_lower,
-                        from_upper,
-                    ])?;
+                    let exact_id: Option<i64> = tx
+                        .prepare_cached(
+                            "SELECT id FROM exclusion_rules
+                             WHERE sync_root_id = ?1
+                               AND rule_type = 'rel_path'
+                               AND pattern = ?2;",
+                        )?
+                        .query_row(params![reloc.sync_root_id, from_trimmed], |r| r.get(0))
+                        .optional()?;
+                    let update_exact =
+                        |tx: &rusqlite::Transaction<'_>, eid: i64| -> Result<(), DbError> {
+                            tx.prepare_cached(
+                                "UPDATE OR IGNORE exclusion_rules
+                             SET pattern = ?1
+                             WHERE id = ?2;",
+                            )?
+                            .execute(params![to_trimmed, eid])?;
+                            Ok(())
+                        };
+                    let update_range = |tx: &rusqlite::Transaction<'_>| -> Result<(), DbError> {
+                        if let Some(eid) = exact_id {
+                            tx.prepare_cached(
+                                "UPDATE OR IGNORE exclusion_rules
+                                 SET pattern = ?1 || substr(pattern, ?2)
+                                 WHERE sync_root_id = ?3
+                                   AND rule_type = 'rel_path'
+                                   AND pattern >= ?4
+                                   AND pattern < ?5
+                                   AND id != ?6;",
+                            )?
+                            .execute(params![
+                                to_slash,
+                                cut_char_idx,
+                                reloc.sync_root_id,
+                                from_lower,
+                                from_upper,
+                                eid,
+                            ])?;
+                        } else {
+                            tx.prepare_cached(
+                                "UPDATE OR IGNORE exclusion_rules
+                                 SET pattern = ?1 || substr(pattern, ?2)
+                                 WHERE sync_root_id = ?3
+                                   AND rule_type = 'rel_path'
+                                   AND pattern >= ?4
+                                   AND pattern < ?5;",
+                            )?
+                            .execute(params![
+                                to_slash,
+                                cut_char_idx,
+                                reloc.sync_root_id,
+                                from_lower,
+                                from_upper,
+                            ])?;
+                        }
+                        Ok(())
+                    };
+                    if moving_into_own_subtree {
+                        update_range(&tx)?;
+                        if let Some(eid) = exact_id {
+                            update_exact(&tx, eid)?;
+                        }
+                    } else {
+                        if let Some(eid) = exact_id {
+                            update_exact(&tx, eid)?;
+                        }
+                        update_range(&tx)?;
+                    }
                 }
             }
         }
@@ -1797,6 +2056,9 @@ impl StateStore {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<TransferSession>, DbError> {
+        if !self.may_have_transfer_sessions.may_have() {
+            return Ok(Vec::new());
+        }
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT session_id, sync_root_id, box_item_id, rel_path, direction,
@@ -1830,24 +2092,32 @@ impl StateStore {
             [session_id],
         )?;
         if changed > 0 {
-            let any_left: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM transfer_sessions LIMIT 1);",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(true);
-            if !any_left {
-                self.may_have_transfer_sessions.clear_under_writer_lock();
-            }
+            self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
         }
         Ok(changed > 0)
+    }
+
+    pub(super) fn refresh_transfer_sessions_hint_under_writer_lock(&self, conn: &Connection) {
+        let token = self.may_have_transfer_sessions.begin_read();
+        let any_left: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM transfer_sessions LIMIT 1);",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        if !any_left {
+            self.may_have_transfer_sessions.clear_if_unchanged(token);
+        }
     }
 
     pub fn get_transfer_session(
         &self,
         session_id: &str,
     ) -> Result<Option<TransferSession>, DbError> {
+        if !self.may_have_transfer_sessions.may_have() {
+            return Ok(None);
+        }
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT session_id, sync_root_id, box_item_id, rel_path, direction,
@@ -1961,11 +2231,15 @@ impl StateStore {
                 [sync_root_id],
                 |r| r.get::<_, i64>(0).map(|v| v as usize),
             )?;
-            let sessions: usize = tx.query_row(
-                "SELECT COUNT(*) FROM transfer_sessions WHERE sync_root_id = ?1;",
-                [sync_root_id],
-                |r| r.get::<_, i64>(0).map(|v| v as usize),
-            )?;
+            let sessions: usize = if self.may_have_transfer_sessions.may_have() {
+                tx.query_row(
+                    "SELECT COUNT(*) FROM transfer_sessions WHERE sync_root_id = ?1;",
+                    [sync_root_id],
+                    |r| r.get::<_, i64>(0).map(|v| v as usize),
+                )?
+            } else {
+                0
+            };
 
             let removed = tx.execute("DELETE FROM sync_roots WHERE id = ?1;", [sync_root_id])?;
             if removed == 0 {
@@ -2007,6 +2281,21 @@ impl StateStore {
         if self.may_have_mapped_names.may_have() {
             self.refresh_mapped_names_hint_under_writer_lock(&conn);
         }
+        if self.may_have_rejected_uploads.may_have() {
+            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
+        }
+        if self.may_have_transfer_sessions.may_have() {
+            self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
+        }
+        if self.may_have_pinned_items.may_have() {
+            self.refresh_pinned_items_hint_under_writer_lock(&conn);
+        }
+        if self.may_have_any_dirty_staging.may_have() {
+            self.refresh_dirty_staging_hints_under_writer_lock(&conn);
+        }
+        if self.may_have_pending_operations.may_have() {
+            self.refresh_pending_operations_hint_under_writer_lock(&conn);
+        }
 
         let freed_pages_before_vacuum: i64 =
             conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
@@ -2029,7 +2318,7 @@ impl StateStore {
         rel_path_prefix: &str,
     ) -> Result<DeselectReport, DbError> {
         let mut conn = self.lock_conn();
-        let (deleted_items, deleted_sessions) = {
+        let (deleted_items, deleted_sessions, del_rej, del_pin, del_dirty) = {
             let tx = conn.transaction()?;
             if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) {
                 let mut del_items = tx.execute(
@@ -2042,53 +2331,67 @@ impl StateStore {
                     params![sync_root_id, lower, upper],
                 )?;
 
-                let mut del_sessions = tx.execute(
-                    "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                    params![sync_root_id, trimmed],
-                )?;
-                del_sessions += tx.execute(
-                    "DELETE FROM transfer_sessions
-                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                    params![sync_root_id, lower, upper],
-                )?;
-
-                tx.execute(
-                    "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                    params![sync_root_id, trimmed],
-                )?;
-                tx.execute(
-                    "DELETE FROM rejected_uploads
-                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                    params![sync_root_id, lower, upper],
-                )?;
-
-                tx.execute(
-                    "DELETE FROM pinned_items WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                    params![sync_root_id, trimmed],
-                )?;
-                tx.execute(
-                    "DELETE FROM pinned_items
-                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                    params![sync_root_id, lower, upper],
-                )?;
-
-                tx.execute(
-                    "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                    params![sync_root_id, trimmed],
-                )?;
-                tx.execute(
-                    "DELETE FROM dirty_staging_files
-                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                    params![sync_root_id, lower, upper],
-                )?;
-                if self.may_have_split_backups.may_have() {
-                    let split_sess_lo = format!("{trimmed}#split:");
-                    let split_sess_hi = format!("{trimmed}#split;");
+                let mut del_sessions = 0usize;
+                if self.may_have_transfer_sessions.may_have() {
+                    del_sessions += tx.execute(
+                        "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                        params![sync_root_id, trimmed],
+                    )?;
                     del_sessions += tx.execute(
                         "DELETE FROM transfer_sessions
                          WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                        params![sync_root_id, split_sess_lo, split_sess_hi],
+                        params![sync_root_id, lower, upper],
                     )?;
+                }
+
+                let mut del_rej = 0usize;
+                if self.may_have_rejected_uploads.may_have() {
+                    del_rej += tx.execute(
+                        "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                        params![sync_root_id, trimmed],
+                    )?;
+                    del_rej += tx.execute(
+                        "DELETE FROM rejected_uploads
+                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                        params![sync_root_id, lower, upper],
+                    )?;
+                }
+
+                let mut del_pin = 0usize;
+                if self.may_have_pinned_items.may_have() {
+                    del_pin += tx.execute(
+                        "DELETE FROM pinned_items WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                        params![sync_root_id, trimmed],
+                    )?;
+                    del_pin += tx.execute(
+                        "DELETE FROM pinned_items
+                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                        params![sync_root_id, lower, upper],
+                    )?;
+                }
+
+                let mut del_dirty = 0usize;
+                if self.may_have_any_dirty_staging.may_have() {
+                    del_dirty += tx.execute(
+                        "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                        params![sync_root_id, trimmed],
+                    )?;
+                    del_dirty += tx.execute(
+                        "DELETE FROM dirty_staging_files
+                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                        params![sync_root_id, lower, upper],
+                    )?;
+                }
+                if self.may_have_split_backups.may_have() {
+                    if self.may_have_transfer_sessions.may_have() {
+                        let split_sess_lo = format!("{trimmed}#split:");
+                        let split_sess_hi = format!("{trimmed}#split;");
+                        del_sessions += tx.execute(
+                            "DELETE FROM transfer_sessions
+                             WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                            params![sync_root_id, split_sess_lo, split_sess_hi],
+                        )?;
+                    }
                     tx.execute(
                         "DELETE FROM split_backups WHERE sync_root_id = ?1 AND rel_path = ?2;",
                         params![sync_root_id, trimmed],
@@ -2101,28 +2404,44 @@ impl StateStore {
                 }
 
                 tx.commit()?;
-                (del_items, del_sessions)
+                (del_items, del_sessions, del_rej, del_pin, del_dirty)
             } else {
                 let del_items = tx.execute(
                     "DELETE FROM tracked_items WHERE sync_root_id = ?1;",
                     [sync_root_id],
                 )?;
-                let del_sessions = tx.execute(
-                    "DELETE FROM transfer_sessions WHERE sync_root_id = ?1;",
-                    [sync_root_id],
-                )?;
-                tx.execute(
-                    "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
-                    [sync_root_id],
-                )?;
-                tx.execute(
-                    "DELETE FROM pinned_items WHERE sync_root_id = ?1;",
-                    [sync_root_id],
-                )?;
-                tx.execute(
-                    "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1;",
-                    [sync_root_id],
-                )?;
+                let del_sessions = if self.may_have_transfer_sessions.may_have() {
+                    tx.execute(
+                        "DELETE FROM transfer_sessions WHERE sync_root_id = ?1;",
+                        [sync_root_id],
+                    )?
+                } else {
+                    0
+                };
+                let del_rej = if self.may_have_rejected_uploads.may_have() {
+                    tx.execute(
+                        "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
+                        [sync_root_id],
+                    )?
+                } else {
+                    0
+                };
+                let del_pin = if self.may_have_pinned_items.may_have() {
+                    tx.execute(
+                        "DELETE FROM pinned_items WHERE sync_root_id = ?1;",
+                        [sync_root_id],
+                    )?
+                } else {
+                    0
+                };
+                let del_dirty = if self.may_have_any_dirty_staging.may_have() {
+                    tx.execute(
+                        "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1;",
+                        [sync_root_id],
+                    )?
+                } else {
+                    0
+                };
                 if self.may_have_split_backups.may_have() {
                     tx.execute(
                         "DELETE FROM split_backups WHERE sync_root_id = ?1;",
@@ -2130,7 +2449,7 @@ impl StateStore {
                     )?;
                 }
                 tx.commit()?;
-                (del_items, del_sessions)
+                (del_items, del_sessions, del_rej, del_pin, del_dirty)
             }
         };
         if self.may_have_split_backups.may_have() {
@@ -2138,6 +2457,18 @@ impl StateStore {
         }
         if self.may_have_mapped_names.may_have() {
             self.refresh_mapped_names_hint_under_writer_lock(&conn);
+        }
+        if del_rej > 0 {
+            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
+        }
+        if deleted_sessions > 0 {
+            self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
+        }
+        if del_pin > 0 {
+            self.refresh_pinned_items_hint_under_writer_lock(&conn);
+        }
+        if del_dirty > 0 {
+            self.refresh_dirty_staging_hints_under_writer_lock(&conn);
         }
 
         let freed_pages_before_vacuum: i64 =
@@ -2165,20 +2496,28 @@ impl StateStore {
         sync_root_id: i64,
     ) -> Result<DeselectReport, DbError> {
         let mut conn = self.lock_conn();
-        let (deleted_items, deleted_sessions) = {
+        let (deleted_items, deleted_sessions, del_rej) = {
             let tx = conn.transaction()?;
             let deleted_items = tx.execute(
                 "DELETE FROM tracked_items WHERE sync_root_id = ?1;",
                 [sync_root_id],
             )?;
-            let deleted_sessions = tx.execute(
-                "DELETE FROM transfer_sessions WHERE sync_root_id = ?1;",
-                [sync_root_id],
-            )?;
-            tx.execute(
-                "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
-                [sync_root_id],
-            )?;
+            let deleted_sessions = if self.may_have_transfer_sessions.may_have() {
+                tx.execute(
+                    "DELETE FROM transfer_sessions WHERE sync_root_id = ?1;",
+                    [sync_root_id],
+                )?
+            } else {
+                0
+            };
+            let del_rej = if self.may_have_rejected_uploads.may_have() {
+                tx.execute(
+                    "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
+                    [sync_root_id],
+                )?
+            } else {
+                0
+            };
             if self.may_have_split_backups.may_have() {
                 tx.execute(
                     "DELETE FROM split_backups WHERE sync_root_id = ?1;",
@@ -2190,13 +2529,19 @@ impl StateStore {
                 [format!("pending_namemap_parents:{sync_root_id}")],
             )?;
             tx.commit()?;
-            (deleted_items, deleted_sessions)
+            (deleted_items, deleted_sessions, del_rej)
         };
         if self.may_have_split_backups.may_have() {
             self.refresh_split_backups_hint_under_writer_lock(&conn);
         }
         if self.may_have_mapped_names.may_have() {
             self.refresh_mapped_names_hint_under_writer_lock(&conn);
+        }
+        if deleted_sessions > 0 {
+            self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
+        }
+        if del_rej > 0 {
+            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
         }
 
         let freed_pages_before_vacuum: i64 =
@@ -2311,6 +2656,7 @@ impl StateStore {
     }
 
     pub(super) fn refresh_mapped_names_hint_under_writer_lock(&self, conn: &Connection) {
+        let token = self.may_have_mapped_names.begin_read();
         let any_left: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM tracked_items WHERE remote_name IS NOT NULL LIMIT 1);",
@@ -2319,7 +2665,7 @@ impl StateStore {
             )
             .unwrap_or(true);
         if !any_left {
-            self.may_have_mapped_names.clear_under_writer_lock();
+            self.may_have_mapped_names.clear_if_unchanged(token);
         }
     }
 }

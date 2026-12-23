@@ -23,7 +23,7 @@ use openboxsync_core::db::SyncMode;
 use openboxsync_core::ipc::{
     BoxFolderItemDto, DaemonPhase, PathBadgeEntry, PathBadgeStatus, RootStatusSummary,
 };
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(super) struct EnclosingRootCtx<'a> {
@@ -37,8 +37,8 @@ pub(super) struct EnclosingRootCtx<'a> {
     pub(super) ancestor_excluded: bool,
 }
 
-#[derive(Clone)]
-pub(super) struct RootScopeBase {
+#[derive(Debug, Clone)]
+pub(crate) struct RootScopeBase {
     pub(super) root_id: i64,
     pub(super) root_name: String,
     pub(super) effective_root_path: String,
@@ -48,8 +48,8 @@ pub(super) struct RootScopeBase {
 }
 
 impl RootScopeBase {
-    pub(super) fn from_summary(root: &RootStatusSummary) -> Rc<Self> {
-        Rc::new(Self {
+    pub(super) fn from_summary(root: &RootStatusSummary) -> Arc<Self> {
+        Arc::new(Self {
             root_id: root.id,
             root_name: root.name.clone(),
             effective_root_path: root.effective_path.clone(),
@@ -60,9 +60,9 @@ impl RootScopeBase {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct OwnedEnclosingRootCtx {
-    pub(super) base: Rc<RootScopeBase>,
+#[derive(Debug, Clone)]
+pub(crate) struct OwnedEnclosingRootCtx {
+    pub(super) base: Arc<RootScopeBase>,
     pub(super) rel_prefix: String,
     pub(super) ancestor_excluded: bool,
 }
@@ -90,22 +90,23 @@ impl OwnedEnclosingRootCtx {
     }
 }
 
-pub(super) enum FlatFolderTreeRow {
+#[derive(Debug)]
+pub(crate) enum FlatFolderTreeRow {
     RootNode {
         folder_id: String,
         label: String,
-        enclosing_root: Option<OwnedEnclosingRootCtx>,
+        enclosing_root: Option<Arc<OwnedEnclosingRootCtx>>,
         depth: usize,
     },
     Folder {
         entry: BoxFolderItemDto,
-        default_local_root: String,
-        enclosing_root: Option<OwnedEnclosingRootCtx>,
+        default_local_root: Arc<str>,
+        enclosing_root: Option<Arc<OwnedEnclosingRootCtx>>,
         depth: usize,
     },
     File {
         entry: BoxFolderItemDto,
-        enclosing_root: Option<OwnedEnclosingRootCtx>,
+        enclosing_root: Option<Arc<OwnedEnclosingRootCtx>>,
         depth: usize,
     },
     Loading {

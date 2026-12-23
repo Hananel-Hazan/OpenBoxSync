@@ -661,8 +661,42 @@ impl OnlineOnlyMountManager {
             let guard = self.mounts.lock().await;
             guard.values().map(|h| Arc::clone(&h.fs)).collect()
         };
+        if fs_list.is_empty() {
+            return;
+        }
+        // Invalidate the shared HydrationCacheManager ONCE per unique updated file ID instead of
+        // repeating `N_mounts * N_events` block-pool lock acquisitions across every mount.
+        if !full_invalidation && !events.is_empty() {
+            let mut seen_hydration_addrs: Vec<usize> = Vec::with_capacity(1);
+            let mut unique_files: Option<HashMap<&str, Option<&str>>> = None;
+            for fs in &fs_list {
+                let addr = Arc::as_ptr(&fs.hydration) as usize;
+                if seen_hydration_addrs.contains(&addr) {
+                    continue;
+                }
+                seen_hydration_addrs.push(addr);
+                if fs.hydration.has_cached_clean_blocks() {
+                    let files = unique_files.get_or_insert_with(|| {
+                        let mut map = HashMap::new();
+                        for ev in events {
+                            if let Some(ref src) = ev.source {
+                                if src.item_type == "file" && !src.id.is_empty() {
+                                    map.insert(src.id.as_str(), src.etag.as_deref());
+                                }
+                            }
+                        }
+                        map
+                    });
+                    for (&file_id, &new_etag) in files.iter() {
+                        fs.hydration
+                            .invalidate_file_blocks_except_etag(file_id, new_etag);
+                    }
+                }
+            }
+        }
         for fs in fs_list {
-            fs.apply_box_events(events, full_invalidation).await;
+            fs.apply_box_events_inner(events, full_invalidation, false)
+                .await;
         }
     }
 

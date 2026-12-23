@@ -1000,17 +1000,23 @@ impl OnlineOnlyFs {
         // Guard both scratch AND remote folders against deleting non-empty local scratch/dirty children.
         let has_local_children = {
             let meta = self.meta.lock().await;
-            let has_local_inodes = meta.inodes.values().any(|r| {
-                r.ino != target_rec.ino
-                    && !r.unlinked
-                    && r.parent_ino == target_rec.ino
-                    && matches!(
-                        r.backing,
-                        NodeBacking::LocalScratchFile { .. }
-                            | NodeBacking::LocalScratchFolder { .. }
-                            | NodeBacking::LocalDirtyOnlyFile { .. }
-                    )
-            });
+            let has_local_inodes =
+                meta.children_by_parent
+                    .get(&target_rec.ino)
+                    .is_some_and(|children| {
+                        children.iter().any(|&c_ino| {
+                            c_ino != target_rec.ino
+                                && meta.inodes.get(&c_ino).is_some_and(|r| {
+                                    !r.unlinked
+                                        && matches!(
+                                            r.backing,
+                                            NodeBacking::LocalScratchFile { .. }
+                                                | NodeBacking::LocalScratchFolder { .. }
+                                                | NodeBacking::LocalDirtyOnlyFile { .. }
+                                        )
+                                })
+                        })
+                    });
             has_local_inodes
                 || self
                     .overlay
@@ -1027,9 +1033,14 @@ impl OnlineOnlyFs {
             NodeBacking::LocalScratchFolder { .. } => {
                 let has_children = {
                     let meta = self.meta.lock().await;
-                    meta.inodes.values().any(|r| {
-                        r.ino != target_rec.ino && !r.unlinked && r.parent_ino == target_rec.ino
-                    })
+                    meta.children_by_parent
+                        .get(&target_rec.ino)
+                        .is_some_and(|children| {
+                            children.iter().any(|&c_ino| {
+                                c_ino != target_rec.ino
+                                    && meta.inodes.get(&c_ino).is_some_and(|r| !r.unlinked)
+                            })
+                        })
                 };
                 if has_children {
                     return Err(libc::ENOTEMPTY);

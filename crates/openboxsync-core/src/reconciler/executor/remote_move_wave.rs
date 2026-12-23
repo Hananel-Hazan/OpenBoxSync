@@ -5,6 +5,30 @@ use crate::reconciler::planner::{is_strict_descendant_of, parent_rel_of};
 use crate::reconciler::*;
 use crate::split_backup::split_folder_name_for;
 
+/// Returns `true` when any slash-delimited strict ancestor prefix of `dst_lower` is still
+/// pending as a folder move target or still occupied as a move source (`O(depth)` lookup
+/// instead of linearly scanning all pending targets and occupied sources per candidate).
+fn has_strict_ancestor_in_targets_or_sources(
+    dst_lower: &str,
+    pending_folder_targets_lower: &HashSet<String>,
+    occupied_move_sources_lower: &HashMap<String, usize>,
+) -> bool {
+    if pending_folder_targets_lower.is_empty() && occupied_move_sources_lower.is_empty() {
+        return false;
+    }
+    for (idx, byte) in dst_lower.bytes().enumerate() {
+        if byte == b'/' {
+            let anc = &dst_lower[..idx];
+            if pending_folder_targets_lower.contains(anc)
+                || occupied_move_sources_lower.contains_key(anc)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Computes the current Box-side relative path of a pending folder move's source after any
 /// enclosing ancestor folders have already moved in this batch.
 pub(super) fn effective_pending_move_source_lower(
@@ -265,7 +289,8 @@ impl SyncEngine {
             // execute inside an ancestor folder that is mid-swap or mid-chain.
             let mut occupied_move_sources_lower: HashMap<String, usize> =
                 HashMap::with_capacity(pending_folder_moves.len());
-            let mut pending_folder_targets_lower: Vec<String> = Vec::new();
+            let mut pending_folder_targets_lower: HashSet<String> =
+                HashSet::with_capacity(pending_folder_moves.len());
             for mv in &pending_folder_moves {
                 if let SyncAction::RemoteMoveRename {
                     box_id,
@@ -289,7 +314,7 @@ impl SyncEngine {
                                 )
                             });
                         *occupied_move_sources_lower.entry(eff_src).or_insert(0) += 1;
-                        pending_folder_targets_lower.push(to_rel_path.to_ascii_lowercase());
+                        pending_folder_targets_lower.insert(to_rel_path.to_ascii_lowercase());
                     }
                 }
             }
@@ -332,12 +357,12 @@ impl SyncEngine {
                                         )
                                     });
                                 let dst_lower = to_rel_path.to_ascii_lowercase();
-                                let blocked_by_pending_ancestor = pending_folder_targets_lower
-                                    .iter()
-                                    .any(|t| is_strict_descendant_of(&dst_lower, t))
-                                    || occupied_move_sources_lower
-                                        .keys()
-                                        .any(|s| is_strict_descendant_of(&dst_lower, s));
+                                let blocked_by_pending_ancestor =
+                                    has_strict_ancestor_in_targets_or_sources(
+                                        &dst_lower,
+                                        &pending_folder_targets_lower,
+                                        &occupied_move_sources_lower,
+                                    );
                                 if blocked_by_pending_ancestor {
                                     false
                                 } else {
@@ -381,12 +406,11 @@ impl SyncEngine {
                     resolve_parent_box_id(&item.0, &ctx.root.box_folder_id, &ctx.folder_id_map)
                         .is_ok();
                 let vacated = !occupied_move_sources_lower.contains_key(&dst_lower);
-                let blocked_by_pending_ancestor = pending_folder_targets_lower
-                    .iter()
-                    .any(|t| is_strict_descendant_of(&dst_lower, t))
-                    || occupied_move_sources_lower
-                        .keys()
-                        .any(|s| is_strict_descendant_of(&dst_lower, s));
+                let blocked_by_pending_ancestor = has_strict_ancestor_in_targets_or_sources(
+                    &dst_lower,
+                    &pending_folder_targets_lower,
+                    &occupied_move_sources_lower,
+                );
                 if parent_ready && vacated && !blocked_by_pending_ancestor {
                     ready_creates.push(item);
                 } else {

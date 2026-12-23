@@ -1,5 +1,23 @@
 use crate::daemon::*;
 
+const FUSE_PROBE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn cached_probe_fuse_available() -> bool {
+    static CACHE: StdMutex<Option<(Instant, bool)>> = StdMutex::new(None);
+    let now = Instant::now();
+    {
+        let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((checked_at, available)) = *guard {
+            if now.saturating_duration_since(checked_at) < FUSE_PROBE_CACHE_TTL {
+                return available;
+            }
+        }
+    }
+    let available = probe_fuse_available();
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, available));
+    available
+}
+
 impl DaemonController {
     pub(in crate::daemon) fn root_summary_for(
         &self,
@@ -30,6 +48,10 @@ impl DaemonController {
     }
 
     pub async fn build_status(&self) -> DaemonStatus {
+        self.build_status_and_pin_tray_icon().await.0
+    }
+
+    async fn build_status_and_pin_tray_icon(&self) -> (DaemonStatus, bool) {
         let (
             phase,
             paused,
@@ -136,7 +158,11 @@ impl DaemonController {
 
             let rejected_uploads_count =
                 store.count_rejected_uploads().unwrap_or(0).max(0) as usize;
-            let rejected = store.list_recent_rejected_uploads(10).unwrap_or_default();
+            let rejected = if rejected_uploads_count > 0 {
+                store.list_recent_rejected_uploads(10).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let mut warnings: Vec<String> = Vec::new();
             if watch_limit_exhausted {
                 warnings.push(
@@ -147,7 +173,7 @@ impl DaemonController {
             if roots
                 .iter()
                 .any(|r| r.enabled && r.sync_mode == SyncMode::OnlineOnly)
-                && !probe_fuse_available()
+                && !cached_probe_fuse_available()
             {
                 warnings.push(
                     "[FUSE Unavailable] Online-Only mount point(s) are skipped because /dev/fuse + fusermount3 are unavailable on this host. Disk-synced folders continue syncing normally."
@@ -306,64 +332,63 @@ impl DaemonController {
                     .with_unsnoozed_alert_incidents(unsnoozed_alert_incidents);
                 let _ = pub_status.write_to_app_paths(&paths);
             }
-            status
+            let pin_tray_icon = store.pin_tray_icon().unwrap_or(false);
+            (status, pin_tray_icon)
         })
         .await
         {
             return status;
         }
 
-        DaemonStatus {
-            pid: std::process::id(),
-            version: Some(self.current_version.clone()),
-            uptime_secs: self.started_at.elapsed().as_secs(),
-            state_root: self.paths.root().display().to_string(),
-            phase: DaemonPhase::Error,
-            paused: true,
-            headless_mode: self.headless_mode,
-            system_mode: self.system_mode,
-            autostart_enabled: false,
-            desktop_shortcut_enabled: false,
-            badges_enabled: false,
-            notification_mode: self.notifier.mode(),
-            default_shared_link_access: openboxsync_core::sharing::SharedLinkAccess::default(),
-            allowed_shared_link_access_levels: self.cached_share_allowed_levels(),
-            auth_configured: false,
-            auth_health: AuthHealth::NotChecked,
-            watched_roots_count: 0,
-            roots: Vec::new(),
-            queue: QueueMetricsDto::default(),
-            active_transfers: Vec::new(),
-            recent_transfers: Vec::new(),
-            active_operation: None,
-            queued_operations: Vec::new(),
-            queued_operations_total: 0,
-            pending_conflicts: 0,
-            rejected_uploads_count: 0,
-            warnings: Vec::new(),
-            recovery_issues: Vec::new(),
-            circuit_breaker: None,
-            circuit_breakers: Vec::new(),
-            move_rejections: Vec::new(),
-            update_status: None,
-            transfer_settings: None,
-            api_telemetry: None,
-            alert_email: None,
-            max_upload_size_bytes: None,
-            last_sync_at: None,
-            last_error: Some("status worker interrupted".to_string()),
-        }
+        (
+            DaemonStatus {
+                pid: std::process::id(),
+                version: Some(self.current_version.clone()),
+                uptime_secs: self.started_at.elapsed().as_secs(),
+                state_root: self.paths.root().display().to_string(),
+                phase: DaemonPhase::Error,
+                paused: true,
+                headless_mode: self.headless_mode,
+                system_mode: self.system_mode,
+                autostart_enabled: false,
+                desktop_shortcut_enabled: false,
+                badges_enabled: false,
+                notification_mode: self.notifier.mode(),
+                default_shared_link_access: openboxsync_core::sharing::SharedLinkAccess::default(),
+                allowed_shared_link_access_levels: self.cached_share_allowed_levels(),
+                auth_configured: false,
+                auth_health: AuthHealth::NotChecked,
+                watched_roots_count: 0,
+                roots: Vec::new(),
+                queue: QueueMetricsDto::default(),
+                active_transfers: Vec::new(),
+                recent_transfers: Vec::new(),
+                active_operation: None,
+                queued_operations: Vec::new(),
+                queued_operations_total: 0,
+                pending_conflicts: 0,
+                rejected_uploads_count: 0,
+                warnings: Vec::new(),
+                recovery_issues: Vec::new(),
+                circuit_breaker: None,
+                circuit_breakers: Vec::new(),
+                move_rejections: Vec::new(),
+                update_status: None,
+                transfer_settings: None,
+                api_telemetry: None,
+                alert_email: None,
+                max_upload_size_bytes: None,
+                last_sync_at: None,
+                last_error: Some("status worker interrupted".to_string()),
+            },
+            false,
+        )
     }
 
     pub(in crate::daemon) async fn build_tray_snapshot(&self) -> TraySnapshot {
-        let status = self.build_status().await;
+        let (status, pin_tray_icon) = self.build_status_and_pin_tray_icon().await;
         let mut snap = TraySnapshot::from(&status);
-        let store = Arc::clone(&self.store);
-        snap.pin_tray_icon = tokio::task::spawn_blocking(move || store.pin_tray_icon())
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(false);
+        snap.pin_tray_icon = pin_tray_icon;
         snap
     }
 

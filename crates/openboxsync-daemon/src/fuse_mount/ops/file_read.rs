@@ -232,15 +232,26 @@ impl OnlineOnlyFs {
         let already_hydrating = self
             .hydration_progress
             .has_open_session(&live_spec.box_file_id);
-        let is_local_cache_hit = !already_hydrating
-            && (self
-                .overlay
-                .get_file_overlay(&live_spec.box_file_id, &live_spec.rel_path)
-                .0
-                .is_some()
-                || self
-                    .hydration
-                    .is_range_cached_locally(&live_spec, offset, want));
+        let (dirty_opt, pin_opt) = self
+            .overlay
+            .get_file_overlay(&live_spec.box_file_id, &live_spec.rel_path);
+        let pin_local_hit = pin_opt.as_ref().is_some_and(|pin| {
+            pin.hydrated
+                && match (&pin.expected_etag, &live_spec.etag) {
+                    (Some(pe), Some(se)) => pe == se,
+                    _ => true,
+                }
+                && pin
+                    .pinned_path
+                    .as_deref()
+                    .is_some_and(|p| std::path::Path::new(p).is_file())
+        });
+        let range_was_cached_locally = dirty_opt.is_some()
+            || pin_local_hit
+            || self
+                .hydration
+                .is_range_cached_in_pool(&live_spec, offset, want);
+        let is_local_cache_hit = !already_hydrating && range_was_cached_locally;
 
         let track_notify = !is_local_cache_hit
             && live_spec.size >= self.config.hydration_notify_threshold_bytes
@@ -271,13 +282,14 @@ impl OnlineOnlyFs {
         };
 
         let min_elapsed = self.config.hydration_notify_min_elapsed;
-        let mut buf = vec![0u8; want];
         let download_fut = async {
-            let read_fut = self.hydration.read_at_for_caller(
+            let read_fut = self.hydration.read_vec_for_caller_with_overlay(
                 &live_spec,
                 offset,
-                &mut buf,
+                want,
                 caller_comm.as_deref(),
+                dirty_opt.as_ref(),
+                pin_opt.as_ref(),
             );
             if track_notify && !min_elapsed.is_zero() {
                 let slow_notice_fut = async {
@@ -302,7 +314,14 @@ impl OnlineOnlyFs {
                     return Err(libc::EINTR);
                 }
                 self.hydration
-                    .read_at_for_caller(&live_spec, offset, &mut buf, caller_comm.as_deref())
+                    .read_vec_for_caller_with_overlay(
+                        &live_spec,
+                        offset,
+                        want,
+                        caller_comm.as_deref(),
+                        dirty_opt.as_ref(),
+                        pin_opt.as_ref(),
+                    )
                     .await
             }
             _ = async {
@@ -320,8 +339,8 @@ impl OnlineOnlyFs {
             res = download_fut => res,
         };
 
-        let n = match read_res {
-            Ok(n) => n,
+        let buf = match read_res {
+            Ok(bytes) => bytes,
             Err(err) => {
                 let is_etag_mismatch = matches!(
                     &err,
@@ -346,10 +365,15 @@ impl OnlineOnlyFs {
                 return Err(hydration_err_to_errno(err));
             }
         };
-        buf.truncate(n);
 
+        let n = buf.len();
         if n > 0 {
-            self.push_kernel_inode_attr_invalidation(ino);
+            // Only invalidate kernel inode attributes when new bytes were hydrated from Box
+            // (so `st_blocks` actually transitioned from `0` -> `> 0`), avoiding redundant
+            // `FUSE_NOTIFY_INVAL_INODE` spawns on every 128 KiB local cache hit.
+            if !range_was_cached_locally {
+                self.push_kernel_inode_attr_invalidation(ino);
+            }
             if track_notify {
                 self.advance_hydration_progress(&live_spec, n as u64).await;
             }

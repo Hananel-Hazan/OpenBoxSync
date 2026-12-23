@@ -34,7 +34,8 @@ pub use self::tracked::{
 use self::schema::{
     migrate_v1_sync_roots_if_needed, migrate_v2_lean_indexes_if_needed,
     migrate_v3_rejected_uploads_if_needed, migrate_v4_alert_incident_fingerprints_if_needed,
-    migrate_v5_tracked_remote_name_if_needed, reclaim_space_conn, SCHEMA_SQL,
+    migrate_v5_tracked_remote_name_if_needed, migrate_v6_drop_redundant_indexes_if_needed,
+    normalize_db_path, reclaim_space_conn, SCHEMA_SQL,
 };
 use crate::ignore::IgnoreFilter;
 use crate::paths::{ensure_dir_0700, AppPaths};
@@ -45,7 +46,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use thiserror::Error;
 
 #[cfg(unix)]
@@ -702,17 +703,25 @@ pub struct DeselectReport {
 pub const SQLITE_READ_POOL_SIZE: usize = 2;
 
 /// Lock-free, linearizable non-empty table hint safe across concurrent SQLite WAL writer &
-/// read-only reader connections.
+/// read-only reader connections (including multiple in-process [`StateStore`] handles targeting
+/// the same SQLite file).
 ///
-/// Layout: `(write_generation << 1) | may_have_bit`.
-/// - Even `write_generation`: no writer is currently mutating the table.
-/// - Odd `write_generation`: a writer holding `StateStore::conn` is actively mutating the table.
+/// Layout: `(write_generation << 17) | (active_writers << 1) | may_have_bit`.
+/// - `active_writers == 0`: no writer is currently mutating the table.
+/// - `active_writers > 0`: one or more writers are actively mutating the table.
+/// - `write_generation` (47-bit monotonic counter): increments on every writer start so readers
+///   cannot suffer ABA races even if a write starts and completes between `begin_read()` and
+///   `clear_if_unchanged(token)`.
 /// - Readers snapshot `let token = hint.begin_read();` before querying; `clear_if_unchanged(token)`
-///   only clears `may_have_bit` when `(token >> 1)` is even AND unchanged via `SeqCst` CAS, making
-///   it mathematically impossible to drop a concurrent insert across separate WAL connections.
+///   only clears `may_have_bit` when `active_writers == 0` AND `state == token` via `SeqCst` CAS,
+///   making it mathematically impossible to drop a concurrent insert across separate WAL connections.
 pub(super) struct AtomicTableNonEmptyHint {
     state: AtomicU64,
 }
+
+const HINT_ACTIVE_WRITERS_SHIFT: u32 = 1;
+const HINT_ACTIVE_WRITERS_MASK: u64 = 0xFFFF;
+const HINT_GENERATION_SHIFT: u32 = 17;
 
 pub(super) struct TableWriteHintGuard<'a> {
     hint: &'a AtomicTableNonEmptyHint,
@@ -751,19 +760,17 @@ impl AtomicTableNonEmptyHint {
         }
     }
 
-    /// Marks the start of a writer mutation under `StateStore::conn` (advances `write_generation`
-    /// from even to odd and sets `may_have_bit = 1`) and returns an RAII guard that advances
-    /// `write_generation` back to even (keeping `may_have_bit = 1`) once dropped after commit.
+    /// Marks the start of a writer mutation under `StateStore::conn` (increments `write_generation`,
+    /// increments `active_writers`, and sets `may_have_bit = 1`) and returns an RAII guard that
+    /// decrements `active_writers` (keeping `may_have_bit = 1`) once dropped after commit.
     #[inline]
     pub(super) fn begin_write_guard(&self) -> TableWriteHintGuard<'_> {
         self.update_state(|v| {
-            let g = v >> 1;
-            let odd_g = if g & 1 == 0 {
-                g.wrapping_add(1)
-            } else {
-                g.wrapping_add(2)
-            };
-            (odd_g << 1) | 1
+            let gen = (v >> HINT_GENERATION_SHIFT).wrapping_add(1);
+            let writers = ((v >> HINT_ACTIVE_WRITERS_SHIFT) & HINT_ACTIVE_WRITERS_MASK)
+                .saturating_add(1)
+                .min(HINT_ACTIVE_WRITERS_MASK);
+            (gen << HINT_GENERATION_SHIFT) | (writers << HINT_ACTIVE_WRITERS_SHIFT) | 1
         });
         TableWriteHintGuard { hint: self }
     }
@@ -771,32 +778,26 @@ impl AtomicTableNonEmptyHint {
     #[inline]
     fn finish_write_non_empty(&self) {
         self.update_state(|v| {
-            let g = v >> 1;
-            let even_g = if g & 1 == 1 {
-                g.wrapping_add(1)
-            } else {
-                g.wrapping_add(2)
-            };
-            (even_g << 1) | 1
+            let gen = v >> HINT_GENERATION_SHIFT;
+            let writers =
+                ((v >> HINT_ACTIVE_WRITERS_SHIFT) & HINT_ACTIVE_WRITERS_MASK).saturating_sub(1);
+            (gen << HINT_GENERATION_SHIFT) | (writers << HINT_ACTIVE_WRITERS_SHIFT) | 1
         });
     }
 
-    /// Clears `may_have_bit` while holding the exclusive SQLite writer connection lock (after the
-    /// writer itself confirmed the table has zero rows).
+    /// Immediately marks the hint non-empty and bumps `write_generation` without holding an
+    /// active-writer slot (used when a secondary handle observes existing rows on disk).
     #[inline]
-    pub(super) fn clear_under_writer_lock(&self) {
+    pub(super) fn mark_non_empty(&self) {
         self.update_state(|v| {
-            let g = v >> 1;
-            let even_g = if g & 1 == 1 {
-                g.wrapping_add(1)
-            } else {
-                g.wrapping_add(2)
-            };
-            even_g << 1
+            let gen = (v >> HINT_GENERATION_SHIFT).wrapping_add(1);
+            let writers = (v >> HINT_ACTIVE_WRITERS_SHIFT) & HINT_ACTIVE_WRITERS_MASK;
+            (gen << HINT_GENERATION_SHIFT) | (writers << HINT_ACTIVE_WRITERS_SHIFT) | 1
         });
     }
 
-    /// Snapshots `(write_generation, may_have_bit)` immediately before running a read-only `SELECT`.
+    /// Snapshots `(write_generation, active_writers, may_have_bit)` immediately before running a
+    /// read-only `SELECT`.
     #[inline]
     pub(super) fn begin_read(&self) -> u64 {
         self.state.load(Ordering::SeqCst)
@@ -805,12 +806,106 @@ impl AtomicTableNonEmptyHint {
     /// Clears `may_have_bit` iff no writer was active at `begin_read` and no writer began since.
     #[inline]
     pub(super) fn clear_if_unchanged(&self, token: u64) {
-        if (token & 1) != 0 && ((token >> 1) & 1) == 0 {
+        let writers = (token >> HINT_ACTIVE_WRITERS_SHIFT) & HINT_ACTIVE_WRITERS_MASK;
+        if (token & 1) != 0 && writers == 0 {
             let _ =
                 self.state
                     .compare_exchange(token, token & !1, Ordering::SeqCst, Ordering::Relaxed);
         }
     }
+}
+
+struct ProbedTableHints {
+    actionable_dirty_staging: bool,
+    any_dirty_staging: bool,
+    pending_operations: bool,
+    transfer_sessions: bool,
+    open_alert_incidents: bool,
+    split_backups: bool,
+    mapped_names: bool,
+    rejected_uploads: bool,
+    pinned_items: bool,
+}
+
+struct SharedTableHints {
+    may_have_dirty_staging: Arc<AtomicTableNonEmptyHint>,
+    may_have_any_dirty_staging: Arc<AtomicTableNonEmptyHint>,
+    may_have_pending_operations: Arc<AtomicTableNonEmptyHint>,
+    may_have_transfer_sessions: Arc<AtomicTableNonEmptyHint>,
+    may_have_open_alert_incidents: Arc<AtomicTableNonEmptyHint>,
+    may_have_split_backups: Arc<AtomicTableNonEmptyHint>,
+    may_have_mapped_names: Arc<AtomicTableNonEmptyHint>,
+    may_have_rejected_uploads: Arc<AtomicTableNonEmptyHint>,
+    may_have_pinned_items: Arc<AtomicTableNonEmptyHint>,
+}
+
+impl SharedTableHints {
+    fn from_probed(p: ProbedTableHints) -> Self {
+        Self {
+            may_have_dirty_staging: Arc::new(AtomicTableNonEmptyHint::new(
+                p.actionable_dirty_staging,
+            )),
+            may_have_any_dirty_staging: Arc::new(AtomicTableNonEmptyHint::new(p.any_dirty_staging)),
+            may_have_pending_operations: Arc::new(AtomicTableNonEmptyHint::new(
+                p.pending_operations,
+            )),
+            may_have_transfer_sessions: Arc::new(AtomicTableNonEmptyHint::new(p.transfer_sessions)),
+            may_have_open_alert_incidents: Arc::new(AtomicTableNonEmptyHint::new(
+                p.open_alert_incidents,
+            )),
+            may_have_split_backups: Arc::new(AtomicTableNonEmptyHint::new(p.split_backups)),
+            may_have_mapped_names: Arc::new(AtomicTableNonEmptyHint::new(p.mapped_names)),
+            may_have_rejected_uploads: Arc::new(AtomicTableNonEmptyHint::new(p.rejected_uploads)),
+            may_have_pinned_items: Arc::new(AtomicTableNonEmptyHint::new(p.pinned_items)),
+        }
+    }
+
+    fn merge_probed_non_empty(&self, p: ProbedTableHints) {
+        if p.actionable_dirty_staging {
+            self.may_have_dirty_staging.mark_non_empty();
+        }
+        if p.any_dirty_staging {
+            self.may_have_any_dirty_staging.mark_non_empty();
+        }
+        if p.pending_operations {
+            self.may_have_pending_operations.mark_non_empty();
+        }
+        if p.transfer_sessions {
+            self.may_have_transfer_sessions.mark_non_empty();
+        }
+        if p.open_alert_incidents {
+            self.may_have_open_alert_incidents.mark_non_empty();
+        }
+        if p.split_backups {
+            self.may_have_split_backups.mark_non_empty();
+        }
+        if p.mapped_names {
+            self.may_have_mapped_names.mark_non_empty();
+        }
+        if p.rejected_uploads {
+            self.may_have_rejected_uploads.mark_non_empty();
+        }
+        if p.pinned_items {
+            self.may_have_pinned_items.mark_non_empty();
+        }
+    }
+}
+
+fn acquire_shared_table_hints(
+    canonical_db_path: PathBuf,
+    probed: ProbedTableHints,
+) -> Arc<SharedTableHints> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<SharedTableHints>>>> = OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(&canonical_db_path).and_then(Weak::upgrade) {
+        existing.merge_probed_non_empty(probed);
+        return existing;
+    }
+    let created = Arc::new(SharedTableHints::from_probed(probed));
+    map.insert(canonical_db_path, Arc::downgrade(&created));
+    created
 }
 
 /// Self-cleaning SQLite state store backed by `WAL` + `auto_vacuum = INCREMENTAL` with a dedicated
@@ -821,12 +916,16 @@ pub struct StateStore {
     pub(super) read_conns: Vec<Mutex<Connection>>,
     pub(super) next_read_conn: AtomicUsize,
     pub(super) db_path: Option<PathBuf>,
-    pub(super) may_have_dirty_staging: AtomicTableNonEmptyHint,
-    pub(super) may_have_pending_operations: AtomicTableNonEmptyHint,
-    pub(super) may_have_transfer_sessions: AtomicTableNonEmptyHint,
-    pub(super) may_have_open_alert_incidents: AtomicTableNonEmptyHint,
-    pub(super) may_have_split_backups: AtomicTableNonEmptyHint,
-    pub(super) may_have_mapped_names: AtomicTableNonEmptyHint,
+    _shared_hints: Arc<SharedTableHints>,
+    pub(super) may_have_dirty_staging: Arc<AtomicTableNonEmptyHint>,
+    pub(super) may_have_any_dirty_staging: Arc<AtomicTableNonEmptyHint>,
+    pub(super) may_have_pending_operations: Arc<AtomicTableNonEmptyHint>,
+    pub(super) may_have_transfer_sessions: Arc<AtomicTableNonEmptyHint>,
+    pub(super) may_have_open_alert_incidents: Arc<AtomicTableNonEmptyHint>,
+    pub(super) may_have_split_backups: Arc<AtomicTableNonEmptyHint>,
+    pub(super) may_have_mapped_names: Arc<AtomicTableNonEmptyHint>,
+    pub(super) may_have_rejected_uploads: Arc<AtomicTableNonEmptyHint>,
+    pub(super) may_have_pinned_items: Arc<AtomicTableNonEmptyHint>,
 }
 
 impl StateStore {
@@ -858,17 +957,32 @@ impl StateStore {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA_SQL)?;
+        let shared = Arc::new(SharedTableHints::from_probed(ProbedTableHints {
+            actionable_dirty_staging: false,
+            any_dirty_staging: false,
+            pending_operations: false,
+            transfer_sessions: false,
+            open_alert_incidents: false,
+            split_backups: false,
+            mapped_names: false,
+            rejected_uploads: false,
+            pinned_items: false,
+        }));
         let store = Self {
             conn: Mutex::new(conn),
             read_conns: Vec::new(),
             next_read_conn: AtomicUsize::new(0),
             db_path: None,
-            may_have_dirty_staging: AtomicTableNonEmptyHint::new(false),
-            may_have_pending_operations: AtomicTableNonEmptyHint::new(false),
-            may_have_transfer_sessions: AtomicTableNonEmptyHint::new(false),
-            may_have_open_alert_incidents: AtomicTableNonEmptyHint::new(false),
-            may_have_split_backups: AtomicTableNonEmptyHint::new(false),
-            may_have_mapped_names: AtomicTableNonEmptyHint::new(false),
+            may_have_dirty_staging: Arc::clone(&shared.may_have_dirty_staging),
+            may_have_any_dirty_staging: Arc::clone(&shared.may_have_any_dirty_staging),
+            may_have_pending_operations: Arc::clone(&shared.may_have_pending_operations),
+            may_have_transfer_sessions: Arc::clone(&shared.may_have_transfer_sessions),
+            may_have_open_alert_incidents: Arc::clone(&shared.may_have_open_alert_incidents),
+            may_have_split_backups: Arc::clone(&shared.may_have_split_backups),
+            may_have_mapped_names: Arc::clone(&shared.may_have_mapped_names),
+            may_have_rejected_uploads: Arc::clone(&shared.may_have_rejected_uploads),
+            may_have_pinned_items: Arc::clone(&shared.may_have_pinned_items),
+            _shared_hints: shared,
         };
         store.set_meta("schema_version", "3")?;
         Ok(store)
@@ -923,6 +1037,7 @@ impl StateStore {
         migrate_v2_lean_indexes_if_needed(&mut conn)?;
         migrate_v3_rejected_uploads_if_needed(&mut conn)?;
         migrate_v4_alert_incident_fingerprints_if_needed(&mut conn)?;
+        migrate_v6_drop_redundant_indexes_if_needed(&mut conn)?;
         conn.execute_batch(
             "INSERT INTO tracked_root_counts (sync_root_id, item_count)
              SELECT s.id, (SELECT COUNT(*) FROM tracked_items t WHERE t.sync_root_id = s.id)
@@ -951,7 +1066,6 @@ impl StateStore {
                 |r| r.get(0),
             )
             .unwrap_or(true);
-
         let has_split_backups: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM split_backups LIMIT 1);",
@@ -959,7 +1073,6 @@ impl StateStore {
                 |r| r.get(0),
             )
             .unwrap_or(true);
-
         let has_mapped_names: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM tracked_items WHERE remote_name IS NOT NULL LIMIT 1);",
@@ -967,6 +1080,64 @@ impl StateStore {
                 |r| r.get(0),
             )
             .unwrap_or(true);
+        let has_rejected_uploads: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM rejected_uploads LIMIT 1);",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        let has_pinned_items: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pinned_items LIMIT 1);",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        let has_any_dirty_staging: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM dirty_staging_files LIMIT 1);",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        let has_actionable_dirty_staging: bool = if has_any_dirty_staging {
+            conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM dirty_staging_files
+                    WHERE dirty_state IN ('pending_upload', 'uploading')
+                    LIMIT 1
+                );",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true)
+        } else {
+            false
+        };
+        let has_pending_operations: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_operations LIMIT 1);",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+
+        let canonical_key = fs::canonicalize(path).unwrap_or_else(|_| normalize_db_path(path));
+        let shared = acquire_shared_table_hints(
+            canonical_key,
+            ProbedTableHints {
+                actionable_dirty_staging: has_actionable_dirty_staging,
+                any_dirty_staging: has_any_dirty_staging,
+                pending_operations: has_pending_operations,
+                transfer_sessions: has_transfer_sessions,
+                open_alert_incidents: has_pending_alerts,
+                split_backups: has_split_backups,
+                mapped_names: has_mapped_names,
+                rejected_uploads: has_rejected_uploads,
+                pinned_items: has_pinned_items,
+            },
+        );
 
         let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut read_conns = Vec::with_capacity(SQLITE_READ_POOL_SIZE);
@@ -987,12 +1158,16 @@ impl StateStore {
             read_conns,
             next_read_conn: AtomicUsize::new(0),
             db_path: Some(path.to_path_buf()),
-            may_have_dirty_staging: AtomicTableNonEmptyHint::new(true),
-            may_have_pending_operations: AtomicTableNonEmptyHint::new(true),
-            may_have_transfer_sessions: AtomicTableNonEmptyHint::new(has_transfer_sessions),
-            may_have_open_alert_incidents: AtomicTableNonEmptyHint::new(has_pending_alerts),
-            may_have_split_backups: AtomicTableNonEmptyHint::new(has_split_backups),
-            may_have_mapped_names: AtomicTableNonEmptyHint::new(has_mapped_names),
+            may_have_dirty_staging: Arc::clone(&shared.may_have_dirty_staging),
+            may_have_any_dirty_staging: Arc::clone(&shared.may_have_any_dirty_staging),
+            may_have_pending_operations: Arc::clone(&shared.may_have_pending_operations),
+            may_have_transfer_sessions: Arc::clone(&shared.may_have_transfer_sessions),
+            may_have_open_alert_incidents: Arc::clone(&shared.may_have_open_alert_incidents),
+            may_have_split_backups: Arc::clone(&shared.may_have_split_backups),
+            may_have_mapped_names: Arc::clone(&shared.may_have_mapped_names),
+            may_have_rejected_uploads: Arc::clone(&shared.may_have_rejected_uploads),
+            may_have_pinned_items: Arc::clone(&shared.may_have_pinned_items),
+            _shared_hints: shared,
         };
         if store.get_meta("schema_version")?.as_deref() != Some("3") {
             store.set_meta("schema_version", "3")?;
@@ -1016,10 +1191,26 @@ impl StateStore {
         Ok(store)
     }
 
-    /// Lock-free hint returning `false` when `dirty_staging_files` has been verified empty and no
-    /// dirty staging mutations have occurred since.
+    /// Lock-free hint returning `false` when `dirty_staging_files` has no actionable
+    /// (`pending_upload` / `uploading`) rows and no dirty staging mutations have occurred since.
     pub fn may_have_dirty_staging(&self) -> bool {
         self.may_have_dirty_staging.may_have()
+    }
+
+    /// Lock-free hint returning `false` when `dirty_staging_files` is verified completely empty
+    /// (including `rejected` / `conflict` rows).
+    pub fn may_have_any_dirty_staging(&self) -> bool {
+        self.may_have_any_dirty_staging.may_have()
+    }
+
+    /// Lock-free hint returning `false` when `rejected_uploads` is verified empty.
+    pub fn may_have_rejected_uploads(&self) -> bool {
+        self.may_have_rejected_uploads.may_have()
+    }
+
+    /// Lock-free hint returning `false` when `pinned_items` is verified empty.
+    pub fn may_have_pinned_items(&self) -> bool {
+        self.may_have_pinned_items.may_have()
     }
 
     /// Lock-free hint returning `false` when `pending_operations` has been verified empty and no
@@ -1230,32 +1421,63 @@ impl StateStore {
         Ok(changed > 0)
     }
 
-    /// Lists all `(key, value)` pairs in `meta` whose key starts with `prefix` (ordered by `key`).
+    /// Lists all `(key, value)` pairs in `meta` whose key starts with `prefix` (ordered by `key`),
+    /// using an indexed primary-key range seek (`key >= prefix AND key < upper_bound`).
     pub fn list_meta_by_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, DbError> {
         let conn = self.lock_read_conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT key, value
-             FROM meta
-             WHERE substr(key, 1, length(?1)) = ?1
-             ORDER BY key ASC;",
-        )?;
-        let rows = stmt.query_map([prefix], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        if prefix.is_empty() {
+            let mut stmt = conn.prepare_cached("SELECT key, value FROM meta ORDER BY key ASC;")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else if let Some(upper) = utf8_prefix_upper_bound(prefix) {
+            let mut stmt = conn.prepare_cached(
+                "SELECT key, value
+                 FROM meta
+                 WHERE key >= ?1 AND key < ?2
+                 ORDER BY key ASC;",
+            )?;
+            let rows = stmt.query_map(params![prefix, upper], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT key, value
+                 FROM meta
+                 WHERE key >= ?1
+                 ORDER BY key ASC;",
+            )?;
+            let rows = stmt.query_map([prefix], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
         }
         Ok(out)
     }
 
-    /// Deletes all `meta` rows whose key starts with `prefix`, returning the count removed.
+    /// Deletes all `meta` rows whose key starts with `prefix`, returning the count removed,
+    /// using an indexed primary-key range seek (`key >= prefix AND key < upper_bound`).
     pub fn delete_meta_by_prefix(&self, prefix: &str) -> Result<usize, DbError> {
         let conn = self.lock_conn();
-        let changed = conn.execute(
-            "DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1;",
-            [prefix],
-        )?;
+        let changed = if prefix.is_empty() {
+            conn.execute("DELETE FROM meta;", [])?
+        } else if let Some(upper) = utf8_prefix_upper_bound(prefix) {
+            conn.execute(
+                "DELETE FROM meta WHERE key >= ?1 AND key < ?2;",
+                params![prefix, upper],
+            )?
+        } else {
+            conn.execute("DELETE FROM meta WHERE key >= ?1;", [prefix])?
+        };
         Ok(changed)
     }
 
@@ -1563,11 +1785,13 @@ impl StateStore {
                         }
                         removed_splits =
                             tx.execute("DELETE FROM split_backups WHERE sync_root_id = ?1;", [id])?;
-                        let _ = tx.execute(
-                            "DELETE FROM transfer_sessions
-                             WHERE sync_root_id = ?1 AND instr(rel_path, '#split:') > 0;",
-                            [id],
-                        )?;
+                        if self.may_have_transfer_sessions.may_have() {
+                            let _ = tx.execute(
+                                "DELETE FROM transfer_sessions
+                                 WHERE sync_root_id = ?1 AND instr(rel_path, '#split:') > 0;",
+                                [id],
+                            )?;
+                        }
                     }
                 }
                 if check_mapped {
@@ -1618,6 +1842,9 @@ impl StateStore {
         };
         if split_removed > 0 {
             self.refresh_split_backups_hint_under_writer_lock(&conn);
+            if self.may_have_transfer_sessions.may_have() {
+                self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
+            }
         }
         if mapped_removed > 0 || check_mapped {
             self.refresh_mapped_names_hint_under_writer_lock(&conn);
@@ -1752,8 +1979,10 @@ impl StateStore {
     /// Resets any `pending_operations` left in `running` or `preempted` state after a restart/crash
     /// back to `queued` (clearing any retry backoff) so pending work resumes cleanly on startup.
     pub fn reset_interrupted_pending_operations_on_startup(&self) -> Result<usize, DbError> {
+        if !self.may_have_pending_operations.may_have() {
+            return Ok(0);
+        }
         let conn = self.lock_conn();
-        let _hint = self.may_have_pending_operations.begin_write_guard();
         let now = format_utc(Utc::now());
         let n = conn.execute(
             "UPDATE pending_operations
@@ -1761,6 +1990,11 @@ impl StateStore {
              WHERE status IN ('running', 'preempted');",
             [&now],
         )?;
+        if n > 0 {
+            self.may_have_pending_operations.mark_non_empty();
+        } else {
+            self.refresh_pending_operations_hint_under_writer_lock(&conn);
+        }
         Ok(n)
     }
 
@@ -2085,6 +2319,9 @@ impl StateStore {
         dedup_key: &str,
         priority: i32,
     ) -> Result<usize, DbError> {
+        if !self.may_have_pending_operations.may_have() {
+            return Ok(0);
+        }
         let conn = self.lock_conn();
         let now = format_utc(Utc::now());
         let affected = conn.execute(
@@ -2105,10 +2342,11 @@ impl StateStore {
         &self,
         ordered_dedup_keys: &[(String, i32)],
     ) -> Result<usize, DbError> {
-        if ordered_dedup_keys.is_empty() {
+        if ordered_dedup_keys.is_empty() || !self.may_have_pending_operations.may_have() {
             return Ok(0);
         }
         let mut conn = self.lock_conn();
+        let mut _hint = None;
         let tx = conn.transaction()?;
         let now = format_utc(Utc::now());
         let mut moved = 0usize;
@@ -2130,6 +2368,7 @@ impl StateStore {
             let Some(op) = existing else {
                 continue;
             };
+            _hint.get_or_insert_with(|| self.may_have_pending_operations.begin_write_guard());
             tx.execute(
                 "DELETE FROM pending_operations
                  WHERE dedup_key = ?1 AND status IN ('queued', 'preempted');",
@@ -2185,6 +2424,9 @@ impl StateStore {
         max_priority: i32,
         now: DateTime<Utc>,
     ) -> Result<bool, DbError> {
+        if !self.may_have_pending_operations.may_have() {
+            return Ok(false);
+        }
         let conn = self.lock_read_conn();
         let now_str = format_utc(now);
         let found: Option<i64> = conn
@@ -2330,56 +2572,69 @@ impl StateStore {
         max_priority: i32,
         now: DateTime<Utc>,
     ) -> Result<Option<PendingOperation>, DbError> {
-        let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
-        let now_str = format_utc(now);
-
-        let next_id: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM pending_operations
-                 WHERE priority >= ?1
-                   AND priority <= ?2
-                   AND status IN ('queued', 'preempted')
-                   AND (not_before IS NULL OR not_before <= ?3)
-                 ORDER BY priority ASC,
-                          CASE status WHEN 'preempted' THEN 0 ELSE 1 END ASC,
-                          id ASC
-                 LIMIT 1;",
-                params![min_priority, max_priority, now_str],
-                |r| r.get(0),
-            )
-            .optional()?;
-
-        let Some(id) = next_id else {
-            tx.commit()?;
+        if !self.may_have_pending_operations.may_have() {
             return Ok(None);
+        }
+        let mut conn = self.lock_conn();
+        let claimed = {
+            let tx = conn.transaction()?;
+            let now_str = format_utc(now);
+
+            let next_id: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM pending_operations
+                     WHERE priority >= ?1
+                       AND priority <= ?2
+                       AND status IN ('queued', 'preempted')
+                       AND (not_before IS NULL OR not_before <= ?3)
+                     ORDER BY priority ASC,
+                              CASE status WHEN 'preempted' THEN 0 ELSE 1 END ASC,
+                              id ASC
+                     LIMIT 1;",
+                    params![min_priority, max_priority, now_str],
+                    |r| r.get(0),
+                )
+                .optional()?;
+
+            if let Some(id) = next_id {
+                tx.execute(
+                    "UPDATE pending_operations
+                     SET status = 'running',
+                         attempts = attempts + 1,
+                         not_before = NULL,
+                         updated_at = ?1
+                     WHERE id = ?2;",
+                    params![now_str, id],
+                )?;
+
+                let row = tx.query_row(
+                    "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
+                            status, attempts, not_before, last_error, created_at, updated_at
+                     FROM pending_operations WHERE id = ?1;",
+                    [id],
+                    |row| Ok(row_to_pending_operation(row)),
+                )??;
+                tx.commit()?;
+                Some(row)
+            } else {
+                tx.commit()?;
+                None
+            }
         };
-
-        tx.execute(
-            "UPDATE pending_operations
-             SET status = 'running',
-                 attempts = attempts + 1,
-                 not_before = NULL,
-                 updated_at = ?1
-             WHERE id = ?2;",
-            params![now_str, id],
-        )?;
-
-        let row = tx.query_row(
-            "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
-                    status, attempts, not_before, last_error, created_at, updated_at
-             FROM pending_operations WHERE id = ?1;",
-            [id],
-            |row| Ok(row_to_pending_operation(row)),
-        )??;
-        tx.commit()?;
-        Ok(Some(row))
+        if claimed.is_none() {
+            self.refresh_pending_operations_hint_under_writer_lock(&conn);
+        }
+        Ok(claimed)
     }
 
     /// Marks an active operation as `preempted` (reverting its attempt counter since cooperative
     /// preemption is not a failure) so it resumes automatically once higher-priority work finishes.
     pub fn mark_pending_operation_preempted(&self, id: i64) -> Result<(), DbError> {
+        if !self.may_have_pending_operations.may_have() {
+            return Ok(());
+        }
         let conn = self.lock_conn();
+        let _hint = self.may_have_pending_operations.begin_write_guard();
         let now = format_utc(Utc::now());
         conn.execute(
             "UPDATE pending_operations
@@ -2414,6 +2669,7 @@ impl StateStore {
         reset_attempts: bool,
     ) -> Result<(), DbError> {
         let conn = self.lock_conn();
+        let _hint = self.may_have_pending_operations.begin_write_guard();
         let now = format_utc(Utc::now());
         let nb = format_utc(not_before);
         if reset_attempts {
@@ -2444,8 +2700,14 @@ impl StateStore {
     /// Removes a completed (or permanently terminated) operation from `pending_operations` so the
     /// table stays at zero rows whenever the daemon is idle.
     pub fn complete_pending_operation(&self, id: i64) -> Result<bool, DbError> {
+        if !self.may_have_pending_operations.may_have() {
+            return Ok(false);
+        }
         let conn = self.lock_conn();
         let n = conn.execute("DELETE FROM pending_operations WHERE id = ?1;", [id])?;
+        if n > 0 {
+            self.refresh_pending_operations_hint_under_writer_lock(&conn);
+        }
         Ok(n > 0)
     }
 
@@ -2454,6 +2716,9 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<usize, DbError> {
+        if !self.may_have_pending_operations.may_have() {
+            return Ok(0);
+        }
         let conn = self.lock_conn();
         let n = conn.execute(
             "DELETE FROM pending_operations
@@ -2462,11 +2727,17 @@ impl StateStore {
                AND status IN ('queued', 'preempted');",
             params![sync_root_id, OP_PRIORITY_INTERACTIVE],
         )?;
+        if n > 0 {
+            self.refresh_pending_operations_hint_under_writer_lock(&conn);
+        }
         Ok(n)
     }
 
     /// Returns up to `limit` pending operations ordered by priority and scheduling order.
     pub fn list_pending_operations(&self, limit: usize) -> Result<Vec<PendingOperation>, DbError> {
+        if limit == 0 || !self.may_have_pending_operations.may_have() {
+            return Ok(Vec::new());
+        }
         let token = self.may_have_pending_operations.begin_read();
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
@@ -2483,7 +2754,7 @@ impl StateStore {
         for r in rows {
             out.push(r??);
         }
-        if limit > 0 && out.is_empty() {
+        if out.is_empty() {
             self.may_have_pending_operations.clear_if_unchanged(token);
         }
         Ok(out)
@@ -2491,12 +2762,28 @@ impl StateStore {
 
     /// Counts all currently queued/preempted operations (excluding any single `running` row).
     pub fn count_queued_pending_operations(&self) -> Result<usize, DbError> {
+        if !self.may_have_pending_operations.may_have() {
+            return Ok(0);
+        }
+        let token = self.may_have_pending_operations.begin_read();
         let conn = self.lock_read_conn();
         let n: i64 = conn.query_row(
             "SELECT COUNT(*) FROM pending_operations WHERE status IN ('queued', 'preempted');",
             [],
             |r| r.get(0),
         )?;
+        if n == 0 {
+            let any_row: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_operations LIMIT 1);",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(true);
+            if !any_row {
+                self.may_have_pending_operations.clear_if_unchanged(token);
+            }
+        }
         Ok(n.max(0) as usize)
     }
 
@@ -2505,6 +2792,10 @@ impl StateStore {
         &self,
         max_priority: i32,
     ) -> Result<bool, DbError> {
+        if !self.may_have_pending_operations.may_have() {
+            return Ok(false);
+        }
+        let token = self.may_have_pending_operations.begin_read();
         let conn = self.lock_read_conn();
         let exists: Option<i64> = conn
             .query_row(
@@ -2515,6 +2806,18 @@ impl StateStore {
                 |r| r.get(0),
             )
             .optional()?;
+        if exists.is_none() {
+            let any_row: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_operations LIMIT 1);",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(true);
+            if !any_row {
+                self.may_have_pending_operations.clear_if_unchanged(token);
+            }
+        }
         Ok(exists.is_some())
     }
 
@@ -2524,6 +2827,10 @@ impl StateStore {
         &self,
         max_priority: i32,
     ) -> Result<Option<String>, DbError> {
+        if !self.may_have_pending_operations.may_have() {
+            return Ok(None);
+        }
+        let token = self.may_have_pending_operations.begin_read();
         let conn = self.lock_read_conn();
         let next: Option<String> = conn
             .query_row(
@@ -2536,7 +2843,33 @@ impl StateStore {
             )
             .optional()?
             .flatten();
+        if next.is_none() {
+            let any_row: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_operations LIMIT 1);",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(true);
+            if !any_row {
+                self.may_have_pending_operations.clear_if_unchanged(token);
+            }
+        }
         Ok(next)
+    }
+
+    pub(super) fn refresh_pending_operations_hint_under_writer_lock(&self, conn: &Connection) {
+        let token = self.may_have_pending_operations.begin_read();
+        let any_left: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_operations LIMIT 1);",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        if !any_left {
+            self.may_have_pending_operations.clear_if_unchanged(token);
+        }
     }
 
     /// Returns `(sync_root_id, pending_rel_paths)` for any enabled disk root that has `tracked_items`
@@ -2586,6 +2919,26 @@ fn row_to_pending_operation(row: &rusqlite::Row<'_>) -> Result<PendingOperation,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
     })
+}
+
+/// Computes the tightest exclusive UTF-8 upper bound for `prefix` under SQLite's `BINARY`
+/// collation (`s.starts_with(prefix) <==> prefix <= s && s < upper`). Returns `None` when
+/// `prefix` is empty or consists solely of `'\u{10FFFF}'` scalar values.
+pub(super) fn utf8_prefix_upper_bound(prefix: &str) -> Option<String> {
+    for (byte_idx, ch) in prefix.char_indices().rev() {
+        let code = ch as u32;
+        if code == 0x10_FFFF {
+            continue;
+        }
+        let next_code = if code == 0xD7FF { 0xE000 } else { code + 1 };
+        if let Some(next_ch) = char::from_u32(next_code) {
+            let mut upper = String::with_capacity(byte_idx + next_ch.len_utf8());
+            upper.push_str(&prefix[..byte_idx]);
+            upper.push(next_ch);
+            return Some(upper);
+        }
+    }
+    None
 }
 
 pub fn format_utc(dt: DateTime<Utc>) -> String {

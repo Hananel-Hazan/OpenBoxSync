@@ -494,20 +494,7 @@ impl StateStore {
         let sub_ignores_by_dir = load_sub_ignores_by_dir(root_dir, &base_ignore, &sub_bi_dirs);
 
         let lookup_active_filter = |rel_path: &str| -> &IgnoreFilter {
-            if sub_ignores_by_dir.is_empty() {
-                &base_ignore
-            } else {
-                let mut cur = rel_path;
-                let mut found: Option<&IgnoreFilter> = None;
-                while let Some((anc, _)) = cur.rsplit_once('/') {
-                    if let Some(f) = sub_ignores_by_dir.get(anc) {
-                        found = Some(f);
-                        break;
-                    }
-                    cur = anc;
-                }
-                found.unwrap_or(&base_ignore)
-            }
+            lookup_ancestor_ignore(&sub_ignores_by_dir, rel_path, &base_ignore)
         };
 
         // Pre-seed detected custom-named Python (`pyvenv.cfg`), Conda (`conda-meta`), and
@@ -633,26 +620,41 @@ impl StateStore {
         let mut untracked_folders = 0usize;
         let mut untracked_bytes = 0u64;
         let mut sample_paths = Vec::with_capacity(to_untrack.len().min(15));
-        let check_splits = self.may_have_split_backups.may_have();
-
         let mut conn = self.lock_conn();
+        let check_splits = self.may_have_split_backups.may_have();
+        let check_rejected = self.may_have_rejected_uploads.may_have();
+        let check_sessions = self.may_have_transfer_sessions.may_have();
         let mut split_removed = 0usize;
+        let mut rejected_removed = 0usize;
+        let mut sessions_removed = 0usize;
         {
             let tx = conn.transaction()?;
             {
                 let mut del_item_stmt = tx.prepare_cached(
                     "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
                 )?;
-                let mut del_rej_stmt = tx.prepare_cached(
-                    "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                )?;
-                let mut del_sess_stmt = tx.prepare_cached(
-                    "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                )?;
-                let mut del_split_sess_stmt = tx.prepare_cached(
-                    "DELETE FROM transfer_sessions
-                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                )?;
+                let mut del_rej_stmt = if check_rejected {
+                    Some(tx.prepare_cached(
+                        "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    )?)
+                } else {
+                    None
+                };
+                let mut del_sess_stmt = if check_sessions {
+                    Some(tx.prepare_cached(
+                        "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    )?)
+                } else {
+                    None
+                };
+                let mut del_split_sess_stmt = if check_sessions && check_splits {
+                    Some(tx.prepare_cached(
+                        "DELETE FROM transfer_sessions
+                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                    )?)
+                } else {
+                    None
+                };
                 let mut del_split_by_folder_stmt = if check_splits {
                     Some(tx.prepare_cached(
                         "DELETE FROM split_backups WHERE split_folder_box_id = ?1;",
@@ -670,13 +672,19 @@ impl StateStore {
 
                 for (box_id, rel_path, item_type, bytes) in &to_untrack {
                     let removed = del_item_stmt.execute(params![box_id, sync_root_id])?;
-                    let _ = del_rej_stmt.execute(params![sync_root_id, rel_path]);
-                    let _ = del_sess_stmt.execute(params![sync_root_id, rel_path]);
+                    if let Some(ref mut rs) = del_rej_stmt {
+                        rejected_removed += rs.execute(params![sync_root_id, rel_path])?;
+                    }
+                    if let Some(ref mut ss) = del_sess_stmt {
+                        sessions_removed += ss.execute(params![sync_root_id, rel_path])?;
+                    }
                     if check_splits {
-                        let split_lo = format!("{rel_path}#split:");
-                        let split_hi = format!("{rel_path}#split;");
-                        let _ =
-                            del_split_sess_stmt.execute(params![sync_root_id, split_lo, split_hi]);
+                        if let Some(ref mut sss) = del_split_sess_stmt {
+                            let split_lo = format!("{rel_path}#split:");
+                            let split_hi = format!("{rel_path}#split;");
+                            sessions_removed +=
+                                sss.execute(params![sync_root_id, split_lo, split_hi])?;
+                        }
                         if let Some(ref mut ss) = del_split_by_folder_stmt {
                             split_removed += ss.execute([box_id])?;
                         }
@@ -696,13 +704,18 @@ impl StateStore {
                         }
                     }
                 }
-                for rej_rel in &stale_rejected_rels {
-                    let _ = del_rej_stmt.execute(params![sync_root_id, rej_rel]);
+                if let Some(ref mut rs) = del_rej_stmt {
+                    for rej_rel in &stale_rejected_rels {
+                        rejected_removed += rs.execute(params![sync_root_id, rej_rel])?;
+                    }
                 }
                 for split_rel in &stale_split_rels {
-                    let split_lo = format!("{split_rel}#split:");
-                    let split_hi = format!("{split_rel}#split;");
-                    let _ = del_split_sess_stmt.execute(params![sync_root_id, split_lo, split_hi]);
+                    if let Some(ref mut sss) = del_split_sess_stmt {
+                        let split_lo = format!("{split_rel}#split:");
+                        let split_hi = format!("{split_rel}#split;");
+                        sessions_removed +=
+                            sss.execute(params![sync_root_id, split_lo, split_hi])?;
+                    }
                     if let Some(ref mut ss) = del_split_by_rel_stmt {
                         split_removed += ss.execute(params![sync_root_id, split_rel])?;
                     }
@@ -712,6 +725,15 @@ impl StateStore {
         }
         if split_removed > 0 {
             self.refresh_split_backups_hint_under_writer_lock(&conn);
+        }
+        if rejected_removed > 0 {
+            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
+        }
+        if sessions_removed > 0 {
+            self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
+        }
+        if (untracked_files + untracked_folders) > 0 && self.may_have_mapped_names.may_have() {
+            self.refresh_mapped_names_hint_under_writer_lock(&conn);
         }
 
         let reclaimed_pages = if untracked_files + untracked_folders > 0 {
@@ -783,8 +805,8 @@ impl StateStore {
                 root_rows.push((item_type, rel_path, size));
             }
 
-            let mut draft_sub_ignores: Vec<(String, IgnoreFilter)> = Vec::new();
-            let mut cur_sub_ignores: Vec<(String, IgnoreFilter)> = Vec::new();
+            let mut draft_sub_ignores: HashMap<String, IgnoreFilter> = HashMap::new();
+            let mut cur_sub_ignores: HashMap<String, IgnoreFilter> = HashMap::new();
             if let Some(ref rd) = root_dir_opt {
                 let mut sub_bi_dirs: Vec<String> = Vec::new();
                 for (it, rel, _) in &root_rows {
@@ -815,32 +837,17 @@ impl StateStore {
                     if let Ok(content) =
                         fs::read_to_string(rd.join(&dir_rel).join(BOXIGNORE_FILENAME))
                     {
-                        let mut d_inh = draft_sub_ignores
-                            .iter()
-                            .rev()
-                            .find(|(anc, _)| {
-                                dir_rel
-                                    .strip_prefix(anc.as_str())
-                                    .is_some_and(|rest| rest.starts_with('/'))
-                            })
-                            .map(|(_, f)| f.clone())
-                            .unwrap_or_else(|| draft_base_filter.clone());
+                        let mut d_inh =
+                            lookup_ancestor_ignore(&draft_sub_ignores, &dir_rel, draft_base_filter)
+                                .clone();
                         d_inh.add_boxignore_file(&dir_rel, &content);
-                        draft_sub_ignores.push((dir_rel.clone(), d_inh));
+                        draft_sub_ignores.insert(dir_rel.clone(), d_inh);
 
                         if let Some(ref cb) = cur_base_opt {
-                            let mut c_inh = cur_sub_ignores
-                                .iter()
-                                .rev()
-                                .find(|(anc, _)| {
-                                    dir_rel
-                                        .strip_prefix(anc.as_str())
-                                        .is_some_and(|rest| rest.starts_with('/'))
-                                })
-                                .map(|(_, f)| f.clone())
-                                .unwrap_or_else(|| cb.clone());
+                            let mut c_inh =
+                                lookup_ancestor_ignore(&cur_sub_ignores, &dir_rel, cb).clone();
                             c_inh.add_boxignore_file(&dir_rel, &content);
-                            cur_sub_ignores.push((dir_rel, c_inh));
+                            cur_sub_ignores.insert(dir_rel, c_inh);
                         }
                     }
                 }
@@ -859,16 +866,8 @@ impl StateStore {
 
             for (item_type, rel_path, size) in root_rows {
                 let is_dir = item_type == ItemType::Folder;
-                let draft_eff = draft_sub_ignores
-                    .iter()
-                    .rev()
-                    .find(|(anc, _)| {
-                        rel_path
-                            .strip_prefix(anc.as_str())
-                            .is_some_and(|rest| rest.starts_with('/'))
-                    })
-                    .map(|(_, f)| f)
-                    .unwrap_or(draft_base_filter);
+                let draft_eff =
+                    lookup_ancestor_ignore(&draft_sub_ignores, &rel_path, draft_base_filter);
                 let mut draft_ignored = draft_eff.should_ignore_local(&rel_path, is_dir)
                     || has_anc(&rel_path, &draft_env_dirs);
                 if !draft_ignored && is_dir && draft_eff.skips_detected_python_conda_envs() {
@@ -884,16 +883,7 @@ impl StateStore {
                     continue;
                 }
                 if let Some(ref cb) = cur_base_opt {
-                    let cur_eff = cur_sub_ignores
-                        .iter()
-                        .rev()
-                        .find(|(anc, _)| {
-                            rel_path
-                                .strip_prefix(anc.as_str())
-                                .is_some_and(|rest| rest.starts_with('/'))
-                        })
-                        .map(|(_, f)| f)
-                        .unwrap_or(cb);
+                    let cur_eff = lookup_ancestor_ignore(&cur_sub_ignores, &rel_path, cb);
                     let mut cur_ignored = cur_eff.should_ignore_local(&rel_path, is_dir)
                         || has_anc(&rel_path, &cur_env_dirs);
                     if !cur_ignored && is_dir && cur_eff.skips_detected_python_conda_envs() {
@@ -1326,6 +1316,24 @@ pub(super) fn load_global_ignore_config_conn(
     })
 }
 
+fn lookup_ancestor_ignore<'a>(
+    sub_ignores_by_dir: &'a HashMap<String, IgnoreFilter>,
+    rel_path: &str,
+    base_ignore: &'a IgnoreFilter,
+) -> &'a IgnoreFilter {
+    if sub_ignores_by_dir.is_empty() {
+        return base_ignore;
+    }
+    let mut cur = rel_path;
+    while let Some((anc, _)) = cur.rsplit_once('/') {
+        if let Some(f) = sub_ignores_by_dir.get(anc) {
+            return f;
+        }
+        cur = anc;
+    }
+    base_ignore
+}
+
 fn load_sub_ignores_by_dir(
     root_dir: &Path,
     base_ignore: &IgnoreFilter,
@@ -1334,18 +1342,8 @@ fn load_sub_ignores_by_dir(
     let mut sub_ignores_by_dir: HashMap<String, IgnoreFilter> = HashMap::new();
     for dir_rel in sub_bi_dirs {
         if let Ok(content) = fs::read_to_string(root_dir.join(dir_rel).join(BOXIGNORE_FILENAME)) {
-            let mut inherited = {
-                let mut cur = dir_rel.as_str();
-                let mut found: Option<&IgnoreFilter> = None;
-                while let Some((anc, _)) = cur.rsplit_once('/') {
-                    if let Some(f) = sub_ignores_by_dir.get(anc) {
-                        found = Some(f);
-                        break;
-                    }
-                    cur = anc;
-                }
-                found.cloned().unwrap_or_else(|| base_ignore.clone())
-            };
+            let mut inherited =
+                lookup_ancestor_ignore(&sub_ignores_by_dir, dir_rel, base_ignore).clone();
             inherited.add_boxignore_file(dir_rel, &content);
             sub_ignores_by_dir.insert(dir_rel.clone(), inherited);
         }

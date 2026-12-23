@@ -401,6 +401,7 @@ impl StateStore {
         entry: &NewRejectedUpload,
     ) -> Result<RejectedUpload, DbError> {
         let conn = self.lock_conn();
+        let _hint = self.may_have_rejected_uploads.begin_write_guard();
         let now = format_utc(Utc::now());
         let signature =
             format_rejection_signature(entry.item_type, entry.size, entry.mtime_ns, entry.reason);
@@ -449,6 +450,7 @@ impl StateStore {
         }
         let now = format_utc(Utc::now());
         let mut conn = self.lock_conn();
+        let _hint = self.may_have_rejected_uploads.begin_write_guard();
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -495,23 +497,29 @@ impl StateStore {
         sync_root_id: i64,
         rel_paths: &[String],
     ) -> Result<usize, DbError> {
-        if rel_paths.is_empty() {
+        if rel_paths.is_empty() || !self.may_have_rejected_uploads.may_have() {
             return Ok(0);
         }
         let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
-        let mut removed = 0usize;
-        {
-            let mut stmt = tx.prepare_cached(
-                "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
-            )?;
-            for rel_path in rel_paths {
-                if stmt.execute(params![sync_root_id, rel_path])? > 0 {
-                    removed += 1;
+        let removed = {
+            let tx = conn.transaction()?;
+            let mut removed = 0usize;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                )?;
+                for rel_path in rel_paths {
+                    if stmt.execute(params![sync_root_id, rel_path])? > 0 {
+                        removed += 1;
+                    }
                 }
             }
+            tx.commit()?;
+            removed
+        };
+        if removed > 0 {
+            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
         }
-        tx.commit()?;
         Ok(removed)
     }
 
@@ -520,6 +528,9 @@ impl StateStore {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<Option<RejectedUpload>, DbError> {
+        if !self.may_have_rejected_uploads.may_have() {
+            return Ok(None);
+        }
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
@@ -539,6 +550,9 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<Vec<RejectedUpload>, DbError> {
+        if !self.may_have_rejected_uploads.may_have() {
+            return Ok(Vec::new());
+        }
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
@@ -560,6 +574,9 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<Vec<RejectedUpload>, DbError> {
+        if !self.may_have_rejected_uploads.may_have() {
+            return Ok(Vec::new());
+        }
         let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
             return self.list_rejected_uploads_for_root(sync_root_id);
         };
@@ -594,6 +611,10 @@ impl StateStore {
     }
 
     pub fn list_all_rejected_uploads(&self) -> Result<Vec<RejectedUpload>, DbError> {
+        if !self.may_have_rejected_uploads.may_have() {
+            return Ok(Vec::new());
+        }
+        let token = self.may_have_rejected_uploads.begin_read();
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
@@ -606,6 +627,9 @@ impl StateStore {
         while let Some(row) = rows.next()? {
             out.push(row_to_rejected_upload(row)?);
         }
+        if out.is_empty() {
+            self.may_have_rejected_uploads.clear_if_unchanged(token);
+        }
         Ok(out)
     }
 
@@ -613,6 +637,10 @@ impl StateStore {
         &self,
         limit: usize,
     ) -> Result<Vec<RejectedUpload>, DbError> {
+        if limit == 0 || !self.may_have_rejected_uploads.may_have() {
+            return Ok(Vec::new());
+        }
+        let token = self.may_have_rejected_uploads.begin_read();
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
@@ -626,12 +654,23 @@ impl StateStore {
         while let Some(row) = rows.next()? {
             out.push(row_to_rejected_upload(row)?);
         }
+        if out.is_empty() {
+            self.may_have_rejected_uploads.clear_if_unchanged(token);
+        }
         Ok(out)
     }
 
     pub fn count_rejected_uploads(&self) -> Result<i64, DbError> {
+        if !self.may_have_rejected_uploads.may_have() {
+            return Ok(0);
+        }
+        let token = self.may_have_rejected_uploads.begin_read();
         let conn = self.lock_read_conn();
-        Ok(conn.query_row("SELECT COUNT(*) FROM rejected_uploads;", [], |r| r.get(0))?)
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM rejected_uploads;", [], |r| r.get(0))?;
+        if n == 0 {
+            self.may_have_rejected_uploads.clear_if_unchanged(token);
+        }
+        Ok(n)
     }
 
     /// Returns path-free counts of `rejected_uploads` grouped by `reason` (e.g. `invalid_name`,
@@ -639,6 +678,10 @@ impl StateStore {
     pub fn count_rejected_uploads_by_reason(
         &self,
     ) -> Result<std::collections::BTreeMap<String, usize>, DbError> {
+        if !self.may_have_rejected_uploads.may_have() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let token = self.may_have_rejected_uploads.begin_read();
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT reason, COUNT(*) FROM rejected_uploads GROUP BY reason ORDER BY reason ASC;",
@@ -652,11 +695,17 @@ impl StateStore {
                 out.insert(reason, count as usize);
             }
         }
+        if out.is_empty() {
+            self.may_have_rejected_uploads.clear_if_unchanged(token);
+        }
         Ok(out)
     }
 
     /// Returns `true` if `sync_root_id` has at least one row in `rejected_uploads` (`O(1)` indexed probe).
     pub fn has_rejected_uploads_for_root(&self, sync_root_id: i64) -> Result<bool, DbError> {
+        if !self.may_have_rejected_uploads.may_have() {
+            return Ok(false);
+        }
         let conn = self.lock_read_conn();
         let mut stmt =
             conn.prepare_cached("SELECT 1 FROM rejected_uploads WHERE sync_root_id = ?1 LIMIT 1;")?;
@@ -669,20 +718,32 @@ impl StateStore {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<bool, DbError> {
+        if !self.may_have_rejected_uploads.may_have() {
+            return Ok(false);
+        }
         let conn = self.lock_conn();
         let changed = conn.execute(
             "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
             params![sync_root_id, rel_path],
         )?;
+        if changed > 0 {
+            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
+        }
         Ok(changed > 0)
     }
 
     pub fn clear_rejected_uploads_for_root(&self, sync_root_id: i64) -> Result<usize, DbError> {
+        if !self.may_have_rejected_uploads.may_have() {
+            return Ok(0);
+        }
         let conn = self.lock_conn();
         let changed = conn.execute(
             "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
             [sync_root_id],
         )?;
+        if changed > 0 {
+            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
+        }
         Ok(changed)
     }
 
@@ -693,25 +754,51 @@ impl StateStore {
         sync_root_id: i64,
         reason: UploadRejectionReason,
     ) -> Result<Vec<String>, DbError> {
+        if !self.may_have_rejected_uploads.may_have() {
+            return Ok(Vec::new());
+        }
         let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
-        let rel_paths: Vec<String> = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT rel_path FROM rejected_uploads WHERE sync_root_id = ?1 AND reason = ?2;",
-            )?;
-            let rows = stmt.query_map(params![sync_root_id, reason.as_str()], |row| {
-                row.get::<_, String>(0)
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
+        let rel_paths = {
+            let tx = conn.transaction()?;
+            let rel_paths: Vec<String> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT rel_path FROM rejected_uploads WHERE sync_root_id = ?1 AND reason = ?2;",
+                )?;
+                let rows = stmt.query_map(params![sync_root_id, reason.as_str()], |row| {
+                    row.get::<_, String>(0)
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            if !rel_paths.is_empty() {
+                tx.execute(
+                    "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND reason = ?2;",
+                    params![sync_root_id, reason.as_str()],
+                )?;
+            }
+            tx.commit()?;
+            rel_paths
         };
         if !rel_paths.is_empty() {
-            tx.execute(
-                "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND reason = ?2;",
-                params![sync_root_id, reason.as_str()],
-            )?;
+            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
         }
-        tx.commit()?;
         Ok(rel_paths)
+    }
+
+    pub(super) fn refresh_rejected_uploads_hint_under_writer_lock(
+        &self,
+        conn: &rusqlite::Connection,
+    ) {
+        let token = self.may_have_rejected_uploads.begin_read();
+        let any_left: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM rejected_uploads LIMIT 1);",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        if !any_left {
+            self.may_have_rejected_uploads.clear_if_unchanged(token);
+        }
     }
 
     /// Fast startup sweep that cleans legacy pre-v0.6.3 raw-HTML `403 Forbidden` Box WAF error
@@ -719,7 +806,7 @@ impl StateStore {
     /// wording without altering `signature`, `size`, `mtime_ns`, or `created_at`.
     /// `O(1)` no-op when `rejected_uploads` is empty.
     pub fn sanitize_legacy_html_rejected_uploads(&self) -> Result<usize, DbError> {
-        if self.count_rejected_uploads()? == 0 {
+        if !self.may_have_rejected_uploads.may_have() || self.count_rejected_uploads()? == 0 {
             return Ok(0);
         }
         let mut conn = self.lock_conn();
@@ -1071,8 +1158,13 @@ impl StateStore {
         incident_key: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, DbError> {
+        if !self.may_have_open_alert_incidents.may_have() {
+            return Ok(false);
+        }
         let conn = self.lock_conn();
-        let write_guard = self.may_have_open_alert_incidents.begin_write_guard();
+        if !self.may_have_open_alert_incidents.may_have() {
+            return Ok(false);
+        }
         let now_str = format_utc(now);
         let changed = conn.execute(
             "UPDATE alert_incidents
@@ -1087,7 +1179,6 @@ impl StateStore {
         )?;
         if changed > 0 {
             prune_resolved_alert_incidents_conn(&conn)?;
-            drop(write_guard);
             refresh_alert_hint_under_writer_lock(&conn, &self.may_have_open_alert_incidents);
         }
         Ok(changed > 0)
@@ -1104,12 +1195,16 @@ impl StateStore {
             return Ok(0);
         }
         let conn = self.lock_conn();
-        let write_guard = self.may_have_open_alert_incidents.begin_write_guard();
+        if !self.may_have_open_alert_incidents.may_have() {
+            return Ok(0);
+        }
         let mut stmt =
             conn.prepare_cached("SELECT incident_key FROM alert_incidents WHERE status = 'open';")?;
         let mut rows = stmt.query([])?;
+        let mut saw_any_open = false;
         let mut to_resolve = Vec::new();
         while let Some(row) = rows.next()? {
+            saw_any_open = true;
             let key: String = row.get(0)?;
             if key.starts_with(prefix) && !active_keys.contains(&key) {
                 to_resolve.push(key);
@@ -1119,7 +1214,9 @@ impl StateStore {
         drop(stmt);
 
         if to_resolve.is_empty() {
-            drop(write_guard);
+            if !saw_any_open {
+                refresh_alert_hint_under_writer_lock(&conn, &self.may_have_open_alert_incidents);
+            }
             return Ok(0);
         }
         let now_str = format_utc(now);
@@ -1140,7 +1237,6 @@ impl StateStore {
         }
         if resolved > 0 {
             prune_resolved_alert_incidents_conn(&conn)?;
-            drop(write_guard);
             refresh_alert_hint_under_writer_lock(&conn, &self.may_have_open_alert_incidents);
         }
         Ok(resolved)
@@ -1229,7 +1325,7 @@ impl StateStore {
         include_resolved: bool,
         limit: usize,
     ) -> Result<Vec<AlertIncident>, DbError> {
-        if limit == 0 {
+        if limit == 0 || (!include_resolved && !self.may_have_open_alert_incidents.may_have()) {
             return Ok(Vec::new());
         }
         let conn = self.lock_read_conn();
@@ -1379,6 +1475,9 @@ impl StateStore {
     /// daily consolidated reminders (while preserving explicit user `--until-changed` acks where
     /// `auto_quiet_after_initial = 0` and preserving explicit timed snoozes).
     pub fn clear_legacy_auto_quiet_incidents(&self, now: DateTime<Utc>) -> Result<usize, DbError> {
+        if !self.may_have_open_alert_incidents.may_have() {
+            return Ok(0);
+        }
         let conn = self.lock_conn();
         let now_str = format_utc(now);
         let resume_due_str = format_utc(now + Duration::seconds(60));
@@ -1574,7 +1673,7 @@ impl StateStore {
             }
         }
 
-        {
+        if self.may_have_rejected_uploads.may_have() {
             let mut stmt = conn.prepare_cached(
                 "SELECT sync_root_id, COUNT(*)
                  FROM rejected_uploads
@@ -2164,6 +2263,7 @@ fn refresh_alert_hint_under_writer_lock(
     conn: &rusqlite::Connection,
     hint: &super::AtomicTableNonEmptyHint,
 ) {
+    let token = hint.begin_read();
     let still_pending: bool = conn
         .query_row(
             "SELECT EXISTS(
@@ -2177,7 +2277,7 @@ fn refresh_alert_hint_under_writer_lock(
         )
         .unwrap_or(true);
     if !still_pending {
-        hint.clear_under_writer_lock();
+        hint.clear_if_unchanged(token);
     }
 }
 

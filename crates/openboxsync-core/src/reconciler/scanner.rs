@@ -1070,6 +1070,10 @@ where
     }
 
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    case_collisions.sort_by(|a, b| a.skipped_rel_path.cmp(&b.skipped_rel_path));
+    invalid_names.sort_by(|a, b| a.skipped_rel_path.cmp(&b.skipped_rel_path));
+    unreadable_prefixes.sort();
+    unreadable_prefixes.dedup();
     Ok(SubtreeProbeResult::Small(LocalScanOutput {
         entries,
         case_collisions,
@@ -1177,6 +1181,9 @@ fn inspect_raw_dir_child(
 ) -> Result<Option<RawDirChild>, ReconcileError> {
     // Fast `d_type` pre-filter from `readdir`: skips symlinks, special files, and `.boxignore`d
     // items (and avoids `lstat` on non-POSIX-inode directories like NTFS-3G / VeraCrypt).
+    // Remember which `is_dir` branch was already evaluated so we never re-run the identical
+    // ignore rules (and `.nobackup` / `CACHEDIR.TAG` / venv disk probes!) after `symlink_metadata`.
+    let mut checked_ignore_is_dir: Option<bool> = None;
     if let Ok(ft) = child.file_type() {
         if ft.is_symlink() {
             return Ok(None);
@@ -1192,6 +1199,7 @@ fn inspect_raw_dir_child(
         } {
             return Ok(None);
         }
+        checked_ignore_is_dir = Some(is_dir);
         if is_dir && !trust_posix_inodes {
             return Ok(Some(RawDirChild {
                 full_path,
@@ -1233,11 +1241,13 @@ fn inspect_raw_dir_child(
     if !is_dir && !meta.is_file() {
         return Ok(None);
     }
-    if if is_dir {
-        dir_ignore.should_ignore_local_dir_on_disk(&rel_path, &full_path)
-    } else {
-        dir_ignore.should_ignore_local(&rel_path, false)
-    } {
+    if checked_ignore_is_dir != Some(is_dir)
+        && if is_dir {
+            dir_ignore.should_ignore_local_dir_on_disk(&rel_path, &full_path)
+        } else {
+            dir_ignore.should_ignore_local(&rel_path, false)
+        }
+    {
         return Ok(None);
     }
 
@@ -1264,6 +1274,11 @@ fn inspect_raw_dir_child(
     }))
 }
 
+enum CaseBucket {
+    One(RawDirChild),
+    Many(Vec<RawDirChild>),
+}
+
 pub(super) fn filter_read_dir_entries_with_lookup_and_policy<F, R>(
     mut children: Vec<fs::DirEntry>,
     dir_rel: &str,
@@ -1282,10 +1297,10 @@ where
     } = policy;
     let mut unreadable = Vec::new();
     let mut invalid_names = Vec::new();
-    children.sort_by_key(|e| e.file_name());
+    children.sort_by_cached_key(|e| e.file_name());
 
-    let mut by_case_key: BTreeMap<String, Vec<RawDirChild>> = BTreeMap::new();
-    let mut kept = Vec::new();
+    let mut by_case_key: HashMap<String, CaseBucket> = HashMap::with_capacity(children.len());
+    let mut kept = Vec::with_capacity(children.len());
     let mut invalid_safe_map_candidates: Vec<RawDirChild> = Vec::new();
 
     for child in children {
@@ -1383,25 +1398,46 @@ where
             trust_posix_inodes,
             &mut unreadable,
         )? {
-            let case_key = raw_child.snap.name.to_lowercase();
-            by_case_key.entry(case_key).or_default().push(raw_child);
+            let case_key = if raw_child.snap.name.is_ascii() {
+                raw_child.snap.name.to_ascii_lowercase()
+            } else {
+                raw_child.snap.name.to_lowercase()
+            };
+            match by_case_key.entry(case_key) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(CaseBucket::One(raw_child));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    let bucket = o.get_mut();
+                    if let CaseBucket::Many(vec) = bucket {
+                        vec.push(raw_child);
+                    } else {
+                        let prev =
+                            std::mem::replace(bucket, CaseBucket::Many(Vec::with_capacity(2)));
+                        if let (CaseBucket::One(first), CaseBucket::Many(vec)) = (prev, bucket) {
+                            vec.push(first);
+                            vec.push(raw_child);
+                        }
+                    }
+                }
+            }
         }
     }
 
     let mut collisions = Vec::new();
     let mut deferred_safe_map_losers: Vec<(RawDirChild, Option<String>)> = Vec::new();
 
-    for (_case_key, mut group) in by_case_key {
-        if group.len() == 1 {
-            let Some(mut single) = group.pop() else {
+    for (_case_key, bucket) in by_case_key {
+        let group = match bucket {
+            CaseBucket::One(mut single) => {
+                if name_cfg.preserve_tracked_invalid_names {
+                    single.snap.remote_name = existing_remote_name(&single.snap.rel_path);
+                }
+                kept.push((single.full_path, single.snap));
                 continue;
-            };
-            if name_cfg.preserve_tracked_invalid_names {
-                single.snap.remote_name = existing_remote_name(&single.snap.rel_path);
             }
-            kept.push((single.full_path, single.snap));
-            continue;
-        }
+            CaseBucket::Many(group) => group,
+        };
 
         struct CaseCollisionCandidate {
             child: RawDirChild,
@@ -1504,6 +1540,15 @@ where
     }
 
     if !deferred_safe_map_losers.is_empty() || !invalid_safe_map_candidates.is_empty() {
+        if deferred_safe_map_losers.len() > 1 {
+            deferred_safe_map_losers.sort_by(|a, b| {
+                a.0.snap
+                    .name
+                    .to_lowercase()
+                    .cmp(&b.0.snap.name.to_lowercase())
+                    .then_with(|| a.0.snap.name.cmp(&b.0.snap.name))
+            });
+        }
         // Pre-seed all effective Box names already claimed by clean singletons and case winners so
         // mapped names never collide with any real sibling in this directory.
         let mut sibling_box_names_lower: HashSet<String> = HashSet::with_capacity(
@@ -1556,6 +1601,12 @@ where
             child.snap.remote_name = Some(encoded);
             kept.push((child.full_path, child.snap));
         }
+    }
+
+    // Preserve deterministic output order across `HashMap` bucket iteration.
+    kept.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    if collisions.len() > 1 {
+        collisions.sort_by(|a, b| a.skipped_rel_path.cmp(&b.skipped_rel_path));
     }
 
     Ok(FilteredDirBatch {
@@ -1749,26 +1800,53 @@ where
     } = options;
     let max_concurrency = concurrency.max(1);
     let mut out = Vec::new();
-    let mut pending: VecDeque<(String, String, IgnoreFilter)> = seeds
-        .into_iter()
-        .map(|(fid, rel)| {
-            let norm = normalize_local_rel_path(&rel);
-            let mut f = match local_root_for_sub_boxignore {
-                Some(rd) if !norm.is_empty() => ignore_for_rel_prefix(rd, &norm, ignore),
-                _ => ignore.clone(),
-            };
-            if let Some(rd) = local_root_for_sub_boxignore {
-                if !norm.is_empty() {
-                    if let Ok(txt) = fs::read_to_string(
-                        rel_path_to_local_path(rd, &norm).join(BOXIGNORE_FILENAME),
-                    ) {
-                        f.add_boxignore_file(&norm, &txt);
-                    }
+    let base_ignore = Arc::new(ignore.clone());
+    let mut pending: VecDeque<(String, String, Arc<IgnoreFilter>)> =
+        VecDeque::with_capacity(seeds.len());
+    if let Some(rd) = local_root_for_sub_boxignore {
+        let normalized_seeds: Vec<(String, String)> = seeds
+            .into_iter()
+            .map(|(fid, rel)| (fid, normalize_local_rel_path(&rel)))
+            .collect();
+        if normalized_seeds.iter().any(|(_, norm)| !norm.is_empty()) {
+            let rd_owned = rd.to_path_buf();
+            let base_for_seeds = Arc::clone(&base_ignore);
+            let loaded_seeds = tokio::task::spawn_blocking(move || {
+                let mut loaded = Vec::with_capacity(normalized_seeds.len());
+                for (fid, norm) in normalized_seeds {
+                    let dir_ignore = if norm.is_empty() {
+                        Arc::clone(&base_for_seeds)
+                    } else {
+                        let mut f = ignore_for_rel_prefix(&rd_owned, &norm, &base_for_seeds);
+                        let local_bi = to_os_fs_path(
+                            &rel_path_to_local_path(&rd_owned, &norm).join(BOXIGNORE_FILENAME),
+                        );
+                        if let Ok(txt) = fs::read_to_string(&local_bi) {
+                            f.add_boxignore_file(&norm, &txt);
+                        }
+                        Arc::new(f)
+                    };
+                    loaded.push((fid, norm, dir_ignore));
                 }
+                loaded
+            })
+            .await
+            .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))?;
+            pending.extend(loaded_seeds);
+        } else {
+            for (fid, norm) in normalized_seeds {
+                pending.push_back((fid, norm, Arc::clone(&base_ignore)));
             }
-            (fid, norm, f)
-        })
-        .collect();
+        }
+    } else {
+        for (fid, rel) in seeds {
+            pending.push_back((
+                fid,
+                normalize_local_rel_path(&rel),
+                Arc::clone(&base_ignore),
+            ));
+        }
+    }
     let mut in_flight = FuturesUnordered::new();
     let mut folders_completed = 0usize;
 
@@ -1815,6 +1893,7 @@ where
         };
         let items = res?;
 
+        let mut discovered_subfolders: Vec<(String, String)> = Vec::new();
         for entry in items {
             if entry.item_status.as_deref().is_some_and(|s| s != "active") {
                 continue;
@@ -1859,14 +1938,39 @@ where
             });
 
             if item_type == ItemType::Folder {
-                let mut child_ignore = dir_ignore.clone();
-                if let Some(rd) = local_root_for_sub_boxignore {
-                    if let Ok(txt) = fs::read_to_string(rd.join(&rel_path).join(BOXIGNORE_FILENAME))
-                    {
-                        child_ignore.add_boxignore_file(&rel_path, &txt);
+                discovered_subfolders.push((box_id, rel_path));
+            }
+        }
+
+        if !discovered_subfolders.is_empty() {
+            if let Some(rd) = local_root_for_sub_boxignore {
+                let rd_owned = rd.to_path_buf();
+                let (discovered_subfolders, mut child_boxignores) =
+                    tokio::task::spawn_blocking(move || {
+                        let mut found = HashMap::new();
+                        for (idx, (_, rel)) in discovered_subfolders.iter().enumerate() {
+                            let local_bi = to_os_fs_path(
+                                &rel_path_to_local_path(&rd_owned, rel).join(BOXIGNORE_FILENAME),
+                            );
+                            if let Ok(txt) = fs::read_to_string(&local_bi) {
+                                found.insert(idx, txt);
+                            }
+                        }
+                        (discovered_subfolders, found)
+                    })
+                    .await
+                    .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))?;
+                for (idx, (box_id, rel_path)) in discovered_subfolders.into_iter().enumerate() {
+                    let mut child_ignore = Arc::clone(&dir_ignore);
+                    if let Some(txt) = child_boxignores.remove(&idx) {
+                        Arc::make_mut(&mut child_ignore).add_boxignore_file(&rel_path, &txt);
                     }
+                    pending.push_back((box_id, rel_path, child_ignore));
                 }
-                pending.push_back((box_id, rel_path, child_ignore));
+            } else {
+                for (box_id, rel_path) in discovered_subfolders {
+                    pending.push_back((box_id, rel_path, Arc::clone(&dir_ignore)));
+                }
             }
         }
 
@@ -1963,35 +2067,50 @@ pub fn find_newly_unignored_local_prefixes_with_old_boxignores(
         f
     };
 
-    let old_start = build_ancestors(old_base_ignore, true);
-    let new_start = build_ancestors(new_base_ignore, false);
+    let old_start = Arc::new(build_ancestors(old_base_ignore, true));
+    let new_start = Arc::new(build_ancestors(new_base_ignore, false));
 
     let mut newly_included: Vec<String> = Vec::new();
     let mut shallow_root = false;
-    let mut stack = vec![(start_dir, norm_scope, old_start, new_start)];
+    let mut stack: Vec<(PathBuf, String, Arc<IgnoreFilter>, Arc<IgnoreFilter>)> =
+        vec![(start_dir, norm_scope, old_start, new_start)];
 
     while let Some((dir, cur_rel, mut old_f, mut new_f)) = stack.pop() {
-        if !cur_rel.is_empty() {
-            let sub_bi = dir.join(BOXIGNORE_FILENAME);
-            match old_boxignore_overrides.get(&cur_rel) {
-                Some(Some(old_txt)) => old_f.add_boxignore_file(&cur_rel, old_txt),
-                Some(None) => {}
-                None => {
-                    if let Ok(content) = fs::read_to_string(&sub_bi) {
-                        old_f.add_boxignore_file(&cur_rel, &content);
-                    }
-                }
-            }
-            if let Ok(content) = fs::read_to_string(&sub_bi) {
-                new_f.add_boxignore_file(&cur_rel, &content);
-            }
-        }
-        let rd = match fs::read_dir(&dir) {
+        let rd = match fs::read_dir(to_os_fs_path(&dir)) {
             Ok(r) => r,
             Err(_) => continue,
         };
+        let mut dir_entries = Vec::new();
+        let mut saw_boxignore = false;
         for entry in rd {
             let entry = entry?;
+            if !cur_rel.is_empty() && !saw_boxignore && entry.file_name() == BOXIGNORE_FILENAME {
+                saw_boxignore = true;
+            }
+            dir_entries.push(entry);
+        }
+        if !cur_rel.is_empty() {
+            let current_boxignore = if saw_boxignore {
+                fs::read_to_string(to_os_fs_path(&dir.join(BOXIGNORE_FILENAME))).ok()
+            } else {
+                None
+            };
+            match old_boxignore_overrides.get(&cur_rel) {
+                Some(Some(old_txt)) => {
+                    Arc::make_mut(&mut old_f).add_boxignore_file(&cur_rel, old_txt);
+                }
+                Some(None) => {}
+                None => {
+                    if let Some(ref content) = current_boxignore {
+                        Arc::make_mut(&mut old_f).add_boxignore_file(&cur_rel, content);
+                    }
+                }
+            }
+            if let Some(ref content) = current_boxignore {
+                Arc::make_mut(&mut new_f).add_boxignore_file(&cur_rel, content);
+            }
+        }
+        for entry in dir_entries {
             let fname_os = entry.file_name();
             let Some(fname) = fname_os.to_str() else {
                 continue;
@@ -2037,7 +2156,12 @@ pub fn find_newly_unignored_local_prefixes_with_old_boxignores(
                 continue;
             }
             if is_dir {
-                stack.push((entry_path, child_rel, old_f.clone(), new_f.clone()));
+                stack.push((
+                    entry_path,
+                    child_rel,
+                    Arc::clone(&old_f),
+                    Arc::clone(&new_f),
+                ));
             }
         }
     }
@@ -2206,23 +2330,34 @@ pub(super) fn any_inode_present_in_root(
     if needles.is_empty() {
         return false;
     }
-    let mut stack: Vec<(PathBuf, String, IgnoreFilter)> =
-        vec![(root_dir.to_path_buf(), String::new(), base_ignore.clone())];
+    let mut stack: Vec<(PathBuf, String, Arc<IgnoreFilter>)> = vec![(
+        root_dir.to_path_buf(),
+        String::new(),
+        Arc::new(base_ignore.clone()),
+    )];
     while let Some((dir_path, dir_rel, mut dir_ignore)) = stack.pop() {
-        if !dir_rel.is_empty() {
-            if let Ok(content) =
-                fs::read_to_string(to_os_fs_path(&dir_path.join(BOXIGNORE_FILENAME)))
-            {
-                dir_ignore.add_boxignore_file(&dir_rel, &content);
-            }
-        }
         let Ok(rd) = fs::read_dir(to_os_fs_path(&dir_path)) else {
             continue;
         };
+        let mut children = Vec::new();
+        let mut saw_boxignore = false;
         for child_res in rd {
             let Ok(child) = child_res else {
                 continue;
             };
+            if !dir_rel.is_empty() && !saw_boxignore && child.file_name() == BOXIGNORE_FILENAME {
+                saw_boxignore = true;
+            }
+            children.push(child);
+        }
+        if saw_boxignore {
+            if let Ok(content) =
+                fs::read_to_string(to_os_fs_path(&dir_path.join(BOXIGNORE_FILENAME)))
+            {
+                Arc::make_mut(&mut dir_ignore).add_boxignore_file(&dir_rel, &content);
+            }
+        }
+        for child in children {
             let file_name_os = child.file_name();
             let Some(name) = file_name_os.to_str() else {
                 continue;
@@ -2262,7 +2397,7 @@ pub(super) fn any_inode_present_in_root(
                 }
             }
             if is_dir {
-                stack.push((full_path, rel_path, dir_ignore.clone()));
+                stack.push((full_path, rel_path, Arc::clone(&dir_ignore)));
             }
         }
     }

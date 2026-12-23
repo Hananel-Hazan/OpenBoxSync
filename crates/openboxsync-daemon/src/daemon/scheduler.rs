@@ -1,6 +1,11 @@
-use super::events::root_needs_remote_events;
+use super::events::{root_needs_remote_events, RemoteEventsExecResult};
 use super::ipc_handlers::{DeselectIpcOutcome, SubtreeRootOutcome};
 use super::*;
+
+enum CoordinatorDispatchOutcome {
+    Coordinated(Box<CoordinatedOutcome>),
+    BackgroundNoOp,
+}
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -1030,11 +1035,32 @@ impl DaemonController {
             }
 
             let (cancel, progress) = self.ops.begin_active(&op);
-            ran_operation_since_idle = true;
-            let outcome = self
+            let dispatch_outcome = self
                 .execute_coordinated_operation(&op, &cancel, &progress)
                 .await;
             drop(sync_guard);
+
+            let outcome = match dispatch_outcome {
+                CoordinatorDispatchOutcome::BackgroundNoOp => {
+                    let _ = self.store.complete_pending_operation(op.id);
+                    let _ = self.ops.finish_active(op.id);
+                    {
+                        let mut fs = self
+                            .fair_backup_scheduler
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        fs.on_op_completed();
+                    }
+                    // Fast O(1) atomic check (`0` SQLite queries when clean); still resolves a
+                    // prior persistent global sync failure if one was open.
+                    self.clear_persistent_sync_failure(op.sync_root_id).await;
+                    continue;
+                }
+                CoordinatorDispatchOutcome::Coordinated(outcome) => {
+                    ran_operation_since_idle = true;
+                    *outcome
+                }
+            };
 
             match outcome {
                 CoordinatedOutcome::InteractiveAck(message) => {
@@ -1388,23 +1414,48 @@ impl DaemonController {
         self.ops.drop_all_waiters_on_shutdown();
     }
 
-    pub(super) async fn execute_coordinated_operation(
+    async fn execute_coordinated_operation(
         &self,
         op: &PendingOperation,
         cancel: &CancelSignal,
         progress: &SyncProgressCallback,
-    ) -> CoordinatedOutcome {
+    ) -> CoordinatorDispatchOutcome {
         let payload = match DurableOpPayload::from_json(&op.payload_json) {
             Ok(p) => p,
             Err(err) => {
-                return CoordinatedOutcome::InteractiveError {
-                    code: "invalid_operation".to_string(),
-                    message: format!("Corrupt durable operation payload: {err}"),
-                };
+                return CoordinatorDispatchOutcome::Coordinated(Box::new(
+                    CoordinatedOutcome::InteractiveError {
+                        code: "invalid_operation".to_string(),
+                        message: format!("Corrupt durable operation payload: {err}"),
+                    },
+                ));
             }
         };
 
-        match payload {
+        if let DurableOpPayload::RemoteEventsSync = payload {
+            return match self.execute_remote_events_sync(cancel, progress).await {
+                RemoteEventsExecResult::BackgroundNoOp => {
+                    CoordinatorDispatchOutcome::BackgroundNoOp
+                }
+                RemoteEventsExecResult::BackgroundCompleted => {
+                    CoordinatorDispatchOutcome::Coordinated(Box::new(
+                        CoordinatedOutcome::BackgroundCompleted,
+                    ))
+                }
+                RemoteEventsExecResult::PreemptedOrCancelled => {
+                    CoordinatorDispatchOutcome::Coordinated(Box::new(
+                        CoordinatedOutcome::PreemptedOrCancelled,
+                    ))
+                }
+                RemoteEventsExecResult::BackgroundTransientError(msg) => {
+                    CoordinatorDispatchOutcome::Coordinated(Box::new(
+                        CoordinatedOutcome::BackgroundTransientError(msg),
+                    ))
+                }
+            };
+        }
+
+        let outcome = match payload {
             DurableOpPayload::LocalWatchSync {
                 root_id,
                 dirty_prefixes,
@@ -1425,9 +1476,7 @@ impl DaemonController {
                 )
                 .await
             }
-            DurableOpPayload::RemoteEventsSync => {
-                self.execute_remote_events_sync(cancel, progress).await
-            }
+            DurableOpPayload::RemoteEventsSync => unreachable!("handled above"),
             DurableOpPayload::FlushOnlineDirty => {
                 self.execute_flush_online_dirty(cancel, progress).await
             }
@@ -1708,17 +1757,23 @@ impl DaemonController {
                     Err(err) => CoordinatedOutcome::BackgroundTransientError(err),
                 }
             }
-        }
+        };
+        CoordinatorDispatchOutcome::Coordinated(Box::new(outcome))
     }
 
     pub(super) async fn clear_syncing_phase_without_error(&self) {
-        {
+        let changed = {
             let mut st = self.state.lock().await;
             if !st.paused && st.recovery_issues.is_empty() && st.phase == DaemonPhase::Syncing {
                 st.phase = DaemonPhase::Idle;
+                true
+            } else {
+                false
             }
+        };
+        if changed {
+            self.refresh_tray().await;
         }
-        self.refresh_tray().await;
     }
 
     pub(super) async fn set_syncing_phase(&self, syncing: bool) {

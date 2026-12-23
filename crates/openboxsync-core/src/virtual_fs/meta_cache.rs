@@ -821,6 +821,187 @@ pub fn is_rel_strictly_under(candidate: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Precomputed `O(1)` lookup indices built once per [`eval_dir_rollup_in_meta`] invocation so
+/// deep directory badge roll-ups never scan `meta.inodes.values()` or `pinned_rows` per child.
+struct DirRollupIndex<'a> {
+    any_cached_file: bool,
+    cached_strict_ancestors: HashSet<&'a str>,
+    any_non_empty_pinned: bool,
+    pinned_strict_ancestors: HashSet<&'a str>,
+    any_unhydrated_pinned_file: bool,
+    unhydrated_pinned_file_ancestors_or_self: HashSet<&'a str>,
+    pinned_by_box_id: HashMap<&'a str, &'a PinnedItem>,
+    pinned_folder_box_ids: HashSet<&'a str>,
+    pinned_folder_raw_rels: HashSet<&'a str>,
+    pinned_folder_norm_rels: HashSet<&'a str>,
+    root_folder_pinned: bool,
+}
+
+impl<'a> DirRollupIndex<'a> {
+    fn build(
+        meta: &'a MetadataTable,
+        pinned_rows: &'a [PinnedItem],
+        resident_map: &HashMap<String, u64>,
+    ) -> Self {
+        let mut idx = Self {
+            any_cached_file: false,
+            cached_strict_ancestors: HashSet::new(),
+            any_non_empty_pinned: false,
+            pinned_strict_ancestors: HashSet::new(),
+            any_unhydrated_pinned_file: false,
+            unhydrated_pinned_file_ancestors_or_self: HashSet::new(),
+            pinned_by_box_id: HashMap::new(),
+            pinned_folder_box_ids: HashSet::new(),
+            pinned_folder_raw_rels: HashSet::new(),
+            pinned_folder_norm_rels: HashSet::new(),
+            root_folder_pinned: false,
+        };
+
+        if !resident_map.is_empty() {
+            for (bid, &bytes) in resident_map {
+                if bytes == 0 {
+                    continue;
+                }
+                let Some(&ino) = meta.by_box_id.get(bid) else {
+                    continue;
+                };
+                let Some(rec) = meta.inodes.get(&ino) else {
+                    continue;
+                };
+                if !matches!(rec.backing, NodeBacking::RemoteFile { .. }) {
+                    continue;
+                }
+                let rel = rec.rel_path.trim_matches('/');
+                if rel.is_empty() {
+                    continue;
+                }
+                idx.any_cached_file = true;
+                let mut scan = rel;
+                while let Some((anc, _)) = scan.rsplit_once('/') {
+                    if !idx.cached_strict_ancestors.insert(anc) {
+                        break;
+                    }
+                    scan = anc;
+                }
+            }
+        }
+
+        if !pinned_rows.is_empty() {
+            for p in pinned_rows {
+                idx.pinned_by_box_id.entry(p.box_id.as_str()).or_insert(p);
+                let norm_rel = p.rel_path.trim_matches('/');
+                if !norm_rel.is_empty() {
+                    idx.any_non_empty_pinned = true;
+                    let mut scan = norm_rel;
+                    while let Some((anc, _)) = scan.rsplit_once('/') {
+                        if !idx.pinned_strict_ancestors.insert(anc) {
+                            break;
+                        }
+                        scan = anc;
+                    }
+                }
+                match p.item_type {
+                    ItemType::File => {
+                        if !p.hydrated {
+                            idx.any_unhydrated_pinned_file = true;
+                            if !norm_rel.is_empty() {
+                                idx.unhydrated_pinned_file_ancestors_or_self
+                                    .insert(norm_rel);
+                                let mut scan = norm_rel;
+                                while let Some((anc, _)) = scan.rsplit_once('/') {
+                                    if !idx.unhydrated_pinned_file_ancestors_or_self.insert(anc) {
+                                        break;
+                                    }
+                                    scan = anc;
+                                }
+                            }
+                        }
+                    }
+                    ItemType::Folder => {
+                        idx.pinned_folder_box_ids.insert(p.box_id.as_str());
+                        idx.pinned_folder_raw_rels.insert(p.rel_path.as_str());
+                        if norm_rel.is_empty() {
+                            idx.root_folder_pinned = true;
+                        } else {
+                            idx.pinned_folder_norm_rels.insert(norm_rel);
+                        }
+                    }
+                }
+            }
+        }
+
+        idx
+    }
+
+    #[inline]
+    fn has_cached_descendant(&self, dir_rel: &str) -> bool {
+        if !self.any_cached_file {
+            return false;
+        }
+        let norm_dir = dir_rel.trim_matches('/');
+        if norm_dir.is_empty() {
+            true
+        } else {
+            self.cached_strict_ancestors.contains(norm_dir)
+        }
+    }
+
+    #[inline]
+    fn has_pinned_descendant(&self, dir_rel: &str) -> bool {
+        if !self.any_non_empty_pinned {
+            return false;
+        }
+        let norm_dir = dir_rel.trim_matches('/');
+        if norm_dir.is_empty() {
+            true
+        } else {
+            self.pinned_strict_ancestors.contains(norm_dir)
+        }
+    }
+
+    #[inline]
+    fn has_unhydrated_pinned_file_at_or_under(&self, dir_rel: &str) -> bool {
+        if !self.any_unhydrated_pinned_file {
+            return false;
+        }
+        let norm_dir = dir_rel.trim_matches('/');
+        if norm_dir.is_empty() {
+            true
+        } else {
+            self.unhydrated_pinned_file_ancestors_or_self
+                .contains(norm_dir)
+        }
+    }
+
+    #[inline]
+    fn has_inherited_folder_pin(&self, item_rel: &str) -> bool {
+        if !self.root_folder_pinned && self.pinned_folder_norm_rels.is_empty() {
+            return false;
+        }
+        let norm = item_rel.trim_matches('/');
+        if norm.is_empty() {
+            return false;
+        }
+        if self.root_folder_pinned {
+            return true;
+        }
+        let mut scan = norm;
+        while let Some((anc, _)) = scan.rsplit_once('/') {
+            if self.pinned_folder_norm_rels.contains(anc) {
+                return true;
+            }
+            scan = anc;
+        }
+        false
+    }
+
+    #[inline]
+    fn is_folder_explicitly_pinned(&self, box_id: &str, rel_path: &str) -> bool {
+        self.pinned_folder_box_ids.contains(box_id)
+            || self.pinned_folder_raw_rels.contains(rel_path)
+    }
+}
+
 pub fn eval_dir_rollup_in_meta(
     meta: &MetadataTable,
     dir_ino: u64,
@@ -829,11 +1010,20 @@ pub fn eval_dir_rollup_in_meta(
     pinned_rows: &[PinnedItem],
     resident_map: &HashMap<String, u64>,
 ) -> PathBadgeStatus {
+    let idx = DirRollupIndex::build(meta, pinned_rows, resident_map);
+    eval_dir_rollup_indexed(meta, dir_ino, dir_rel, folder_pinned, &idx, resident_map)
+}
+
+fn eval_dir_rollup_indexed(
+    meta: &MetadataTable,
+    dir_ino: u64,
+    dir_rel: &str,
+    folder_pinned: bool,
+    idx: &DirRollupIndex<'_>,
+    resident_map: &HashMap<String, u64>,
+) -> PathBadgeStatus {
     if folder_pinned {
-        let any_unhydrated_pin = pinned_rows.iter().any(|p| {
-            p.item_type == ItemType::File && is_rel_at_or_under(&p.rel_path, dir_rel) && !p.hydrated
-        });
-        return if any_unhydrated_pin {
+        return if idx.has_unhydrated_pinned_file_at_or_under(dir_rel) {
             PathBadgeStatus::PartialOffline
         } else {
             PathBadgeStatus::Offline
@@ -852,11 +1042,8 @@ pub fn eval_dir_rollup_in_meta(
                 }
                 NodeBacking::LocalDirtyOnlyFile { .. } => PathBadgeStatus::Syncing,
                 NodeBacking::RemoteFile { box_id, size, .. } => {
-                    let pin_entry = pinned_rows.iter().find(|p| p.box_id == *box_id);
-                    let inherited_folder_pin = pinned_rows.iter().any(|p| {
-                        p.item_type == ItemType::Folder
-                            && is_rel_strictly_under(&crec.rel_path, &p.rel_path)
-                    });
+                    let pin_entry = idx.pinned_by_box_id.get(box_id.as_str()).copied();
+                    let inherited_folder_pin = idx.has_inherited_folder_pin(&crec.rel_path);
                     let is_pinned = pin_entry.is_some() || inherited_folder_pin;
                     let pin_hydrated = pin_entry.is_some_and(|p| p.hydrated);
                     let resident = resident_map.get(box_id).copied().unwrap_or(0);
@@ -871,16 +1058,14 @@ pub fn eval_dir_rollup_in_meta(
                     }
                 }
                 NodeBacking::RemoteFolder { box_id, .. } => {
-                    let child_folder_pinned = pinned_rows.iter().any(|p| {
-                        p.item_type == ItemType::Folder
-                            && (p.box_id == *box_id || p.rel_path == crec.rel_path)
-                    });
-                    eval_dir_rollup_in_meta(
+                    let child_folder_pinned =
+                        idx.is_folder_explicitly_pinned(box_id, &crec.rel_path);
+                    eval_dir_rollup_indexed(
                         meta,
                         c_ino,
                         &crec.rel_path,
                         child_folder_pinned,
-                        pinned_rows,
+                        idx,
                         resident_map,
                     )
                 }
@@ -890,19 +1075,7 @@ pub fn eval_dir_rollup_in_meta(
         return PathBadgeStatus::combine_children(child_statuses, false);
     }
 
-    let has_pinned_descendant = pinned_rows
-        .iter()
-        .any(|p| is_rel_strictly_under(&p.rel_path, dir_rel));
-    let has_cached_descendant = meta.inodes.values().any(|r| {
-        is_rel_strictly_under(&r.rel_path, dir_rel)
-            && match &r.backing {
-                NodeBacking::RemoteFile { box_id, .. } => {
-                    resident_map.get(box_id).copied().unwrap_or(0) > 0
-                }
-                _ => false,
-            }
-    });
-    if has_pinned_descendant || has_cached_descendant {
+    if idx.has_pinned_descendant(dir_rel) || idx.has_cached_descendant(dir_rel) {
         PathBadgeStatus::PartialOffline
     } else {
         PathBadgeStatus::OnlineOnly
@@ -1027,5 +1200,150 @@ mod tests {
             &table.get(unlinked_ino).unwrap().rel_path.clone(),
         );
         assert!(!table.has_pending_unlinked_rel("src_dir/gone.txt"));
+    }
+
+    #[test]
+    fn test_eval_dir_rollup_in_meta_indexed_cached_pinned_and_uncached_subtrees() {
+        let mut meta = MetadataTable::new("0", 256);
+        let dir_cached = meta.upsert_node(
+            VIRTUAL_ROOT_NODE_ID,
+            "CachedDir".to_string(),
+            "CachedDir".to_string(),
+            NodeBacking::RemoteFolder {
+                box_id: "d_cached".to_string(),
+                etag: Some("1".to_string()),
+                modified_ns: 1,
+            },
+        );
+        let dir_deep = meta.upsert_node(
+            dir_cached,
+            "Nested".to_string(),
+            "CachedDir/Nested".to_string(),
+            NodeBacking::RemoteFolder {
+                box_id: "d_nested".to_string(),
+                etag: Some("1".to_string()),
+                modified_ns: 1,
+            },
+        );
+        let _f_cached = meta.upsert_node(
+            dir_deep,
+            "hot.bin".to_string(),
+            "CachedDir/Nested/hot.bin".to_string(),
+            make_remote_file("f_hot"),
+        );
+        let dir_cold = meta.upsert_node(
+            VIRTUAL_ROOT_NODE_ID,
+            "ColdDir".to_string(),
+            "ColdDir".to_string(),
+            NodeBacking::RemoteFolder {
+                box_id: "d_cold".to_string(),
+                etag: Some("1".to_string()),
+                modified_ns: 1,
+            },
+        );
+        let dir_pinned = meta.upsert_node(
+            VIRTUAL_ROOT_NODE_ID,
+            "PinnedDir".to_string(),
+            "PinnedDir".to_string(),
+            NodeBacking::RemoteFolder {
+                box_id: "d_pinned".to_string(),
+                etag: Some("1".to_string()),
+                modified_ns: 1,
+            },
+        );
+
+        meta.dir_cache.insert(
+            VIRTUAL_ROOT_NODE_ID,
+            CachedDirListing {
+                child_inos: vec![dir_cached, dir_cold, dir_pinned],
+                fetched_at: Instant::now(),
+            },
+        );
+
+        // 1. Empty resident_map & empty pinned_rows -> all OnlineOnly.
+        let empty_res = HashMap::new();
+        assert_eq!(
+            eval_dir_rollup_in_meta(&meta, VIRTUAL_ROOT_NODE_ID, "", false, &[], &empty_res),
+            PathBadgeStatus::OnlineOnly
+        );
+
+        // 2. Deep cached file marks CachedDir + root PartialOffline while ColdDir stays OnlineOnly.
+        let mut resident = HashMap::new();
+        resident.insert("f_hot".to_string(), 128u64);
+        assert_eq!(
+            eval_dir_rollup_in_meta(&meta, dir_cached, "CachedDir", false, &[], &resident),
+            PathBadgeStatus::PartialOffline
+        );
+        assert_eq!(
+            eval_dir_rollup_in_meta(&meta, dir_cold, "ColdDir", false, &[], &resident),
+            PathBadgeStatus::OnlineOnly
+        );
+        assert_eq!(
+            eval_dir_rollup_in_meta(&meta, VIRTUAL_ROOT_NODE_ID, "", false, &[], &resident),
+            PathBadgeStatus::PartialOffline
+        );
+
+        // 3. Pinned folder with hydrated vs unhydrated pinned file.
+        let pinned_folder = PinnedItem {
+            id: 1,
+            sync_root_id: 1,
+            box_id: "d_pinned".to_string(),
+            item_type: ItemType::Folder,
+            rel_path: "PinnedDir".to_string(),
+            pinned_path: None,
+            expected_size: None,
+            expected_sha1: None,
+            expected_etag: None,
+            hydrated: false,
+            created_at: "2026-12-23T00:00:00Z".to_string(),
+            updated_at: "2026-12-23T00:00:00Z".to_string(),
+        };
+        let pinned_unhydrated_file = PinnedItem {
+            id: 2,
+            sync_root_id: 1,
+            box_id: "f_pin".to_string(),
+            item_type: ItemType::File,
+            rel_path: "PinnedDir/sub/a.txt".to_string(),
+            pinned_path: None,
+            expected_size: Some(64),
+            expected_sha1: None,
+            expected_etag: None,
+            hydrated: false,
+            created_at: "2026-12-23T00:00:00Z".to_string(),
+            updated_at: "2026-12-23T00:00:00Z".to_string(),
+        };
+        assert_eq!(
+            eval_dir_rollup_in_meta(
+                &meta,
+                dir_pinned,
+                "PinnedDir",
+                true,
+                std::slice::from_ref(&pinned_folder),
+                &empty_res
+            ),
+            PathBadgeStatus::Offline
+        );
+        assert_eq!(
+            eval_dir_rollup_in_meta(
+                &meta,
+                dir_pinned,
+                "PinnedDir",
+                true,
+                &[pinned_folder.clone(), pinned_unhydrated_file],
+                &empty_res
+            ),
+            PathBadgeStatus::PartialOffline
+        );
+        assert_eq!(
+            eval_dir_rollup_in_meta(
+                &meta,
+                VIRTUAL_ROOT_NODE_ID,
+                "",
+                false,
+                std::slice::from_ref(&pinned_folder),
+                &empty_res
+            ),
+            PathBadgeStatus::PartialOffline
+        );
     }
 }

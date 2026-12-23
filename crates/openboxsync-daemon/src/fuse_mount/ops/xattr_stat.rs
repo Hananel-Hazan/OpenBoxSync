@@ -229,17 +229,37 @@ impl OnlineOnlyFs {
                     ));
                 }
 
-                let resident_map = self.hydration.resident_clean_bytes_by_file_id();
+                if pinned {
+                    let empty_resident = std::collections::HashMap::new();
+                    let rolled = eval_dir_rollup_in_meta(
+                        &meta,
+                        ino,
+                        &rel_pfx,
+                        true,
+                        &pinned_rows,
+                        &empty_resident,
+                    );
+                    return Ok((rolled, true, true, None));
+                }
 
+                // Never hold `self.meta` while cloning the global hydration cache map.
+                drop(meta);
+                let resident_map = self.hydration.resident_clean_bytes_by_file_id();
+                let meta = self.meta.lock().await;
+                let cur_rel = meta
+                    .get(ino)
+                    .filter(|r| !r.unlinked)
+                    .map(|r| r.rel_path.clone())
+                    .ok_or(libc::ENOENT)?;
                 let rolled = eval_dir_rollup_in_meta(
                     &meta,
                     ino,
-                    &rel_pfx,
-                    pinned,
+                    &cur_rel,
+                    false,
                     &pinned_rows,
                     &resident_map,
                 );
-                Ok((rolled, pinned, true, None))
+                Ok((rolled, false, true, None))
             }
         }
     }

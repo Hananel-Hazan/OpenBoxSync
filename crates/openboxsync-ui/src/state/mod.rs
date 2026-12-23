@@ -12,10 +12,14 @@ mod tests;
 pub use folders_cache::ActivityFilter;
 pub use folders_cache::{
     box_action_key, friendly_action_error, path_action_key, ActionQueueCounts, ActiveTab,
-    AuthMethodTab, FolderChildrenState, FolderNodeCache, MountTreeFilter, PathValidationCache,
-    RootNestingCache, StatusActionQueue, StatusActionState,
+    AuthMethodTab, ExpandedFolderSet, FolderChildrenState, FolderNodeCache, MountTreeFilter,
+    MountTreeFlattenCache, PathValidationCache, RootNestingCache, StatusActionQueue,
+    StatusActionState, TrackedPathBadges,
 };
-pub(crate) use folders_cache::{compute_roots_validation_fingerprint, PathValidationCacheKey};
+pub(crate) use folders_cache::{
+    compute_mount_tree_roots_fingerprint, compute_root_excluded_fingerprint,
+    compute_roots_validation_fingerprint, MountTreeFlattenKeyRef, PathValidationCacheKey,
+};
 
 #[cfg(test)]
 pub use forms::format_ignore_builder_pattern;
@@ -70,15 +74,16 @@ pub struct UiAppState {
     pub transfer_pacing_ui: TransferPacingUiState,
     pub activity_dashboard_ui: ActivityDashboardUiState,
     pub badges_status: Option<BadgesStatusDto>,
-    pub path_badges: HashMap<String, PathBadgeEntry>,
+    pub path_badges: TrackedPathBadges,
     pub conflicts: Vec<ConflictSummary>,
     pub activity: Vec<ActivityEntry>,
     pub folder_cache: FolderNodeCache,
-    pub expanded_folders: HashSet<String>,
+    pub expanded_folders: ExpandedFolderSet,
     pub expanded_mount_points: HashSet<i64>,
     pub mount_points_auto_expanded: bool,
     pub mount_tree_filters: HashMap<i64, MountTreeFilter>,
     pub mount_tree_searches: HashMap<i64, String>,
+    pub mount_tree_flatten_cache: MountTreeFlattenCache,
     pub add_mount_modal_open: bool,
     pub add_mount_search: String,
     pub relink_inputs: HashMap<i64, String>,
@@ -128,7 +133,7 @@ pub struct UiAppState {
 
 impl UiAppState {
     pub fn new(paths: AppPaths, initial_tab: ActiveTab) -> Self {
-        let mut expanded = HashSet::new();
+        let mut expanded = ExpandedFolderSet::default();
         expanded.insert("0".to_string());
         let prefs = UiPreferences::load_from_paths(&paths);
         let setup = SetupWizardState::from_paths(&paths);
@@ -153,7 +158,7 @@ impl UiAppState {
             transfer_pacing_ui: TransferPacingUiState::default(),
             activity_dashboard_ui: ActivityDashboardUiState::default(),
             badges_status: None,
-            path_badges: HashMap::new(),
+            path_badges: TrackedPathBadges::default(),
             conflicts: Vec::new(),
             activity: Vec::new(),
             folder_cache: FolderNodeCache::default(),
@@ -162,6 +167,7 @@ impl UiAppState {
             mount_points_auto_expanded: false,
             mount_tree_filters: HashMap::new(),
             mount_tree_searches: HashMap::new(),
+            mount_tree_flatten_cache: MountTreeFlattenCache::default(),
             add_mount_modal_open: false,
             add_mount_search: String::new(),
             relink_inputs: HashMap::new(),
@@ -664,6 +670,7 @@ impl UiAppState {
             .retain(|id, _| valid_ids.contains(id));
         self.mount_tree_searches
             .retain(|id, _| valid_ids.contains(id));
+        self.mount_tree_flatten_cache.retain_roots(&valid_ids);
 
         if !self.mount_points_auto_expanded {
             if let Some(first_top_id) = self.root_nesting_cache.top_level_root_ids.first().copied()

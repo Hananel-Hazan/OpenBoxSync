@@ -792,16 +792,13 @@ fn reconcile_alert_incidents_sync(
     {
         touched = true;
     }
+    let roots = store.list_sync_roots().unwrap_or_default();
     let mut active_cb_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     let all_cb_validities = evaluate_all_persisted_circuit_breakers(store, default_cb_limit);
-    let enabled_sync_roots_count = store
-        .list_sync_roots()
-        .map(|rs| {
-            rs.into_iter()
-                .filter(|r| r.enabled && r.sync_mode != SyncMode::OnlineOnly)
-                .count()
-        })
-        .unwrap_or(1);
+    let enabled_sync_roots_count = roots
+        .iter()
+        .filter(|r| r.enabled && r.sync_mode != SyncMode::OnlineOnly)
+        .count();
     let active_cb_count = all_cb_validities
         .iter()
         .filter(|v| matches!(v, CircuitBreakerValidity::StillActive { .. }))
@@ -839,10 +836,9 @@ fn reconcile_alert_incidents_sync(
             } else {
                 ""
             };
-            let is_backup_root = store
-                .get_sync_root(report.sync_root_id)
-                .ok()
-                .flatten()
+            let is_backup_root = roots
+                .iter()
+                .find(|r| r.id == report.sync_root_id)
                 .is_some_and(|r| r.sync_mode == SyncMode::BackupUploadOnly);
             let backup_hint = if is_backup_root {
                 format!(
@@ -950,84 +946,94 @@ fn reconcile_alert_incidents_sync(
     }
 
     // 6. Persistent rejected_uploads (coalesced per sync root)
-    let roots = store.list_sync_roots().unwrap_or_default();
     let mut active_rej_keys = std::collections::HashSet::new();
     let mut active_dirty_keys = std::collections::HashSet::new();
+    let has_any_rejected_uploads = store.count_rejected_uploads().unwrap_or(0) > 0;
+    let mut failed_dirty_by_root: HashMap<i64, Vec<openboxsync_core::db::DirtyStagingFile>> =
+        HashMap::new();
+    if let Ok(all_dirty) = store.list_all_dirty_staging_files() {
+        for d in all_dirty {
+            if matches!(
+                d.dirty_state,
+                DirtyStagingState::Rejected | DirtyStagingState::Conflict
+            ) || d
+                .last_error
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+            {
+                failed_dirty_by_root
+                    .entry(d.sync_root_id)
+                    .or_default()
+                    .push(d);
+            }
+        }
+    }
+
     for root in &roots {
-        if let Ok(mut rejs) = store.list_rejected_uploads_for_root(root.id) {
-            if !rejs.is_empty() {
-                rejs.sort_by(|a, b| {
-                    a.reason
-                        .as_str()
-                        .cmp(b.reason.as_str())
-                        .then_with(|| a.rel_path.cmp(&b.rel_path))
-                });
-                let key = AlertIncidentKind::RejectedUploads.root_key(root.id);
-                let fp_parts: Vec<String> = rejs
-                    .iter()
-                    .map(|r| format!("{}:{}", r.reason.as_str(), r.rel_path))
-                    .collect();
-                let fingerprint = compute_alert_fingerprint(&fp_parts);
-                let mut reason_counts: std::collections::BTreeMap<&'static str, usize> =
-                    std::collections::BTreeMap::new();
-                for r in &rejs {
-                    *reason_counts.entry(r.display_short_label()).or_insert(0) += 1;
-                }
-                let mut reason_pairs: Vec<(&'static str, usize)> =
-                    reason_counts.into_iter().collect();
-                reason_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-                let reason_breakdown: Vec<String> = reason_pairs
-                    .into_iter()
-                    .map(|(label, count)| format!("{label} ({count})"))
-                    .collect();
-                let samples: Vec<String> = rejs
-                    .iter()
-                    .take(5)
-                    .map(|r| {
+        if has_any_rejected_uploads {
+            if let Ok(mut rejs) = store.list_rejected_uploads_for_root(root.id) {
+                if !rejs.is_empty() {
+                    rejs.sort_by(|a, b| {
+                        a.reason
+                            .as_str()
+                            .cmp(b.reason.as_str())
+                            .then_with(|| a.rel_path.cmp(&b.rel_path))
+                    });
+                    let key = AlertIncidentKind::RejectedUploads.root_key(root.id);
+                    let fp_parts: Vec<String> = rejs
+                        .iter()
+                        .map(|r| format!("{}:{}", r.reason.as_str(), r.rel_path))
+                        .collect();
+                    let fingerprint = compute_alert_fingerprint(&fp_parts);
+                    let mut reason_counts: std::collections::BTreeMap<&'static str, usize> =
+                        std::collections::BTreeMap::new();
+                    for r in &rejs {
+                        *reason_counts.entry(r.display_short_label()).or_insert(0) += 1;
+                    }
+                    let mut reason_pairs: Vec<(&'static str, usize)> =
+                        reason_counts.into_iter().collect();
+                    reason_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+                    let reason_breakdown: Vec<String> = reason_pairs
+                        .into_iter()
+                        .map(|(label, count)| format!("{label} ({count})"))
+                        .collect();
+                    let samples: Vec<String> = rejs
+                        .iter()
+                        .take(5)
+                        .map(|r| {
+                            format!(
+                                "[{}] {}",
+                                r.display_short_label(),
+                                sanitize_single_line_display(&r.rel_path)
+                            )
+                        })
+                        .collect();
+                    let update = AlertIncidentUpdate::new(
+                        key.clone(),
+                        AlertIncidentKind::RejectedUploads,
+                        Some(root.id),
                         format!(
-                            "[{}] {}",
-                            r.display_short_label(),
-                            sanitize_single_line_display(&r.rel_path)
-                        )
-                    })
-                    .collect();
-                let update = AlertIncidentUpdate::new(
-                    key.clone(),
-                    AlertIncidentKind::RejectedUploads,
-                    Some(root.id),
-                    format!(
-                        "{} file(s) rejected by Box in '{}'",
-                        rejs.len(),
-                        sanitize_single_line_display(&root.name)
-                    ),
-                    format!(
-                        "Reasons: {} | Examples: {}",
-                        reason_breakdown.join(", "),
-                        samples.join("; ")
-                    ),
-                )
-                .with_fingerprint(fingerprint);
-                if store.upsert_open_alert_incident(&update, now).is_ok() {
-                    touched = true;
+                            "{} file(s) rejected by Box in '{}'",
+                            rejs.len(),
+                            sanitize_single_line_display(&root.name)
+                        ),
+                        format!(
+                            "Reasons: {} | Examples: {}",
+                            reason_breakdown.join(", "),
+                            samples.join("; ")
+                        ),
+                    )
+                    .with_fingerprint(fingerprint);
+                    if store.upsert_open_alert_incident(&update, now).is_ok() {
+                        touched = true;
+                    }
+                    active_rej_keys.insert(key);
                 }
-                active_rej_keys.insert(key);
             }
         }
 
         // 7. OnlineOnly FUSE dirty-staging upload failures (`Rejected` or `Conflict` or persistent error)
-        if let Ok(dirty_rows) = store.list_dirty_staging_for_root(root.id) {
-            let failed_dirty: Vec<_> = dirty_rows
-                .into_iter()
-                .filter(|d| {
-                    matches!(
-                        d.dirty_state,
-                        DirtyStagingState::Rejected | DirtyStagingState::Conflict
-                    ) || d
-                        .last_error
-                        .as_deref()
-                        .is_some_and(|e| !e.trim().is_empty())
-                })
-                .collect();
+        if let Some(failed_dirty) = failed_dirty_by_root.get(&root.id) {
             if !failed_dirty.is_empty() {
                 let key = AlertIncidentKind::OnlineOnlyDirtyUploadFailed.root_key(root.id);
                 let mut fp_parts: Vec<String> = failed_dirty
@@ -1089,8 +1095,9 @@ fn reconcile_alert_incidents_sync(
         touched = true;
     }
 
-    if reconcile_backup_sla_overdue_sync(
+    if reconcile_backup_sla_overdue_with_roots(
         store,
+        &roots,
         low_freq_scan_interval_secs,
         active_op_label,
         system_mode,
@@ -1115,8 +1122,26 @@ fn reconcile_backup_sla_overdue_sync(
     system_mode: bool,
     now: chrono::DateTime<Utc>,
 ) -> bool {
-    let mut touched = false;
     let roots = store.list_sync_roots().unwrap_or_default();
+    reconcile_backup_sla_overdue_with_roots(
+        store,
+        &roots,
+        low_freq_scan_interval_secs,
+        active_op_label,
+        system_mode,
+        now,
+    )
+}
+
+fn reconcile_backup_sla_overdue_with_roots(
+    store: &StateStore,
+    roots: &[SyncRoot],
+    low_freq_scan_interval_secs: u64,
+    active_op_label: Option<&str>,
+    system_mode: bool,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let mut touched = false;
     let threshold_secs = low_freq_scan_interval_secs.saturating_mul(2).max(120) as i64;
     let mut active_sla_keys = std::collections::HashSet::new();
     let admin_cmd = if system_mode {
@@ -1136,7 +1161,7 @@ fn reconcile_backup_sla_overdue_sync(
     let mut busy_backup_root_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let mut ckpt_updated_by_root: std::collections::HashMap<i64, Option<chrono::DateTime<Utc>>> =
         std::collections::HashMap::new();
-    for root in &roots {
+    for root in roots {
         if !root.enabled
             || !matches!(
                 root.sync_mode,
@@ -1162,7 +1187,7 @@ fn reconcile_backup_sla_overdue_sync(
         ckpt_updated_by_root.insert(root.id, ckpt_updated);
     }
 
-    for root in &roots {
+    for root in roots {
         if !root.enabled
             || !matches!(
                 root.sync_mode,

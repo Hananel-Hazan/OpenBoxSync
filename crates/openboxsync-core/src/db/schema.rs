@@ -109,7 +109,7 @@ pub(super) fn migrate_v3_rejected_uploads_if_needed(conn: &mut Connection) -> Re
                 FROM rejected_uploads;
                 DROP TABLE rejected_uploads;
                 ALTER TABLE rejected_uploads_v4 RENAME TO rejected_uploads;
-                CREATE INDEX IF NOT EXISTS idx_rejected_uploads_root ON rejected_uploads(sync_root_id);
+                CREATE INDEX IF NOT EXISTS idx_rejected_uploads_updated ON rejected_uploads(updated_at DESC, id DESC);
                 ",
             )?;
         }
@@ -207,6 +207,37 @@ pub(super) fn migrate_v5_tracked_remote_name_if_needed(
     if !cols.iter().any(|c| c == "remote_name") {
         conn.execute("ALTER TABLE tracked_items ADD COLUMN remote_name TEXT;", [])?;
     }
+    Ok(())
+}
+
+/// Drops redundant single-column `sync_root_id` indexes already covered by leading
+/// `(sync_root_id, rel_path)` composite or `UNIQUE` indexes, reclaiming freed pages via
+/// `PRAGMA incremental_vacuum`.
+pub(super) fn migrate_v6_drop_redundant_indexes_if_needed(
+    conn: &mut Connection,
+) -> Result<(), DbError> {
+    let redundant_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'index'
+           AND name IN (
+               'idx_transfer_sessions_root',
+               'idx_rejected_uploads_root',
+               'idx_split_backups_root'
+           );",
+        [],
+        |row| row.get(0),
+    )?;
+    if redundant_count == 0 {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "
+        DROP INDEX IF EXISTS idx_transfer_sessions_root;
+        DROP INDEX IF EXISTS idx_rejected_uploads_root;
+        DROP INDEX IF EXISTS idx_split_backups_root;
+        PRAGMA incremental_vacuum;
+        ",
+    )?;
     Ok(())
 }
 
@@ -405,7 +436,6 @@ CREATE TABLE IF NOT EXISTS transfer_sessions (
     updated_at           TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_transfer_sessions_root ON transfer_sessions(sync_root_id);
 CREATE INDEX IF NOT EXISTS idx_transfer_sessions_root_rel ON transfer_sessions(sync_root_id, rel_path);
 CREATE INDEX IF NOT EXISTS idx_transfer_sessions_expires ON transfer_sessions(expires_at);
 
@@ -424,7 +454,7 @@ CREATE TABLE IF NOT EXISTS rejected_uploads (
     UNIQUE(sync_root_id, rel_path)
 );
 
-CREATE INDEX IF NOT EXISTS idx_rejected_uploads_root ON rejected_uploads(sync_root_id);
+CREATE INDEX IF NOT EXISTS idx_rejected_uploads_updated ON rejected_uploads(updated_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS pinned_items (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -480,6 +510,8 @@ CREATE TABLE IF NOT EXISTS activity_log (
     details_json TEXT
 );
 
+CREATE INDEX IF NOT EXISTS idx_activity_log_category_id ON activity_log(category, id DESC);
+
 CREATE TRIGGER IF NOT EXISTS trg_activity_log_cap
 AFTER INSERT ON activity_log
 BEGIN
@@ -509,6 +541,7 @@ CREATE TABLE IF NOT EXISTS pending_operations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pending_ops_sched ON pending_operations(priority ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_pending_ops_status_sched ON pending_operations(status, priority ASC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_pending_ops_dedup ON pending_operations(dedup_key, status);
 
 CREATE TABLE IF NOT EXISTS global_ignore_rules (
@@ -598,6 +631,5 @@ CREATE TABLE IF NOT EXISTS split_backups (
     UNIQUE(sync_root_id, rel_path)
 );
 
-CREATE INDEX IF NOT EXISTS idx_split_backups_root ON split_backups(sync_root_id);
 CREATE INDEX IF NOT EXISTS idx_split_backups_folder_id ON split_backups(split_folder_box_id);
 ";

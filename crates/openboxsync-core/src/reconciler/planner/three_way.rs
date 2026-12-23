@@ -27,6 +27,51 @@ where
     )
 }
 
+enum SortedLocalView<'a> {
+    Borrowed(&'a [LocalSnapshotEntry]),
+    Indexed(Vec<&'a LocalSnapshotEntry>),
+}
+
+impl<'a> SortedLocalView<'a> {
+    fn from_entries(entries: &'a [LocalSnapshotEntry]) -> Self {
+        if entries.windows(2).all(|w| w[0].rel_path <= w[1].rel_path) {
+            Self::Borrowed(entries)
+        } else {
+            let mut sorted: Vec<&'a LocalSnapshotEntry> = entries.iter().collect();
+            sorted.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            Self::Indexed(sorted)
+        }
+    }
+
+    fn has_non_moved_children(
+        &self,
+        folder_rel: &str,
+        moved_baseline_rels: &HashSet<&str>,
+    ) -> bool {
+        let prefix_slash = format!("{folder_rel}/");
+        let prefix_upper = format!("{folder_rel}0");
+        match self {
+            Self::Borrowed(slice) => {
+                let start = slice.partition_point(|e| e.rel_path.as_str() < prefix_slash.as_str());
+                let end = start
+                    + slice[start..]
+                        .partition_point(|e| e.rel_path.as_str() < prefix_upper.as_str());
+                slice[start..end]
+                    .iter()
+                    .any(|cand| !moved_baseline_rels.contains(cand.rel_path.as_str()))
+            }
+            Self::Indexed(vec) => {
+                let start = vec.partition_point(|e| e.rel_path.as_str() < prefix_slash.as_str());
+                let end = start
+                    + vec[start..].partition_point(|e| e.rel_path.as_str() < prefix_upper.as_str());
+                vec[start..end]
+                    .iter()
+                    .any(|cand| !moved_baseline_rels.contains(cand.rel_path.as_str()))
+            }
+        }
+    }
+}
+
 struct ThreeWayPlanner<'a, F> {
     sync_root_id: i64,
     baseline: &'a [TrackedItem],
@@ -161,9 +206,10 @@ where
         // `LocalMoveRename` actions rather than spurious collisions) and all remotely moved source
         // paths (for detecting whether an old local folder duplicate still has non-moved children).
         let mut moved_baseline_rels: HashSet<&'a str> = HashSet::new();
-        let mut clean_move_edges: Vec<(&'a str, &'a str)> = Vec::new();
+        let mut has_conflict_pending = false;
         for b in self.baseline {
             if b.sync_state == SyncState::ConflictPendingUser {
+                has_conflict_pending = true;
                 continue;
             }
             let Some(r) = self.remote_by_box_id.get(b.box_id.as_str()) else {
@@ -174,6 +220,20 @@ where
             }
             moved_baseline_rels.insert(b.rel_path.as_str());
         }
+        if moved_baseline_rels.is_empty() {
+            if has_conflict_pending {
+                for b in self.baseline {
+                    if b.sync_state == SyncState::ConflictPendingUser {
+                        self.handled_box_ids.insert(b.box_id.clone());
+                        self.handled_local_rels.insert(b.rel_path.clone());
+                    }
+                }
+            }
+            return;
+        }
+
+        let mut sorted_local: Option<SortedLocalView<'a>> = None;
+        let mut clean_move_edges: Vec<(&'a str, &'a str)> = Vec::new();
         for b in self.baseline {
             if b.sync_state == SyncState::ConflictPendingUser {
                 continue;
@@ -186,11 +246,9 @@ where
             }
             if let Some(&l_occ) = self.local_by_rel.get(b.rel_path.as_str()) {
                 let folder_has_non_moved_children = b.item_type == ItemType::Folder && {
-                    let prefix_slash = format!("{}/", b.rel_path);
-                    self.local_entries.iter().any(|cand| {
-                        cand.rel_path.starts_with(&prefix_slash)
-                            && !moved_baseline_rels.contains(cand.rel_path.as_str())
-                    })
+                    let view = sorted_local
+                        .get_or_insert_with(|| SortedLocalView::from_entries(self.local_entries));
+                    view.has_non_moved_children(&b.rel_path, &moved_baseline_rels)
                 };
                 if l_occ.item_type == b.item_type
                     && !folder_has_non_moved_children
@@ -200,27 +258,47 @@ where
                 }
             }
         }
-        // Fixed-point prune `vacating_local_rels`: a clean remote move only vacates its local source
-        // path in this pass if its own destination is either absent locally or also vacating.
-        let mut vacating_local_rels: HashSet<&'a str> =
-            clean_move_edges.iter().map(|(src, _)| *src).collect();
-        loop {
-            let next: HashSet<&'a str> = vacating_local_rels
-                .iter()
-                .copied()
-                .filter(|src| {
-                    clean_move_edges.iter().any(|(edge_src, edge_dst)| {
-                        edge_src == src
-                            && (!self.local_by_rel.contains_key(*edge_dst)
-                                || vacating_local_rels.contains(*edge_dst))
-                    })
-                })
-                .collect();
-            if next.len() == vacating_local_rels.len() {
-                break;
+        // O(V + E) fixed-point prune of `vacating_local_rels`: a clean remote move only vacates
+        // its local source path in this pass if its own destination is either absent locally or
+        // also vacating.
+        let vacating_local_rels: HashSet<&'a str> = if clean_move_edges.is_empty() {
+            HashSet::new()
+        } else {
+            let mut out_dests: HashMap<&'a str, Vec<&'a str>> =
+                HashMap::with_capacity(clean_move_edges.len());
+            let mut reverse_edges: HashMap<&'a str, Vec<&'a str>> =
+                HashMap::with_capacity(clean_move_edges.len());
+            for &(src, dst) in &clean_move_edges {
+                out_dests.entry(src).or_default().push(dst);
+                reverse_edges.entry(dst).or_default().push(src);
             }
-            vacating_local_rels = next;
-        }
+            let mut vacating: HashSet<&'a str> = out_dests.keys().copied().collect();
+            let is_vacating = |src: &'a str, vac: &HashSet<&'a str>| -> bool {
+                out_dests.get(src).is_some_and(|dests| {
+                    dests
+                        .iter()
+                        .any(|dst| !self.local_by_rel.contains_key(*dst) || vac.contains(*dst))
+                })
+            };
+            let mut queue: VecDeque<&'a str> = VecDeque::new();
+            for &src in out_dests.keys() {
+                if !is_vacating(src, &vacating) {
+                    vacating.remove(src);
+                    queue.push_back(src);
+                }
+            }
+            while let Some(removed) = queue.pop_front() {
+                if let Some(preds) = reverse_edges.get(removed) {
+                    for &pred in preds {
+                        if vacating.contains(pred) && !is_vacating(pred, &vacating) {
+                            vacating.remove(pred);
+                            queue.push_back(pred);
+                        }
+                    }
+                }
+            }
+            vacating
+        };
 
         for b in self.baseline {
             if b.sync_state == SyncState::ConflictPendingUser {
@@ -263,7 +341,12 @@ where
                 self.handled_local_rels.insert(l_dst.rel_path.clone());
                 self.push_same_path_collision(r, l_dst);
                 if let Some(l_old) = l_old {
-                    self.reconcile_old_local_after_move_collision(b, l_old, &moved_baseline_rels);
+                    self.reconcile_old_local_after_move_collision(
+                        b,
+                        l_old,
+                        &moved_baseline_rels,
+                        &mut sorted_local,
+                    );
                 }
             } else if let Some(l_old) = l_old {
                 self.handled_local_rels.insert(b.rel_path.clone());
@@ -352,14 +435,14 @@ where
         b: &TrackedItem,
         l_old: &LocalSnapshotEntry,
         moved_baseline_rels: &HashSet<&str>,
+        sorted_local: &mut Option<SortedLocalView<'a>>,
     ) {
         self.handled_local_rels.insert(l_old.rel_path.clone());
         if b.item_type == ItemType::Folder && l_old.item_type == ItemType::Folder {
-            let prefix_slash = format!("{}/", b.rel_path);
-            let has_remaining_local_children = self.local_entries.iter().any(|cand| {
-                cand.rel_path.starts_with(&prefix_slash)
-                    && !moved_baseline_rels.contains(cand.rel_path.as_str())
-            });
+            let view = sorted_local
+                .get_or_insert_with(|| SortedLocalView::from_entries(self.local_entries));
+            let has_remaining_local_children =
+                view.has_non_moved_children(&b.rel_path, moved_baseline_rels);
             if has_remaining_local_children {
                 self.actions.push(SyncAction::CreateRemoteFolder {
                     local: Box::new(l_old.clone()),
@@ -1223,4 +1306,51 @@ pub(in crate::reconciler) fn remote_changed(b: &TrackedItem, r: &RemoteSnapshotE
         }
     }
     false
+}
+
+#[cfg(test)]
+mod sorted_local_view_tests {
+    use super::*;
+
+    fn mk_local_entry(rel_path: &str, item_type: ItemType) -> LocalSnapshotEntry {
+        let name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
+        LocalSnapshotEntry {
+            rel_path: rel_path.to_string(),
+            name,
+            item_type,
+            size: 10,
+            mtime_ns: 100,
+            dev: None,
+            ino: None,
+            sha1: None,
+            remote_name: None,
+        }
+    }
+
+    #[test]
+    fn test_sorted_local_view_handles_sorted_and_unsorted_inputs_and_prefix_boundaries() {
+        let sorted = vec![
+            mk_local_entry("dir", ItemType::Folder),
+            mk_local_entry("dir/a.txt", ItemType::File),
+            mk_local_entry("dir2/b.txt", ItemType::File),
+        ];
+        let unsorted = vec![
+            mk_local_entry("dir2/b.txt", ItemType::File),
+            mk_local_entry("dir/a.txt", ItemType::File),
+            mk_local_entry("dir", ItemType::Folder),
+        ];
+        let view_sorted = SortedLocalView::from_entries(&sorted);
+        assert!(matches!(view_sorted, SortedLocalView::Borrowed(_)));
+        let view_unsorted = SortedLocalView::from_entries(&unsorted);
+        assert!(matches!(view_unsorted, SortedLocalView::Indexed(_)));
+
+        let moved_only_dir: HashSet<&str> = ["dir"].into_iter().collect();
+        let moved_with_child: HashSet<&str> = ["dir", "dir/a.txt"].into_iter().collect();
+        for view in [&view_sorted, &view_unsorted] {
+            // `dir/a.txt` is non-moved -> true; `dir2/b.txt` must NOT match `dir`.
+            assert!(view.has_non_moved_children("dir", &moved_only_dir));
+            assert!(!view.has_non_moved_children("dir", &moved_with_child));
+            assert!(!view.has_non_moved_children("missing", &moved_only_dir));
+        }
+    }
 }

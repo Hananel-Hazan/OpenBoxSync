@@ -863,3 +863,70 @@ async fn test_real_app_fuse_compat_rdwr_view_only_statfs_access_cp_a_etag_switch
 
     manager.unmount_all().await;
 }
+
+#[test]
+fn test_eval_dir_rollup_10k_inodes_100_subdirs_sub_10ms_budget() {
+    use openboxsync_core::virtual_fs::meta_cache::{
+        eval_dir_rollup_in_meta, CachedDirListing, MetadataTable, NodeBacking,
+    };
+    use std::collections::HashMap;
+
+    let mut meta = MetadataTable::new("0", 16_384);
+    let mut top_child_inos = Vec::with_capacity(100);
+    for i in 0..100usize {
+        let sub_name = format!("sub_{i:03}");
+        let ino = meta.upsert_node(
+            1,
+            sub_name.clone(),
+            sub_name,
+            NodeBacking::RemoteFolder {
+                box_id: format!("d_{i:03}"),
+                etag: Some("1".to_string()),
+                modified_ns: 0,
+            },
+        );
+        top_child_inos.push(ino);
+    }
+    meta.dir_cache.insert(
+        1,
+        CachedDirListing {
+            child_inos: top_child_inos,
+            fetched_at: Instant::now(),
+        },
+    );
+    for d in 0..10usize {
+        let parent_ino = *meta.by_box_id.get(&format!("d_{d:03}")).unwrap();
+        for f in 0..990usize {
+            let name = format!("f_{f:04}.bin");
+            let rel = format!("sub_{d:03}/{name}");
+            meta.upsert_node(
+                parent_ino,
+                name,
+                rel,
+                NodeBacking::RemoteFile {
+                    box_id: format!("file_{d}_{f}"),
+                    parent_box_id: format!("d_{d:03}"),
+                    size: 4096,
+                    sha1: None,
+                    etag: Some("1".to_string()),
+                    content_modified_at: None,
+                    modified_ns: 0,
+                },
+            );
+        }
+    }
+    let mut resident = HashMap::new();
+    resident.insert("file_0_0".to_string(), 4096u64);
+
+    let t0 = Instant::now();
+    let status = eval_dir_rollup_in_meta(&meta, 1, "", false, &[], &resident);
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        status,
+        openboxsync_core::ipc::PathBadgeStatus::PartialOffline
+    );
+    assert!(
+        elapsed < Duration::from_millis(10),
+        "eval_dir_rollup_in_meta regressed on 10K inodes x 100 subdirs: {elapsed:?}"
+    );
+}

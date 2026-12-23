@@ -207,6 +207,7 @@ impl StateStore {
 
     pub fn upsert_pinned_item(&self, entry: &NewPinnedItem) -> Result<PinnedItem, DbError> {
         let conn = self.lock_conn();
+        let _hint = self.may_have_pinned_items.begin_write_guard();
         let now = format_utc(Utc::now());
         let norm_rel = entry.rel_path.trim_matches('/');
         conn.execute(
@@ -251,6 +252,9 @@ impl StateStore {
         sync_root_id: i64,
         box_id: &str,
     ) -> Result<Option<PinnedItem>, DbError> {
+        if !self.may_have_pinned_items.may_have() {
+            return Ok(None);
+        }
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
@@ -271,6 +275,9 @@ impl StateStore {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<Option<PinnedItem>, DbError> {
+        if !self.may_have_pinned_items.may_have() {
+            return Ok(None);
+        }
         let norm_rel = rel_path.trim_matches('/');
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
@@ -293,6 +300,9 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<Vec<PinnedItem>, DbError> {
+        if !self.may_have_pinned_items.may_have() {
+            return Ok(Vec::new());
+        }
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
@@ -310,6 +320,10 @@ impl StateStore {
     }
 
     pub fn list_all_pinned_items(&self) -> Result<Vec<PinnedItem>, DbError> {
+        if !self.may_have_pinned_items.may_have() {
+            return Ok(Vec::new());
+        }
+        let token = self.may_have_pinned_items.begin_read();
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
@@ -322,12 +336,23 @@ impl StateStore {
         while let Some(row) = rows.next()? {
             out.push(row_to_pinned_item(row)?);
         }
+        if out.is_empty() {
+            self.may_have_pinned_items.clear_if_unchanged(token);
+        }
         Ok(out)
     }
 
     pub fn count_pinned_items(&self) -> Result<i64, DbError> {
+        if !self.may_have_pinned_items.may_have() {
+            return Ok(0);
+        }
+        let token = self.may_have_pinned_items.begin_read();
         let conn = self.lock_read_conn();
-        Ok(conn.query_row("SELECT COUNT(*) FROM pinned_items;", [], |r| r.get(0))?)
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM pinned_items;", [], |r| r.get(0))?;
+        if n == 0 {
+            self.may_have_pinned_items.clear_if_unchanged(token);
+        }
+        Ok(n)
     }
 
     /// Returns `true` when the item is directly pinned (by `box_id` or `rel_path`) OR lies inside
@@ -338,6 +363,9 @@ impl StateStore {
         box_id: Option<&str>,
         rel_path: &str,
     ) -> Result<bool, DbError> {
+        if !self.may_have_pinned_items.may_have() {
+            return Ok(false);
+        }
         let norm_rel = rel_path.trim_matches('/');
         let conn = self.lock_read_conn();
 
@@ -447,11 +475,17 @@ impl StateStore {
         sync_root_id: i64,
         box_id: &str,
     ) -> Result<bool, DbError> {
+        if !self.may_have_pinned_items.may_have() {
+            return Ok(false);
+        }
         let conn = self.lock_conn();
         let changed = conn.execute(
             "DELETE FROM pinned_items WHERE sync_root_id = ?1 AND box_id = ?2;",
             params![sync_root_id, box_id],
         )?;
+        if changed > 0 {
+            self.refresh_pinned_items_hint_under_writer_lock(&conn);
+        }
         Ok(changed > 0)
     }
 
@@ -460,6 +494,9 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<usize, DbError> {
+        if !self.may_have_pinned_items.may_have() {
+            return Ok(0);
+        }
         let conn = self.lock_conn();
         let changed = if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix)
         {
@@ -479,6 +516,9 @@ impl StateStore {
                 [sync_root_id],
             )?
         };
+        if changed > 0 {
+            self.refresh_pinned_items_hint_under_writer_lock(&conn);
+        }
         Ok(changed)
     }
 
@@ -487,6 +527,9 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<Vec<PinnedItem>, DbError> {
+        if !self.may_have_pinned_items.may_have() {
+            return Ok(Vec::new());
+        }
         let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
             return self.list_pinned_items_for_root(sync_root_id);
         };
@@ -531,7 +574,7 @@ impl StateStore {
         rel_path: &str,
     ) -> Result<usize, DbError> {
         let norm_rel = rel_path.trim_matches('/');
-        if norm_rel.is_empty() {
+        if norm_rel.is_empty() || !self.may_have_pinned_items.may_have() {
             return Ok(0);
         }
         let conn = self.lock_conn();
@@ -553,7 +596,24 @@ impl StateStore {
             }
             cur = ancestor;
         }
+        if total > 0 {
+            self.refresh_pinned_items_hint_under_writer_lock(&conn);
+        }
         Ok(total)
+    }
+
+    pub(super) fn refresh_pinned_items_hint_under_writer_lock(&self, conn: &rusqlite::Connection) {
+        let token = self.may_have_pinned_items.begin_read();
+        let any_left: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pinned_items LIMIT 1);",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        if !any_left {
+            self.may_have_pinned_items.clear_if_unchanged(token);
+        }
     }
 
     // --- dirty_staging_files ---
@@ -563,7 +623,12 @@ impl StateStore {
         entry: &NewDirtyStagingFile,
     ) -> Result<DirtyStagingFile, DbError> {
         let conn = self.lock_conn();
-        let _hint = self.may_have_dirty_staging.begin_write_guard();
+        let _any_hint = self.may_have_any_dirty_staging.begin_write_guard();
+        let _act_hint = matches!(
+            entry.dirty_state,
+            DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
+        )
+        .then(|| self.may_have_dirty_staging.begin_write_guard());
         let now = format_utc(Utc::now());
         let norm_rel = entry.rel_path.trim_matches('/');
         conn.execute(
@@ -621,10 +686,15 @@ impl StateStore {
         box_file_id: &str,
         rel_path: &str,
     ) -> Result<(Option<DirtyStagingFile>, Option<PinnedItem>), DbError> {
+        let check_dirty = self.may_have_any_dirty_staging.may_have();
+        let check_pinned = self.may_have_pinned_items.may_have();
+        if !check_dirty && !check_pinned {
+            return Ok((None, None));
+        }
         let norm_rel = rel_path.trim_matches('/');
         let conn = self.lock_read_conn();
 
-        let dirty = {
+        let dirty = if check_dirty {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                         content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
@@ -654,9 +724,11 @@ impl StateStore {
                     None
                 }
             }
+        } else {
+            None
         };
 
-        let pinned = if dirty.is_some() {
+        let pinned = if dirty.is_some() || !check_pinned {
             None
         } else {
             let mut stmt = conn.prepare_cached(
@@ -677,6 +749,9 @@ impl StateStore {
     }
 
     pub fn get_dirty_staging_by_id(&self, id: i64) -> Result<Option<DirtyStagingFile>, DbError> {
+        if !self.may_have_any_dirty_staging.may_have() {
+            return Ok(None);
+        }
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
@@ -698,6 +773,9 @@ impl StateStore {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<Option<DirtyStagingFile>, DbError> {
+        if !self.may_have_any_dirty_staging.may_have() {
+            return Ok(None);
+        }
         let norm_rel = rel_path.trim_matches('/');
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
@@ -720,6 +798,9 @@ impl StateStore {
         sync_root_id: i64,
         box_file_id: &str,
     ) -> Result<Option<DirtyStagingFile>, DbError> {
+        if !self.may_have_any_dirty_staging.may_have() {
+            return Ok(None);
+        }
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
@@ -742,6 +823,9 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<Vec<DirtyStagingFile>, DbError> {
+        if !self.may_have_any_dirty_staging.may_have() {
+            return Ok(Vec::new());
+        }
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
@@ -760,7 +844,15 @@ impl StateStore {
     }
 
     pub fn list_all_dirty_staging_files(&self) -> Result<Vec<DirtyStagingFile>, DbError> {
-        let token = self.may_have_dirty_staging.begin_read();
+        if !self.may_have_any_dirty_staging.may_have() {
+            let tok_act = self.may_have_dirty_staging.begin_read();
+            if !self.may_have_any_dirty_staging.may_have() {
+                self.may_have_dirty_staging.clear_if_unchanged(tok_act);
+            }
+            return Ok(Vec::new());
+        }
+        let token_any = self.may_have_any_dirty_staging.begin_read();
+        let token_act = self.may_have_dirty_staging.begin_read();
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
@@ -774,31 +866,48 @@ impl StateStore {
         while let Some(row) = rows.next()? {
             out.push(row_to_dirty_staging_file(row)?);
         }
-        let has_actionable = out.iter().any(|r| {
-            matches!(
-                r.dirty_state,
-                DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
-            )
-        });
-        if !has_actionable {
-            self.may_have_dirty_staging.clear_if_unchanged(token);
+        if out.is_empty() {
+            self.may_have_any_dirty_staging
+                .clear_if_unchanged(token_any);
+            self.may_have_dirty_staging.clear_if_unchanged(token_act);
+        } else {
+            let has_actionable = out.iter().any(|r| {
+                matches!(
+                    r.dirty_state,
+                    DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
+                )
+            });
+            if !has_actionable {
+                self.may_have_dirty_staging.clear_if_unchanged(token_act);
+            }
         }
         Ok(out)
     }
 
     pub fn count_dirty_staging_files(&self) -> Result<i64, DbError> {
+        if !self.may_have_any_dirty_staging.may_have() {
+            return Ok(0);
+        }
+        let token_any = self.may_have_any_dirty_staging.begin_read();
+        let token_act = self.may_have_dirty_staging.begin_read();
         let conn = self.lock_read_conn();
-        Ok(
-            conn.query_row("SELECT COUNT(*) FROM dirty_staging_files;", [], |r| {
-                r.get(0)
-            })?,
-        )
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM dirty_staging_files;", [], |r| {
+            r.get(0)
+        })?;
+        if n == 0 {
+            self.may_have_any_dirty_staging
+                .clear_if_unchanged(token_any);
+            self.may_have_dirty_staging.clear_if_unchanged(token_act);
+        }
+        Ok(n)
     }
 
     /// Resets any rows left in `uploading` (e.g. after a crash or power loss) back to `pending_upload`.
     pub fn reset_interrupted_dirty_uploads(&self) -> Result<usize, DbError> {
+        if !self.may_have_dirty_staging.may_have() {
+            return Ok(0);
+        }
         let conn = self.lock_conn();
-        let _hint = self.may_have_dirty_staging.begin_write_guard();
         let now = format_utc(Utc::now());
         let changed = conn.execute(
             "UPDATE dirty_staging_files
@@ -806,6 +915,9 @@ impl StateStore {
              WHERE dirty_state = 'uploading';",
             [now],
         )?;
+        if changed > 0 {
+            self.may_have_dirty_staging.mark_non_empty();
+        }
         Ok(changed)
     }
 
@@ -817,7 +929,11 @@ impl StateStore {
         last_error: Option<&str>,
     ) -> Result<DirtyStagingFile, DbError> {
         let conn = self.lock_conn();
-        let _hint = self.may_have_dirty_staging.begin_write_guard();
+        let _act_hint = matches!(
+            dirty_state,
+            DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
+        )
+        .then(|| self.may_have_dirty_staging.begin_write_guard());
         let now = format_utc(Utc::now());
         let changed = conn.execute(
             "UPDATE dirty_staging_files
@@ -857,7 +973,11 @@ impl StateStore {
         dirty_state: DirtyStagingState,
     ) -> Result<DirtyStagingFile, DbError> {
         let conn = self.lock_conn();
-        let _hint = self.may_have_dirty_staging.begin_write_guard();
+        let _act_hint = matches!(
+            dirty_state,
+            DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
+        )
+        .then(|| self.may_have_dirty_staging.begin_write_guard());
         let now = format_utc(Utc::now());
         let changed = conn.execute(
             "UPDATE dirty_staging_files
@@ -932,6 +1052,11 @@ impl StateStore {
     ) -> Result<DirtyStagingFile, DbError> {
         let norm_rel = new_rel_path.trim_matches('/');
         let conn = self.lock_conn();
+        let _act_hint = matches!(
+            dirty_state,
+            DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
+        )
+        .then(|| self.may_have_dirty_staging.begin_write_guard());
         let now = format_utc(Utc::now());
         let changed = conn.execute(
             "UPDATE dirty_staging_files
@@ -968,8 +1093,14 @@ impl StateStore {
     }
 
     pub fn delete_dirty_staging_file(&self, id: i64) -> Result<bool, DbError> {
+        if !self.may_have_any_dirty_staging.may_have() {
+            return Ok(false);
+        }
         let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM dirty_staging_files WHERE id = ?1;", [id])?;
+        if changed > 0 {
+            self.refresh_dirty_staging_hints_under_writer_lock(&conn);
+        }
         Ok(changed > 0)
     }
 
@@ -978,13 +1109,53 @@ impl StateStore {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<bool, DbError> {
+        if !self.may_have_any_dirty_staging.may_have() {
+            return Ok(false);
+        }
         let norm_rel = rel_path.trim_matches('/');
         let conn = self.lock_conn();
         let changed = conn.execute(
             "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1 AND rel_path = ?2;",
             params![sync_root_id, norm_rel],
         )?;
+        if changed > 0 {
+            self.refresh_dirty_staging_hints_under_writer_lock(&conn);
+        }
         Ok(changed > 0)
+    }
+
+    pub(super) fn refresh_dirty_staging_hints_under_writer_lock(
+        &self,
+        conn: &rusqlite::Connection,
+    ) {
+        let tok_any = self.may_have_any_dirty_staging.begin_read();
+        let tok_act = self.may_have_dirty_staging.begin_read();
+        let any_left: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM dirty_staging_files LIMIT 1);",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        if !any_left {
+            self.may_have_any_dirty_staging.clear_if_unchanged(tok_any);
+            self.may_have_dirty_staging.clear_if_unchanged(tok_act);
+        } else if self.may_have_dirty_staging.may_have() {
+            let act_left: bool = conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM dirty_staging_files
+                        WHERE dirty_state IN ('pending_upload', 'uploading')
+                        LIMIT 1
+                    );",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(true);
+            if !act_left {
+                self.may_have_dirty_staging.clear_if_unchanged(tok_act);
+            }
+        }
     }
 
     pub fn list_dirty_staging_by_prefix(
@@ -992,6 +1163,9 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<Vec<DirtyStagingFile>, DbError> {
+        if !self.may_have_any_dirty_staging.may_have() {
+            return Ok(Vec::new());
+        }
         let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
             return self.list_dirty_staging_for_root(sync_root_id);
         };
@@ -1043,7 +1217,11 @@ impl StateStore {
     ) -> Result<(DirtyStagingFile, Option<String>), DbError> {
         let norm_rel = new_rel_path.trim_matches('/');
         let mut conn = self.lock_conn();
-        let _hint = self.may_have_dirty_staging.begin_write_guard();
+        let _act_hint = matches!(
+            dirty_state,
+            DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
+        )
+        .then(|| self.may_have_dirty_staging.begin_write_guard());
         let tx = conn.transaction()?;
         let now = format_utc(Utc::now());
 
@@ -1114,6 +1292,9 @@ impl StateStore {
 
     /// Returns `true` if any live `dirty_staging_files` row still references `staging_path`.
     pub fn has_dirty_staging_with_path(&self, staging_path: &str) -> Result<bool, DbError> {
+        if !self.may_have_any_dirty_staging.may_have() {
+            return Ok(false);
+        }
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM dirty_staging_files WHERE staging_path = ?1);",
@@ -1131,6 +1312,11 @@ impl StateStore {
         old_prefix: &str,
         new_prefix: &str,
     ) -> Result<Vec<(String, String)>, DbError> {
+        let check_dirty = self.may_have_any_dirty_staging.may_have();
+        let check_rejected = self.may_have_rejected_uploads.may_have();
+        if !check_dirty && !check_rejected {
+            return Ok(Vec::new());
+        }
         let Some((old_norm, lower, upper)) = rel_path_prefix_bounds(old_prefix) else {
             return Ok(Vec::new());
         };
@@ -1140,98 +1326,126 @@ impl StateStore {
         }
 
         let mut conn = self.lock_conn();
+        let check_dirty = self.may_have_any_dirty_staging.may_have();
+        let check_rejected = self.may_have_rejected_uploads.may_have();
+        if !check_dirty && !check_rejected {
+            return Ok(Vec::new());
+        }
         let tx = conn.transaction()?;
         let now = format_utc(Utc::now());
 
-        let dirty_matches: Vec<(i64, String)> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, rel_path FROM dirty_staging_files
-                 WHERE sync_root_id = ?1
-                   AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
-                 ORDER BY rel_path ASC, id ASC;",
-            )?;
-            let mut rows = stmt.query(params![sync_root_id, old_norm, lower, upper])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push((row.get(0)?, row.get(1)?));
-            }
-            out
-        };
-
-        let mut rebound_pairs = Vec::with_capacity(dirty_matches.len());
-        for (row_id, old_rel) in dirty_matches {
-            let new_rel = if old_rel == old_norm {
-                new_norm.clone()
-            } else {
-                let tail = old_rel
-                    .strip_prefix(old_norm)
-                    .and_then(|s| s.strip_prefix('/'))
-                    .unwrap_or("");
-                if new_norm.is_empty() {
-                    tail.to_string()
-                } else {
-                    format!("{new_norm}/{tail}")
+        let mut rebound_pairs = Vec::new();
+        if check_dirty {
+            let mut dirty_matches: Vec<(i64, String)> = Vec::new();
+            {
+                let mut exact_stmt = tx.prepare_cached(
+                    "SELECT id, rel_path FROM dirty_staging_files
+                     WHERE sync_root_id = ?1 AND rel_path = ?2
+                     ORDER BY id ASC;",
+                )?;
+                let mut rows = exact_stmt.query(params![sync_root_id, old_norm])?;
+                while let Some(row) = rows.next()? {
+                    dirty_matches.push((row.get(0)?, row.get(1)?));
                 }
-            };
-            if new_rel.is_empty() || new_rel == old_rel {
-                continue;
             }
-            tx.execute(
-                "DELETE FROM dirty_staging_files
-                 WHERE sync_root_id = ?1 AND rel_path = ?2 AND id != ?3;",
-                params![sync_root_id, new_rel, row_id],
-            )?;
-            tx.execute(
-                "UPDATE dirty_staging_files
-                 SET rel_path = ?1, updated_at = ?2
-                 WHERE id = ?3;",
-                params![new_rel, now, row_id],
-            )?;
-            rebound_pairs.push((old_rel, new_rel));
+            {
+                let mut range_stmt = tx.prepare_cached(
+                    "SELECT id, rel_path FROM dirty_staging_files
+                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3
+                     ORDER BY rel_path ASC, id ASC;",
+                )?;
+                let mut rows = range_stmt.query(params![sync_root_id, lower, upper])?;
+                while let Some(row) = rows.next()? {
+                    dirty_matches.push((row.get(0)?, row.get(1)?));
+                }
+            }
+
+            rebound_pairs.reserve(dirty_matches.len());
+            for (row_id, old_rel) in dirty_matches {
+                let new_rel = if old_rel == old_norm {
+                    new_norm.clone()
+                } else {
+                    let tail = old_rel
+                        .strip_prefix(old_norm)
+                        .and_then(|s| s.strip_prefix('/'))
+                        .unwrap_or("");
+                    if new_norm.is_empty() {
+                        tail.to_string()
+                    } else {
+                        format!("{new_norm}/{tail}")
+                    }
+                };
+                if new_rel.is_empty() || new_rel == old_rel {
+                    continue;
+                }
+                tx.execute(
+                    "DELETE FROM dirty_staging_files
+                     WHERE sync_root_id = ?1 AND rel_path = ?2 AND id != ?3;",
+                    params![sync_root_id, new_rel, row_id],
+                )?;
+                tx.execute(
+                    "UPDATE dirty_staging_files
+                     SET rel_path = ?1, updated_at = ?2
+                     WHERE id = ?3;",
+                    params![new_rel, now, row_id],
+                )?;
+                rebound_pairs.push((old_rel, new_rel));
+            }
         }
 
-        let rejected_matches: Vec<(i64, String)> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, rel_path FROM rejected_uploads
-                 WHERE sync_root_id = ?1
-                   AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
-                 ORDER BY rel_path ASC, id ASC;",
-            )?;
-            let mut rows = stmt.query(params![sync_root_id, old_norm, lower, upper])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push((row.get(0)?, row.get(1)?));
-            }
-            out
-        };
-        for (row_id, old_rel) in rejected_matches {
-            let new_rel = if old_rel == old_norm {
-                new_norm.clone()
-            } else {
-                let tail = old_rel
-                    .strip_prefix(old_norm)
-                    .and_then(|s| s.strip_prefix('/'))
-                    .unwrap_or("");
-                if new_norm.is_empty() {
-                    tail.to_string()
-                } else {
-                    format!("{new_norm}/{tail}")
+        if check_rejected {
+            let mut rejected_matches: Vec<(i64, String)> = Vec::new();
+            {
+                let mut exact_stmt = tx.prepare_cached(
+                    "SELECT id, rel_path FROM rejected_uploads
+                     WHERE sync_root_id = ?1 AND rel_path = ?2
+                     ORDER BY id ASC;",
+                )?;
+                let mut rows = exact_stmt.query(params![sync_root_id, old_norm])?;
+                while let Some(row) = rows.next()? {
+                    rejected_matches.push((row.get(0)?, row.get(1)?));
                 }
-            };
-            if new_rel.is_empty() || new_rel == old_rel {
-                continue;
             }
-            tx.execute(
-                "DELETE FROM rejected_uploads
-                 WHERE sync_root_id = ?1 AND rel_path = ?2 AND id != ?3;",
-                params![sync_root_id, new_rel, row_id],
-            )?;
-            tx.execute(
-                "UPDATE rejected_uploads
-                 SET rel_path = ?1, updated_at = ?2
-                 WHERE id = ?3;",
-                params![new_rel, now, row_id],
-            )?;
+            {
+                let mut range_stmt = tx.prepare_cached(
+                    "SELECT id, rel_path FROM rejected_uploads
+                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3
+                     ORDER BY rel_path ASC, id ASC;",
+                )?;
+                let mut rows = range_stmt.query(params![sync_root_id, lower, upper])?;
+                while let Some(row) = rows.next()? {
+                    rejected_matches.push((row.get(0)?, row.get(1)?));
+                }
+            }
+            for (row_id, old_rel) in rejected_matches {
+                let new_rel = if old_rel == old_norm {
+                    new_norm.clone()
+                } else {
+                    let tail = old_rel
+                        .strip_prefix(old_norm)
+                        .and_then(|s| s.strip_prefix('/'))
+                        .unwrap_or("");
+                    if new_norm.is_empty() {
+                        tail.to_string()
+                    } else {
+                        format!("{new_norm}/{tail}")
+                    }
+                };
+                if new_rel.is_empty() || new_rel == old_rel {
+                    continue;
+                }
+                tx.execute(
+                    "DELETE FROM rejected_uploads
+                     WHERE sync_root_id = ?1 AND rel_path = ?2 AND id != ?3;",
+                    params![sync_root_id, new_rel, row_id],
+                )?;
+                tx.execute(
+                    "UPDATE rejected_uploads
+                     SET rel_path = ?1, updated_at = ?2
+                     WHERE id = ?3;",
+                    params![new_rel, now, row_id],
+                )?;
+            }
         }
 
         tx.commit()?;
@@ -1246,6 +1460,9 @@ impl StateStore {
         old_prefix: &str,
         new_prefix: &str,
     ) -> Result<usize, DbError> {
+        if !self.may_have_pinned_items.may_have() {
+            return Ok(0);
+        }
         let Some((old_norm, lower, upper)) = rel_path_prefix_bounds(old_prefix) else {
             return Ok(0);
         };
@@ -1255,23 +1472,35 @@ impl StateStore {
         }
 
         let mut conn = self.lock_conn();
+        if !self.may_have_pinned_items.may_have() {
+            return Ok(0);
+        }
         let tx = conn.transaction()?;
         let now = format_utc(Utc::now());
 
-        let matches: Vec<(i64, String)> = {
-            let mut stmt = tx.prepare(
+        let mut matches: Vec<(i64, String)> = Vec::new();
+        {
+            let mut exact_stmt = tx.prepare_cached(
                 "SELECT id, rel_path FROM pinned_items
-                 WHERE sync_root_id = ?1
-                   AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
+                 WHERE sync_root_id = ?1 AND rel_path = ?2
+                 ORDER BY id ASC;",
+            )?;
+            let mut rows = exact_stmt.query(params![sync_root_id, old_norm])?;
+            while let Some(row) = rows.next()? {
+                matches.push((row.get(0)?, row.get(1)?));
+            }
+        }
+        {
+            let mut range_stmt = tx.prepare_cached(
+                "SELECT id, rel_path FROM pinned_items
+                 WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3
                  ORDER BY rel_path ASC, id ASC;",
             )?;
-            let mut rows = stmt.query(params![sync_root_id, old_norm, lower, upper])?;
-            let mut out = Vec::new();
+            let mut rows = range_stmt.query(params![sync_root_id, lower, upper])?;
             while let Some(row) = rows.next()? {
-                out.push((row.get(0)?, row.get(1)?));
+                matches.push((row.get(0)?, row.get(1)?));
             }
-            out
-        };
+        }
 
         let mut updated = 0usize;
         for (row_id, old_rel) in matches {

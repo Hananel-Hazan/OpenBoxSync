@@ -202,12 +202,11 @@ pub fn is_thumbnailer_or_indexer_comm(caller_comm: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
+    let is_len_15 = trimmed.len() == 15;
     THUMBNAILER_AND_INDEXER_COMMS.iter().any(|&known| {
-        if trimmed.eq_ignore_ascii_case(known) {
-            return true;
-        }
-        let truncated_15: String = known.chars().take(15).collect();
-        trimmed.len() == 15 && trimmed.eq_ignore_ascii_case(&truncated_15)
+        debug_assert!(known.is_ascii());
+        trimmed.eq_ignore_ascii_case(known)
+            || (is_len_15 && known.len() >= 15 && trimmed.eq_ignore_ascii_case(&known[..15]))
     })
 }
 
@@ -433,5 +432,32 @@ impl Drop for TempFileCleanupGuard {
         if let Some(p) = self.path.take() {
             let _ = fs::remove_file(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod types_tests {
+    use super::*;
+
+    #[test]
+    fn test_thumbnailer_or_indexer_comm_zero_alloc_exact_and_15_byte_prefix() {
+        for &known in THUMBNAILER_AND_INDEXER_COMMS {
+            assert!(
+                known.is_ascii(),
+                "expected ASCII thumbnailer/indexer comm name: {known}"
+            );
+            assert!(is_thumbnailer_or_indexer_comm(known));
+            if known.len() >= 15 {
+                assert!(is_thumbnailer_or_indexer_comm(&known[..15]));
+            }
+        }
+        assert!(is_thumbnailer_or_indexer_comm("baloo_file_extr"));
+        assert!(is_thumbnailer_or_indexer_comm("BALOO_FILE_EXTR"));
+        assert!(is_thumbnailer_or_indexer_comm("localsearch-ext"));
+        assert!(is_thumbnailer_or_indexer_comm("ffmpegthumbnail"));
+        assert!(!is_thumbnailer_or_indexer_comm(""));
+        assert!(!is_thumbnailer_or_indexer_comm("   "));
+        assert!(!is_thumbnailer_or_indexer_comm("mpv_player"));
+        assert!(!is_thumbnailer_or_indexer_comm("baloo_file_ext"));
     }
 }

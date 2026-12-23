@@ -5,10 +5,13 @@ use super::validation::{
     is_daemon_timeout_error,
 };
 use crate::ipc_bridge::StatusActionSpec;
-use openboxsync_core::ipc::{BoxFolderItemDto, BoxFolderListing, RootStatusSummary};
+use openboxsync_core::ipc::{
+    BoxFolderItemDto, BoxFolderListing, PathBadgeEntry, RootStatusSummary,
+};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -36,7 +39,7 @@ impl ActiveTab {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MountTreeFilter {
     #[default]
     All,
@@ -77,9 +80,18 @@ pub struct FolderNodeCache {
     nodes: HashMap<String, FolderChildrenState>,
     append_errors: HashMap<String, String>,
     append_loading: HashSet<String>,
+    revision: u64,
 }
 
 impl FolderNodeCache {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub fn state_for(&self, folder_id: &str) -> &FolderChildrenState {
         self.nodes
             .get(folder_id)
@@ -87,20 +99,27 @@ impl FolderNodeCache {
     }
 
     pub fn set_loading(&mut self, folder_id: &str) {
-        self.append_errors.remove(folder_id);
-        self.append_loading.remove(folder_id);
+        let mut changed = self.append_errors.remove(folder_id).is_some();
+        changed |= self.append_loading.remove(folder_id);
         if !matches!(
             self.nodes.get(folder_id),
-            Some(FolderChildrenState::Loaded { .. })
+            Some(FolderChildrenState::Loaded { .. } | FolderChildrenState::Loading)
         ) {
             self.nodes
                 .insert(folder_id.to_string(), FolderChildrenState::Loading);
+            changed = true;
+        }
+        if changed {
+            self.bump_revision();
         }
     }
 
     pub fn set_append_loading(&mut self, folder_id: &str) {
-        self.append_errors.remove(folder_id);
-        self.append_loading.insert(folder_id.to_string());
+        let mut changed = self.append_errors.remove(folder_id).is_some();
+        changed |= self.append_loading.insert(folder_id.to_string());
+        if changed {
+            self.bump_revision();
+        }
     }
 
     pub fn is_append_loading(&self, folder_id: &str) -> bool {
@@ -132,6 +151,7 @@ impl FolderNodeCache {
                 if listing.total_count.is_some() {
                     *total_count = listing.total_count;
                 }
+                self.bump_revision();
                 return;
             }
         }
@@ -143,6 +163,7 @@ impl FolderNodeCache {
                 total_count: listing.total_count,
             },
         );
+        self.bump_revision();
     }
 
     pub fn set_error(&mut self, folder_id: &str, err: String) {
@@ -150,6 +171,7 @@ impl FolderNodeCache {
         self.append_errors.remove(folder_id);
         self.nodes
             .insert(folder_id.to_string(), FolderChildrenState::Error(err));
+        self.bump_revision();
     }
 
     /// Records a folder-load failure: when `append == true` and an initial page is already loaded,
@@ -163,31 +185,116 @@ impl FolderNodeCache {
             )
         {
             self.append_errors.insert(folder_id.to_string(), err);
+            self.bump_revision();
         } else {
             self.set_error(folder_id, err);
         }
     }
 
     pub fn clear(&mut self) {
+        if self.nodes.is_empty() && self.append_errors.is_empty() && self.append_loading.is_empty()
+        {
+            return;
+        }
         self.nodes.clear();
         self.append_errors.clear();
         self.append_loading.clear();
+        self.bump_revision();
     }
 
     pub fn sync_root_assignments(&mut self, roots: &[RootStatusSummary]) {
+        let mut changed = false;
         for state in self.nodes.values_mut() {
             if let FolderChildrenState::Loaded { entries, .. } = state {
                 for entry in entries.iter_mut() {
-                    if let Some(matched) = roots.iter().find(|r| r.box_folder_id == entry.id) {
-                        entry.selected_root_id = Some(matched.id);
-                        entry.sync_mode = Some(matched.sync_mode);
-                    } else {
-                        entry.selected_root_id = None;
-                        entry.sync_mode = None;
+                    let (next_root_id, next_mode) = roots
+                        .iter()
+                        .find(|r| r.box_folder_id == entry.id)
+                        .map(|matched| (Some(matched.id), Some(matched.sync_mode)))
+                        .unwrap_or((None, None));
+                    if entry.selected_root_id != next_root_id || entry.sync_mode != next_mode {
+                        entry.selected_root_id = next_root_id;
+                        entry.sync_mode = next_mode;
+                        changed = true;
                     }
                 }
             }
         }
+        if changed {
+            self.bump_revision();
+        }
+    }
+}
+
+/// Set of expanded Box folder IDs with a monotonic revision counter so flattened tree caches
+/// invalidate automatically whenever expansion state actually changes.
+#[derive(Debug, Default, Clone)]
+pub struct ExpandedFolderSet {
+    ids: HashSet<String>,
+    revision: u64,
+}
+
+impl ExpandedFolderSet {
+    pub fn insert(&mut self, folder_id: String) -> bool {
+        let changed = self.ids.insert(folder_id);
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    pub fn remove(&mut self, folder_id: &str) -> bool {
+        let changed = self.ids.remove(folder_id);
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    pub fn contains(&self, folder_id: &str) -> bool {
+        self.ids.contains(folder_id)
+    }
+
+    pub fn iter(&self) -> std::collections::hash_set::Iter<'_, String> {
+        self.ids.iter()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+/// Cached local path badges with a monotonic revision counter that bumps only when a badge entry
+/// actually changes, keeping steady-state badge polling free of spurious cache invalidations.
+#[derive(Debug, Default, Clone)]
+pub struct TrackedPathBadges {
+    entries: HashMap<String, PathBadgeEntry>,
+    revision: u64,
+}
+
+impl TrackedPathBadges {
+    pub fn insert(&mut self, path: String, entry: PathBadgeEntry) -> Option<PathBadgeEntry> {
+        if let Some(existing) = self.entries.get_mut(&path) {
+            if *existing == entry {
+                return Some(entry);
+            }
+            self.revision = self.revision.wrapping_add(1);
+            return Some(std::mem::replace(existing, entry));
+        }
+        self.revision = self.revision.wrapping_add(1);
+        self.entries.insert(path, entry)
+    }
+
+    pub fn get(&self, path: &str) -> Option<&PathBadgeEntry> {
+        self.entries.get(path)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 }
 
@@ -716,5 +823,139 @@ impl RootNestingCache {
 
     pub(super) fn matches_roots(&self, roots: &[RootStatusSummary]) -> bool {
         self.fingerprint == Some(compute_roots_validation_fingerprint(roots))
+    }
+}
+
+pub(crate) fn compute_mount_tree_roots_fingerprint(roots: &[RootStatusSummary]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    roots.len().hash(&mut hasher);
+    for r in roots {
+        r.id.hash(&mut hasher);
+        (r.sync_mode as u8).hash(&mut hasher);
+        r.box_folder_id.hash(&mut hasher);
+        r.name.hash(&mut hasher);
+        r.effective_path.hash(&mut hasher);
+        r.excluded_rel_paths.hash(&mut hasher);
+        r.excluded_box_ids.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+pub(crate) fn compute_root_excluded_fingerprint(root: &RootStatusSummary) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    root.box_folder_id.hash(&mut hasher);
+    root.name.hash(&mut hasher);
+    root.effective_path.hash(&mut hasher);
+    (root.sync_mode as u8).hash(&mut hasher);
+    root.excluded_rel_paths.hash(&mut hasher);
+    root.excluded_box_ids.hash(&mut hasher);
+    hasher.finish()
+}
+
+const MOUNT_TREE_FLATTEN_CACHE_MAX_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MountTreeFlattenCacheKey {
+    pub(crate) root_id: i64,
+    pub(crate) folder_cache_revision: u64,
+    pub(crate) expanded_revision: u64,
+    pub(crate) badges_revision: u64,
+    pub(crate) filter: MountTreeFilter,
+    pub(crate) search_query_lower: String,
+    pub(crate) roots_fingerprint: u64,
+    pub(crate) excluded_fingerprint: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MountTreeFlattenKeyRef<'a> {
+    pub(crate) root_id: i64,
+    pub(crate) folder_cache_revision: u64,
+    pub(crate) expanded_revision: u64,
+    pub(crate) badges_revision: u64,
+    pub(crate) filter: MountTreeFilter,
+    pub(crate) search_query_lower: &'a str,
+    pub(crate) roots_fingerprint: u64,
+    pub(crate) excluded_fingerprint: u64,
+}
+
+impl MountTreeFlattenKeyRef<'_> {
+    pub(crate) fn matches(&self, owned: &MountTreeFlattenCacheKey) -> bool {
+        self.root_id == owned.root_id
+            && self.folder_cache_revision == owned.folder_cache_revision
+            && self.expanded_revision == owned.expanded_revision
+            && self.badges_revision == owned.badges_revision
+            && self.filter == owned.filter
+            && self.roots_fingerprint == owned.roots_fingerprint
+            && self.excluded_fingerprint == owned.excluded_fingerprint
+            && self.search_query_lower == owned.search_query_lower
+    }
+
+    pub(crate) fn to_owned_key(self) -> MountTreeFlattenCacheKey {
+        MountTreeFlattenCacheKey {
+            root_id: self.root_id,
+            folder_cache_revision: self.folder_cache_revision,
+            expanded_revision: self.expanded_revision,
+            badges_revision: self.badges_revision,
+            filter: self.filter,
+            search_query_lower: self.search_query_lower.to_string(),
+            roots_fingerprint: self.roots_fingerprint,
+            excluded_fingerprint: self.excluded_fingerprint,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MountTreeFlattenCacheEntry {
+    key: MountTreeFlattenCacheKey,
+    rows: Arc<Vec<crate::views::folders::FlatFolderTreeRow>>,
+}
+
+/// Per-mount-point memo cache for flattened folder tree rows so steady-state egui frames perform a
+/// zero-clone `Arc::clone` instead of re-flattening and deep-cloning every loaded folder item.
+#[derive(Debug, Default)]
+pub struct MountTreeFlattenCache {
+    entries: HashMap<i64, MountTreeFlattenCacheEntry>,
+    #[cfg(test)]
+    pub rebuild_count: usize,
+}
+
+impl MountTreeFlattenCache {
+    pub(crate) fn get_matching(
+        &self,
+        key: &MountTreeFlattenKeyRef<'_>,
+    ) -> Option<Arc<Vec<crate::views::folders::FlatFolderTreeRow>>> {
+        let entry = self.entries.get(&key.root_id)?;
+        if key.matches(&entry.key) {
+            Some(Arc::clone(&entry.rows))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        key: MountTreeFlattenCacheKey,
+        rows: Arc<Vec<crate::views::folders::FlatFolderTreeRow>>,
+    ) {
+        if self.entries.len() >= MOUNT_TREE_FLATTEN_CACHE_MAX_ENTRIES
+            && !self.entries.contains_key(&key.root_id)
+        {
+            let cur_rev = key.folder_cache_revision;
+            self.entries
+                .retain(|_, e| e.key.folder_cache_revision == cur_rev);
+            if self.entries.len() >= MOUNT_TREE_FLATTEN_CACHE_MAX_ENTRIES {
+                self.entries.clear();
+            }
+        }
+        #[cfg(test)]
+        {
+            self.rebuild_count += 1;
+        }
+        self.entries
+            .insert(key.root_id, MountTreeFlattenCacheEntry { key, rows });
+    }
+
+    pub(crate) fn retain_roots(&mut self, valid_ids: &HashSet<i64>) {
+        self.entries.retain(|id, _| valid_ids.contains(id));
     }
 }

@@ -17,11 +17,14 @@ use openboxsync_core::virtual_fs::{
     current_unix_ns, is_freedesktop_trash_probe_name, join_rel, normalize_rel, split_ns,
     split_parent_and_name, CachedDirListing, InodeRecord, MetadataTable, NodeBacking,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
+
+type DiskStatCache = HashMap<PathBuf, Option<(u64, Option<i64>)>>;
 
 impl OnlineOnlyFs {
     // --- Kernel TTL & Attribute Construction (Zero SQLite Locks via `OnlineOverlayIndex`) ---
@@ -90,6 +93,15 @@ impl OnlineOnlyFs {
     }
 
     pub(super) fn build_attr_for_record(&self, rec: &InodeRecord, subdir_count: u32) -> FuseAttr {
+        self.build_attr_for_record_with_stats(rec, subdir_count, None)
+    }
+
+    fn build_attr_for_record_with_stats(
+        &self,
+        rec: &InodeRecord,
+        subdir_count: u32,
+        disk_stats: Option<&DiskStatCache>,
+    ) -> FuseAttr {
         let file_nlink = if rec.unlinked { 0 } else { 1 };
         match &rec.backing {
             NodeBacking::RemoteFolder { modified_ns, .. }
@@ -123,18 +135,25 @@ impl OnlineOnlyFs {
                 size,
                 modified_ns,
             } => {
-                let (actual_size, actual_ns) = fs::metadata(scratch_path)
-                    .ok()
-                    .map(|m| {
-                        let ns = m
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map(|d| d.as_nanos() as i64)
-                            .unwrap_or(*modified_ns);
-                        (m.len(), ns)
-                    })
-                    .unwrap_or((*size, *modified_ns));
+                let (actual_size, actual_ns) = match disk_stats {
+                    Some(stats) => stats
+                        .get(scratch_path)
+                        .and_then(|opt| *opt)
+                        .map(|(len, m_ns)| (len, m_ns.unwrap_or(*modified_ns)))
+                        .unwrap_or((*size, *modified_ns)),
+                    None => fs::metadata(scratch_path)
+                        .ok()
+                        .map(|m| {
+                            let ns = m
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos() as i64)
+                                .unwrap_or(*modified_ns);
+                            (m.len(), ns)
+                        })
+                        .unwrap_or((*size, *modified_ns)),
+                };
                 let (sec, nsec) = split_ns(actual_ns);
                 FuseAttr {
                     ino: rec.ino,
@@ -159,9 +178,17 @@ impl OnlineOnlyFs {
                 let dirty_opt = self.overlay.get_dirty_by_rel(&rec.rel_path);
                 let (size, mtime_ns) = match dirty_opt {
                     Some(d) => {
-                        let disk_len = fs::metadata(&d.staging_path)
-                            .map(|m| m.len())
-                            .unwrap_or(d.size.max(0) as u64);
+                        let fallback_len = d.size.max(0) as u64;
+                        let disk_len = match disk_stats {
+                            Some(stats) => stats
+                                .get(Path::new(&d.staging_path))
+                                .and_then(|opt| *opt)
+                                .map(|(len, _)| len)
+                                .unwrap_or(fallback_len),
+                            None => fs::metadata(&d.staging_path)
+                                .map(|m| m.len())
+                                .unwrap_or(fallback_len),
+                        };
                         (disk_len, d.local_mtime_ns)
                     }
                     None => (0, current_unix_ns()),
@@ -196,19 +223,50 @@ impl OnlineOnlyFs {
                     self.overlay.get_file_overlay(box_id, &rec.rel_path);
 
                 let (effective_size, effective_ns) = if let Some(ref d) = dirty_override {
-                    let disk_len = fs::metadata(&d.staging_path)
-                        .map(|m| m.len())
-                        .unwrap_or(d.size.max(0) as u64);
+                    let fallback_len = d.size.max(0) as u64;
+                    let disk_len = match disk_stats {
+                        Some(stats) => stats
+                            .get(Path::new(&d.staging_path))
+                            .and_then(|opt| *opt)
+                            .map(|(len, _)| len)
+                            .unwrap_or(fallback_len),
+                        None => fs::metadata(&d.staging_path)
+                            .map(|m| m.len())
+                            .unwrap_or(fallback_len),
+                    };
                     (disk_len, d.local_mtime_ns)
                 } else {
                     (*size, *modified_ns)
                 };
 
-                let resident_bytes = self.hydration.item_resident_bytes_from_overlay(
-                    Some(box_id),
-                    dirty_override.as_ref(),
-                    pinned_override.as_ref(),
-                );
+                let resident_bytes = if dirty_override.is_some() {
+                    effective_size
+                } else if let Some(ref pin) = pinned_override {
+                    if pin.hydrated {
+                        if let Some(ref p_str) = pin.pinned_path {
+                            match disk_stats {
+                                Some(stats) => stats
+                                    .get(Path::new(p_str))
+                                    .and_then(|opt| *opt)
+                                    .map(|(len, _)| len)
+                                    .unwrap_or_else(|| {
+                                        self.hydration.cached_clean_bytes_for_file(box_id)
+                                    }),
+                                None => self.hydration.item_resident_bytes_from_overlay(
+                                    Some(box_id),
+                                    None,
+                                    Some(pin),
+                                ),
+                            }
+                        } else {
+                            self.hydration.cached_clean_bytes_for_file(box_id)
+                        }
+                    } else {
+                        self.hydration.cached_clean_bytes_for_file(box_id)
+                    }
+                } else {
+                    self.hydration.cached_clean_bytes_for_file(box_id)
+                };
                 let blocks = if resident_bytes == 0 {
                     0
                 } else {
@@ -234,6 +292,29 @@ impl OnlineOnlyFs {
                     flags: 0,
                 }
             }
+        }
+    }
+
+    fn disk_stat_path_for_record(&self, rec: &InodeRecord) -> Option<PathBuf> {
+        match &rec.backing {
+            NodeBacking::LocalScratchFile { scratch_path, .. } => Some(scratch_path.clone()),
+            NodeBacking::LocalDirtyOnlyFile { .. } => self
+                .overlay
+                .get_dirty_by_rel(&rec.rel_path)
+                .map(|d| PathBuf::from(d.staging_path)),
+            NodeBacking::RemoteFile { box_id, .. } => {
+                let (dirty_opt, pin_opt) = self.overlay.get_file_overlay(box_id, &rec.rel_path);
+                if let Some(d) = dirty_opt {
+                    return Some(PathBuf::from(d.staging_path));
+                }
+                if let Some(pin) = pin_opt {
+                    if pin.hydrated {
+                        return pin.pinned_path.map(PathBuf::from);
+                    }
+                }
+                None
+            }
+            NodeBacking::RemoteFolder { .. } | NodeBacking::LocalScratchFolder { .. } => None,
         }
     }
 
@@ -791,35 +872,33 @@ impl OnlineOnlyFs {
         let mut entries = Vec::with_capacity(child_inos.len() + 3);
         let mut child_dir_inos = Vec::new();
 
-        let (parent_ino, dir_rel) = {
+        let dir_rel = {
             let meta = self.meta.lock().await;
             let rec = meta.get(ino).ok_or(libc::ENOENT)?;
             if !rec.is_dir() {
                 return Err(libc::ENOTDIR);
             }
-            (rec.parent_ino, rec.rel_path.clone())
-        };
+            let parent_ino = rec.parent_ino;
+            let dir_rel = rec.rel_path.clone();
 
-        entries.push(DirEntrySnapshot {
-            ino,
-            name: ".".to_string(),
-            dt_type: libc::DT_DIR as u32,
-        });
-        entries.push(DirEntrySnapshot {
-            ino: parent_ino,
-            name: "..".to_string(),
-            dt_type: libc::DT_DIR as u32,
-        });
-        if ino == FUSE_ROOT_ID {
             entries.push(DirEntrySnapshot {
-                ino: VIRTUAL_NOINDEX_INO,
-                name: VIRTUAL_NOINDEX_FILENAME.to_string(),
-                dt_type: libc::DT_REG as u32,
+                ino,
+                name: ".".to_string(),
+                dt_type: libc::DT_DIR as u32,
             });
-        }
+            entries.push(DirEntrySnapshot {
+                ino: parent_ino,
+                name: "..".to_string(),
+                dt_type: libc::DT_DIR as u32,
+            });
+            if ino == FUSE_ROOT_ID {
+                entries.push(DirEntrySnapshot {
+                    ino: VIRTUAL_NOINDEX_INO,
+                    name: VIRTUAL_NOINDEX_FILENAME.to_string(),
+                    dt_type: libc::DT_REG as u32,
+                });
+            }
 
-        {
-            let meta = self.meta.lock().await;
             for c_ino in child_inos {
                 if let Some(c) = meta.get(c_ino) {
                     if c.unlinked {
@@ -840,7 +919,8 @@ impl OnlineOnlyFs {
                     });
                 }
             }
-        }
+            dir_rel
+        };
 
         if !child_dir_inos.is_empty() {
             self.spawn_child_folder_prefetch(child_dir_inos);
@@ -919,60 +999,116 @@ impl OnlineOnlyFs {
             return Ok(out);
         }
 
-        let mut linked_inos: Vec<u64> = Vec::new();
-        {
-            let meta = self.meta.lock().await;
-            for (idx, item) in snapshot.iter().enumerate().skip(start_idx) {
-                let next_off = (idx + 1) as u64;
-                let (entry_out, count_nlookup) = if item.name == "." || item.name == ".." {
-                    (FuseEntryOut::default(), false)
-                } else if item.ino == VIRTUAL_NOINDEX_INO {
-                    (
-                        self.make_positive_entry_out(self.build_virtual_file_attr(
-                            VIRTUAL_NOINDEX_INO,
-                            0,
-                            0o444,
-                        )),
-                        false,
-                    )
-                } else if let Some(rec) = meta.get(item.ino) {
-                    if rec.unlinked {
-                        continue;
-                    }
-                    let sub_cnt = meta.count_direct_subdirs(item.ino);
-                    let attr = self.build_attr_for_record(rec, sub_cnt);
-                    (self.make_positive_entry_out(attr), true)
-                } else {
-                    (FuseEntryOut::default(), false)
-                };
+        let mut cur_idx = start_idx;
+        let mut disk_stats: DiskStatCache = HashMap::new();
+        let batch_limit = (cap / 128).max(16);
 
-                if !append_fuse_dirent_plus(
-                    &mut out,
-                    cap,
-                    entry_out,
-                    item.ino,
-                    next_off,
-                    item.dt_type,
-                    item.name.as_bytes(),
-                ) {
-                    if out.is_empty() {
-                        return Err(libc::EINVAL);
+        loop {
+            let mut paths_to_stat: Vec<PathBuf> = Vec::new();
+            {
+                let mut meta = self.meta.lock().await;
+                while cur_idx < snapshot.len() {
+                    let item = &snapshot[cur_idx];
+                    let next_off = (cur_idx + 1) as u64;
+                    let (entry_out, count_nlookup) = if item.name == "." || item.name == ".." {
+                        (FuseEntryOut::default(), false)
+                    } else if item.ino == VIRTUAL_NOINDEX_INO {
+                        (
+                            self.make_positive_entry_out(self.build_virtual_file_attr(
+                                VIRTUAL_NOINDEX_INO,
+                                0,
+                                0o444,
+                            )),
+                            false,
+                        )
+                    } else if let Some(rec) = meta.get(item.ino) {
+                        if rec.unlinked {
+                            cur_idx += 1;
+                            continue;
+                        }
+                        if let Some(p_cur) = self.disk_stat_path_for_record(rec) {
+                            if !disk_stats.contains_key(&p_cur) {
+                                // Gather up to `batch_limit` non-unlinked paths needing disk
+                                // `fs::metadata` starting at `cur_idx` so we stat them off-lock
+                                // instead of doing blocking disk I/O under `meta`.
+                                let mut seen_in_batch = HashSet::new();
+                                seen_in_batch.insert(p_cur.clone());
+                                paths_to_stat.push(p_cur);
+                                let mut non_unlinked_scanned = 1usize;
+                                for cand in &snapshot[cur_idx + 1..] {
+                                    if non_unlinked_scanned >= batch_limit {
+                                        break;
+                                    }
+                                    if let Some(cand_rec) = meta.get(cand.ino) {
+                                        if !cand_rec.unlinked {
+                                            non_unlinked_scanned += 1;
+                                            if let Some(p) =
+                                                self.disk_stat_path_for_record(cand_rec)
+                                            {
+                                                if !disk_stats.contains_key(&p)
+                                                    && seen_in_batch.insert(p.clone())
+                                                {
+                                                    paths_to_stat.push(p);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        let sub_cnt = meta.count_direct_subdirs(item.ino);
+                        let attr =
+                            self.build_attr_for_record_with_stats(rec, sub_cnt, Some(&disk_stats));
+                        (self.make_positive_entry_out(attr), true)
+                    } else {
+                        (FuseEntryOut::default(), false)
+                    };
+
+                    if !append_fuse_dirent_plus(
+                        &mut out,
+                        cap,
+                        entry_out,
+                        item.ino,
+                        next_off,
+                        item.dt_type,
+                        item.name.as_bytes(),
+                    ) {
+                        if out.is_empty() {
+                            return Err(libc::EINVAL);
+                        }
+                        return Ok(out);
                     }
-                    break;
-                }
-                if count_nlookup && entry_out.nodeid != 0 {
-                    linked_inos.push(item.ino);
+                    if count_nlookup && entry_out.nodeid != 0 {
+                        if let Some(rec) = meta.inodes.get_mut(&item.ino) {
+                            rec.nlookup = rec.nlookup.saturating_add(1);
+                        }
+                    }
+                    cur_idx += 1;
                 }
             }
-        }
 
-        if !linked_inos.is_empty() {
-            let mut meta = self.meta.lock().await;
-            for ino in linked_inos {
-                if let Some(rec) = meta.inodes.get_mut(&ino) {
-                    rec.nlookup = rec.nlookup.saturating_add(1);
-                }
+            if paths_to_stat.is_empty() {
+                break;
             }
+            let fetched = tokio::task::spawn_blocking(move || {
+                let mut out_map = HashMap::with_capacity(paths_to_stat.len());
+                for p in paths_to_stat {
+                    let stat_opt = fs::metadata(&p).ok().map(|m| {
+                        let m_ns = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos() as i64);
+                        (m.len(), m_ns)
+                    });
+                    out_map.insert(p, stat_opt);
+                }
+                out_map
+            })
+            .await
+            .unwrap_or_default();
+            disk_stats.extend(fetched);
         }
 
         Ok(out)

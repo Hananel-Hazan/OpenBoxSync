@@ -1,6 +1,15 @@
 use super::ipc_handlers::validate_folder_basename;
 use super::*;
 
+pub(super) enum RemoteEventsExecResult {
+    /// Completed background remote-events check that touched zero local disk roots, healed zero
+    /// `OnlineOnly` roots, needed no full invalidation, and found the daemon already healthy.
+    BackgroundNoOp,
+    BackgroundCompleted,
+    PreemptedOrCancelled,
+    BackgroundTransientError(String),
+}
+
 impl DaemonController {
     pub(super) async fn run_remote_event_loop(
         &self,
@@ -45,8 +54,8 @@ impl DaemonController {
             }
 
             // When sibling hosts (e.g. headless backup servers) continuously upload to unrelated
-            // folders on the same Box account, coalesce long-poll re-entry up to 15s so idle
-            // desktops do not burn tens of thousands of wasted API requests per hour.
+            // folders on the same Box account, coalesce re-entry up to 30s and poll `/2.0/events`
+            // directly instead of spinning wasted `OPTIONS` + instant-firing realtime handshakes.
             let untouched_cycles = self
                 .consecutive_untouched_remote_event_cycles
                 .load(Ordering::Acquire);
@@ -59,6 +68,8 @@ impl DaemonController {
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                self.apply_remote_events_cycle().await;
+                continue;
             }
 
             let long_poll_res = tokio::select! {
@@ -131,12 +142,12 @@ impl DaemonController {
         &self,
         cancel: &CancelSignal,
         progress: &SyncProgressCallback,
-    ) -> CoordinatedOutcome {
+    ) -> RemoteEventsExecResult {
         let Ok(engine) = self.ensure_sync_allowed().await else {
-            return CoordinatedOutcome::PreemptedOrCancelled;
+            return RemoteEventsExecResult::PreemptedOrCancelled;
         };
         let Ok(roots) = self.store.list_sync_roots() else {
-            return CoordinatedOutcome::BackgroundCompleted;
+            return RemoteEventsExecResult::BackgroundNoOp;
         };
         let cb_paused_ids: std::collections::HashSet<i64> =
             load_circuit_breaker_reports(&self.store)
@@ -148,44 +159,71 @@ impl DaemonController {
             .filter(|r| !cb_paused_ids.contains(&r.id) && root_needs_remote_events(r))
             .collect();
         if enabled.is_empty() {
-            return CoordinatedOutcome::BackgroundCompleted;
+            return RemoteEventsExecResult::BackgroundNoOp;
         }
 
-        self.set_syncing_phase(true).await;
+        let was_in_error = {
+            let st = self.state.lock().await;
+            st.phase == DaemonPhase::Error || st.last_error.is_some()
+        };
+
+        // Do NOT flip `Idle -> Syncing -> Idle` or write `last_sync_at` before classifying remote
+        // events: sustained unrelated sibling-host batches stay completely quiet with zero tray
+        // churn, zero SQLite WAL writes, and zero alert/memory-eviction thrash.
         match self
-            .consume_remote_events_with_fuse_safety(&engine, &enabled, Some(cancel), Some(progress))
+            .consume_remote_events_with_fuse_safety_inner(
+                &engine,
+                &enabled,
+                Some(cancel),
+                Some(progress),
+                true,
+            )
             .await
         {
-            Ok((outcome, healed)) => {
+            Ok((outcome, healed, entered_syncing)) => {
                 let has_more_pages = outcome.has_more_pages;
-                if outcome.any_disk_scope_matched || healed > 0 || outcome.full_invalidation {
-                    self.consecutive_untouched_remote_event_cycles
-                        .store(0, Ordering::Release);
-                } else if !outcome.events.is_empty() {
-                    let next = self
-                        .consecutive_untouched_remote_event_cycles
-                        .load(Ordering::Acquire)
-                        .saturating_add(1)
-                        .min(10);
-                    self.consecutive_untouched_remote_event_cycles
-                        .store(next, Ordering::Release);
+                let cur_untouched = self
+                    .consecutive_untouched_remote_event_cycles
+                    .load(Ordering::Acquire);
+                let next_untouched = next_untouched_remote_event_cycles(
+                    cur_untouched,
+                    outcome.any_disk_scope_matched,
+                    healed,
+                    outcome.full_invalidation,
+                    outcome.events.is_empty(),
+                );
+                self.consecutive_untouched_remote_event_cycles
+                    .store(next_untouched, Ordering::Release);
+
+                let did_work = outcome.any_disk_scope_matched
+                    || healed > 0
+                    || outcome.full_invalidation
+                    || !outcome.reports.is_empty();
+
+                if has_more_pages && self.ensure_sync_allowed().await.is_ok() {
+                    let _ = self.ops.enqueue_remote_events_sync();
+                }
+
+                if !did_work && !was_in_error && !entered_syncing {
+                    return RemoteEventsExecResult::BackgroundNoOp;
+                }
+
+                if !entered_syncing {
+                    self.set_syncing_phase(true).await;
                 }
                 for (rid, rep) in outcome.reports {
                     self.process_sync_report(rid, rep).await;
                 }
                 self.finish_sync_cycle().await;
-                if has_more_pages && self.ensure_sync_allowed().await.is_ok() {
-                    let _ = self.ops.enqueue_remote_events_sync();
-                }
-                CoordinatedOutcome::BackgroundCompleted
+                RemoteEventsExecResult::BackgroundCompleted
             }
             Err(ReconcileError::Cancelled) => {
                 self.clear_syncing_phase_without_error().await;
-                CoordinatedOutcome::PreemptedOrCancelled
+                RemoteEventsExecResult::PreemptedOrCancelled
             }
             Err(err) => {
                 tracing::warn!(error = %err, "event stream sync failed");
-                CoordinatedOutcome::BackgroundTransientError(err.to_string())
+                RemoteEventsExecResult::BackgroundTransientError(err.to_string())
             }
         }
     }
@@ -206,6 +244,20 @@ impl DaemonController {
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<(RemoteEventsCycleOutcome, usize), ReconcileError> {
+        let (out, healed, _) = self
+            .consume_remote_events_with_fuse_safety_inner(engine, targets, cancel, progress, false)
+            .await?;
+        Ok((out, healed))
+    }
+
+    async fn consume_remote_events_with_fuse_safety_inner(
+        &self,
+        engine: &SyncEngine,
+        targets: &[SyncRoot],
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+        quiet_until_work: bool,
+    ) -> Result<(RemoteEventsCycleOutcome, usize, bool), ReconcileError> {
         let fetched = engine.fetch_remote_events_batch_cancellable(cancel).await?;
         let folder_mutation_events: Vec<&BoxEvent> = fetched
             .events
@@ -224,6 +276,16 @@ impl DaemonController {
                     .is_none_or(|src| src.item_type == "folder")
             })
             .collect();
+        let structural_heal_events: Vec<&BoxEvent> = folder_mutation_events
+            .iter()
+            .copied()
+            .filter(|ev| {
+                matches!(
+                    ev.event_type.as_str(),
+                    "ITEM_RENAME" | "ITEM_MOVE" | "ITEM_TRASH" | "ITEM_DELETE"
+                )
+            })
+            .collect();
         let conservative_unmount_all = fetched.initial_pos.is_none()
             || folder_mutation_events
                 .iter()
@@ -237,13 +299,22 @@ impl DaemonController {
         let mut safe_targets = targets.to_vec();
         let mut deferred_any_disk_root = false;
         let mut pre_unmounted_any = false;
+        let mut entered_syncing = false;
+        let mut ancestor_heal_candidate_ids: std::collections::HashSet<i64> =
+            std::collections::HashSet::new();
+        let mut cached_all_roots: Option<Vec<SyncRoot>> = None;
 
         if conservative_unmount_all || !mutated_folder_ids.is_empty() {
             let all_roots = self.store.list_sync_roots().unwrap_or_default();
             let hyd_opt = self.current_hydration().await;
             let mut deferred_disk_root_ids = std::collections::HashSet::new();
+            let target_disk_ids: std::collections::HashSet<i64> = targets
+                .iter()
+                .filter(|r| r.enabled && r.sync_mode != SyncMode::OnlineOnly)
+                .map(|r| r.id)
+                .collect();
 
-            for disk_root in targets
+            for disk_root in all_roots
                 .iter()
                 .filter(|r| r.enabled && r.sync_mode != SyncMode::OnlineOnly)
             {
@@ -252,44 +323,103 @@ impl DaemonController {
                     continue;
                 }
                 let disk_root_dir = effective_sync_root_path(disk_root);
+                let disk_root_mutated =
+                    mutated_folder_ids.contains(disk_root.box_folder_id.as_str());
+                let mut anc_box_id_cache: HashMap<String, Option<String>> = HashMap::new();
+                let mut excluded_box_ids_cache: Option<std::collections::HashSet<String>> = None;
 
-                // Scope pre-unmounts strictly to nested Online-Only mounts whose own
-                // `box_folder_id`, enclosing `disk_root.box_folder_id`, or tracked ancestor folder
-                // was actually targeted by a structural folder event (avoiding unmounting all
-                // healthy FUSE mounts on unrelated or already-deleted folder events).
-                let affected_nested: Vec<&SyncRoot> = if conservative_unmount_all
-                    || mutated_folder_ids.contains(disk_root.box_folder_id.as_str())
-                {
-                    nested.iter().collect()
-                } else {
-                    nested
-                        .iter()
-                        .filter(|child| {
-                            if mutated_folder_ids.contains(child.box_folder_id.as_str()) {
-                                return true;
-                            }
-                            let child_dir = effective_sync_root_path(child);
-                            let Some(rel) = relative_subpath_str(disk_root_dir, child_dir) else {
-                                return false;
-                            };
-                            let mut cur = String::new();
-                            for seg in rel.split('/').filter(|s| !s.is_empty()) {
-                                if !cur.is_empty() {
-                                    cur.push('/');
-                                }
-                                cur.push_str(seg);
-                                if let Ok(Some(anc)) =
-                                    self.store.get_tracked_item_by_rel_path(disk_root.id, &cur)
-                                {
-                                    if mutated_folder_ids.contains(anc.box_id.as_str()) {
-                                        return true;
+                // Scope both pre-unmounts and post-sync ancestor healing strictly to nested
+                // `OnlineOnly` mounts whose own `box_folder_id`, enclosing `disk_root`, or
+                // strict tracked ancestor folder (captured BEFORE `apply_fetched_remote_events`
+                // updates `tracked_items`) was targeted by a structural folder event.
+                let mut affected_nested: Vec<&SyncRoot> = Vec::new();
+                for child in &nested {
+                    let direct_match = mutated_folder_ids.contains(child.box_folder_id.as_str());
+                    let mut tracked_ancestor_match = false;
+                    let mut all_strict_ancestors_resolved = true;
+                    let child_dir = effective_sync_root_path(child);
+                    let rel_opt = relative_subpath_str(disk_root_dir, child_dir);
+
+                    if !conservative_unmount_all && !disk_root_mutated {
+                        if let Some(ref rel) = rel_opt {
+                            // Depth-1 carved-out mounts (`rel` has no `/`) have zero intermediate
+                            // folders between `disk_root` and `child`, so they execute 0 SQLite
+                            // lookups and cannot be affected by unrelated sibling-host renames.
+                            if let Some((anc_prefix, _leaf)) = rel.rsplit_once('/') {
+                                let mut cur = String::new();
+                                for seg in anc_prefix.split('/').filter(|s| !s.is_empty()) {
+                                    if !cur.is_empty() {
+                                        cur.push('/');
+                                    }
+                                    cur.push_str(seg);
+                                    let anc_bid =
+                                        anc_box_id_cache.entry(cur.clone()).or_insert_with(|| {
+                                            self.store
+                                                .get_tracked_item_by_rel_path(disk_root.id, &cur)
+                                                .ok()
+                                                .flatten()
+                                                .map(|item| item.box_id)
+                                        });
+                                    match anc_bid.as_deref() {
+                                        Some(bid) => {
+                                            if mutated_folder_ids.contains(bid) {
+                                                tracked_ancestor_match = true;
+                                            }
+                                        }
+                                        None => {
+                                            all_strict_ancestors_resolved = false;
+                                        }
                                     }
                                 }
                             }
-                            false
-                        })
-                        .collect()
-                };
+                        } else {
+                            all_strict_ancestors_resolved = false;
+                        }
+                    }
+
+                    let unresolved_ancestor_plausible = !conservative_unmount_all
+                        && !disk_root_mutated
+                        && !tracked_ancestor_match
+                        && !all_strict_ancestors_resolved
+                        && !structural_heal_events.is_empty()
+                        && {
+                            let first_seg = rel_opt
+                                .as_deref()
+                                .and_then(|r| r.split('/').find(|s| !s.is_empty()));
+                            let excluded_box_ids =
+                                excluded_box_ids_cache.get_or_insert_with(|| {
+                                    self.store
+                                        .list_exclusion_rules(disk_root.id)
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .filter(|r| r.rule_type == ExclusionRuleType::BoxItemId)
+                                        .map(|r| r.pattern)
+                                        .collect()
+                                });
+                            structural_heal_events.iter().any(|ev| {
+                                event_could_affect_unresolved_carved_out_ancestor(
+                                    ev,
+                                    disk_root.box_folder_id.as_str(),
+                                    child.box_folder_id.as_str(),
+                                    first_seg,
+                                    excluded_box_ids,
+                                )
+                            })
+                        };
+
+                    let ancestor_affected = conservative_unmount_all
+                        || disk_root_mutated
+                        || tracked_ancestor_match
+                        || unresolved_ancestor_plausible;
+                    if ancestor_affected {
+                        ancestor_heal_candidate_ids.insert(child.id);
+                    }
+                    if target_disk_ids.contains(&disk_root.id)
+                        && (direct_match || ancestor_affected)
+                    {
+                        affected_nested.push(child);
+                    }
+                }
 
                 if affected_nested.is_empty() {
                     continue;
@@ -327,24 +457,42 @@ impl DaemonController {
             if !deferred_disk_root_ids.is_empty() {
                 safe_targets.retain(|r| !deferred_disk_root_ids.contains(&r.id));
             }
+            cached_all_roots = Some(all_roots);
         }
 
+        if quiet_until_work && (fetched.initial_pos.is_none() || pre_unmounted_any) {
+            self.set_syncing_phase(true).await;
+            entered_syncing = true;
+        }
+
+        let entered_syncing_flag = AtomicBool::new(entered_syncing);
         let outcome = engine
-            .apply_fetched_remote_events_with_hooks(
+            .apply_fetched_remote_events_with_work_signal(
                 &safe_targets,
                 fetched,
                 !deferred_any_disk_root,
                 cancel,
                 progress,
+                || async {
+                    if quiet_until_work && !entered_syncing_flag.swap(true, Ordering::AcqRel) {
+                        self.set_syncing_phase(true).await;
+                    }
+                },
             )
             .await;
+        entered_syncing = entered_syncing_flag.load(Ordering::Acquire);
 
         match outcome {
             Ok(out) => {
                 let mut healed = 0usize;
                 if !out.events.is_empty() {
                     healed += self
-                        .heal_remote_renamed_online_only_roots(engine, &out.events)
+                        .heal_remote_renamed_online_only_roots(
+                            engine,
+                            &out.events,
+                            &ancestor_heal_candidate_ids,
+                            cached_all_roots,
+                        )
                         .await;
                 }
                 if pre_unmounted_any {
@@ -355,7 +503,7 @@ impl DaemonController {
                         .apply_remote_events(&out.events, out.full_invalidation)
                         .await;
                 }
-                Ok((out, healed))
+                Ok((out, healed, entered_syncing))
             }
             Err(err) => {
                 if pre_unmounted_any {
@@ -691,9 +839,40 @@ impl DaemonController {
         &self,
         engine: &SyncEngine,
         events: &[BoxEvent],
+        ancestor_heal_candidate_ids: &std::collections::HashSet<i64>,
+        cached_all_roots: Option<Vec<SyncRoot>>,
     ) -> usize {
+        let has_structural_folder_event = events.iter().any(|ev| {
+            matches!(
+                ev.event_type.as_str(),
+                "ITEM_RENAME" | "ITEM_MOVE" | "ITEM_TRASH" | "ITEM_DELETE"
+            ) && ev
+                .source
+                .as_ref()
+                .is_none_or(|src| src.item_type == "folder")
+        });
+        if !has_structural_folder_event {
+            return 0;
+        }
+
+        let mut all_roots = match cached_all_roots {
+            Some(roots) => roots,
+            None => match self.store.list_sync_roots() {
+                Ok(roots) => roots,
+                Err(_) => return 0,
+            },
+        };
+        if !all_roots
+            .iter()
+            .any(|r| r.enabled && r.sync_mode == SyncMode::OnlineOnly)
+        {
+            return 0;
+        }
+
         let mut healed = 0usize;
         let mut saw_other_folder_structural_event = false;
+        let mut directly_healed_ids: std::collections::HashSet<i64> =
+            std::collections::HashSet::new();
 
         for ev in events {
             let is_rename_or_move = matches!(ev.event_type.as_str(), "ITEM_RENAME" | "ITEM_MOVE");
@@ -702,31 +881,44 @@ impl DaemonController {
                 continue;
             }
             let Some(src) = ev.source.as_ref() else {
+                saw_other_folder_structural_event = true;
                 continue;
             };
-            if src.item_type != "folder" || src.id.is_empty() || src.id == "0" {
+            if src.item_type != "folder" || src.id == "0" {
+                continue;
+            }
+            if src.id.is_empty() {
+                saw_other_folder_structural_event = true;
                 continue;
             }
 
-            let Ok(all_roots) = self.store.list_sync_roots() else {
-                continue;
-            };
-            let Some(online_root) = all_roots.iter().find(|r| {
-                r.enabled && r.sync_mode == SyncMode::OnlineOnly && r.box_folder_id == src.id
-            }) else {
+            let Some(online_root) = all_roots
+                .iter()
+                .find(|r| {
+                    r.enabled && r.sync_mode == SyncMode::OnlineOnly && r.box_folder_id == src.id
+                })
+                .cloned()
+            else {
                 saw_other_folder_structural_event = true;
                 continue;
             };
 
-            let old_dir = effective_sync_root_path(online_root).to_path_buf();
+            let old_dir = effective_sync_root_path(&online_root).to_path_buf();
             let old_parent_root = find_enclosing_disk_root(&all_roots, &old_dir);
 
             if is_trash_or_delete {
                 if self
-                    .handle_remotely_deleted_online_only_root(online_root, old_parent_root.as_ref())
+                    .handle_remotely_deleted_online_only_root(
+                        &online_root,
+                        old_parent_root.as_ref(),
+                    )
                     .await
                 {
                     healed += 1;
+                    directly_healed_ids.insert(online_root.id);
+                    if let Ok(refreshed) = self.store.list_sync_roots() {
+                        all_roots = refreshed;
+                    }
                 }
                 continue;
             }
@@ -739,7 +931,7 @@ impl DaemonController {
                 .compute_remote_online_only_destination(
                     engine,
                     &all_roots,
-                    online_root,
+                    &online_root,
                     old_parent_root.as_ref(),
                     src,
                     &ev.event_type,
@@ -768,7 +960,7 @@ impl DaemonController {
 
             if let Err((_, msg)) = self.validate_online_only_rename_destination(
                 &all_roots,
-                online_root,
+                &online_root,
                 &old_dir,
                 &desired_dir,
             ) {
@@ -813,7 +1005,7 @@ impl DaemonController {
 
             match self
                 .relocate_unmounted_online_only_root(
-                    online_root,
+                    &online_root,
                     &clean_name,
                     &desired_dir,
                     old_parent_root.as_ref(),
@@ -824,6 +1016,10 @@ impl DaemonController {
             {
                 Ok(updated) => {
                     healed += 1;
+                    directly_healed_ids.insert(updated.id);
+                    if let Ok(refreshed) = self.store.list_sync_roots() {
+                        all_roots = refreshed;
+                    }
                     let _ = self.store.log_activity(&NewActivityEntry {
                         level: ActivityLevel::Info,
                         category: "online_only_remote_renamed".to_string(),
@@ -850,12 +1046,20 @@ impl DaemonController {
             }
         }
 
-        // Also heal carved-out OnlineOnly children whose enclosing Box ancestor subfolder was renamed,
-        // moved, or trashed/deleted remotely (BEFORE parent events touch the local tree).
+        // Heal ONLY carved-out `OnlineOnly` children whose enclosing ancestor folder was actually
+        // targeted (or plausibly affected when an intermediate ancestor wasn't tracked yet),
+        // firing 0 `GET /2.0/folders/{id}` calls on unrelated sibling-host folder renames.
         if saw_other_folder_structural_event {
-            if let Ok(all_roots) = self.store.list_sync_roots() {
+            let mut effective_candidates = ancestor_heal_candidate_ids.clone();
+            if healed > 0 {
+                effective_candidates.extend(directly_healed_ids);
+            }
+            if !effective_candidates.is_empty() {
                 for online_root in all_roots.iter().filter(|r| {
-                    r.enabled && r.sync_mode == SyncMode::OnlineOnly && r.box_folder_id != "0"
+                    r.enabled
+                        && r.sync_mode == SyncMode::OnlineOnly
+                        && r.box_folder_id != "0"
+                        && effective_candidates.contains(&r.id)
                 }) {
                     let old_dir = effective_sync_root_path(online_root).to_path_buf();
                     let Some(old_parent_root) = find_enclosing_disk_root(&all_roots, &old_dir)
@@ -1140,6 +1344,73 @@ pub(super) fn rel_path_from_box_entry_in_parent(
     None
 }
 
+/// Returns `true` when structural folder event `ev` could plausibly be an ancestor of a
+/// carved-out `OnlineOnly` root whose intermediate ancestor folders were not all found in
+/// `tracked_items` yet. Rules out events inside excluded branches (e.g. `Machine Backups`) or
+/// disjoint sibling branches so idle desktops never issue wasted `GET /2.0/folders/{id}` probes.
+pub(super) fn event_could_affect_unresolved_carved_out_ancestor(
+    ev: &BoxEvent,
+    enclosing_disk_box_id: &str,
+    online_root_box_id: &str,
+    child_first_rel_seg: Option<&str>,
+    enclosing_excluded_box_ids: &std::collections::HashSet<String>,
+) -> bool {
+    let Some(src) = ev.source.as_ref() else {
+        return true;
+    };
+    if src.id.is_empty() {
+        return true;
+    }
+    if src.id == online_root_box_id {
+        return false;
+    }
+    if src.id == enclosing_disk_box_id {
+        return true;
+    }
+    if enclosing_excluded_box_ids.contains(&src.id) {
+        return false;
+    }
+    if let Some(ref pc) = src.path_collection {
+        if !pc.entries.is_empty() {
+            let is_move = ev.event_type == "ITEM_MOVE";
+            if let Some(idx) = pc
+                .entries
+                .iter()
+                .position(|e| e.id == enclosing_disk_box_id)
+            {
+                let after = &pc.entries[idx + 1..];
+                if !is_move
+                    && after.iter().any(|e| {
+                        e.id != online_root_box_id && enclosing_excluded_box_ids.contains(&e.id)
+                    })
+                {
+                    return false;
+                }
+                if !is_move {
+                    if let (Some(first_entry), Some(want_first)) =
+                        (after.first(), child_first_rel_seg)
+                    {
+                        if let Some(ref entry_name) = first_entry.name {
+                            if !entry_name.is_empty()
+                                && !entry_name.eq_ignore_ascii_case(want_first)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            } else if ev.event_type == "ITEM_RENAME" {
+                // `ITEM_RENAME` never changes parent folders: a folder whose `path_collection`
+                // does not contain `enclosing_disk_box_id` cannot be inside its subtree.
+                // (`ITEM_MOVE` / `ITEM_TRASH` / `ITEM_DELETE` may already reflect the post-move
+                // or Trash path, so we keep those conservatively.)
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Returns `true` when `root` consumes Box remote events (strictly `ActiveTwoWay`, `LowFreqClone`,
 /// and `OnlineOnly`). `BackupUploadOnly` roots are strictly one-way (`local -> Box`) and never
 /// poll or reconcile remote Box event notifications.
@@ -1150,20 +1421,39 @@ pub(super) fn root_needs_remote_events(root: &SyncRoot) -> bool {
 /// Adaptive coalescing delay for `run_remote_event_loop` when consecutive Box event batches carry
 /// events that affect zero locally synced disk roots (for example, sibling backup servers uploading
 /// continuously into `Machine Backups` on the same Box account). Keeps normal edits sub-second
-/// (`0..=2` cycles -> `0s`) while capping idle shared-account polling at 1 check per `15s`.
+/// (`0..=2` cycles -> `0s`) while coalescing sustained idle shared-account traffic up to `30s`
+/// using direct event polls (skipping wasted `OPTIONS` + instant-firing realtime long-polls).
 pub(super) fn remote_event_untouched_coalesce_delay(consecutive_untouched: u32) -> Duration {
     match consecutive_untouched {
         0..=2 => Duration::ZERO,
         3 => Duration::from_secs(3),
         4 => Duration::from_secs(6),
-        5 => Duration::from_secs(10),
-        _ => Duration::from_secs(15),
+        5 => Duration::from_secs(15),
+        _ => Duration::from_secs(30),
+    }
+}
+
+/// Computes the updated consecutive-untouched remote event cycle counter, snapping back
+/// immediately to `0` (realtime long-poll) whenever any event matches a local root, heals an
+/// `OnlineOnly` root, forces full invalidation, or returns an empty batch (sibling burst ended).
+pub(super) fn next_untouched_remote_event_cycles(
+    current: u32,
+    any_disk_scope_matched: bool,
+    healed: usize,
+    full_invalidation: bool,
+    events_empty: bool,
+) -> u32 {
+    if any_disk_scope_matched || healed > 0 || full_invalidation || events_empty {
+        0
+    } else {
+        current.saturating_add(1).min(10)
     }
 }
 
 #[cfg(test)]
 mod remote_event_coalesce_tests {
     use super::*;
+    use openboxsync_core::box_api::{BoxEntry, BoxMiniRef, BoxPathCollection};
 
     #[test]
     fn test_untouched_remote_event_coalesce_delay_ramp_and_cap() {
@@ -1180,15 +1470,138 @@ mod remote_event_coalesce_tests {
         );
         assert_eq!(
             remote_event_untouched_coalesce_delay(5),
-            Duration::from_secs(10)
+            Duration::from_secs(15)
         );
         assert_eq!(
             remote_event_untouched_coalesce_delay(6),
-            Duration::from_secs(15)
+            Duration::from_secs(30)
         );
         assert_eq!(
             remote_event_untouched_coalesce_delay(99),
-            Duration::from_secs(15)
+            Duration::from_secs(30)
         );
+    }
+
+    #[test]
+    fn test_untouched_remote_event_direct_poll_threshold_and_snap_back() {
+        // Sustained untouched batches ramp from 0 -> 1 -> 2 (long-poll) -> 3+ (direct poll).
+        let mut cycles = 0;
+        for _ in 0..2 {
+            cycles = next_untouched_remote_event_cycles(cycles, false, 0, false, false);
+            assert!(remote_event_untouched_coalesce_delay(cycles).is_zero());
+        }
+        cycles = next_untouched_remote_event_cycles(cycles, false, 0, false, false);
+        assert_eq!(cycles, 3);
+        assert_eq!(
+            remote_event_untouched_coalesce_delay(cycles),
+            Duration::from_secs(3)
+        );
+
+        // Snap back immediately to 0 (realtime long-poll) on empty batch (sibling burst paused),
+        // disk scope match, Online-Only heal, or full invalidation.
+        assert_eq!(
+            next_untouched_remote_event_cycles(6, false, 0, false, true),
+            0
+        );
+        assert_eq!(
+            next_untouched_remote_event_cycles(6, true, 0, false, false),
+            0
+        );
+        assert_eq!(
+            next_untouched_remote_event_cycles(6, false, 1, false, false),
+            0
+        );
+        assert_eq!(
+            next_untouched_remote_event_cycles(6, false, 0, true, false),
+            0
+        );
+    }
+
+    #[test]
+    fn test_unresolved_ancestor_filter_skips_excluded_sibling_and_keeps_genuine_ancestor() {
+        let excluded: std::collections::HashSet<String> = ["unrel_root_88".to_string()].into();
+
+        // Unrelated sibling-host rename under excluded `Machine Backups` -> ruled out!
+        let unrelated_ev = BoxEvent {
+            event_id: "ev1".to_string(),
+            event_type: "ITEM_RENAME".to_string(),
+            created_at: None,
+            source: Some(BoxEntry {
+                id: "unrel_dir_1".to_string(),
+                item_type: "folder".to_string(),
+                name: "renamed_backup".to_string(),
+                size: None,
+                sha1: None,
+                etag: None,
+                modified_at: None,
+                content_modified_at: None,
+                parent: Some(BoxMiniRef {
+                    id: "unrel_host_77".to_string(),
+                    item_type: "folder".to_string(),
+                    name: Some("ServerA".to_string()),
+                }),
+                path_collection: Some(BoxPathCollection {
+                    total_count: Some(2),
+                    entries: vec![
+                        BoxMiniRef {
+                            id: "0".to_string(),
+                            item_type: "folder".to_string(),
+                            name: Some("All Files".to_string()),
+                        },
+                        BoxMiniRef {
+                            id: "unrel_root_88".to_string(),
+                            item_type: "folder".to_string(),
+                            name: Some("Machine Backups".to_string()),
+                        },
+                    ],
+                }),
+                item_status: Some("active".to_string()),
+            }),
+        };
+        assert!(!event_could_affect_unresolved_carved_out_ancestor(
+            &unrelated_ev,
+            "0",
+            "oo_301",
+            Some("Projects"),
+            &excluded,
+        ));
+
+        // Genuine top-level ancestor rename under `"0"` (`Projects` -> `Projects2`) -> kept!
+        let ancestor_ev = BoxEvent {
+            event_id: "ev2".to_string(),
+            event_type: "ITEM_RENAME".to_string(),
+            created_at: None,
+            source: Some(BoxEntry {
+                id: "300".to_string(),
+                item_type: "folder".to_string(),
+                name: "Projects2".to_string(),
+                size: None,
+                sha1: None,
+                etag: None,
+                modified_at: None,
+                content_modified_at: None,
+                parent: Some(BoxMiniRef {
+                    id: "0".to_string(),
+                    item_type: "folder".to_string(),
+                    name: Some("All Files".to_string()),
+                }),
+                path_collection: Some(BoxPathCollection {
+                    total_count: Some(1),
+                    entries: vec![BoxMiniRef {
+                        id: "0".to_string(),
+                        item_type: "folder".to_string(),
+                        name: Some("All Files".to_string()),
+                    }],
+                }),
+                item_status: Some("active".to_string()),
+            }),
+        };
+        assert!(event_could_affect_unresolved_carved_out_ancestor(
+            &ancestor_ev,
+            "0",
+            "oo_301",
+            Some("Projects"),
+            &excluded,
+        ));
     }
 }

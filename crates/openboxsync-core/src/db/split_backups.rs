@@ -369,6 +369,7 @@ impl StateStore {
     }
 
     pub(super) fn refresh_split_backups_hint_under_writer_lock(&self, conn: &rusqlite::Connection) {
+        let token = self.may_have_split_backups.begin_read();
         let any_left: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM split_backups LIMIT 1);",
@@ -377,7 +378,7 @@ impl StateStore {
             )
             .unwrap_or(true);
         if !any_left {
-            self.may_have_split_backups.clear_under_writer_lock();
+            self.may_have_split_backups.clear_if_unchanged(token);
         }
     }
 }

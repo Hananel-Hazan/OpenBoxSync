@@ -192,10 +192,15 @@ impl OnlineOnlyFs {
         if ctx.dst_is_ignored {
             let mut meta = self.meta.lock().await;
             if let Some(ref dst) = ctx.dst_rec_opt {
-                let dst_has_children = meta
-                    .inodes
-                    .values()
-                    .any(|r| r.ino != dst.ino && !r.unlinked && r.parent_ino == dst.ino);
+                let dst_has_children =
+                    meta.children_by_parent
+                        .get(&dst.ino)
+                        .is_some_and(|children| {
+                            children.iter().any(|&c_ino| {
+                                c_ino != dst.ino
+                                    && meta.inodes.get(&c_ino).is_some_and(|r| !r.unlinked)
+                            })
+                        });
                 if dst_has_children {
                     return Err(libc::ENOTEMPTY);
                 }

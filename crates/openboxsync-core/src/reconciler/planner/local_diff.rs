@@ -120,23 +120,7 @@ impl SyncEngine {
         check_cancelled(cancel)?;
 
         let mut baseline = self.store.list_tracked_items_for_root(root.id)?;
-        let tracked_rels: HashSet<String> = baseline.iter().map(|b| b.rel_path.clone()).collect();
         let name_cfg = self.backup_scan_name_config(root);
-        let tracked_remote_names: Option<HashMap<String, String>> =
-            if name_cfg.preserve_tracked_invalid_names {
-                Some(
-                    baseline
-                        .iter()
-                        .filter_map(|b| {
-                            b.remote_name
-                                .as_ref()
-                                .map(|rn| (b.rel_path.clone(), rn.clone()))
-                        })
-                        .collect(),
-                )
-            } else {
-                None
-            };
         let recovery_namemap_rejections = self
             .flush_pending_namemap_parents_if_any(root, &root_dir, cancel)
             .await?;
@@ -153,41 +137,68 @@ impl SyncEngine {
             let scan_cancel = cancel.cloned();
             let scan_progress = progress.cloned();
             let scan_root_name = root.name.clone();
-            let scan_out = tokio::task::spawn_blocking(move || {
-                let is_tracked = |rel: &str| tracked_rels.contains(rel);
-                let existing_remote = |rel: &str| {
-                    tracked_remote_names
-                        .as_ref()
-                        .and_then(|m| m.get(rel).cloned())
+            let (scan_out, returned_baseline) = tokio::task::spawn_blocking(move || {
+                // `list_tracked_items_for_root` returns rows sorted by `rel_path ASC`; verify
+                // before binary-searching so we avoid cloning `baseline.len()` `String` paths
+                // into a `HashSet<String>` upfront.
+                if !baseline.windows(2).all(|w| w[0].rel_path <= w[1].rel_path) {
+                    baseline.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+                }
+                let scan_res = {
+                    let tracked_remote_names: Option<HashMap<&str, &str>> =
+                        if name_cfg.preserve_tracked_invalid_names {
+                            Some(
+                                baseline
+                                    .iter()
+                                    .filter_map(|b| {
+                                        b.remote_name.as_deref().map(|rn| (b.rel_path.as_str(), rn))
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        };
+                    let is_tracked = |rel: &str| {
+                        baseline
+                            .binary_search_by(|b| b.rel_path.as_str().cmp(rel))
+                            .is_ok()
+                    };
+                    let existing_remote = |rel: &str| {
+                        tracked_remote_names
+                            .as_ref()
+                            .and_then(|m| m.get(rel).map(|rn| (*rn).to_string()))
+                    };
+                    scan_local_subtree_checked_with_policy_and_lookup_and_progress(
+                        &scan_root_dir,
+                        "",
+                        &scan_ignore,
+                        LocalScanPolicy {
+                            is_tracked: &is_tracked,
+                            existing_remote_name: &existing_remote,
+                            name_cfg,
+                            trust_posix_inodes: trust_inodes,
+                        },
+                        scan_cancel.as_ref(),
+                        |p| {
+                            if p.dirs_scanned > 0 && p.dirs_scanned % 200 == 0 {
+                                emit_progress(
+                                    scan_progress.as_ref(),
+                                    format!(
+                                        "Scanning local disk in '{}' ({} folders)",
+                                        scan_root_name, p.dirs_scanned
+                                    ),
+                                    Some(p.dirs_scanned),
+                                    None,
+                                );
+                            }
+                        },
+                    )
                 };
-                scan_local_subtree_checked_with_policy_and_lookup_and_progress(
-                    &scan_root_dir,
-                    "",
-                    &scan_ignore,
-                    LocalScanPolicy {
-                        is_tracked: &is_tracked,
-                        existing_remote_name: &existing_remote,
-                        name_cfg,
-                        trust_posix_inodes: trust_inodes,
-                    },
-                    scan_cancel.as_ref(),
-                    |p| {
-                        if p.dirs_scanned > 0 && p.dirs_scanned % 200 == 0 {
-                            emit_progress(
-                                scan_progress.as_ref(),
-                                format!(
-                                    "Scanning local disk in '{}' ({} folders)",
-                                    scan_root_name, p.dirs_scanned
-                                ),
-                                Some(p.dirs_scanned),
-                                None,
-                            );
-                        }
-                    },
-                )
+                scan_res.map(|out| (out, baseline))
             })
             .await
             .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
+            baseline = returned_baseline;
             if !scan_out.unreadable_prefixes.is_empty() {
                 log_unreadable_scan_prefixes(&self.store, root.id, &scan_out.unreadable_prefixes);
             } else {
@@ -671,24 +682,7 @@ impl SyncEngine {
             .flush_pending_namemap_parents_if_any(root, &root_dir, cancel)
             .await?;
 
-        let all_baseline = self.store.list_tracked_items_for_root(root.id)?;
-        let tracked_rels: HashSet<String> =
-            all_baseline.iter().map(|b| b.rel_path.clone()).collect();
-        let tracked_remote_names: Option<HashMap<String, String>> =
-            if name_cfg.preserve_tracked_invalid_names {
-                Some(
-                    all_baseline
-                        .iter()
-                        .filter_map(|b| {
-                            b.remote_name
-                                .as_ref()
-                                .map(|rn| (b.rel_path.clone(), rn.clone()))
-                        })
-                        .collect(),
-                )
-            } else {
-                None
-            };
+        let mut all_baseline = self.store.list_tracked_items_for_root(root.id)?;
 
         emit_progress(
             progress,
@@ -698,43 +692,71 @@ impl SyncEngine {
         );
 
         // 1. Scan local disk off Tokio async workers (metadata-only, zero Box API calls).
+        // Move `all_baseline` into the blocking task and return it untouched so we never clone
+        // all `rel_path` strings into a separate `HashSet<String>`.
         let scan_root_dir = root_dir.clone();
         let scan_ignore = base_ignore.clone();
         let scan_cancel = cancel.cloned();
         let scan_progress = progress.cloned();
         let scan_root_name = root.name.clone();
-        let scan_out = tokio::task::spawn_blocking(move || {
-            let is_tracked = |rel: &str| tracked_rels.contains(rel);
-            let existing_remote = |rel: &str| {
-                tracked_remote_names
-                    .as_ref()
-                    .and_then(|m| m.get(rel).cloned())
+        let (scan_out, all_baseline) = tokio::task::spawn_blocking(move || {
+            if !all_baseline
+                .windows(2)
+                .all(|w| w[0].rel_path <= w[1].rel_path)
+            {
+                all_baseline.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            }
+            let scan_res = {
+                let tracked_remote_names: Option<HashMap<&str, &str>> =
+                    if name_cfg.preserve_tracked_invalid_names {
+                        Some(
+                            all_baseline
+                                .iter()
+                                .filter_map(|b| {
+                                    b.remote_name.as_deref().map(|rn| (b.rel_path.as_str(), rn))
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    };
+                let is_tracked = |rel: &str| {
+                    all_baseline
+                        .binary_search_by(|b| b.rel_path.as_str().cmp(rel))
+                        .is_ok()
+                };
+                let existing_remote = |rel: &str| {
+                    tracked_remote_names
+                        .as_ref()
+                        .and_then(|m| m.get(rel).map(|rn| (*rn).to_string()))
+                };
+                scan_local_subtree_checked_with_policy_and_lookup_and_progress(
+                    &scan_root_dir,
+                    "",
+                    &scan_ignore,
+                    LocalScanPolicy {
+                        is_tracked: &is_tracked,
+                        existing_remote_name: &existing_remote,
+                        name_cfg,
+                        trust_posix_inodes: trust_inodes,
+                    },
+                    scan_cancel.as_ref(),
+                    |p| {
+                        if p.dirs_scanned > 0 && p.dirs_scanned % 250 == 0 {
+                            emit_progress(
+                                scan_progress.as_ref(),
+                                format!(
+                                    "Checking local changes in '{}' ({} folders)",
+                                    scan_root_name, p.dirs_scanned
+                                ),
+                                Some(p.dirs_scanned),
+                                None,
+                            );
+                        }
+                    },
+                )
             };
-            scan_local_subtree_checked_with_policy_and_lookup_and_progress(
-                &scan_root_dir,
-                "",
-                &scan_ignore,
-                LocalScanPolicy {
-                    is_tracked: &is_tracked,
-                    existing_remote_name: &existing_remote,
-                    name_cfg,
-                    trust_posix_inodes: trust_inodes,
-                },
-                scan_cancel.as_ref(),
-                |p| {
-                    if p.dirs_scanned > 0 && p.dirs_scanned % 250 == 0 {
-                        emit_progress(
-                            scan_progress.as_ref(),
-                            format!(
-                                "Checking local changes in '{}' ({} folders)",
-                                scan_root_name, p.dirs_scanned
-                            ),
-                            Some(p.dirs_scanned),
-                            None,
-                        );
-                    }
-                },
-            )
+            scan_res.map(|out| (out, all_baseline))
         })
         .await
         .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;

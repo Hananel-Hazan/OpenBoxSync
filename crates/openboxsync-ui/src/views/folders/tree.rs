@@ -7,8 +7,10 @@ use super::{
 use crate::fonts::bidi_cached;
 use crate::ipc_bridge::{IpcBridge, StatusActionSpec};
 use crate::state::{
-    box_action_key, format_bytes, path_action_key, AdoptionModalState, ConfirmStopSyncModal,
-    CustomSelectModal, FolderChildrenState, MountTreeFilter, RenameOnlineOnlyModal, UiAppState,
+    box_action_key, compute_mount_tree_roots_fingerprint, compute_root_excluded_fingerprint,
+    format_bytes, path_action_key, AdoptionModalState, ConfirmStopSyncModal, CustomSelectModal,
+    FolderChildrenState, MountTreeFilter, MountTreeFlattenKeyRef, RenameOnlineOnlyModal,
+    UiAppState,
 };
 use crate::theme::{
     friendly_sync_mode_label, friendly_sync_mode_tooltip, muted_text, status_pill,
@@ -19,8 +21,10 @@ use openboxsync_core::ipc::{
     BoxFolderItemDto, DeselectDirtyPolicyDto, PathBadgeEntry, PathBadgeStatus, RootStatusSummary,
 };
 use openboxsync_core::paths::open_url_on_host;
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 struct FlattenFilterOpts<'a> {
@@ -30,9 +34,142 @@ struct FlattenFilterOpts<'a> {
 
 struct FlattenNodeCtx<'a> {
     folder_id: &'a str,
-    default_local_root: &'a str,
-    enclosing_root: Option<OwnedEnclosingRootCtx>,
+    default_local_root: Arc<str>,
+    enclosing_root: Option<Arc<OwnedEnclosingRootCtx>>,
     depth: usize,
+}
+
+#[derive(Default)]
+struct FlattenMemo<'a> {
+    search_children: HashMap<&'a str, bool>,
+    local_only_children: HashMap<(i64, &'a str), bool>,
+    local_path_buf: String,
+    rel_path_buf: String,
+}
+
+#[inline]
+fn normalize_search_lower(query: &str) -> Cow<'_, str> {
+    if query.is_ascii() {
+        if query.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(query.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(query)
+        }
+    } else {
+        Cow::Owned(query.to_lowercase())
+    }
+}
+
+#[inline]
+fn name_matches_search_lower(name: &str, search_lower: &str) -> bool {
+    if search_lower.is_empty() {
+        return true;
+    }
+    if name.is_ascii() && search_lower.is_ascii() {
+        let needle = search_lower.as_bytes();
+        return name
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle));
+    }
+    name.to_lowercase().contains(search_lower)
+}
+
+#[inline]
+fn rel_path_equals(prefix: &str, name: &str, candidate: &str) -> bool {
+    if prefix.is_empty() {
+        candidate == name
+    } else {
+        candidate.len() == prefix.len() + 1 + name.len()
+            && candidate
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix('/'))
+                == Some(name)
+    }
+}
+
+#[inline]
+fn is_simple_base_path(base: &str) -> bool {
+    #[cfg(windows)]
+    {
+        !base.ends_with(':')
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = base;
+        true
+    }
+}
+
+#[inline]
+fn is_simple_path_segment(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        !name.starts_with('/') && !name.starts_with('\\') && !name.contains(':')
+    }
+    #[cfg(not(windows))]
+    {
+        !name.starts_with('/')
+    }
+}
+
+#[inline]
+fn ends_with_path_sep(base: &str) -> bool {
+    #[cfg(windows)]
+    {
+        base.ends_with('/') || base.ends_with('\\')
+    }
+    #[cfg(not(windows))]
+    {
+        base.ends_with('/')
+    }
+}
+
+#[inline]
+fn join_local_path_segment(base: &str, name: &str) -> String {
+    if base.is_empty() {
+        return name.to_string();
+    }
+    if name.is_empty() {
+        return base.to_string();
+    }
+    if is_simple_base_path(base) && is_simple_path_segment(name) {
+        let needs_sep = !ends_with_path_sep(base);
+        let mut out = String::with_capacity(base.len() + usize::from(needs_sep) + name.len());
+        out.push_str(base);
+        if needs_sep {
+            out.push(std::path::MAIN_SEPARATOR);
+        }
+        out.push_str(name);
+        out
+    } else {
+        Path::new(base).join(name).display().to_string()
+    }
+}
+
+#[inline]
+fn push_local_path_segment(buf: &mut String, name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    if buf.is_empty() {
+        buf.push_str(name);
+        return None;
+    }
+    if is_simple_base_path(buf) && is_simple_path_segment(name) {
+        if !ends_with_path_sep(buf) {
+            buf.push(std::path::MAIN_SEPARATOR);
+        }
+        buf.push_str(name);
+        None
+    } else {
+        let prev = std::mem::take(buf);
+        *buf = Path::new(&prev).join(name).display().to_string();
+        Some(prev)
+    }
 }
 
 pub(super) struct MountInlineTreeCtx<'a> {
@@ -63,10 +200,11 @@ struct ChildFolderDerived<'a> {
     ctx: &'a ChildFolderRowCtx<'a>,
 }
 
-fn flatten_folder_children(
-    state: &UiAppState,
+fn flatten_folder_children<'a>(
+    state: &'a UiAppState,
     node: FlattenNodeCtx<'_>,
     opts: FlattenFilterOpts<'_>,
+    memo: &mut FlattenMemo<'a>,
     out: &mut Vec<FlatFolderTreeRow>,
 ) {
     let FlattenNodeCtx {
@@ -104,14 +242,24 @@ fn flatten_folder_children(
             next_marker,
             total_count,
         } => {
-            let enc_ref = enclosing_root.as_ref().map(OwnedEnclosingRootCtx::as_ctx);
+            if search_lower.is_empty() && filter == MountTreeFilter::All {
+                out.reserve(entries.len());
+            }
+            let enc_ref = enclosing_root.as_deref().map(OwnedEnclosingRootCtx::as_ctx);
             let mut pushed_any = false;
             for entry in entries {
-                if !folder_item_matches_search(state, entry, search_lower) {
+                if !search_lower.is_empty()
+                    && !entry_matches_search_memo(
+                        state,
+                        entry,
+                        search_lower,
+                        &mut memo.search_children,
+                    )
+                {
                     continue;
                 }
                 if filter == MountTreeFilter::LocalOnly
-                    && !entry_matches_local_only_filter(state, entry, enc_ref)
+                    && !entry_matches_local_only_memo(state, entry, enc_ref, memo)
                 {
                     continue;
                 }
@@ -119,15 +267,15 @@ fn flatten_folder_children(
                 if entry.item_type == "folder" {
                     out.push(FlatFolderTreeRow::Folder {
                         entry: entry.clone(),
-                        default_local_root: default_local_root.to_string(),
+                        default_local_root: Arc::clone(&default_local_root),
                         enclosing_root: enclosing_root.clone(),
                         depth,
                     });
                     if state.expanded_folders.contains(&entry.id) {
-                        let child_base = Path::new(default_local_root)
-                            .join(&entry.name)
-                            .display()
-                            .to_string();
+                        let child_base: Arc<str> = Arc::from(join_local_path_segment(
+                            default_local_root.as_ref(),
+                            &entry.name,
+                        ));
                         let matched_selected_root = entry.selected_root_id.and_then(|rid| {
                             state
                                 .daemon_status
@@ -135,21 +283,27 @@ fn flatten_folder_children(
                                 .and_then(|s| s.roots.iter().find(|r| r.id == rid))
                         });
                         let next_enclosing = if let Some(sel_root) = matched_selected_root {
-                            Some(OwnedEnclosingRootCtx::from_summary(sel_root))
+                            Some(Arc::new(OwnedEnclosingRootCtx::from_summary(sel_root)))
                         } else if let Some(ref enc) = enclosing_root {
                             let child_rel = if enc.rel_prefix.is_empty() {
                                 entry.name.clone()
                             } else {
-                                format!("{}/{}", enc.rel_prefix, entry.name)
+                                let mut s = String::with_capacity(
+                                    enc.rel_prefix.len() + 1 + entry.name.len(),
+                                );
+                                s.push_str(&enc.rel_prefix);
+                                s.push('/');
+                                s.push_str(&entry.name);
+                                s
                             };
-                            let directly_excluded =
-                                enc.base.excluded_box_ids.iter().any(|id| id == &entry.id)
-                                    || enc.base.excluded_rel_paths.iter().any(|p| p == &child_rel);
-                            Some(OwnedEnclosingRootCtx {
-                                base: Rc::clone(&enc.base),
+                            let directly_excluded = enc.ancestor_excluded
+                                || enc.base.excluded_box_ids.iter().any(|id| id == &entry.id)
+                                || enc.base.excluded_rel_paths.iter().any(|p| p == &child_rel);
+                            Some(Arc::new(OwnedEnclosingRootCtx {
+                                base: Arc::clone(&enc.base),
                                 rel_prefix: child_rel,
-                                ancestor_excluded: enc.ancestor_excluded || directly_excluded,
-                            })
+                                ancestor_excluded: directly_excluded,
+                            }))
                         } else {
                             None
                         };
@@ -157,11 +311,12 @@ fn flatten_folder_children(
                             state,
                             FlattenNodeCtx {
                                 folder_id: &entry.id,
-                                default_local_root: &child_base,
+                                default_local_root: child_base,
                                 enclosing_root: next_enclosing,
                                 depth: depth + 1,
                             },
                             opts,
+                            memo,
                             out,
                         );
                     }
@@ -214,19 +369,20 @@ fn flatten_folder_children(
     }
 }
 
-pub(super) fn flatten_mount_inline_rows(
+fn flatten_mount_inline_rows_normalized(
     state: &UiAppState,
     root: &RootStatusSummary,
     filter: MountTreeFilter,
     search_lower: &str,
 ) -> Vec<FlatFolderTreeRow> {
     let mut rows = Vec::new();
-    let root_ctx = OwnedEnclosingRootCtx::from_summary(root);
+    let mut memo = FlattenMemo::default();
+    let root_ctx = Arc::new(OwnedEnclosingRootCtx::from_summary(root));
     flatten_folder_children(
         state,
         FlattenNodeCtx {
             folder_id: &root.box_folder_id,
-            default_local_root: &root.effective_path,
+            default_local_root: Arc::from(root.effective_path.as_str()),
             enclosing_root: Some(root_ctx),
             depth: 0,
         },
@@ -234,9 +390,62 @@ pub(super) fn flatten_mount_inline_rows(
             filter,
             search_lower,
         },
+        &mut memo,
         &mut rows,
     );
     rows
+}
+
+#[cfg(test)]
+pub(super) fn flatten_mount_inline_rows(
+    state: &UiAppState,
+    root: &RootStatusSummary,
+    filter: MountTreeFilter,
+    search_query: &str,
+) -> Vec<FlatFolderTreeRow> {
+    let search_lower = normalize_search_lower(search_query);
+    flatten_mount_inline_rows_normalized(state, root, filter, &search_lower)
+}
+
+pub(super) fn flatten_mount_inline_rows_cached(
+    state: &mut UiAppState,
+    root: &RootStatusSummary,
+    filter: MountTreeFilter,
+    search_query: &str,
+) -> Arc<Vec<FlatFolderTreeRow>> {
+    let search_lower = normalize_search_lower(search_query);
+    let roots = state
+        .daemon_status
+        .as_ref()
+        .map(|s| s.roots.as_slice())
+        .unwrap_or(&[]);
+    let key_ref = MountTreeFlattenKeyRef {
+        root_id: root.id,
+        folder_cache_revision: state.folder_cache.revision(),
+        expanded_revision: state.expanded_folders.revision(),
+        badges_revision: if filter == MountTreeFilter::LocalOnly {
+            state.path_badges.revision()
+        } else {
+            0
+        },
+        filter,
+        search_query_lower: &search_lower,
+        roots_fingerprint: compute_mount_tree_roots_fingerprint(roots),
+        excluded_fingerprint: compute_root_excluded_fingerprint(root),
+    };
+    if let Some(cached) = state.mount_tree_flatten_cache.get_matching(&key_ref) {
+        return cached;
+    }
+    let built = Arc::new(flatten_mount_inline_rows_normalized(
+        state,
+        root,
+        filter,
+        &search_lower,
+    ));
+    state
+        .mount_tree_flatten_cache
+        .insert(key_ref.to_owned_key(), Arc::clone(&built));
+    built
 }
 
 fn flatten_cloud_picker_rows(
@@ -245,10 +454,12 @@ fn flatten_cloud_picker_rows(
     start_label: &str,
     default_local_root: &str,
     root_zero_owned: Option<&RootStatusSummary>,
-    search_lower: &str,
+    search_query: &str,
 ) -> Vec<FlatFolderTreeRow> {
+    let search_lower = normalize_search_lower(search_query);
     let mut rows = Vec::new();
-    let root_ctx = root_zero_owned.map(OwnedEnclosingRootCtx::from_summary);
+    let mut memo = FlattenMemo::default();
+    let root_ctx = root_zero_owned.map(|r| Arc::new(OwnedEnclosingRootCtx::from_summary(r)));
     rows.push(FlatFolderTreeRow::RootNode {
         folder_id: start_folder_id.to_string(),
         label: start_label.to_string(),
@@ -260,14 +471,15 @@ fn flatten_cloud_picker_rows(
             state,
             FlattenNodeCtx {
                 folder_id: start_folder_id,
-                default_local_root,
+                default_local_root: Arc::from(default_local_root),
                 enclosing_root: root_ctx,
                 depth: 1,
             },
             FlattenFilterOpts {
                 filter: MountTreeFilter::All,
-                search_lower,
+                search_lower: &search_lower,
             },
+            &mut memo,
             &mut rows,
         );
     }
@@ -355,14 +567,14 @@ fn render_flat_tree_rows(
                         enclosing_root,
                         depth,
                     } => {
-                        let enc_ref = enclosing_root.as_ref().map(OwnedEnclosingRootCtx::as_ctx);
+                        let enc_ref = enclosing_root.as_deref().map(OwnedEnclosingRootCtx::as_ctx);
                         render_child_folder_row(
                             ui,
                             state,
                             bridge,
                             &ChildFolderRowCtx {
                                 entry,
-                                default_local_root,
+                                default_local_root: default_local_root.as_ref(),
                                 enclosing_root: enc_ref,
                                 fuse_available,
                                 depth: *depth,
@@ -374,7 +586,7 @@ fn render_flat_tree_rows(
                         enclosing_root,
                         depth,
                     } => {
-                        let enc_ref = enclosing_root.as_ref().map(OwnedEnclosingRootCtx::as_ctx);
+                        let enc_ref = enclosing_root.as_deref().map(OwnedEnclosingRootCtx::as_ctx);
                         render_file_row(ui, state, bridge, entry, enc_ref, *depth);
                     }
                     FlatFolderTreeRow::Loading { depth, label } => {
@@ -456,7 +668,9 @@ pub(super) fn render_mount_inline_tree(
     ctx: &MountInlineTreeCtx<'_>,
 ) {
     let root = ctx.root;
-    state.expanded_folders.insert(root.box_folder_id.clone());
+    if !state.expanded_folders.contains(&root.box_folder_id) {
+        state.expanded_folders.insert(root.box_folder_id.clone());
+    }
 
     if matches!(
         state.folder_cache.state_for(&root.box_folder_id),
@@ -466,7 +680,7 @@ pub(super) fn render_mount_inline_tree(
         bridge.load_box_folder(root.box_folder_id.clone(), None, false);
     }
 
-    let rows = flatten_mount_inline_rows(state, root, ctx.filter, ctx.search_lower);
+    let rows = flatten_mount_inline_rows_cached(state, root, ctx.filter, ctx.search_lower);
     render_flat_tree_rows(
         ui,
         state,
@@ -478,60 +692,133 @@ pub(super) fn render_mount_inline_tree(
     );
 }
 
-fn entry_matches_local_only_filter(
-    state: &UiAppState,
-    entry: &BoxFolderItemDto,
+fn entry_matches_local_only_memo<'a>(
+    state: &'a UiAppState,
+    entry: &'a BoxFolderItemDto,
     enclosing_root: Option<EnclosingRootCtx<'_>>,
+    memo: &mut FlattenMemo<'a>,
 ) -> bool {
     let Some(enc) = enclosing_root else {
         return true;
     };
-    let rel = if enc.rel_prefix.is_empty() {
-        entry.name.clone()
-    } else {
-        format!("{}/{}", enc.rel_prefix, entry.name)
-    };
-    let directly_excluded = enc.excluded_box_ids.iter().any(|id| id == &entry.id)
-        || enc.excluded_rel_paths.iter().any(|p| p == &rel);
-    if enc.ancestor_excluded || directly_excluded {
+    if enc.ancestor_excluded {
         return false;
     }
-
     if entry.item_type == "folder" && entry.sync_mode == Some(SyncMode::OnlineOnly) {
         return false;
     }
-
-    if enc.sync_mode == SyncMode::OnlineOnly {
-        let local_path = Path::new(enc.effective_root_path)
-            .join(&rel)
-            .display()
-            .to_string();
-        if state.badge_for_path(&local_path).is_some_and(|b| {
-            b.pinned
-                || matches!(
-                    b.status,
-                    PathBadgeStatus::Offline | PathBadgeStatus::PartialOffline
-                )
-        }) {
-            return true;
-        }
-        if entry.item_type == "folder" {
-            if let FolderChildrenState::Loaded { entries, .. } =
-                state.folder_cache.state_for(&entry.id)
-            {
-                let child_ctx = EnclosingRootCtx {
-                    rel_prefix: rel.as_str(),
-                    ..enc
-                };
-                return entries
-                    .iter()
-                    .any(|sub| entry_matches_local_only_filter(state, sub, Some(child_ctx)));
-            }
-        }
+    if enc.excluded_box_ids.iter().any(|id| id == &entry.id) {
+        return false;
+    }
+    if !enc.excluded_rel_paths.is_empty()
+        && enc
+            .excluded_rel_paths
+            .iter()
+            .any(|p| rel_path_equals(enc.rel_prefix, &entry.name, p))
+    {
         return false;
     }
 
-    true
+    if enc.sync_mode != SyncMode::OnlineOnly {
+        return true;
+    }
+
+    if state.path_badges.is_empty() {
+        return false;
+    }
+
+    memo.local_path_buf.clear();
+    memo.local_path_buf.push_str(enc.effective_root_path);
+    if !enc.rel_prefix.is_empty() {
+        for seg in enc.rel_prefix.split('/') {
+            let _ = push_local_path_segment(&mut memo.local_path_buf, seg);
+        }
+    }
+    memo.rel_path_buf.clear();
+    if !enc.excluded_rel_paths.is_empty() {
+        memo.rel_path_buf.push_str(enc.rel_prefix);
+    }
+
+    online_only_entry_matches_local_buf(state, entry, enc, memo, true)
+}
+
+fn online_only_entry_matches_local_buf<'a>(
+    state: &'a UiAppState,
+    entry: &'a BoxFolderItemDto,
+    enc: EnclosingRootCtx<'_>,
+    memo: &mut FlattenMemo<'a>,
+    already_checked_exclusions: bool,
+) -> bool {
+    if !already_checked_exclusions {
+        if entry.item_type == "folder" && entry.sync_mode == Some(SyncMode::OnlineOnly) {
+            return false;
+        }
+        if enc.excluded_box_ids.iter().any(|id| id == &entry.id) {
+            return false;
+        }
+        if !enc.excluded_rel_paths.is_empty()
+            && enc
+                .excluded_rel_paths
+                .iter()
+                .any(|p| rel_path_equals(&memo.rel_path_buf, &entry.name, p))
+        {
+            return false;
+        }
+    }
+
+    let saved_local_len = memo.local_path_buf.len();
+    let fallback_prev = push_local_path_segment(&mut memo.local_path_buf, &entry.name);
+
+    let self_badge_matches = state.badge_for_path(&memo.local_path_buf).is_some_and(|b| {
+        b.pinned
+            || matches!(
+                b.status,
+                PathBadgeStatus::Offline | PathBadgeStatus::PartialOffline
+            )
+    });
+
+    let matched = if self_badge_matches {
+        true
+    } else if entry.item_type == "folder" {
+        let key = (enc.root_id, entry.id.as_str());
+        if let Some(&cached) = memo.local_only_children.get(&key) {
+            cached
+        } else {
+            memo.local_only_children.insert(key, false);
+            let child_matched = if let FolderChildrenState::Loaded { entries, .. } =
+                state.folder_cache.state_for(&entry.id)
+            {
+                let saved_rel_len = memo.rel_path_buf.len();
+                if !enc.excluded_rel_paths.is_empty() {
+                    if !memo.rel_path_buf.is_empty() {
+                        memo.rel_path_buf.push('/');
+                    }
+                    memo.rel_path_buf.push_str(&entry.name);
+                }
+                let any_sub = entries
+                    .iter()
+                    .any(|sub| online_only_entry_matches_local_buf(state, sub, enc, memo, false));
+                memo.rel_path_buf.truncate(saved_rel_len);
+                any_sub
+            } else {
+                false
+            };
+            if child_matched {
+                memo.local_only_children.insert(key, true);
+            }
+            child_matched
+        }
+    } else {
+        false
+    };
+
+    if let Some(prev) = fallback_prev {
+        memo.local_path_buf = prev;
+    } else {
+        memo.local_path_buf.truncate(saved_local_len);
+    }
+
+    matched
 }
 
 /// Renders the Box cloud tree with default compact height (used by Setup Wizard Step 3).
@@ -592,27 +879,67 @@ pub(super) fn render_cloud_picker_tree(
     );
 }
 
-/// Returns true if `entry` (or any already-loaded descendant of `entry`) matches `search_lower`.
-pub fn folder_item_matches_search(
-    state: &UiAppState,
-    entry: &BoxFolderItemDto,
+fn entry_matches_search_memo<'a>(
+    state: &'a UiAppState,
+    entry: &'a BoxFolderItemDto,
     search_lower: &str,
+    folder_children_memo: &mut HashMap<&'a str, bool>,
 ) -> bool {
     if search_lower.is_empty() {
         return true;
     }
-    if entry.name.to_lowercase().contains(search_lower) {
+    if name_matches_search_lower(&entry.name, search_lower) {
         return true;
     }
     if entry.item_type == "folder" {
-        if let FolderChildrenState::Loaded { entries, .. } = state.folder_cache.state_for(&entry.id)
-        {
-            return entries
-                .iter()
-                .any(|sub| folder_item_matches_search(state, sub, search_lower));
-        }
+        return folder_children_match_search_memo(
+            state,
+            entry.id.as_str(),
+            search_lower,
+            folder_children_memo,
+        );
     }
     false
+}
+
+fn folder_children_match_search_memo<'a>(
+    state: &'a UiAppState,
+    folder_id: &'a str,
+    search_lower: &str,
+    folder_children_memo: &mut HashMap<&'a str, bool>,
+) -> bool {
+    if let Some(&cached) = folder_children_memo.get(folder_id) {
+        return cached;
+    }
+    folder_children_memo.insert(folder_id, false);
+    let matched = if let FolderChildrenState::Loaded { entries, .. } =
+        state.folder_cache.state_for(folder_id)
+    {
+        entries
+            .iter()
+            .any(|sub| entry_matches_search_memo(state, sub, search_lower, folder_children_memo))
+    } else {
+        false
+    };
+    if matched {
+        folder_children_memo.insert(folder_id, true);
+    }
+    matched
+}
+
+/// Returns true if `entry` (or any already-loaded descendant of `entry`) matches `search_query`.
+#[cfg(test)]
+pub fn folder_item_matches_search(
+    state: &UiAppState,
+    entry: &BoxFolderItemDto,
+    search_query: &str,
+) -> bool {
+    let search_lower = normalize_search_lower(search_query);
+    if search_lower.is_empty() {
+        return true;
+    }
+    let mut memo = HashMap::new();
+    entry_matches_search_memo(state, entry, &search_lower, &mut memo)
 }
 
 fn render_file_row(

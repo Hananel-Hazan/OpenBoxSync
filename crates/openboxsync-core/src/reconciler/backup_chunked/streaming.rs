@@ -125,6 +125,7 @@ impl SyncEngine {
         dir_rel: &str,
         dir_remote_name: Option<&str>,
         parent_ignore: &Arc<IgnoreFilter>,
+        cached_mapped_rel_names: Option<&Arc<HashMap<String, String>>>,
     ) -> Result<CoalesceSubtreeStep, ReconcileError> {
         let small_subtree_cap = ctx.window_limit.clamp(1, MAX_COALESCED_SMALL_BATCH_ENTRIES);
         let db_count = match self.store.count_tracked_items_under_prefix_capped(
@@ -144,10 +145,7 @@ impl SyncEngine {
             SubtreeProbeResult::ExceedsLimit
         } else {
             let store_for_lookup = Arc::clone(&self.store);
-            let mapped_rel_names = Arc::new(
-                self.store
-                    .list_mapped_rel_paths_for_root(ctx.pass.root.id)?,
-            );
+            let mapped_rel_names = cached_mapped_rel_names.map(Arc::clone);
             let root_id_for_lookup = ctx.pass.root.id;
             let probe_root = ctx.pass.root_dir.to_path_buf();
             let probe_dir = dir_rel.to_string();
@@ -164,7 +162,8 @@ impl SyncEngine {
                         .flatten()
                         .is_some()
                 };
-                let existing_remote = |rel: &str| mapped_rel_names.get(rel).cloned();
+                let existing_remote =
+                    |rel: &str| mapped_rel_names.as_ref().and_then(|m| m.get(rel).cloned());
                 probe_or_scan_small_subtree_with_parent_ignore(
                     &probe_root,
                     SubtreeProbeSpec {
@@ -327,6 +326,7 @@ impl SyncEngine {
         dir_remote_name: Option<String>,
         parent_ignore: Arc<IgnoreFilter>,
         resume_action: BackupResumeDirAction,
+        cached_mapped_rel_names: Option<&Arc<HashMap<String, String>>>,
     ) -> Result<SplitDirStep, ReconcileError> {
         let root = ctx.pass.root;
         let root_dir = ctx.pass.root_dir;
@@ -334,7 +334,7 @@ impl SyncEngine {
         // Split directory `dir_rel`: scan ONLY its immediate children (zero-extra-syscall
         // `.boxignore` detection reusing `parent_ignore` + lazy SQLite case-collision lookup).
         let store_for_lookup = Arc::clone(&self.store);
-        let mapped_rel_names = Arc::new(self.store.list_mapped_rel_paths_for_root(root.id)?);
+        let mapped_rel_names = cached_mapped_rel_names.map(Arc::clone);
         let root_id_for_lookup = root.id;
         let scan_root_dir = root_dir.to_path_buf();
         let scan_dir_rel = dir_rel.clone();
@@ -349,7 +349,8 @@ impl SyncEngine {
                     .flatten()
                     .is_some()
             };
-            let existing_remote = |rel: &str| mapped_rel_names.get(rel).cloned();
+            let existing_remote =
+                |rel: &str| mapped_rel_names.as_ref().and_then(|m| m.get(rel).cloned());
             scan_local_direct_children_with_parent_ignore_and_policy(
                 &scan_root_dir,
                 &scan_dir_rel,
@@ -543,9 +544,16 @@ impl SyncEngine {
             //    so Folder -> File type-swaps clear the remote Box folder before upload.
             let local_subdir_set: HashSet<&str> =
                 local_subdirs.iter().map(|(p, _)| p.as_str()).collect();
-            let direct_tracked_subfolders = self
-                .store
-                .list_direct_tracked_subfolders(root.id, &dir_rel)?;
+            let direct_tracked_subfolders = if dir_box_id.is_empty() {
+                self.store
+                    .list_direct_tracked_subfolders(root.id, &dir_rel)?
+            } else {
+                self.store.list_direct_tracked_subfolders_by_parent(
+                    root.id,
+                    &dir_box_id,
+                    &dir_rel,
+                )?
+            };
             for sub in direct_tracked_subfolders {
                 if let Err(err) = check_cancelled(ctx.pass.cancel) {
                     ctx.pipeline
@@ -681,7 +689,7 @@ impl SyncEngine {
 
             ctx.planned_ckpt = post_dir_files_ckpt;
             ctx.planned_ckpt.active_unit_uploads = ctx.stream_state.cumulative_unit_uploads();
-            trim_allocator_heap_with_store(Some(&self.store));
+            let _ = maybe_periodic_active_memory_trim(&self.store);
 
             if ctx
                 .pass
@@ -786,6 +794,17 @@ impl SyncEngine {
                 pipeline: BackupHeavyTransferPipeline::new(self, pass, checkpoint.clone()),
                 remaining_delete_budget,
             };
+            let cached_mapped_rel_names: Option<Arc<HashMap<String, String>>> =
+                if name_cfg.is_zero_overhead_skip() || !name_cfg.preserve_tracked_invalid_names {
+                    None
+                } else {
+                    let map = self.store.list_mapped_rel_paths_for_root(root.id)?;
+                    if map.is_empty() {
+                        None
+                    } else {
+                        Some(Arc::new(map))
+                    }
+                };
             let top_parent_ignore =
                 Arc::new(ignore_for_rel_prefix(root_dir, top_dir, pass.base_ignore));
             let mut dir_stack: Vec<(String, Option<String>, Arc<IgnoreFilter>)> = vec![(
@@ -841,6 +860,7 @@ impl SyncEngine {
                             &dir_rel,
                             dir_remote_name.as_deref(),
                             &parent_ignore,
+                            cached_mapped_rel_names.as_ref(),
                         )
                         .await
                     {
@@ -890,6 +910,7 @@ impl SyncEngine {
                         dir_remote_name,
                         parent_ignore,
                         resume_action,
+                        cached_mapped_rel_names.as_ref(),
                     )
                     .await
                 {

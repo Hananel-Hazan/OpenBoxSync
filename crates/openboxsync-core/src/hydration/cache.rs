@@ -23,10 +23,10 @@ use super::types::{
 use super::HydrationCacheManager;
 
 impl HydrationCacheManager {
-    /// Fast local check returning `true` when `[offset .. offset + len)` of `spec` is already
-    /// resident on disk (in the clean LRU block pool, pinned offline copy, or dirty staging copy)
-    /// so `FUSE_READ` suppresses hydration popups completely on local cache hits.
-    pub fn is_range_cached_locally(&self, spec: &RemoteFileSpec, offset: u64, len: usize) -> bool {
+    /// Fast pool-only check returning `true` when `[offset .. offset + len)` of `spec` is already
+    /// resident in the clean LRU block pool (zero SQLite queries, zero allocations when the pool
+    /// has no cached blocks for `spec.box_file_id`).
+    pub fn is_range_cached_in_pool(&self, spec: &RemoteFileSpec, offset: u64, len: usize) -> bool {
         if spec.size == 0 || offset >= spec.size || len == 0 {
             return true;
         }
@@ -34,24 +34,31 @@ impl HydrationCacheManager {
         let block_size = self.config.block_size_bytes.max(1);
         let first_block = offset / block_size;
         let last_block = (end_excl - 1) / block_size;
+        let pool = self.lock_pool();
+        if pool.blocks.is_empty() || !pool.file_clean_bytes.contains_key(&spec.box_file_id) {
+            return false;
+        }
         let etag_tag = sanitize_etag_tag(spec.etag.as_deref());
-        {
-            let pool = self.lock_pool();
-            let mut all_in_pool = true;
-            for b_idx in first_block..=last_block {
-                let key = BlockKey {
-                    box_file_id: spec.box_file_id.clone(),
-                    etag_tag: etag_tag.clone(),
-                    block_idx: b_idx,
-                };
-                if !pool.blocks.contains_key(&key) {
-                    all_in_pool = false;
-                    break;
-                }
+        let mut key = BlockKey {
+            box_file_id: spec.box_file_id.clone(),
+            etag_tag,
+            block_idx: first_block,
+        };
+        for b_idx in first_block..=last_block {
+            key.block_idx = b_idx;
+            if !pool.blocks.contains_key(&key) {
+                return false;
             }
-            if all_in_pool {
-                return true;
-            }
+        }
+        true
+    }
+
+    /// Fast local check returning `true` when `[offset .. offset + len)` of `spec` is already
+    /// resident on disk (in the clean LRU block pool, pinned offline copy, or dirty staging copy)
+    /// so `FUSE_READ` suppresses hydration popups completely on local cache hits.
+    pub fn is_range_cached_locally(&self, spec: &RemoteFileSpec, offset: u64, len: usize) -> bool {
+        if self.is_range_cached_in_pool(spec, offset, len) {
+            return true;
         }
         if let Ok(Some(dirty)) = self
             .store
@@ -141,10 +148,13 @@ impl HydrationCacheManager {
         box_file_id: &str,
         keep_etag: Option<&str>,
     ) -> usize {
-        let keep_tag = keep_etag.map(|e| sanitize_etag_tag(Some(e)));
         let mut removed_paths = Vec::new();
         {
             let mut pool = self.lock_pool();
+            if pool.blocks.is_empty() || !pool.file_clean_bytes.contains_key(box_file_id) {
+                return 0;
+            }
+            let keep_tag = keep_etag.map(|e| sanitize_etag_tag(Some(e)));
             let matching_keys: Vec<BlockKey> = pool
                 .blocks
                 .iter()
@@ -170,7 +180,11 @@ impl HydrationCacheManager {
 
     /// Returns total resident clean read-cache bytes grouped by `box_file_id` for fast badge queries.
     pub fn resident_clean_bytes_by_file_id(&self) -> HashMap<String, u64> {
-        self.lock_pool().file_clean_bytes.clone()
+        let pool = self.lock_pool();
+        if pool.file_clean_bytes.is_empty() {
+            return HashMap::new();
+        }
+        pool.file_clean_bytes.clone()
     }
 
     /// O(1) lookup of resident clean read-cache bytes for a single `box_file_id` (zero block scans).

@@ -30,6 +30,28 @@ struct FolderMoveScoreContext<'a> {
     trust_posix_inodes: bool,
 }
 
+fn count_matched_subfolders(
+    ctx: &FolderMoveScoreContext<'_>,
+    cand_rel: &mut String,
+    dst_prefix_len: usize,
+) -> usize {
+    let mut matched = 0usize;
+    for &bf in ctx.b_subfolders {
+        let tail = &bf.rel_path[ctx.from_prefix_slash.len()..];
+        cand_rel.truncate(dst_prefix_len);
+        cand_rel.push_str(tail);
+        if !ctx.claimed_local_rels.contains(cand_rel.as_str())
+            && ctx
+                .local_by_rel
+                .get(cand_rel.as_str())
+                .is_some_and(|lf| lf.item_type == ItemType::Folder)
+        {
+            matched += 1;
+        }
+    }
+    matched
+}
+
 fn score_folder_move_candidate<SF>(
     ctx: &FolderMoveScoreContext<'_>,
     l_folder: &LocalSnapshotEntry,
@@ -48,35 +70,32 @@ where
         }
     }
 
-    let matched_subfolders = ctx
-        .b_subfolders
-        .iter()
-        .filter(|bf| {
-            let tail = &bf.rel_path[ctx.from_prefix_slash.len()..];
-            let cand_rel = format!("{}/{tail}", l_folder.rel_path);
-            !ctx.claimed_local_rels.contains(&cand_rel)
-                && ctx
-                    .local_by_rel
-                    .get(cand_rel.as_str())
-                    .is_some_and(|lf| lf.item_type == ItemType::Folder)
-        })
-        .count();
+    let mut cand_rel = String::with_capacity(l_folder.rel_path.len() + 64);
+    cand_rel.push_str(&l_folder.rel_path);
+    cand_rel.push('/');
+    let dst_prefix_len = cand_rel.len();
 
     if !ctx.b_files.is_empty() {
+        let total_files = ctx.b_files.len();
+        let required_matches = total_files.div_ceil(2);
         let mut size_matched: Vec<(&TrackedItem, &LocalSnapshotEntry)> = Vec::new();
-        for &bf in ctx.b_files {
+        for (idx, &bf) in ctx.b_files.iter().enumerate() {
             let tail = &bf.rel_path[ctx.from_prefix_slash.len()..];
-            let cand_rel = format!("{}/{tail}", l_folder.rel_path);
-            if ctx.claimed_local_rels.contains(&cand_rel) {
-                continue;
-            }
-            if let Some(&lf) = ctx.local_by_rel.get(cand_rel.as_str()) {
-                if lf.item_type == ItemType::File && lf.size as i64 == bf.size {
-                    size_matched.push((bf, lf));
+            cand_rel.truncate(dst_prefix_len);
+            cand_rel.push_str(tail);
+            if !ctx.claimed_local_rels.contains(cand_rel.as_str()) {
+                if let Some(&lf) = ctx.local_by_rel.get(cand_rel.as_str()) {
+                    if lf.item_type == ItemType::File && lf.size as i64 == bf.size {
+                        size_matched.push((bf, lf));
+                    }
                 }
             }
+            let remaining = total_files - idx - 1;
+            if size_matched.len() + remaining < required_matches {
+                return None;
+            }
         }
-        if size_matched.is_empty() || size_matched.len() * 2 < ctx.b_files.len() {
+        if size_matched.is_empty() || size_matched.len() * 2 < total_files {
             return None;
         }
 
@@ -127,22 +146,47 @@ where
             if sha_ok < required {
                 return None;
             }
+            let matched_subfolders = count_matched_subfolders(ctx, &mut cand_rel, dst_prefix_len);
             if ctx.b_files.iter().all(|bf| bf.size == 0)
                 && size_matched.len() < 2
                 && matched_subfolders == 0
             {
                 return None;
             }
-        } else if size_matched.len() < 2 && matched_subfolders == 0 {
-            return None;
+            Some((false, size_matched.len(), matched_subfolders, same_basename))
+        } else {
+            let matched_subfolders = count_matched_subfolders(ctx, &mut cand_rel, dst_prefix_len);
+            if size_matched.len() < 2 && matched_subfolders == 0 {
+                return None;
+            }
+            Some((false, size_matched.len(), matched_subfolders, same_basename))
         }
-
-        Some((false, size_matched.len(), matched_subfolders, same_basename))
-    } else if ctx.b_subfolders.len() >= 2
-        && matched_subfolders >= 2
-        && matched_subfolders * 2 >= ctx.b_subfolders.len()
-    {
-        Some((false, 0, matched_subfolders, same_basename))
+    } else if ctx.b_subfolders.len() >= 2 {
+        let total_subfolders = ctx.b_subfolders.len();
+        let required_matches = total_subfolders.div_ceil(2).max(2);
+        let mut matched_subfolders = 0usize;
+        for (idx, &bf) in ctx.b_subfolders.iter().enumerate() {
+            let tail = &bf.rel_path[ctx.from_prefix_slash.len()..];
+            cand_rel.truncate(dst_prefix_len);
+            cand_rel.push_str(tail);
+            if !ctx.claimed_local_rels.contains(cand_rel.as_str())
+                && ctx
+                    .local_by_rel
+                    .get(cand_rel.as_str())
+                    .is_some_and(|lf| lf.item_type == ItemType::Folder)
+            {
+                matched_subfolders += 1;
+            }
+            let remaining = total_subfolders - idx - 1;
+            if matched_subfolders + remaining < required_matches {
+                return None;
+            }
+        }
+        if matched_subfolders >= required_matches {
+            Some((false, 0, matched_subfolders, same_basename))
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -206,6 +250,22 @@ where
         return Vec::new();
     }
 
+    let new_folders_by_dev_ino: HashMap<(i64, i64), Vec<&LocalSnapshotEntry>> =
+        if trust_posix_inodes {
+            let mut map: HashMap<(i64, i64), Vec<&LocalSnapshotEntry>> =
+                HashMap::with_capacity(new_folders.len());
+            for &l_folder in &new_folders {
+                if let (Some(l_dev), Some(l_ino)) = (l_folder.dev, l_folder.ino) {
+                    if l_ino != 0 {
+                        map.entry((l_dev, l_ino)).or_default().push(l_folder);
+                    }
+                }
+            }
+            map
+        } else {
+            HashMap::new()
+        };
+
     let mut sorted_baseline: Vec<&TrackedItem> = baseline.iter().collect();
     sorted_baseline.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
@@ -237,52 +297,69 @@ where
                 .then_with(|| a.rel_path.cmp(&b.rel_path))
         });
 
-        let b_files: Vec<&TrackedItem> = b_descendants
-            .iter()
-            .copied()
-            .filter(|b| b.item_type == ItemType::File)
-            .collect();
-        let b_subfolders: Vec<&TrackedItem> = b_descendants
-            .iter()
-            .copied()
-            .filter(|b| b.item_type == ItemType::Folder)
-            .collect();
-
-        let score_ctx = FolderMoveScoreContext {
-            b_folder,
-            from_prefix_slash: &from_prefix_slash,
-            b_files: &b_files,
-            b_subfolders: &b_subfolders,
-            local_by_rel: &local_by_rel,
-            claimed_local_rels: &claimed_local_rels,
-            trust_posix_inodes,
+        // Fast O(1) POSIX `(dev, ino)` match before falling back to content-overlap scoring.
+        let exact_inode_match = if trust_posix_inodes {
+            match (b_folder.local_dev, b_folder.local_ino) {
+                (Some(b_dev), Some(b_ino)) if b_ino != 0 => new_folders_by_dev_ino
+                    .get(&(b_dev, b_ino))
+                    .and_then(|bucket| {
+                        bucket
+                            .iter()
+                            .copied()
+                            .find(|l| !claimed_local_rels.contains(&l.rel_path))
+                    }),
+                _ => None,
+            }
+        } else {
+            None
         };
 
-        let mut best_match: Option<(&LocalSnapshotEntry, FolderMoveScore)> = None;
-        for &l_folder in &new_folders {
-            if claimed_local_rels.contains(&l_folder.rel_path) {
-                continue;
-            }
-            let Some(candidate_score) =
-                score_folder_move_candidate(&score_ctx, l_folder, get_local_sha1)
-            else {
-                continue;
+        let chosen_l_folder = if let Some(l_folder) = exact_inode_match {
+            l_folder
+        } else {
+            let b_files: Vec<&TrackedItem> = b_descendants
+                .iter()
+                .copied()
+                .filter(|b| b.item_type == ItemType::File)
+                .collect();
+            let b_subfolders: Vec<&TrackedItem> = b_descendants
+                .iter()
+                .copied()
+                .filter(|b| b.item_type == ItemType::Folder)
+                .collect();
+
+            let score_ctx = FolderMoveScoreContext {
+                b_folder,
+                from_prefix_slash: &from_prefix_slash,
+                b_files: &b_files,
+                b_subfolders: &b_subfolders,
+                local_by_rel: &local_by_rel,
+                claimed_local_rels: &claimed_local_rels,
+                trust_posix_inodes: false,
             };
-            let is_exact_inode = candidate_score.0;
-            if is_exact_inode
-                || best_match
+
+            let mut best_match: Option<(&LocalSnapshotEntry, FolderMoveScore)> = None;
+            for &l_folder in &new_folders {
+                if claimed_local_rels.contains(&l_folder.rel_path) {
+                    continue;
+                }
+                let Some(candidate_score) =
+                    score_folder_move_candidate(&score_ctx, l_folder, get_local_sha1)
+                else {
+                    continue;
+                };
+                if best_match
                     .as_ref()
                     .is_none_or(|(_, best_score)| candidate_score > *best_score)
-            {
-                best_match = Some((l_folder, candidate_score));
-                if is_exact_inode {
-                    break;
+                {
+                    best_match = Some((l_folder, candidate_score));
                 }
             }
-        }
 
-        let Some((chosen_l_folder, _)) = best_match else {
-            continue;
+            let Some((chosen, _)) = best_match else {
+                continue;
+            };
+            chosen
         };
 
         claimed_box_ids.insert(b_folder.box_id.clone());
@@ -316,4 +393,125 @@ where
     }
 
     detected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_tracked(
+        box_id: &str,
+        rel_path: &str,
+        item_type: ItemType,
+        size: i64,
+        dev_ino: Option<(i64, i64)>,
+    ) -> TrackedItem {
+        let name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
+        TrackedItem {
+            box_id: box_id.to_string(),
+            sync_root_id: 1,
+            parent_box_id: None,
+            item_type,
+            rel_path: rel_path.to_string(),
+            name,
+            size,
+            sha1: (item_type == ItemType::File && size > 0).then(|| format!("sha-{box_id}")),
+            etag: Some("1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: Some(100),
+            local_dev: dev_ino.map(|(d, _)| d),
+            local_ino: dev_ino.map(|(_, i)| i),
+            sync_state: SyncState::Synced,
+            last_synced_at: None,
+            updated_at: String::new(),
+            remote_name: None,
+        }
+    }
+
+    fn mk_local(
+        rel_path: &str,
+        item_type: ItemType,
+        size: u64,
+        sha1: Option<&str>,
+        dev_ino: Option<(i64, i64)>,
+    ) -> LocalSnapshotEntry {
+        let name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
+        LocalSnapshotEntry {
+            rel_path: rel_path.to_string(),
+            name,
+            item_type,
+            size,
+            mtime_ns: 100,
+            dev: dev_ino.map(|(d, _)| d),
+            ino: dev_ino.map(|(_, i)| i),
+            sha1: sha1.map(str::to_string),
+            remote_name: None,
+        }
+    }
+
+    #[test]
+    fn test_folder_move_inode_index_and_content_overlap_early_exit() {
+        let baseline = vec![
+            mk_tracked("dir1", "old_a", ItemType::Folder, 0, Some((1, 42))),
+            mk_tracked("f1", "old_a/one.txt", ItemType::File, 10, Some((1, 101))),
+            mk_tracked("dir2", "old_b", ItemType::Folder, 0, None),
+            mk_tracked("b1", "old_b/f1.bin", ItemType::File, 100, None),
+            mk_tracked("b2", "old_b/f2.bin", ItemType::File, 200, None),
+            mk_tracked("b3", "old_b/f3.bin", ItemType::File, 300, None),
+        ];
+        // `new_a` matches `old_a` by `(dev, ino)` in O(1); `new_b_bad` only matches 1/3 files
+        // (must be rejected early); `new_b_good` matches 2/3 files with matching SHA-1.
+        let local = vec![
+            mk_local("new_a", ItemType::Folder, 0, None, Some((1, 42))),
+            mk_local(
+                "new_a/one.txt",
+                ItemType::File,
+                10,
+                Some("sha-f1"),
+                Some((1, 101)),
+            ),
+            mk_local("new_b_bad", ItemType::Folder, 0, None, Some((1, 99))),
+            mk_local(
+                "new_b_bad/f1.bin",
+                ItemType::File,
+                100,
+                Some("sha-b1"),
+                None,
+            ),
+            mk_local("new_b_good", ItemType::Folder, 0, None, Some((1, 100))),
+            mk_local(
+                "new_b_good/f1.bin",
+                ItemType::File,
+                100,
+                Some("sha-b1"),
+                None,
+            ),
+            mk_local(
+                "new_b_good/f3.bin",
+                ItemType::File,
+                300,
+                Some("sha-b3"),
+                None,
+            ),
+        ];
+        let empty = HashSet::new();
+        let moves = detect_local_folder_subtree_moves(
+            FolderMoveDetectParams {
+                baseline: &baseline,
+                local_entries: &local,
+                already_handled_box_ids: &empty,
+                already_used_local_rels: &empty,
+                trust_posix_inodes: true,
+            },
+            |_| true,
+            |_| true,
+            &mut |l| l.sha1.clone(),
+        );
+        assert_eq!(moves.len(), 2);
+        assert_eq!(moves[0].folder_box_id, "dir1");
+        assert_eq!(moves[0].to_rel_path, "new_a");
+        assert_eq!(moves[1].folder_box_id, "dir2");
+        assert_eq!(moves[1].to_rel_path, "new_b_good");
+        assert_eq!(moves[1].matched_descendants.len(), 2);
+    }
 }

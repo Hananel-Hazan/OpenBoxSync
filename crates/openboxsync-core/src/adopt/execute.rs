@@ -17,8 +17,10 @@ use crate::startup::{
 };
 use crate::transfers::TransferConfig;
 use chrono::Utc;
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::Hash;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,7 +32,7 @@ use super::execute_transfers::{
 };
 use super::helpers::{
     collect_ancestor_prefixes, is_strict_descendant, leaf_name, remap_rel_after_folder_renames,
-    rename_rel_leaf_two_step, strict_under_any, under_any,
+    rename_rel_leaf_two_step, under_any,
 };
 use super::recommend::compute_subfolder_disk_summaries;
 use super::types::{
@@ -40,6 +42,37 @@ use super::types::{
 
 /// Batch size for bulk SQLite `tracked_items` upserts when linking exact-match files.
 pub(super) const EXACT_MATCH_UPSERT_BATCH_SIZE: usize = 500;
+
+/// Returns `true` when any slash-delimited strict ancestor prefix of `rel_path` is in `prefixes`
+/// (`O(depth)` instead of scanning `prefixes` linearly). Semantically identical to
+/// `prefixes.iter().any(|pfx| is_strict_descendant(rel_path, pfx))`.
+fn has_strict_ancestor_in_set<S: Borrow<str> + Eq + Hash>(
+    rel_path: &str,
+    prefixes: &HashSet<S>,
+) -> bool {
+    if prefixes.is_empty() {
+        return false;
+    }
+    for (idx, byte) in rel_path.bytes().enumerate() {
+        if byte == b'/' && prefixes.contains(&rel_path[..idx]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `rel_path` itself or any slash-delimited strict ancestor prefix is in
+/// `prefixes` (`O(depth)` instead of scanning `prefixes` linearly). Semantically identical to
+/// `under_any(rel_path, ...)`.
+fn has_self_or_ancestor_in_set<S: Borrow<str> + Eq + Hash>(
+    rel_path: &str,
+    prefixes: &HashSet<S>,
+) -> bool {
+    if prefixes.is_empty() {
+        return false;
+    }
+    prefixes.contains(rel_path) || has_strict_ancestor_in_set(rel_path, prefixes)
+}
 
 pub(super) struct AdoptionHierarchyFilters {
     pub(super) leave_alone_local_folders: Vec<String>,
@@ -411,6 +444,15 @@ impl AdoptionExecutor {
             })
             .collect();
 
+        let leave_alone_local_set: HashSet<&str> = leave_alone_local_folders
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let leave_alone_remote_set: HashSet<&str> = leave_alone_remote_folders
+            .iter()
+            .map(String::as_str)
+            .collect();
+
         let delete_local_folders: Vec<String> = resolved
             .iter()
             .filter_map(|(it, act, _)| {
@@ -419,7 +461,7 @@ impl AdoptionExecutor {
                     && *act == AdoptionAction::DeleteLocal
                 {
                     let l = it.local.as_ref()?;
-                    if strict_under_any(&l.rel_path, &leave_alone_local_folders) {
+                    if has_strict_ancestor_in_set(&l.rel_path, &leave_alone_local_set) {
                         None
                     } else {
                         Some(l.rel_path.clone())
@@ -444,6 +486,8 @@ impl AdoptionExecutor {
                 }
             })
             .collect();
+        let exclude_cloud_set: HashSet<&str> =
+            exclude_cloud_folders.iter().map(String::as_str).collect();
 
         // Enforce `>50` remote file deletion confirmation guard BEFORE any side effects
         // (counting both `CloudOnly` files and `MovedMatch` files whose remote ancestor is deleted).
@@ -455,8 +499,8 @@ impl AdoptionExecutor {
                     && *act == AdoptionAction::DeleteFromBox
                 {
                     let r = it.remote.as_ref()?;
-                    if strict_under_any(&r.rel_path, &exclude_cloud_folders)
-                        || under_any(&r.rel_path, &leave_alone_remote_folders)
+                    if has_strict_ancestor_in_set(&r.rel_path, &exclude_cloud_set)
+                        || has_self_or_ancestor_in_set(&r.rel_path, &leave_alone_remote_set)
                     {
                         None
                     } else {
@@ -467,6 +511,10 @@ impl AdoptionExecutor {
                 }
             })
             .collect();
+        let delete_local_set: HashSet<&str> =
+            delete_local_folders.iter().map(String::as_str).collect();
+        let delete_remote_set: HashSet<&str> =
+            delete_remote_folders.iter().map(String::as_str).collect();
 
         let delete_remote_file_paths: Vec<String> = resolved
             .iter()
@@ -475,14 +523,13 @@ impl AdoptionExecutor {
                     return None;
                 }
                 let r = it.remote.as_ref()?;
-                if strict_under_any(&r.rel_path, &exclude_cloud_folders)
-                    || under_any(&r.rel_path, &leave_alone_remote_folders)
+                if has_strict_ancestor_in_set(&r.rel_path, &exclude_cloud_set)
+                    || has_self_or_ancestor_in_set(&r.rel_path, &leave_alone_remote_set)
                 {
                     return None;
                 }
-                let under_deleted_folder = delete_remote_folders
-                    .iter()
-                    .any(|pfx| is_strict_descendant(&r.rel_path, pfx));
+                let under_deleted_folder =
+                    has_strict_ancestor_in_set(&r.rel_path, &delete_remote_set);
                 if (it.match_kind == AdoptionMatchKind::CloudOnly
                     && *act == AdoptionAction::DeleteFromBox)
                     || under_deleted_folder
@@ -515,8 +562,8 @@ impl AdoptionExecutor {
             match (it.match_kind, act) {
                 (AdoptionMatchKind::LocalOnly, AdoptionAction::UploadToBox) => {
                     if let Some(ref l) = it.local {
-                        if !under_any(&l.rel_path, &leave_alone_local_folders)
-                            && !under_any(&l.rel_path, &delete_local_folders)
+                        if !has_self_or_ancestor_in_set(&l.rel_path, &leave_alone_local_set)
+                            && !has_self_or_ancestor_in_set(&l.rel_path, &delete_local_set)
                         {
                             collect_ancestor_prefixes(
                                 &l.rel_path,
@@ -530,13 +577,13 @@ impl AdoptionExecutor {
                     AdoptionAction::UseLocal | AdoptionAction::KeepBoth,
                 ) => {
                     let local_blocked = it.local.as_ref().is_some_and(|l| {
-                        under_any(&l.rel_path, &leave_alone_local_folders)
-                            || under_any(&l.rel_path, &delete_local_folders)
+                        has_self_or_ancestor_in_set(&l.rel_path, &leave_alone_local_set)
+                            || has_self_or_ancestor_in_set(&l.rel_path, &delete_local_set)
                     });
                     let remote_blocked = it.remote.as_ref().is_some_and(|r| {
-                        under_any(&r.rel_path, &delete_remote_folders)
-                            || under_any(&r.rel_path, &exclude_cloud_folders)
-                            || under_any(&r.rel_path, &leave_alone_remote_folders)
+                        has_self_or_ancestor_in_set(&r.rel_path, &delete_remote_set)
+                            || has_self_or_ancestor_in_set(&r.rel_path, &exclude_cloud_set)
+                            || has_self_or_ancestor_in_set(&r.rel_path, &leave_alone_remote_set)
                     });
                     if !local_blocked {
                         if let Some(ref l) = it.local {
@@ -560,14 +607,13 @@ impl AdoptionExecutor {
                     AdoptionAction::AdoptMatched | AdoptionAction::UseCloud,
                 ) => {
                     if let Some(ref r) = it.remote {
-                        let local_blocked = it
-                            .local
-                            .as_ref()
-                            .is_some_and(|l| under_any(&l.rel_path, &leave_alone_local_folders));
+                        let local_blocked = it.local.as_ref().is_some_and(|l| {
+                            has_self_or_ancestor_in_set(&l.rel_path, &leave_alone_local_set)
+                        });
                         if !local_blocked
-                            && !under_any(&r.rel_path, &exclude_cloud_folders)
-                            && !under_any(&r.rel_path, &delete_remote_folders)
-                            && !under_any(&r.rel_path, &leave_alone_remote_folders)
+                            && !has_self_or_ancestor_in_set(&r.rel_path, &exclude_cloud_set)
+                            && !has_self_or_ancestor_in_set(&r.rel_path, &delete_remote_set)
+                            && !has_self_or_ancestor_in_set(&r.rel_path, &leave_alone_remote_set)
                         {
                             collect_ancestor_prefixes(
                                 &r.rel_path,
@@ -578,9 +624,9 @@ impl AdoptionExecutor {
                 }
                 (AdoptionMatchKind::CloudOnly, AdoptionAction::DownloadFromBox) => {
                     if let Some(ref r) = it.remote {
-                        if !under_any(&r.rel_path, &exclude_cloud_folders)
-                            && !under_any(&r.rel_path, &delete_remote_folders)
-                            && !under_any(&r.rel_path, &leave_alone_remote_folders)
+                        if !has_self_or_ancestor_in_set(&r.rel_path, &exclude_cloud_set)
+                            && !has_self_or_ancestor_in_set(&r.rel_path, &delete_remote_set)
+                            && !has_self_or_ancestor_in_set(&r.rel_path, &leave_alone_remote_set)
                         {
                             collect_ancestor_prefixes(
                                 &r.rel_path,
@@ -592,6 +638,12 @@ impl AdoptionExecutor {
                 _ => {}
             }
         }
+
+        drop(leave_alone_local_set);
+        drop(leave_alone_remote_set);
+        drop(delete_local_set);
+        drop(exclude_cloud_set);
+        drop(delete_remote_set);
 
         Ok(AdoptionHierarchyFilters {
             leave_alone_local_folders,
@@ -626,6 +678,49 @@ impl AdoptionExecutor {
             ),
             None,
         );
+
+        // Precompute `O(1)`-lookup sets of uncreated `LocalOnly/LeaveAlone` folders and excluded
+        // `CloudOnly/Exclude` folders once before iterating `resolved` so ancestor-coverage checks
+        // run in `O(N * depth)` instead of `O(N^2)`.
+        let uncreated_leave_alone_local_folders: HashSet<&str> = resolved
+            .iter()
+            .filter_map(|&(other, o_act, _)| {
+                if other.match_kind == AdoptionMatchKind::LocalOnly
+                    && other.item_type == ItemType::Folder
+                    && o_act == AdoptionAction::LeaveAlone
+                {
+                    other
+                        .local
+                        .as_ref()
+                        .filter(|ol| !state.created_local_only_folders.contains(&ol.rel_path))
+                        .map(|ol| ol.rel_path.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let excluded_cloud_only_folders: HashSet<&str> = resolved
+            .iter()
+            .filter_map(|&(other, o_act, _)| {
+                if other.match_kind == AdoptionMatchKind::CloudOnly
+                    && other.item_type == ItemType::Folder
+                    && o_act == AdoptionAction::Exclude
+                {
+                    other
+                        .remote
+                        .as_ref()
+                        .filter(|or_meta| {
+                            !state
+                                .filters
+                                .needed_cloud_folder_prefixes
+                                .contains(&or_meta.rel_path)
+                        })
+                        .map(|or_meta| or_meta.rel_path.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
 
         for &(item, act, is_explicit) in resolved {
             match item.match_kind {
@@ -785,16 +880,10 @@ impl AdoptionExecutor {
                                 // do NOT add a folder-wide RelPath exclusion that would hide the synced child!
                                 continue;
                             }
-                            let covered_by_uncreated_ancestor =
-                                resolved.iter().any(|(other, o_act, _)| {
-                                    other.match_kind == AdoptionMatchKind::LocalOnly
-                                        && other.item_type == ItemType::Folder
-                                        && *o_act == AdoptionAction::LeaveAlone
-                                        && other.local.as_ref().is_some_and(|ol| {
-                                            !state.created_local_only_folders.contains(&ol.rel_path)
-                                                && is_strict_descendant(&l.rel_path, &ol.rel_path)
-                                        })
-                                });
+                            let covered_by_uncreated_ancestor = has_strict_ancestor_in_set(
+                                &l.rel_path,
+                                &uncreated_leave_alone_local_folders,
+                            );
                             if !covered_by_uncreated_ancestor || is_explicit {
                                 self.store.add_exclusion_rule(
                                     state.root.id,
@@ -879,22 +968,10 @@ impl AdoptionExecutor {
                             {
                                 continue;
                             }
-                            let covered_by_excluded_ancestor =
-                                resolved.iter().any(|(other, o_act, _)| {
-                                    other.match_kind == AdoptionMatchKind::CloudOnly
-                                        && other.item_type == ItemType::Folder
-                                        && *o_act == AdoptionAction::Exclude
-                                        && other.remote.as_ref().is_some_and(|or_meta| {
-                                            !state
-                                                .filters
-                                                .needed_cloud_folder_prefixes
-                                                .contains(&or_meta.rel_path)
-                                                && is_strict_descendant(
-                                                    &r.rel_path,
-                                                    &or_meta.rel_path,
-                                                )
-                                        })
-                                });
+                            let covered_by_excluded_ancestor = has_strict_ancestor_in_set(
+                                &r.rel_path,
+                                &excluded_cloud_only_folders,
+                            );
                             if !covered_by_excluded_ancestor || is_explicit {
                                 self.store.add_exclusion_rule(
                                     state.root.id,
@@ -1094,12 +1171,9 @@ impl AdoptionExecutor {
             // Delete folders shallowest-first with `recursive = true` and track deleted folder prefixes
             // so nested items are not deleted twice.
             remote_delete_folders.sort_by_key(|a| path_depth(&a.rel_path));
-            let mut deleted_folder_prefixes: Vec<String> = Vec::new();
+            let mut deleted_folder_prefixes: HashSet<String> = HashSet::new();
             for rf in remote_delete_folders {
-                if deleted_folder_prefixes
-                    .iter()
-                    .any(|pfx| is_strict_descendant(&rf.rel_path, pfx))
-                {
+                if has_strict_ancestor_in_set(&rf.rel_path, &deleted_folder_prefixes) {
                     continue;
                 }
                 match self
@@ -1109,7 +1183,7 @@ impl AdoptionExecutor {
                 {
                     Ok(()) | Err(BoxApiError::NotFound(_)) => {
                         let _ = self.store.delete_tracked_item(&rf.box_id);
-                        deleted_folder_prefixes.push(rf.rel_path);
+                        deleted_folder_prefixes.insert(rf.rel_path);
                         state.report.remote_deletes += 1;
                     }
                     Err(BoxApiError::Forbidden { message, .. }) => {
@@ -1143,10 +1217,7 @@ impl AdoptionExecutor {
             }
 
             for rfile in remote_delete_files {
-                if deleted_folder_prefixes
-                    .iter()
-                    .any(|pfx| is_strict_descendant(&rfile.rel_path, pfx))
-                {
+                if has_strict_ancestor_in_set(&rfile.rel_path, &deleted_folder_prefixes) {
                     continue;
                 }
                 match self
@@ -1446,5 +1517,37 @@ impl AdoptionExecutor {
             enabled: false,
         })?;
         Ok(created)
+    }
+}
+
+#[cfg(test)]
+mod hierarchy_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn test_ancestor_prefix_set_helpers_preserve_exact_boundaries_and_case() {
+        let prefixes: HashSet<&str> = ["alpha", "nested/dir", "CaseDir"].into_iter().collect();
+
+        // Strict descendants match; exact matches and sibling prefixes do not.
+        assert!(has_strict_ancestor_in_set("alpha/file.txt", &prefixes));
+        assert!(has_strict_ancestor_in_set(
+            "nested/dir/sub/f.bin",
+            &prefixes
+        ));
+        assert!(!has_strict_ancestor_in_set("alpha", &prefixes));
+        assert!(!has_strict_ancestor_in_set("alphabet/file.txt", &prefixes));
+        assert!(!has_strict_ancestor_in_set("casedir/file.txt", &prefixes));
+        assert!(has_strict_ancestor_in_set("CaseDir/file.txt", &prefixes));
+
+        // Self-or-ancestor matches exact path and strict descendants, but never sibling prefixes.
+        assert!(has_self_or_ancestor_in_set("alpha", &prefixes));
+        assert!(has_self_or_ancestor_in_set("alpha/file.txt", &prefixes));
+        assert!(!has_self_or_ancestor_in_set("alphabet", &prefixes));
+        assert!(!has_self_or_ancestor_in_set("alphabet/file.txt", &prefixes));
+        assert!(!has_self_or_ancestor_in_set("casedir", &prefixes));
+        assert!(!has_self_or_ancestor_in_set(
+            "alpha/x",
+            &HashSet::<&str>::new()
+        ));
     }
 }

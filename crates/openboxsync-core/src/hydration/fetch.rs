@@ -1,4 +1,5 @@
 use crate::box_api::{BoxApiClient, BoxApiError};
+use crate::db::{DirtyStagingFile, PinnedItem};
 use crate::paths::ensure_dir_0700_with_policy;
 use crate::startup::is_path_inside;
 use crate::transfers::{parse_rfc3339_to_system_time, FastSha1, TransferError};
@@ -91,22 +92,70 @@ impl HydrationCacheManager {
         if buf.is_empty() {
             return Ok(0);
         }
+        let norm_rel = normalize_rel(&spec.rel_path);
+        let (dirty, pin) =
+            self.store
+                .get_online_file_overlay(spec.sync_root_id, &spec.box_file_id, &norm_rel)?;
+        self.read_at_for_caller_with_overlay(
+            spec,
+            offset,
+            buf,
+            caller_comm,
+            dirty.as_ref(),
+            pin.as_ref(),
+        )
+        .await
+    }
+
+    /// Overlay-aware variant of [`Self::read_at_for_caller`] using pre-fetched `(dirty, pinned)`
+    /// rows (e.g. from `OnlineOverlayIndex`) to avoid per-read SQLite queries on hot FUSE reads.
+    pub async fn read_at_for_caller_with_overlay(
+        self: &Arc<Self>,
+        spec: &RemoteFileSpec,
+        offset: u64,
+        buf: &mut [u8],
+        caller_comm: Option<&str>,
+        dirty_override: Option<&DirtyStagingFile>,
+        pinned_override: Option<&PinnedItem>,
+    ) -> Result<usize, HydrationError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let bytes = self
+            .read_vec_for_caller_with_overlay(
+                spec,
+                offset,
+                buf.len(),
+                caller_comm,
+                dirty_override,
+                pinned_override,
+            )
+            .await?;
+        let n = bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
+    /// Overlay-aware read returning an owned `Vec<u8>` directly (eliminating duplicate buffer
+    /// allocation and `memcpy` on single-block FUSE cache hits while executing zero SQLite queries).
+    pub async fn read_vec_for_caller_with_overlay(
+        self: &Arc<Self>,
+        spec: &RemoteFileSpec,
+        offset: u64,
+        want: usize,
+        caller_comm: Option<&str>,
+        dirty_override: Option<&DirtyStagingFile>,
+        pinned_override: Option<&PinnedItem>,
+    ) -> Result<Vec<u8>, HydrationError> {
+        if want == 0 {
+            return Ok(Vec::new());
+        }
 
         let norm_rel = normalize_rel(&spec.rel_path);
 
         // 1. Dirty staging override (always authoritative for local uncommitted edits).
-        if let Some(dirty) = self
-            .store
-            .get_dirty_staging_by_rel_path(spec.sync_root_id, &norm_rel)?
-            .or_else(|| {
-                self.store
-                    .get_dirty_staging_by_box_id(spec.sync_root_id, &spec.box_file_id)
-                    .ok()
-                    .flatten()
-            })
-        {
+        if let Some(dirty) = dirty_override {
             let stg_path = PathBuf::from(&dirty.staging_path);
-            let want = buf.len();
             let read_opt = tokio::task::spawn_blocking(move || -> io::Result<Option<Vec<u8>>> {
                 if !stg_path.is_file() {
                     return Ok(None);
@@ -119,21 +168,16 @@ impl HydrationCacheManager {
             .await
             .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
             if let Some(bytes) = read_opt {
-                let n = bytes.len().min(buf.len());
-                buf[..n].copy_from_slice(&bytes[..n]);
-                return Ok(n);
+                return Ok(bytes);
             }
         }
 
         if offset >= spec.size || spec.size == 0 {
-            return Ok(0);
+            return Ok(Vec::new());
         }
 
-        // 2. Pinned offline copy (if already hydrated with matching etag, or if pinned folder/file).
-        if let Some(pin) = self
-            .store
-            .get_pinned_item_by_box_id(spec.sync_root_id, &spec.box_file_id)?
-        {
+        // 2. Pinned offline copy (if already hydrated with matching etag).
+        if let Some(pin) = pinned_override {
             if pin.hydrated {
                 let etag_matches = match (&pin.expected_etag, &spec.etag) {
                     (Some(pe), Some(se)) => pe == se,
@@ -142,7 +186,6 @@ impl HydrationCacheManager {
                 if etag_matches {
                     if let Some(ref p_str) = pin.pinned_path {
                         let p_path = PathBuf::from(p_str);
-                        let want = buf.len();
                         let read_opt =
                             tokio::task::spawn_blocking(move || -> io::Result<Option<Vec<u8>>> {
                                 if !p_path.is_file() {
@@ -156,9 +199,7 @@ impl HydrationCacheManager {
                             .await
                             .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
                         if let Some(bytes) = read_opt {
-                            let n = bytes.len().min(buf.len());
-                            buf[..n].copy_from_slice(&bytes[..n]);
-                            return Ok(n);
+                            return Ok(bytes);
                         }
                     }
                 }
@@ -177,8 +218,31 @@ impl HydrationCacheManager {
 
         // 4. Stream across fixed-size 4 MiB blocks so arbitrarily large files (e.g. 24 MB or 8 GB)
         //    stream cleanly inside a smaller `max_cache_bytes` budget without ENOSPC.
-        let max_readable = (spec.size - offset).min(buf.len() as u64) as usize;
+        let max_readable = (spec.size - offset).min(want as u64) as usize;
+        if max_readable == 0 {
+            return Ok(Vec::new());
+        }
         let block_size = self.config.block_size_bytes;
+        let first_block_idx = offset / block_size;
+        let last_block_idx = (offset + max_readable as u64 - 1) / block_size;
+
+        // Fast single-block path (99%+ of 128 KiB FUSE reads inside 4 MiB blocks): return the
+        // `Vec<u8>` directly without allocating & copying through a second buffer.
+        if first_block_idx == last_block_idx {
+            let in_block_offset = (offset % block_size) as usize;
+            let bytes = self
+                .read_vec_from_single_block(spec, first_block_idx, in_block_offset, max_readable)
+                .await?;
+            let copied = bytes.len();
+            if copied > 0
+                && (first_block_idx >= 1 || (in_block_offset + copied) as u64 * 2 >= block_size)
+            {
+                self.maybe_prefetch_next_block(spec, first_block_idx + 1);
+            }
+            return Ok(bytes);
+        }
+
+        let mut out = vec![0u8; max_readable];
         let mut total_copied = 0usize;
 
         while total_copied < max_readable {
@@ -193,17 +257,14 @@ impl HydrationCacheManager {
                 break;
             }
 
-            let copied = self
-                .read_from_single_block(
-                    spec,
-                    block_idx,
-                    in_block_offset,
-                    &mut buf[total_copied..total_copied + want_from_block],
-                )
+            let chunk = self
+                .read_vec_from_single_block(spec, block_idx, in_block_offset, want_from_block)
                 .await?;
+            let copied = chunk.len().min(want_from_block);
             if copied == 0 {
                 break;
             }
+            out[total_copied..total_copied + copied].copy_from_slice(&chunk[..copied]);
             if block_idx >= 1 || (in_block_offset + copied) as u64 * 2 >= block_size {
                 self.maybe_prefetch_next_block(spec, block_idx + 1);
             }
@@ -213,27 +274,28 @@ impl HydrationCacheManager {
             }
         }
 
-        Ok(total_copied)
+        out.truncate(total_copied);
+        Ok(out)
     }
 
-    async fn read_from_single_block(
+    async fn read_vec_from_single_block(
         &self,
         spec: &RemoteFileSpec,
         block_idx: u64,
         in_block_offset: usize,
-        dst: &mut [u8],
-    ) -> Result<usize, HydrationError> {
+        want: usize,
+    ) -> Result<Vec<u8>, HydrationError> {
         let block_size = self.config.block_size_bytes;
         let block_start = block_idx * block_size;
-        if block_start >= spec.size || dst.is_empty() {
-            return Ok(0);
+        if block_start >= spec.size || want == 0 {
+            return Ok(Vec::new());
         }
         let block_end_inclusive = (block_start + block_size - 1).min(spec.size - 1);
         let expected_len = (block_end_inclusive - block_start + 1) as usize;
         let etag_tag = sanitize_etag_tag(spec.etag.as_deref());
         let key = BlockKey {
             box_file_id: spec.box_file_id.clone(),
-            etag_tag: etag_tag.clone(),
+            etag_tag,
             block_idx,
         };
 
@@ -282,7 +344,6 @@ impl HydrationCacheManager {
                         key: key.clone(),
                     };
                     let failed_path = path.clone();
-                    let want = dst.len();
                     let read_res = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
                         let _mig = mig_guard;
                         let _reader = reader_guard;
@@ -300,11 +361,7 @@ impl HydrationCacheManager {
                     .await
                     .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))?;
                     match read_res {
-                        Ok(bytes) => {
-                            let n = bytes.len().min(dst.len());
-                            dst[..n].copy_from_slice(&bytes[..n]);
-                            return Ok(n);
-                        }
+                        Ok(bytes) => return Ok(bytes),
                         Err(err) if err.kind() == io::ErrorKind::NotFound => {
                             // Backing `.blk` file was removed externally; drop stale pool entry
                             // only if it still points to `failed_path`, then re-fetch.
@@ -323,12 +380,10 @@ impl HydrationCacheManager {
                     if let Ok(val) = waited {
                         if let Some(Ok(ref data)) = *val {
                             if in_block_offset >= data.len() {
-                                return Ok(0);
+                                return Ok(Vec::new());
                             }
-                            let avail = (data.len() - in_block_offset).min(dst.len());
-                            dst[..avail]
-                                .copy_from_slice(&data[in_block_offset..in_block_offset + avail]);
-                            return Ok(avail);
+                            let avail = (data.len() - in_block_offset).min(want);
+                            return Ok(data[in_block_offset..in_block_offset + avail].to_vec());
                         }
                     }
                     continue;
@@ -354,12 +409,10 @@ impl HydrationCacheManager {
                         Ok(data) => {
                             inflight_guard.complete(Some(data.clone()));
                             if in_block_offset >= data.len() {
-                                return Ok(0);
+                                return Ok(Vec::new());
                             }
-                            let avail = (data.len() - in_block_offset).min(dst.len());
-                            dst[..avail]
-                                .copy_from_slice(&data[in_block_offset..in_block_offset + avail]);
-                            return Ok(avail);
+                            let avail = (data.len() - in_block_offset).min(want);
+                            return Ok(data[in_block_offset..in_block_offset + avail].to_vec());
                         }
                         Err(err) => {
                             inflight_guard.complete(None);
