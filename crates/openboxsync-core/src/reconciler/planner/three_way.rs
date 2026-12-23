@@ -1,0 +1,1226 @@
+use super::folder_moves::{detect_local_folder_subtree_moves, FolderMoveDetectParams};
+use super::{circuit_breaker_folder_group_key, coalesce_rel_prefixes};
+use crate::reconciler::*;
+
+/// Computes a pure 3-way reconciliation plan between SQLite `baseline`, optional `local` disk snapshot,
+/// and `remote` Box snapshot. Enforces move detection, `<500 MB` vs `>=500 MB` conflict handling,
+/// and the `>50` local delete circuit breaker.
+pub fn reconcile_three_way<F>(
+    sync_root_id: i64,
+    baseline: &[TrackedItem],
+    local: Option<&[LocalSnapshotEntry]>,
+    remote: &[RemoteSnapshotEntry],
+    policy: &ReconcilePolicy,
+    local_sha1_lookup: F,
+) -> ReconcileOutcome
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    reconcile_three_way_with_inode_policy(
+        sync_root_id,
+        baseline,
+        local,
+        remote,
+        policy,
+        true,
+        local_sha1_lookup,
+    )
+}
+
+struct ThreeWayPlanner<'a, F> {
+    sync_root_id: i64,
+    baseline: &'a [TrackedItem],
+    local_entries: &'a [LocalSnapshotEntry],
+    remote: &'a [RemoteSnapshotEntry],
+    policy: &'a ReconcilePolicy,
+    today: NaiveDate,
+    trust_posix_inodes: bool,
+    base_by_box_id: HashMap<&'a str, &'a TrackedItem>,
+    base_by_rel: HashMap<&'a str, &'a TrackedItem>,
+    remote_by_box_id: HashMap<&'a str, &'a RemoteSnapshotEntry>,
+    remote_by_rel: HashMap<&'a str, &'a RemoteSnapshotEntry>,
+    local_by_rel: HashMap<&'a str, &'a LocalSnapshotEntry>,
+    sha1_cache: HashMap<String, Option<String>>,
+    local_sha1_lookup: F,
+    handled_box_ids: HashSet<String>,
+    handled_local_rels: HashSet<String>,
+    handled_remote_rels: HashSet<String>,
+    used_new_local: HashSet<String>,
+    actions: Vec<SyncAction>,
+}
+
+impl<'a, F> ThreeWayPlanner<'a, F>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    fn get_local_sha1(&mut self, l: &LocalSnapshotEntry) -> Option<String> {
+        if let Some(ref s) = l.sha1 {
+            return Some(s.clone());
+        }
+        let lookup = &mut self.local_sha1_lookup;
+        self.sha1_cache
+            .entry(l.rel_path.clone())
+            .or_insert_with(|| lookup(&l.rel_path))
+            .clone()
+    }
+
+    fn is_local_dirty(&mut self, b: &TrackedItem, l: &LocalSnapshotEntry) -> bool {
+        let lookup = &mut self.local_sha1_lookup;
+        let cache = &mut self.sha1_cache;
+        let mut get_sha = |entry: &LocalSnapshotEntry| -> Option<String> {
+            if let Some(ref s) = entry.sha1 {
+                return Some(s.clone());
+            }
+            cache
+                .entry(entry.rel_path.clone())
+                .or_insert_with(|| lookup(&entry.rel_path))
+                .clone()
+        };
+        is_local_dirty(b, l, &mut get_sha)
+    }
+
+    fn emit_local_move(
+        &mut self,
+        b: &TrackedItem,
+        l: &LocalSnapshotEntry,
+        r: &RemoteSnapshotEntry,
+    ) {
+        let lookup = &mut self.local_sha1_lookup;
+        let cache = &mut self.sha1_cache;
+        let mut get_sha = |entry: &LocalSnapshotEntry| -> Option<String> {
+            if let Some(ref s) = entry.sha1 {
+                return Some(s.clone());
+            }
+            cache
+                .entry(entry.rel_path.clone())
+                .or_insert_with(|| lookup(&entry.rel_path))
+                .clone()
+        };
+        emit_local_move_actions(
+            b,
+            l,
+            r,
+            self.policy,
+            self.today,
+            &mut get_sha,
+            &mut self.actions,
+        );
+    }
+
+    fn push_same_path_collision(&mut self, r: &RemoteSnapshotEntry, l: &LocalSnapshotEntry) {
+        if r.item_type == ItemType::Folder && l.item_type == ItemType::Folder {
+            self.actions.push(SyncAction::AdoptExisting {
+                remote: Box::new(r.clone()),
+                local: Box::new(l.clone()),
+            });
+        } else if r.item_type == ItemType::File && l.item_type == ItemType::File {
+            let same_content = r.size == l.size
+                && r.sha1.as_deref().is_some_and(|rs| {
+                    self.get_local_sha1(l)
+                        .as_deref()
+                        .is_some_and(|ls| ls.eq_ignore_ascii_case(rs))
+                });
+            if same_content {
+                self.actions.push(SyncAction::AdoptExisting {
+                    remote: Box::new(r.clone()),
+                    local: Box::new(l.clone()),
+                });
+            } else if l.size.max(r.size) >= self.policy.large_conflict_threshold_bytes {
+                self.actions.push(SyncAction::FlagLargeConflict {
+                    box_id: r.box_id.clone(),
+                    rel_path: l.rel_path.clone(),
+                    remote: Box::new(r.clone()),
+                    local_size: l.size,
+                });
+            } else {
+                self.actions.push(SyncAction::ResolveSmallConflict {
+                    box_id: r.box_id.clone(),
+                    rel_path: l.rel_path.clone(),
+                    conflict_rel_path: format_conflict_rel_path(
+                        &l.rel_path,
+                        self.today,
+                        &self.policy.hostname,
+                    ),
+                    remote: Box::new(r.clone()),
+                });
+            }
+        } else {
+            self.actions.push(SyncAction::FlagLargeConflict {
+                box_id: r.box_id.clone(),
+                rel_path: l.rel_path.clone(),
+                remote: Box::new(r.clone()),
+                local_size: l.size,
+            });
+        }
+    }
+
+    /// Step 1: Detect Remote Move/Rename (same `box_id`, remote `rel_path` changed).
+    fn plan_remote_moves_step1(&mut self) {
+        // Precompute baseline paths that are vacating locally via a clean remote move (enabling
+        // chain renames like `B -> C` + `A -> B` and swap cycles `A <-> B` to execute as clean
+        // `LocalMoveRename` actions rather than spurious collisions) and all remotely moved source
+        // paths (for detecting whether an old local folder duplicate still has non-moved children).
+        let mut moved_baseline_rels: HashSet<&'a str> = HashSet::new();
+        let mut clean_move_edges: Vec<(&'a str, &'a str)> = Vec::new();
+        for b in self.baseline {
+            if b.sync_state == SyncState::ConflictPendingUser {
+                continue;
+            }
+            let Some(r) = self.remote_by_box_id.get(b.box_id.as_str()) else {
+                continue;
+            };
+            if r.rel_path == b.rel_path {
+                continue;
+            }
+            moved_baseline_rels.insert(b.rel_path.as_str());
+        }
+        for b in self.baseline {
+            if b.sync_state == SyncState::ConflictPendingUser {
+                continue;
+            }
+            let Some(&r) = self.remote_by_box_id.get(b.box_id.as_str()) else {
+                continue;
+            };
+            if r.rel_path == b.rel_path {
+                continue;
+            }
+            if let Some(&l_occ) = self.local_by_rel.get(b.rel_path.as_str()) {
+                let folder_has_non_moved_children = b.item_type == ItemType::Folder && {
+                    let prefix_slash = format!("{}/", b.rel_path);
+                    self.local_entries.iter().any(|cand| {
+                        cand.rel_path.starts_with(&prefix_slash)
+                            && !moved_baseline_rels.contains(cand.rel_path.as_str())
+                    })
+                };
+                if l_occ.item_type == b.item_type
+                    && !folder_has_non_moved_children
+                    && (b.item_type != ItemType::File || !self.is_local_dirty(b, l_occ))
+                {
+                    clean_move_edges.push((b.rel_path.as_str(), r.rel_path.as_str()));
+                }
+            }
+        }
+        // Fixed-point prune `vacating_local_rels`: a clean remote move only vacates its local source
+        // path in this pass if its own destination is either absent locally or also vacating.
+        let mut vacating_local_rels: HashSet<&'a str> =
+            clean_move_edges.iter().map(|(src, _)| *src).collect();
+        loop {
+            let next: HashSet<&'a str> = vacating_local_rels
+                .iter()
+                .copied()
+                .filter(|src| {
+                    clean_move_edges.iter().any(|(edge_src, edge_dst)| {
+                        edge_src == src
+                            && (!self.local_by_rel.contains_key(*edge_dst)
+                                || vacating_local_rels.contains(*edge_dst))
+                    })
+                })
+                .collect();
+            if next.len() == vacating_local_rels.len() {
+                break;
+            }
+            vacating_local_rels = next;
+        }
+
+        for b in self.baseline {
+            if b.sync_state == SyncState::ConflictPendingUser {
+                self.handled_box_ids.insert(b.box_id.clone());
+                self.handled_local_rels.insert(b.rel_path.clone());
+                continue;
+            }
+            let Some(&r) = self.remote_by_box_id.get(b.box_id.as_str()) else {
+                continue;
+            };
+            if r.rel_path == b.rel_path {
+                continue;
+            }
+
+            // Every `r.rel_path != b.rel_path` item MUST be resolved directly inside Step 1 so it
+            // never falls through to Step 3 (where a missing `b.rel_path` would wrongly emit
+            // `DeleteRemote` against the moved Box ID or emit conflicting Download + Upload actions).
+            self.handled_box_ids.insert(b.box_id.clone());
+            self.handled_remote_rels.insert(r.rel_path.clone());
+
+            let l_old = self.local_by_rel.get(b.rel_path.as_str()).copied();
+            let dst_vacating = vacating_local_rels.contains(r.rel_path.as_str());
+            // If another Step-1 remote move is still transitioning out of `r.rel_path` (e.g., colliding
+            // at its own destination or resolving a dirty local edit), defer this move until the next
+            // pass so both items never collide on `r.rel_path` in SQLite or on disk.
+            if !dst_vacating && moved_baseline_rels.contains(r.rel_path.as_str()) {
+                if l_old.is_some() {
+                    self.handled_local_rels.insert(b.rel_path.clone());
+                }
+                continue;
+            }
+            let l_dst = if dst_vacating {
+                None
+            } else {
+                self.local_by_rel.get(r.rel_path.as_str()).copied()
+            };
+
+            if let Some(l_dst) = l_dst {
+                // Destination collision (`r.rel_path` already exists locally and is not vacating).
+                self.handled_local_rels.insert(l_dst.rel_path.clone());
+                self.push_same_path_collision(r, l_dst);
+                if let Some(l_old) = l_old {
+                    self.reconcile_old_local_after_move_collision(b, l_old, &moved_baseline_rels);
+                }
+            } else if let Some(l_old) = l_old {
+                self.handled_local_rels.insert(b.rel_path.clone());
+                if l_old.item_type == b.item_type {
+                    let l_dirty = self.is_local_dirty(b, l_old);
+                    let r_dirty = remote_changed(b, r);
+                    if l_dirty && b.item_type == ItemType::File {
+                        let size_max = l_old.size.max(r.size);
+                        if size_max >= self.policy.large_conflict_threshold_bytes {
+                            self.actions.push(SyncAction::FlagLargeConflict {
+                                box_id: b.box_id.clone(),
+                                rel_path: b.rel_path.clone(),
+                                remote: Box::new(r.clone()),
+                                local_size: l_old.size,
+                            });
+                        } else {
+                            self.actions.push(SyncAction::ResolveSmallConflict {
+                                box_id: b.box_id.clone(),
+                                rel_path: b.rel_path.clone(),
+                                conflict_rel_path: format_conflict_rel_path(
+                                    &b.rel_path,
+                                    self.today,
+                                    &self.policy.hostname,
+                                ),
+                                remote: Box::new(r.clone()),
+                            });
+                        }
+                    } else {
+                        self.actions.push(SyncAction::LocalMoveRename {
+                            box_id: b.box_id.clone(),
+                            from_rel_path: b.rel_path.clone(),
+                            to_rel_path: r.rel_path.clone(),
+                            item_type: r.item_type,
+                            remote: Box::new(r.clone()),
+                            also_download: r.item_type == ItemType::File && r_dirty,
+                        });
+                    }
+                } else {
+                    // Local item at old path was replaced with the opposite kind (File <-> Folder):
+                    // honor the remote move at `r.rel_path` and upload the new local item at `b.rel_path`.
+                    match r.item_type {
+                        ItemType::Folder => self.actions.push(SyncAction::CreateLocalFolder {
+                            remote: Box::new(r.clone()),
+                        }),
+                        ItemType::File => self.actions.push(SyncAction::DownloadFile {
+                            remote: Box::new(r.clone()),
+                        }),
+                    }
+                    match l_old.item_type {
+                        ItemType::Folder => self.actions.push(SyncAction::CreateRemoteFolder {
+                            local: Box::new(l_old.clone()),
+                        }),
+                        ItemType::File => self.actions.push(SyncAction::UploadNewFile {
+                            local: Box::new(l_old.clone()),
+                        }),
+                    }
+                }
+            } else {
+                // `b.rel_path` is missing locally AND `r.rel_path` is missing (or vacating) locally:
+                // honor the remote move instead of emitting `DeleteRemote` against the moved Box item!
+                if dst_vacating && r.item_type == ItemType::Folder {
+                    self.actions.push(SyncAction::LocalMoveRename {
+                        box_id: b.box_id.clone(),
+                        from_rel_path: b.rel_path.clone(),
+                        to_rel_path: r.rel_path.clone(),
+                        item_type: r.item_type,
+                        remote: Box::new(r.clone()),
+                        also_download: false,
+                    });
+                } else {
+                    match r.item_type {
+                        ItemType::Folder => self.actions.push(SyncAction::CreateLocalFolder {
+                            remote: Box::new(r.clone()),
+                        }),
+                        ItemType::File => self.actions.push(SyncAction::DownloadFile {
+                            remote: Box::new(r.clone()),
+                        }),
+                    }
+                }
+            }
+        }
+    }
+
+    fn reconcile_old_local_after_move_collision(
+        &mut self,
+        b: &TrackedItem,
+        l_old: &LocalSnapshotEntry,
+        moved_baseline_rels: &HashSet<&str>,
+    ) {
+        self.handled_local_rels.insert(l_old.rel_path.clone());
+        if b.item_type == ItemType::Folder && l_old.item_type == ItemType::Folder {
+            let prefix_slash = format!("{}/", b.rel_path);
+            let has_remaining_local_children = self.local_entries.iter().any(|cand| {
+                cand.rel_path.starts_with(&prefix_slash)
+                    && !moved_baseline_rels.contains(cand.rel_path.as_str())
+            });
+            if has_remaining_local_children {
+                self.actions.push(SyncAction::CreateRemoteFolder {
+                    local: Box::new(l_old.clone()),
+                });
+            } else {
+                self.actions.push(SyncAction::DeleteLocal {
+                    box_id: String::new(),
+                    rel_path: b.rel_path.clone(),
+                    item_type: ItemType::Folder,
+                });
+            }
+        } else if b.item_type == ItemType::File && l_old.item_type == ItemType::File {
+            if self.is_local_dirty(b, l_old) {
+                self.actions.push(SyncAction::UploadNewFile {
+                    local: Box::new(l_old.clone()),
+                });
+            } else {
+                self.actions.push(SyncAction::DeleteLocal {
+                    box_id: String::new(),
+                    rel_path: b.rel_path.clone(),
+                    item_type: ItemType::File,
+                });
+            }
+        } else {
+            match l_old.item_type {
+                ItemType::Folder => self.actions.push(SyncAction::CreateRemoteFolder {
+                    local: Box::new(l_old.clone()),
+                }),
+                ItemType::File => self.actions.push(SyncAction::UploadNewFile {
+                    local: Box::new(l_old.clone()),
+                }),
+            }
+        }
+    }
+
+    /// Pass 2a-swap: Detect POSIX `(dev, ino)` in-place rename swaps (`A <-> B`, `A -> B -> C -> A`)
+    /// and vacancy chains (`A -> B`, `B -> C`).
+    fn detect_posix_swap_moves_step2a(&mut self) {
+        if !self.trust_posix_inodes {
+            return;
+        }
+        let mut undisturbed_dev_ino: HashSet<(i64, i64)> = HashSet::new();
+        for b in self.baseline {
+            if let (Some(b_dev), Some(b_ino)) = (b.local_dev, b.local_ino) {
+                if b_ino > 0
+                    && self.local_by_rel.get(b.rel_path.as_str()).is_some_and(|l| {
+                        l.dev == Some(b_dev) && l.ino == Some(b_ino) && l.item_type == b.item_type
+                    })
+                {
+                    undisturbed_dev_ino.insert((b_dev, b_ino));
+                }
+            }
+        }
+
+        let mut displaced_local_by_dev_ino: HashMap<(i64, i64), Vec<&'a LocalSnapshotEntry>> =
+            HashMap::new();
+        for l in self.local_entries {
+            if self.handled_local_rels.contains(&l.rel_path) {
+                continue;
+            }
+            let (Some(l_dev), Some(l_ino)) = (l.dev, l.ino) else {
+                continue;
+            };
+            if l_ino <= 0 || undisturbed_dev_ino.contains(&(l_dev, l_ino)) {
+                continue;
+            }
+            displaced_local_by_dev_ino
+                .entry((l_dev, l_ino))
+                .or_default()
+                .push(l);
+        }
+
+        let mut candidate_moves: HashMap<usize, &'a LocalSnapshotEntry> = HashMap::new();
+        let mut claimed_targets: HashSet<&'a str> = HashSet::new();
+        for (b_idx, b) in self.baseline.iter().enumerate() {
+            if self.handled_box_ids.contains(&b.box_id) {
+                continue;
+            }
+            if !self
+                .remote_by_box_id
+                .get(b.box_id.as_str())
+                .is_some_and(|r| r.rel_path == b.rel_path)
+            {
+                continue;
+            }
+            let (Some(b_dev), Some(b_ino)) = (b.local_dev, b.local_ino) else {
+                continue;
+            };
+            if b_ino <= 0 || undisturbed_dev_ino.contains(&(b_dev, b_ino)) {
+                continue;
+            }
+            let is_displaced = self
+                .local_by_rel
+                .get(b.rel_path.as_str())
+                .is_none_or(|l_cur| {
+                    l_cur.dev != Some(b_dev)
+                        || l_cur.ino != Some(b_ino)
+                        || l_cur.item_type != b.item_type
+                });
+            if !is_displaced {
+                continue;
+            }
+            let Some(bucket) = displaced_local_by_dev_ino.get(&(b_dev, b_ino)) else {
+                continue;
+            };
+            let mut matching = bucket
+                .iter()
+                .copied()
+                .filter(|l| l.item_type == b.item_type && l.rel_path != b.rel_path);
+            let Some(target) = matching.next() else {
+                continue;
+            };
+            if matching.next().is_some() || !claimed_targets.insert(target.rel_path.as_str()) {
+                continue;
+            }
+            candidate_moves.insert(b_idx, target);
+        }
+
+        if candidate_moves.is_empty() {
+            return;
+        }
+        let base_idx_by_box_id: HashMap<&str, usize> = self
+            .baseline
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.box_id.as_str(), i))
+            .collect();
+        let mut remote_occupants_lower: HashMap<String, Vec<Option<usize>>> = HashMap::new();
+        for r in self.remote {
+            remote_occupants_lower
+                .entry(r.rel_path.to_ascii_lowercase())
+                .or_default()
+                .push(base_idx_by_box_id.get(r.box_id.as_str()).copied());
+        }
+
+        loop {
+            let mut to_remove: Vec<usize> = Vec::new();
+            for (&b_idx, &l_dst) in &candidate_moves {
+                let dst_lower = l_dst.rel_path.to_ascii_lowercase();
+                if let Some(occupants) = remote_occupants_lower.get(&dst_lower) {
+                    let blocked = occupants.iter().any(|occ| match occ {
+                        None => true,
+                        Some(occ_idx) if *occ_idx == b_idx => false,
+                        Some(occ_idx) => !candidate_moves.contains_key(occ_idx),
+                    });
+                    if blocked {
+                        to_remove.push(b_idx);
+                    }
+                }
+            }
+            if to_remove.is_empty() {
+                break;
+            }
+            for b_idx in to_remove {
+                candidate_moves.remove(&b_idx);
+            }
+        }
+
+        let mut overlapping: Vec<(usize, &'a LocalSnapshotEntry)> = candidate_moves
+            .into_iter()
+            .filter(|&(b_idx, l_dst)| {
+                let b = &self.baseline[b_idx];
+                self.local_by_rel.contains_key(b.rel_path.as_str())
+                    || self.base_by_rel.contains_key(l_dst.rel_path.as_str())
+                    || self.remote_by_rel.contains_key(l_dst.rel_path.as_str())
+            })
+            .collect();
+        overlapping.sort_by(|(a_idx, _), (b_idx, _)| {
+            let a = &self.baseline[*a_idx];
+            let b = &self.baseline[*b_idx];
+            path_depth(&a.rel_path)
+                .cmp(&path_depth(&b.rel_path))
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+        for (b_idx, l) in overlapping {
+            let b = &self.baseline[b_idx];
+            let r = self.remote_by_box_id[b.box_id.as_str()];
+            self.emit_local_move(b, l, r);
+            self.handled_box_ids.insert(b.box_id.clone());
+            self.handled_local_rels.insert(l.rel_path.clone());
+            self.handled_remote_rels.insert(b.rel_path.clone());
+            self.used_new_local.insert(l.rel_path.clone());
+        }
+    }
+
+    /// Steps 2a-folders, 2a (inode), and 2b (size + SHA-1) local move/rename detection.
+    fn detect_local_moves_step2(&mut self) {
+        self.detect_posix_swap_moves_step2a();
+
+        let missing_baseline: Vec<&'a TrackedItem> = self
+            .baseline
+            .iter()
+            .filter(|b| {
+                !self.handled_box_ids.contains(&b.box_id)
+                    && !self.local_by_rel.contains_key(b.rel_path.as_str())
+                    && self
+                        .remote_by_box_id
+                        .get(b.box_id.as_str())
+                        .is_some_and(|r| r.rel_path == b.rel_path)
+            })
+            .collect();
+
+        let new_local_candidates: Vec<&'a LocalSnapshotEntry> = self
+            .local_entries
+            .iter()
+            .filter(|l| {
+                !self.handled_local_rels.contains(&l.rel_path)
+                    && !self.base_by_rel.contains_key(l.rel_path.as_str())
+                    && !self.remote_by_rel.contains_key(l.rel_path.as_str())
+            })
+            .collect();
+
+        // Pass 2a-folders: Folder subtree move/rename match.
+        let detected_folder_moves = {
+            let lookup = &mut self.local_sha1_lookup;
+            let cache = &mut self.sha1_cache;
+            let mut get_sha = |l: &LocalSnapshotEntry| -> Option<String> {
+                if let Some(ref s) = l.sha1 {
+                    return Some(s.clone());
+                }
+                cache
+                    .entry(l.rel_path.clone())
+                    .or_insert_with(|| lookup(&l.rel_path))
+                    .clone()
+            };
+            detect_local_folder_subtree_moves(
+                FolderMoveDetectParams {
+                    baseline: self.baseline,
+                    local_entries: self.local_entries,
+                    already_handled_box_ids: &self.handled_box_ids,
+                    already_used_local_rels: &self.used_new_local,
+                    trust_posix_inodes: self.trust_posix_inodes,
+                },
+                |b| {
+                    self.remote_by_box_id
+                        .get(b.box_id.as_str())
+                        .is_some_and(|r| r.rel_path == b.rel_path)
+                },
+                |l| {
+                    !self.handled_local_rels.contains(&l.rel_path)
+                        && !self.remote_by_rel.contains_key(l.rel_path.as_str())
+                },
+                &mut get_sha,
+            )
+        };
+        if !detected_folder_moves.is_empty() {
+            for mv in detected_folder_moves {
+                let (Some(&b_folder), Some(&l_folder), Some(&r_folder)) = (
+                    self.base_by_box_id.get(mv.folder_box_id.as_str()),
+                    self.local_by_rel.get(mv.to_rel_path.as_str()),
+                    self.remote_by_box_id.get(mv.folder_box_id.as_str()),
+                ) else {
+                    continue;
+                };
+                self.emit_local_move(b_folder, l_folder, r_folder);
+                self.handled_box_ids.insert(b_folder.box_id.clone());
+                self.handled_local_rels.insert(l_folder.rel_path.clone());
+                self.handled_remote_rels.insert(b_folder.rel_path.clone());
+                self.used_new_local.insert(l_folder.rel_path.clone());
+
+                for (child_box_id, child_local_rel) in mv.matched_descendants {
+                    let (Some(&b_child), Some(&l_child), Some(&r_child)) = (
+                        self.base_by_box_id.get(child_box_id.as_str()),
+                        self.local_by_rel.get(child_local_rel.as_str()),
+                        self.remote_by_box_id.get(child_box_id.as_str()),
+                    ) else {
+                        continue;
+                    };
+                    if self.handled_box_ids.contains(&b_child.box_id)
+                        || self.used_new_local.contains(&l_child.rel_path)
+                    {
+                        continue;
+                    }
+                    self.emit_local_move(b_child, l_child, r_child);
+                    self.handled_box_ids.insert(b_child.box_id.clone());
+                    self.handled_local_rels.insert(l_child.rel_path.clone());
+                    self.handled_remote_rels.insert(b_child.rel_path.clone());
+                    self.used_new_local.insert(l_child.rel_path.clone());
+                }
+            }
+        }
+
+        // Pass 2a: Exact (local_dev, local_ino) match.
+        if self.trust_posix_inodes && !missing_baseline.is_empty() {
+            let mut new_local_by_dev_ino: HashMap<(i64, i64), Vec<&'a LocalSnapshotEntry>> =
+                HashMap::new();
+            for &cand in &new_local_candidates {
+                if let (Some(c_dev), Some(c_ino)) = (cand.dev, cand.ino) {
+                    if c_ino > 0 {
+                        new_local_by_dev_ino
+                            .entry((c_dev, c_ino))
+                            .or_default()
+                            .push(cand);
+                    }
+                }
+            }
+            for b in &missing_baseline {
+                if self.handled_box_ids.contains(&b.box_id) {
+                    continue;
+                }
+                let (Some(b_dev), Some(b_ino)) = (b.local_dev, b.local_ino) else {
+                    continue;
+                };
+                if b_ino <= 0 {
+                    continue;
+                }
+                let Some(bucket) = new_local_by_dev_ino.get(&(b_dev, b_ino)) else {
+                    continue;
+                };
+                if let Some(&l) = bucket.iter().find(|cand| {
+                    !self.used_new_local.contains(&cand.rel_path) && cand.item_type == b.item_type
+                }) {
+                    let r = self.remote_by_box_id[b.box_id.as_str()];
+                    self.emit_local_move(b, l, r);
+                    self.handled_box_ids.insert(b.box_id.clone());
+                    self.handled_local_rels.insert(l.rel_path.clone());
+                    self.handled_remote_rels.insert(b.rel_path.clone());
+                    self.used_new_local.insert(l.rel_path.clone());
+                }
+            }
+        }
+
+        // Pass 2b: Fallback (size, sha1) match for non-empty files whose inode changed.
+        let mut new_local_files_by_size: HashMap<i64, Vec<&'a LocalSnapshotEntry>> = HashMap::new();
+        for &cand in &new_local_candidates {
+            if cand.item_type == ItemType::File && cand.size > 0 {
+                new_local_files_by_size
+                    .entry(cand.size as i64)
+                    .or_default()
+                    .push(cand);
+            }
+        }
+        for b in &missing_baseline {
+            if self.handled_box_ids.contains(&b.box_id)
+                || b.item_type != ItemType::File
+                || b.size <= 0
+            {
+                continue;
+            }
+            let Some(ref b_sha1) = b.sha1 else {
+                continue;
+            };
+            let Some(size_bucket) = new_local_files_by_size.get(&b.size) else {
+                continue;
+            };
+            let matched_local = size_bucket.iter().copied().find(|cand| {
+                !self.used_new_local.contains(&cand.rel_path)
+                    && self
+                        .get_local_sha1(cand)
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(b_sha1))
+            });
+            if let Some(l) = matched_local {
+                let r = self.remote_by_box_id[b.box_id.as_str()];
+                self.emit_local_move(b, l, r);
+                self.handled_box_ids.insert(b.box_id.clone());
+                self.handled_local_rels.insert(l.rel_path.clone());
+                self.handled_remote_rels.insert(b.rel_path.clone());
+                self.used_new_local.insert(l.rel_path.clone());
+            }
+        }
+    }
+
+    /// Step 3: Reconcile remaining baseline entries.
+    fn reconcile_remaining_baseline_step3(&mut self) {
+        for b in self.baseline {
+            if self.handled_box_ids.contains(&b.box_id) {
+                continue;
+            }
+            let r_opt = self.remote_by_box_id.get(b.box_id.as_str()).copied();
+            let l_opt = if self.handled_local_rels.contains(&b.rel_path) {
+                None
+            } else {
+                self.local_by_rel.get(b.rel_path.as_str()).copied()
+            };
+
+            match (l_opt, r_opt) {
+                (None, None) => {
+                    self.actions.push(SyncAction::UntrackItem {
+                        box_id: b.box_id.clone(),
+                    });
+                }
+                (Some(l), None) => {
+                    self.handled_local_rels.insert(l.rel_path.clone());
+                    if b.item_type != l.item_type {
+                        self.actions.push(SyncAction::UntrackItem {
+                            box_id: b.box_id.clone(),
+                        });
+                        match l.item_type {
+                            ItemType::Folder => self.actions.push(SyncAction::CreateRemoteFolder {
+                                local: Box::new(l.clone()),
+                            }),
+                            ItemType::File => self.actions.push(SyncAction::UploadNewFile {
+                                local: Box::new(l.clone()),
+                            }),
+                        }
+                    } else if b.item_type == ItemType::File && self.is_local_dirty(b, l) {
+                        self.actions.push(SyncAction::UntrackItem {
+                            box_id: b.box_id.clone(),
+                        });
+                        self.actions.push(SyncAction::UploadNewFile {
+                            local: Box::new(l.clone()),
+                        });
+                    } else {
+                        self.actions.push(SyncAction::DeleteLocal {
+                            box_id: b.box_id.clone(),
+                            rel_path: b.rel_path.clone(),
+                            item_type: b.item_type,
+                        });
+                    }
+                }
+                (None, Some(r)) => {
+                    self.handled_remote_rels.insert(r.rel_path.clone());
+                    if r.item_type == ItemType::File && remote_changed(b, r) {
+                        self.actions.push(SyncAction::DownloadFile {
+                            remote: Box::new(r.clone()),
+                        });
+                    } else {
+                        self.actions.push(SyncAction::DeleteRemote {
+                            box_id: b.box_id.clone(),
+                            rel_path: b.rel_path.clone(),
+                            item_type: b.item_type,
+                            etag: r.etag.clone(),
+                        });
+                    }
+                }
+                (Some(l), Some(r)) => {
+                    self.handled_local_rels.insert(l.rel_path.clone());
+                    self.handled_remote_rels.insert(r.rel_path.clone());
+
+                    if b.item_type != l.item_type {
+                        let r_dirty = b.item_type == ItemType::File && remote_changed(b, r);
+                        if r_dirty {
+                            self.actions.push(SyncAction::FlagLargeConflict {
+                                box_id: b.box_id.clone(),
+                                rel_path: l.rel_path.clone(),
+                                remote: Box::new(r.clone()),
+                                local_size: l.size,
+                            });
+                        } else {
+                            self.actions.push(SyncAction::DeleteRemote {
+                                box_id: b.box_id.clone(),
+                                rel_path: b.rel_path.clone(),
+                                item_type: b.item_type,
+                                etag: r.etag.clone(),
+                            });
+                            match l.item_type {
+                                ItemType::Folder => {
+                                    self.actions.push(SyncAction::CreateRemoteFolder {
+                                        local: Box::new(l.clone()),
+                                    })
+                                }
+                                ItemType::File => self.actions.push(SyncAction::UploadNewFile {
+                                    local: Box::new(l.clone()),
+                                }),
+                            }
+                        }
+                        continue;
+                    }
+
+                    if b.item_type == ItemType::Folder {
+                        continue;
+                    }
+
+                    let l_dirty = self.is_local_dirty(b, l);
+                    let r_dirty = remote_changed(b, r);
+                    match (l_dirty, r_dirty) {
+                        (false, false) => {}
+                        (true, false) => {
+                            self.actions.push(SyncAction::UploadFileVersion {
+                                box_id: b.box_id.clone(),
+                                etag: r.etag.clone(),
+                                local: Box::new(l.clone()),
+                            });
+                        }
+                        (false, true) => {
+                            self.actions.push(SyncAction::DownloadFile {
+                                remote: Box::new(r.clone()),
+                            });
+                        }
+                        (true, true) => {
+                            let size_max = l.size.max(r.size);
+                            if size_max >= self.policy.large_conflict_threshold_bytes {
+                                self.actions.push(SyncAction::FlagLargeConflict {
+                                    box_id: b.box_id.clone(),
+                                    rel_path: l.rel_path.clone(),
+                                    remote: Box::new(r.clone()),
+                                    local_size: l.size,
+                                });
+                            } else {
+                                self.actions.push(SyncAction::ResolveSmallConflict {
+                                    box_id: b.box_id.clone(),
+                                    rel_path: l.rel_path.clone(),
+                                    conflict_rel_path: format_conflict_rel_path(
+                                        &l.rel_path,
+                                        self.today,
+                                        &self.policy.hostname,
+                                    ),
+                                    remote: Box::new(r.clone()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Step 4: Reconcile newly created items (present locally and/or remotely, absent from baseline).
+    fn reconcile_newly_created_step4(&mut self) {
+        for r in self.remote {
+            if self.handled_box_ids.contains(&r.box_id)
+                || self.handled_remote_rels.contains(&r.rel_path)
+                || self.base_by_box_id.contains_key(r.box_id.as_str())
+            {
+                continue;
+            }
+            if let Some(&l) = self.local_by_rel.get(r.rel_path.as_str()) {
+                if self.handled_local_rels.contains(&l.rel_path) {
+                    continue;
+                }
+                self.handled_local_rels.insert(l.rel_path.clone());
+                self.handled_remote_rels.insert(r.rel_path.clone());
+                self.push_same_path_collision(r, l);
+            } else {
+                self.handled_remote_rels.insert(r.rel_path.clone());
+                match r.item_type {
+                    ItemType::Folder => self.actions.push(SyncAction::CreateLocalFolder {
+                        remote: Box::new(r.clone()),
+                    }),
+                    ItemType::File => self.actions.push(SyncAction::DownloadFile {
+                        remote: Box::new(r.clone()),
+                    }),
+                }
+            }
+        }
+
+        for l in self.local_entries {
+            if self.handled_local_rels.contains(&l.rel_path)
+                || self.base_by_rel.contains_key(l.rel_path.as_str())
+            {
+                continue;
+            }
+            match l.item_type {
+                ItemType::Folder => self.actions.push(SyncAction::CreateRemoteFolder {
+                    local: Box::new(l.clone()),
+                }),
+                ItemType::File => self.actions.push(SyncAction::UploadNewFile {
+                    local: Box::new(l.clone()),
+                }),
+            }
+        }
+    }
+
+    /// Step 5: Mass-delete circuit breaker (`> 50` local file deletions in one batch).
+    fn finalize_outcome(self) -> ReconcileOutcome {
+        let deleted_files: Vec<(String, u64)> = self
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                SyncAction::DeleteRemote {
+                    rel_path,
+                    item_type: ItemType::File,
+                    ..
+                } => {
+                    let bytes = self
+                        .base_by_rel
+                        .get(rel_path.as_str())
+                        .map(|b| b.size.max(0) as u64)
+                        .or_else(|| self.remote_by_rel.get(rel_path.as_str()).map(|r| r.size))
+                        .unwrap_or(0);
+                    Some((rel_path.clone(), bytes))
+                }
+                _ => None,
+            })
+            .collect();
+
+        if deleted_files.len() > self.policy.max_local_deletes_per_batch {
+            let mut all_deleted_paths: Vec<String> = self
+                .actions
+                .iter()
+                .filter_map(|a| match a {
+                    SyncAction::DeleteRemote { rel_path, .. } => Some(rel_path.clone()),
+                    _ => None,
+                })
+                .collect();
+            all_deleted_paths.sort();
+            let topmost_missing_prefixes =
+                coalesce_rel_prefixes(&all_deleted_paths).unwrap_or_default();
+
+            let mut total_bytes = 0u64;
+            let mut by_folder: HashMap<String, (usize, u64)> = HashMap::new();
+            for (rel_path, sz) in &deleted_files {
+                total_bytes = total_bytes.saturating_add(*sz);
+                let folder_key = circuit_breaker_folder_group_key(rel_path);
+                let entry = by_folder.entry(folder_key).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.saturating_add(*sz);
+            }
+            let mut folder_summaries: Vec<CircuitBreakerFolderSummary> = by_folder
+                .into_iter()
+                .map(
+                    |(folder_path, (file_count, folder_bytes))| CircuitBreakerFolderSummary {
+                        folder_path,
+                        file_count,
+                        total_bytes: folder_bytes,
+                    },
+                )
+                .collect();
+            folder_summaries.sort_by(|a, b| {
+                b.file_count
+                    .cmp(&a.file_count)
+                    .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+                    .then_with(|| a.folder_path.cmp(&b.folder_path))
+            });
+            folder_summaries.truncate(50);
+
+            let sample_paths = deleted_files
+                .iter()
+                .take(50)
+                .map(|(p, _)| p.clone())
+                .collect();
+            return ReconcileOutcome::CircuitBreakerTripped {
+                sync_root_id: self.sync_root_id,
+                detected_file_deletes: deleted_files.len(),
+                total_bytes,
+                limit: self.policy.max_local_deletes_per_batch,
+                topmost_missing_prefixes,
+                folder_summaries,
+                sample_paths,
+            };
+        }
+
+        ReconcileOutcome::Planned {
+            actions: self.actions,
+        }
+    }
+}
+
+fn plan_remote_only_pass(
+    baseline: &[TrackedItem],
+    remote: &[RemoteSnapshotEntry],
+    base_by_box_id: &HashMap<&str, &TrackedItem>,
+    remote_by_box_id: &HashMap<&str, &RemoteSnapshotEntry>,
+) -> ReconcileOutcome {
+    let mut actions = Vec::new();
+    for b in baseline {
+        if b.sync_state == SyncState::ConflictPendingUser {
+            continue;
+        }
+        match remote_by_box_id.get(b.box_id.as_str()) {
+            None => {
+                actions.push(SyncAction::DeleteLocal {
+                    box_id: b.box_id.clone(),
+                    rel_path: b.rel_path.clone(),
+                    item_type: b.item_type,
+                });
+            }
+            Some(r) => {
+                if r.rel_path != b.rel_path {
+                    let also_download = r.item_type == ItemType::File && remote_changed(b, r);
+                    actions.push(SyncAction::LocalMoveRename {
+                        box_id: b.box_id.clone(),
+                        from_rel_path: b.rel_path.clone(),
+                        to_rel_path: r.rel_path.clone(),
+                        item_type: r.item_type,
+                        remote: Box::new((*r).clone()),
+                        also_download,
+                    });
+                } else if r.item_type == ItemType::File && remote_changed(b, r) {
+                    actions.push(SyncAction::DownloadFile {
+                        remote: Box::new((*r).clone()),
+                    });
+                }
+            }
+        }
+    }
+    for r in remote {
+        if !base_by_box_id.contains_key(r.box_id.as_str()) {
+            match r.item_type {
+                ItemType::Folder => actions.push(SyncAction::CreateLocalFolder {
+                    remote: Box::new(r.clone()),
+                }),
+                ItemType::File => actions.push(SyncAction::DownloadFile {
+                    remote: Box::new(r.clone()),
+                }),
+            }
+        }
+    }
+    ReconcileOutcome::Planned { actions }
+}
+
+/// Pure 3-way reconciliation variant allowing callers to disable `(dev, ino)` move inference
+/// (`trust_posix_inodes = false`) on non-POSIX-inode filesystems (`exFAT`, `NTFS`, `FUSE`, `CIFS`),
+/// where synthetic inode numbers may change or be recycled across files.
+pub fn reconcile_three_way_with_inode_policy<F>(
+    sync_root_id: i64,
+    baseline: &[TrackedItem],
+    local: Option<&[LocalSnapshotEntry]>,
+    remote: &[RemoteSnapshotEntry],
+    policy: &ReconcilePolicy,
+    trust_posix_inodes: bool,
+    local_sha1_lookup: F,
+) -> ReconcileOutcome
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let base_by_box_id: HashMap<&str, &TrackedItem> =
+        baseline.iter().map(|b| (b.box_id.as_str(), b)).collect();
+    let remote_by_box_id: HashMap<&str, &RemoteSnapshotEntry> =
+        remote.iter().map(|r| (r.box_id.as_str(), r)).collect();
+
+    // Remote-only pass (used by LowFreqClone outside its 24h local scan).
+    let Some(local_entries) = local else {
+        return plan_remote_only_pass(baseline, remote, &base_by_box_id, &remote_by_box_id);
+    };
+
+    let base_by_rel: HashMap<&str, &TrackedItem> =
+        baseline.iter().map(|b| (b.rel_path.as_str(), b)).collect();
+    let remote_by_rel: HashMap<&str, &RemoteSnapshotEntry> =
+        remote.iter().map(|r| (r.rel_path.as_str(), r)).collect();
+    let local_by_rel: HashMap<&str, &LocalSnapshotEntry> = local_entries
+        .iter()
+        .map(|l| (l.rel_path.as_str(), l))
+        .collect();
+
+    let mut planner = ThreeWayPlanner {
+        sync_root_id,
+        baseline,
+        local_entries,
+        remote,
+        policy,
+        today: policy.effective_date(),
+        trust_posix_inodes,
+        base_by_box_id,
+        base_by_rel,
+        remote_by_box_id,
+        remote_by_rel,
+        local_by_rel,
+        sha1_cache: HashMap::new(),
+        local_sha1_lookup,
+        handled_box_ids: HashSet::new(),
+        handled_local_rels: HashSet::new(),
+        handled_remote_rels: HashSet::new(),
+        used_new_local: HashSet::new(),
+        actions: Vec::new(),
+    };
+
+    planner.plan_remote_moves_step1();
+    planner.detect_local_moves_step2();
+    planner.reconcile_remaining_baseline_step3();
+    planner.reconcile_newly_created_step4();
+    planner.finalize_outcome()
+}
+
+pub(in crate::reconciler) fn remote_snapshot_from_tracked(
+    item: &TrackedItem,
+) -> RemoteSnapshotEntry {
+    RemoteSnapshotEntry {
+        box_id: item.box_id.clone(),
+        parent_box_id: item.parent_box_id.clone(),
+        rel_path: item.rel_path.clone(),
+        name: item.name.clone(),
+        item_type: item.item_type,
+        size: item.size.max(0) as u64,
+        sha1: item.sha1.clone(),
+        etag: item.etag.clone(),
+        modified_at: item.remote_modified_at.clone(),
+        content_modified_at: item.remote_modified_at.clone(),
+    }
+}
+
+pub(in crate::reconciler) fn emit_local_move_actions<F>(
+    b: &TrackedItem,
+    l: &LocalSnapshotEntry,
+    r: &RemoteSnapshotEntry,
+    policy: &ReconcilePolicy,
+    today: NaiveDate,
+    get_local_sha1: &mut F,
+    actions: &mut Vec<SyncAction>,
+) where
+    F: FnMut(&LocalSnapshotEntry) -> Option<String>,
+{
+    let l_dirty = is_local_dirty(b, l, get_local_sha1);
+    let r_dirty = remote_changed(b, r);
+    if l_dirty && r_dirty && b.item_type == ItemType::File {
+        if l.size.max(r.size) >= policy.large_conflict_threshold_bytes {
+            actions.push(SyncAction::FlagLargeConflict {
+                box_id: b.box_id.clone(),
+                rel_path: l.rel_path.clone(),
+                remote: Box::new(r.clone()),
+                local_size: l.size,
+            });
+        } else {
+            actions.push(SyncAction::ResolveSmallConflict {
+                box_id: b.box_id.clone(),
+                rel_path: l.rel_path.clone(),
+                conflict_rel_path: format_conflict_rel_path(&l.rel_path, today, &policy.hostname),
+                remote: Box::new(r.clone()),
+            });
+        }
+        return;
+    }
+
+    actions.push(SyncAction::RemoteMoveRename {
+        box_id: b.box_id.clone(),
+        from_rel_path: b.rel_path.clone(),
+        to_rel_path: l.rel_path.clone(),
+        new_name: l.name.clone(),
+        item_type: b.item_type,
+        etag: r.etag.clone(),
+    });
+
+    if l_dirty && b.item_type == ItemType::File {
+        actions.push(SyncAction::UploadFileVersion {
+            box_id: b.box_id.clone(),
+            etag: r.etag.clone(),
+            local: Box::new(l.clone()),
+        });
+    }
+}
+
+pub(in crate::reconciler) fn is_local_dirty<F>(
+    b: &TrackedItem,
+    l: &LocalSnapshotEntry,
+    get_local_sha1: &mut F,
+) -> bool
+where
+    F: FnMut(&LocalSnapshotEntry) -> Option<String>,
+{
+    if b.item_type == ItemType::Folder {
+        return false;
+    }
+    if b.size != l.size as i64 {
+        return true;
+    }
+    if b.local_mtime_ns == Some(l.mtime_ns) {
+        return false;
+    }
+    if let (Some(base_sha1), Some(local_sha1)) = (b.sha1.as_deref(), get_local_sha1(l)) {
+        return !base_sha1.eq_ignore_ascii_case(&local_sha1);
+    }
+    true
+}
+
+pub(in crate::reconciler) fn remote_changed(b: &TrackedItem, r: &RemoteSnapshotEntry) -> bool {
+    if b.item_type == ItemType::Folder {
+        return b.rel_path != r.rel_path;
+    }
+    if b.size != r.size as i64 {
+        return true;
+    }
+    if let (Some(be), Some(re)) = (b.etag.as_deref(), r.etag.as_deref()) {
+        if be != re {
+            return true;
+        }
+    }
+    if let (Some(bs), Some(rs)) = (b.sha1.as_deref(), r.sha1.as_deref()) {
+        if !bs.eq_ignore_ascii_case(rs) {
+            return true;
+        }
+    }
+    false
+}

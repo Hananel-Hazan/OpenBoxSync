@@ -995,7 +995,6 @@ impl DaemonController {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn query_online_only_badge_headless(
         &self,
         raw_path: &str,

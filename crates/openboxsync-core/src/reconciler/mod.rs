@@ -1,6 +1,7 @@
 pub mod backup_chunked;
 pub mod events;
 pub mod executor;
+pub(crate) mod local_diff_shared;
 pub mod planner;
 pub mod scanner;
 
@@ -20,10 +21,10 @@ pub use self::planner::{reconcile_three_way, reconcile_three_way_with_inode_poli
 pub(crate) use self::scanner::{
     compute_sha1_hex_async, compute_sha1_hex_cancellable, compute_sha1_hex_sync,
     fetch_remote_subtree, fetch_remote_subtrees_concurrent,
-    fetch_remote_subtrees_concurrent_with_folder_filter,
-    fetch_remote_subtrees_concurrent_with_local_boxignores,
-    scan_local_subtree_checked_with_progress, snapshot_single_local_with_inodes,
+    fetch_remote_subtrees_concurrent_with_folder_filter, scan_local_subtree_checked_with_progress,
+    snapshot_single_local_with_inodes,
 };
+use self::scanner::{fetch_remote_subtrees_with_options, RemoteCrawlOptions};
 pub use self::scanner::{
     fetch_remote_tree, find_newly_unignored_local_prefixes,
     find_newly_unignored_local_prefixes_with_old_boxignores, scan_local_subtree,

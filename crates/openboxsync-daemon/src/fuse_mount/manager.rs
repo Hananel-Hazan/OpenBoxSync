@@ -1,6 +1,6 @@
 //! Mount handle, `fusermount3` `/dev/fuse` descriptor handoff, and multi-root lifecycle manager.
 
-use super::ops::OnlineOnlyFs;
+use super::ops::{OnlineOnlyFs, OnlineOnlyFsInit};
 use super::protocol::{
     read_one_fuse_packet, read_pod_unaligned, FuseInHeader, FUSE_INIT, FUSE_READ_BUF_BYTES,
 };
@@ -152,7 +152,7 @@ impl OnlineOnlyMountHandle {
 
         let root_id = root.id;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let fs = OnlineOnlyFs::new(
+        let fs = OnlineOnlyFs::new(OnlineOnlyFsInit {
             root,
             store,
             client,
@@ -162,8 +162,8 @@ impl OnlineOnlyMountHandle {
             root_marker_bytes,
             initial_root_boxignore,
             shared_global_ignore,
-            shutdown_rx.clone(),
-        );
+            shutdown_rx: shutdown_rx.clone(),
+        });
         fs.set_fuse_fd(Arc::clone(&async_fd));
         let (init_tx, init_rx) = oneshot::channel::<()>();
 

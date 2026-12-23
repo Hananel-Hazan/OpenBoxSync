@@ -836,16 +836,16 @@ fn render_step_review_inner(
                 .as_ref()
                 .filter(|ov| Path::new(state.expand_ui_path(ov).trim()) == preview.local_dir)
                 .map(|_| preview_local_str.clone());
-            bridge.execute_adoption(
-                preview_local_str,
-                preview.box_folder_id.clone(),
-                name_opt,
-                modal.sync_mode,
-                bound_override,
-                modal.scan_options(),
-                modal.build_plan(),
-                true,
-            );
+            bridge.execute_adoption(crate::ipc_bridge::ExecuteAdoptionRequest {
+                local_dir: preview_local_str,
+                box_folder_id: preview.box_folder_id.clone(),
+                root_name: name_opt,
+                sync_mode: modal.sync_mode,
+                local_override_path: bound_override,
+                options: modal.scan_options(),
+                plan: modal.build_plan(),
+                reuse_cached_preview: true,
+            });
         }
 
         if ui

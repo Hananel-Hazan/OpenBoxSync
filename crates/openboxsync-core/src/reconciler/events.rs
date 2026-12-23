@@ -1,4 +1,7 @@
-use super::planner::{is_equal_or_under_any_prefix, parent_rel_of};
+use super::executor::{ExecutePlanRequest, FolderMapScope};
+use super::planner::{
+    is_equal_or_under_any_prefix, parent_rel_of, CircuitBreakerTripInput, ThreeWayBlockingRequest,
+};
 use super::scanner::{
     ignore_for_rel_prefix, scan_local_direct_children_checked,
     should_fallback_for_scoped_deletes_async,
@@ -797,13 +800,15 @@ impl SyncEngine {
                     // Only recurse into newly-discovered remote folders; leave already-tracked
                     // untouched child subfolders unqueried!
                     if !tracked_child_folders.contains(&box_id) {
-                        let sub_items = fetch_remote_subtrees_concurrent_with_local_boxignores(
+                        let sub_items = fetch_remote_subtrees_with_options(
                             &self.client,
                             vec![(box_id, rel_path)],
-                            &folder_ignore,
-                            Some(&root_dir),
-                            DEFAULT_REMOTE_CRAWL_CONCURRENCY,
-                            cancel,
+                            RemoteCrawlOptions {
+                                ignore: &folder_ignore,
+                                local_root_for_sub_boxignore: Some(&root_dir),
+                                concurrency: DEFAULT_REMOTE_CRAWL_CONCURRENCY,
+                                cancel,
+                            },
                             |_, _| true,
                             |_| {},
                         )
@@ -896,16 +901,17 @@ impl SyncEngine {
         };
 
         let (outcome, baseline, local_opt, _remote_entries) = self
-            .reconcile_three_way_blocking(
-                root.id,
-                &root_dir,
+            .reconcile_three_way_blocking_with_request(ThreeWayBlockingRequest {
+                root_id: root.id,
+                root_dir: &root_dir,
                 trust_inodes,
                 baseline,
-                local_opt,
+                local_entries: local_opt,
                 remote_entries,
-                HashMap::new(),
+                shared_sha1_cache: HashMap::new(),
+                policy: self.policy.clone(),
                 cancel,
-            )
+            })
             .await?;
 
         match outcome {
@@ -917,16 +923,16 @@ impl SyncEngine {
                 topmost_missing_prefixes,
                 folder_summaries,
                 sample_paths,
-            } => Ok(self.record_circuit_breaker(
+            } => Ok(self.record_circuit_breaker_trip(CircuitBreakerTripInput {
                 root,
                 detected_file_deletes,
-                0,
+                already_deleted_before_trip: 0,
                 total_bytes,
                 limit,
                 topmost_missing_prefixes,
                 folder_summaries,
                 sample_paths,
-            )),
+            })),
             ReconcileOutcome::Planned { actions } => {
                 if scan_local
                     && should_fallback_for_scoped_deletes_async(
@@ -962,15 +968,18 @@ impl SyncEngine {
                 } else {
                     actions
                 };
-                self.execute_plan_with_hooks(
+                self.execute_plan_with_request(ExecutePlanRequest {
                     root,
-                    &root_dir,
+                    root_dir: &root_dir,
                     trust_inodes,
                     case_collisions_skipped,
-                    filtered_actions,
+                    actions: filtered_actions,
+                    folder_map_scope: FolderMapScope::AllForRoot,
+                    deferred_heavy_sink: None,
+                    yield_probe: None,
                     cancel,
                     progress,
-                )
+                })
                 .await
             }
         }

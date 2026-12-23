@@ -7,6 +7,14 @@
 
 ---
 
+## [0.7.3] — Unreleased
+
+### Highlights
+- **Core Sync Engine, Adoption, Transfer & Hydration Modularization (`openboxsync-core`):** Decomposed the largest single-file core modules into focused, single-purpose submodules (`reconciler/executor/`, `reconciler/backup_chunked/`, `reconciler/planner/`, `adopt/`, `transfers/`, and `hydration/`), keeping every newly built production submodule under `1,500` lines and replacing oversized multi-thousand-line orchestration functions with clean stage helpers and typed request/context structs (`ReconcileExecCtx`, `BackupStreamCtx`, `ExecutePlanRequest`, `RemoteCrawlOptions`, `ChunkedSessionContext`). Deduplicated the shared local-vs-baseline diff and missing-folder remote probe between the standard planner and rolling-window chunked backups into `reconciler/local_diff_shared.rs` with strictly zero behavior changes.
+- **Daemon, FUSE, CLI & Desktop UI Modularization (`openboxsync-daemon`, `openboxsync-ui`):** Split `daemon/ipc_handlers/`, `daemon/lifecycle/`, `fuse_mount/ops/`, and headless CLI commands (`main.rs` + `cli/{roots,sync_ops,config,service,status,mount_adopt,auth_setup,ignore}.rs`) while preserving the `< 32 KiB` Windows 1 MiB main-future stack guard (`Box::pin` subcommand framing) and 4-lib `glibc`-only daemon link gate. Split `openboxsync-ui` into focused `main.rs`, `app.rs`, `events.rs`, `state/`, `ipc_bridge/`, and `views/folders/` submodules with typed card/tree render contexts. Reduced workspace `#[allow(clippy::too_many_arguments)]` suppressions by `71.9%` (`89` -> `25`) while preserving 1:1 regression test parity across all suites.
+
+---
+
 ## [0.7.2] — Unreleased
 
 ### Highlights

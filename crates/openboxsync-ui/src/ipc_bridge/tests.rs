@@ -1,0 +1,833 @@
+#[cfg(test)]
+use super::*;
+use openboxsync_core::auth::oauth2::OAuth2ClientConfig;
+#[cfg(unix)]
+use openboxsync_core::auth::AuthModeConfig;
+use openboxsync_core::auth::BoxCloudPreset;
+use openboxsync_core::db::StateStore;
+use openboxsync_core::ipc::{
+    apply_offline_ignore_mutation, DaemonStatus, DeselectDirtyPolicyDto, IgnoreRuleMutation,
+    IpcPayload, IpcRequest, IpcResponse, NotificationMode,
+};
+use openboxsync_core::paths::AppPaths;
+#[cfg(unix)]
+use openboxsync_core::paths::RealUserHome;
+use openboxsync_core::sharing::SharedLinkAccess;
+use std::net::TcpListener as StdTcpListener;
+
+#[test]
+fn test_ipc_bridge_cancel_auth_login_releases_loopback_port_immediately() {
+    let probe_sock = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = probe_sock.local_addr().unwrap().port();
+    drop(probe_sock);
+
+    let home_dir = std::env::temp_dir().join(format!(
+        "boxsync-ui-cancel-test-{}-{}",
+        std::process::id(),
+        port
+    ));
+    let _ = std::fs::remove_dir_all(&home_dir);
+    let paths = AppPaths::from_root(&home_dir);
+    let bridge = IpcBridge::new(paths, "http://127.0.0.1:1".to_string()).unwrap();
+
+    assert!(!bridge.cancel_auth_login());
+
+    bridge.start_native_oauth_login_with_options(
+        "cid-test".to_string(),
+        "csec-test".to_string(),
+        format!("http://127.0.0.1:{port}/callback"),
+        Duration::from_secs(60),
+        false,
+    );
+
+    let mut got_url = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if let Some(ev) = bridge.try_recv() {
+            if matches!(ev, UiEvent::AuthUrlGenerated(_)) {
+                got_url = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(got_url, "expected AuthUrlGenerated once listener bound");
+
+    assert!(bridge.cancel_auth_login());
+
+    let mut got_cancelled = false;
+    let cancel_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < cancel_deadline {
+        if let Some(ev) = bridge.try_recv() {
+            if matches!(ev, UiEvent::AuthFlowCancelled) {
+                got_cancelled = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        got_cancelled,
+        "expected AuthFlowCancelled after cancel_auth_login"
+    );
+
+    let rebound = StdTcpListener::bind(("127.0.0.1", port))
+        .expect("loopback OAuth port must be released immediately after cancel");
+    drop(rebound);
+    let _ = std::fs::remove_dir_all(&home_dir);
+}
+
+#[test]
+fn test_preferred_dialog_backends_orders_by_xdg_current_desktop() {
+    assert_eq!(
+        preferred_dialog_backends(Some("KDE")),
+        [DialogBackend::Kdialog, DialogBackend::Zenity]
+    );
+    assert_eq!(
+        preferred_dialog_backends(Some("plasma")),
+        [DialogBackend::Kdialog, DialogBackend::Zenity]
+    );
+    assert_eq!(
+        preferred_dialog_backends(Some("LXQt")),
+        [DialogBackend::Kdialog, DialogBackend::Zenity]
+    );
+    assert_eq!(
+        preferred_dialog_backends(Some("ubuntu:GNOME")),
+        [DialogBackend::Zenity, DialogBackend::Kdialog]
+    );
+    assert_eq!(
+        preferred_dialog_backends(Some("XFCE")),
+        [DialogBackend::Zenity, DialogBackend::Kdialog]
+    );
+    assert_eq!(
+        preferred_dialog_backends(None),
+        [DialogBackend::Zenity, DialogBackend::Kdialog]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_run_native_dir_picker_with_sanitizes_home_and_handles_cancel_and_unavailable() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    std::fs::create_dir_all(real_home.path()).unwrap();
+    let state_root = tmp.path().join("OpenBoxSync-x86_64.AppImage.home");
+    std::fs::create_dir_all(&state_root).unwrap();
+
+    let missing_bin = tmp.path().join("missing-dialog");
+    // 1. Both missing -> Unavailable (triggers pure-egui fallback modal)
+    assert_eq!(
+        run_native_dir_picker_with(
+            real_home.path(),
+            &real_home,
+            &state_root,
+            &[DialogBackend::Zenity, DialogBackend::Kdialog],
+            &missing_bin,
+            &missing_bin,
+        ),
+        NativeDirPickOutcome::Unavailable
+    );
+
+    // 2. First missing, second succeeds AND observes sanitized real HOME
+    let mock_kdialog = tmp.path().join("mock-kdialog.sh");
+    let picked_out = real_home.path().join("PickedBox");
+    let script_ok = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\nif [[ \"$HOME\" != \"{}\" ]]; then exit 99; fi\necho \"{}\"\n",
+        real_home.path().display(),
+        picked_out.display()
+    );
+    std::fs::write(&mock_kdialog, script_ok).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&mock_kdialog, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(
+        run_native_dir_picker_with(
+            real_home.path(),
+            &real_home,
+            &state_root,
+            &[DialogBackend::Zenity, DialogBackend::Kdialog],
+            &mock_kdialog,
+            &missing_bin,
+        ),
+        NativeDirPickOutcome::Selected(picked_out)
+    );
+
+    // 3. User cancel (exit 1) returns Cancelled without invoking fallback dialog
+    let mock_cancel = tmp.path().join("mock-zenity-cancel.sh");
+    std::fs::write(&mock_cancel, "#!/usr/bin/env bash\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&mock_cancel, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(
+        run_native_dir_picker_with(
+            real_home.path(),
+            &real_home,
+            &state_root,
+            &[DialogBackend::Zenity, DialogBackend::Kdialog],
+            &mock_kdialog,
+            &mock_cancel,
+        ),
+        NativeDirPickOutcome::Cancelled
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_ipc_bridge_streamed_cli_login_emits_live_lines_url_and_cancels_cleanly() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let state_root = tmp.path().join("OpenBoxSync-x86_64.AppImage.home");
+    let paths = AppPaths::from_root(&state_root);
+    let bridge = IpcBridge::new(paths.clone(), "http://127.0.0.1:1".to_string()).unwrap();
+
+    let mock_cli = tmp.path().join("mock-box-gui");
+    let script = r#"#!/usr/bin/env bash
+if [ "$1" = "--version" ]; then
+  echo "@box/cli/4.6.0 linux-x64 node-v22.0.0"
+  exit 0
+fi
+if [ "$1" = "login" ] && [ "$2" = "--help" ]; then
+  echo "Usage: box login -d --name <name> --no-color"
+  exit 0
+fi
+echo "Starting enterprise @box/cli login..."
+xdg-open "https://account.box-gov.com/api/oauth2/authorize?response_type=code&client_id=govcli&state=g1"
+sleep 60
+"#;
+    std::fs::write(&mock_cli, script).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&mock_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    bridge.start_cli_login_with_options(
+        format!("  \"{}\"  ", mock_cli.display()),
+        BoxCloudPreset::GovCloud,
+        BoxCloudPreset::GovCloud.endpoints(),
+        Duration::from_secs(60),
+        false,
+    );
+
+    let mut saw_line = false;
+    let mut saw_url = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline && !(saw_line && saw_url) {
+        if let Some(ev) = bridge.try_recv() {
+            match ev {
+                UiEvent::CliLoginOutputLine(line)
+                    if line.contains("Starting enterprise @box/cli login...") =>
+                {
+                    saw_line = true;
+                }
+                UiEvent::AuthUrlGenerated(url)
+                    if url.starts_with("https://account.box-gov.com/api/oauth2/authorize") =>
+                {
+                    saw_url = true;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_line, "expected live streamed CLI output line");
+    assert!(saw_url, "expected live intercepted GovCloud CLI auth URL");
+
+    assert!(bridge.cancel_auth_login());
+    let mut saw_cancelled = false;
+    let cancel_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < cancel_deadline {
+        if let Some(UiEvent::AuthFlowCancelled) = bridge.try_recv() {
+            saw_cancelled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_cancelled,
+        "expected AuthFlowCancelled after cancelling CLI login"
+    );
+
+    // Verify persisted auth_mode.json recorded GovCloud preset and trimmed binary path,
+    // with zero browser profile directories inside .AppImage.home
+    let saved_mode = AuthModeConfig::load(&paths.auth_mode_path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_mode.mode, "cli");
+    assert_eq!(saved_mode.cloud_preset, BoxCloudPreset::GovCloud);
+    assert_eq!(
+        saved_mode.api_base_url.as_deref(),
+        Some("https://api.box-gov.com")
+    );
+    assert_eq!(saved_mode.cli_bin, Some(mock_cli));
+    assert!(!state_root.join(".mozilla").exists());
+    assert!(!state_root.join(".config/google-chrome").exists());
+}
+
+#[test]
+fn test_ipc_bridge_native_oauth_port_in_use_diagnostic_and_govcloud_url() {
+    use openboxsync_core::auth::explain_auth_error;
+    use tempfile::TempDir;
+
+    let held = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = held.local_addr().unwrap().port();
+    let redirect = format!("http://127.0.0.1:{port}/callback");
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("state"));
+    let bridge = IpcBridge::new(paths.clone(), "http://127.0.0.1:1".to_string()).unwrap();
+
+    // 1. Port already held -> fails fast with port-in-use diagnostic
+    bridge.start_native_oauth_login_with_endpoints(NativeOAuthLoginRequest {
+        client_id: " \"gov-cid\" ".to_string(),
+        client_secret: " 'gov-csec' ".to_string(),
+        redirect_uri: format!(" \"{redirect}\" "),
+        preset: BoxCloudPreset::GovCloud,
+        endpoints: BoxCloudPreset::GovCloud.endpoints(),
+        timeout: Duration::from_secs(10),
+        open_browser: false,
+    });
+
+    let mut bind_err_msg = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if let Some(UiEvent::AuthFlowCompleted(Err(msg))) = bridge.try_recv() {
+            bind_err_msg = Some(msg);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let msg = bind_err_msg.expect("expected port-in-use error");
+    assert!(msg.contains("address already in use"));
+    assert!(explain_auth_error(&msg, &redirect).is_some());
+
+    // 2. Bind atomic ephemeral port -> GovCloud authorize URL generated and credentials saved trimmed
+    drop(held);
+    bridge.start_native_oauth_login_with_endpoints(NativeOAuthLoginRequest {
+        client_id: " \"gov-cid\" ".to_string(),
+        client_secret: " 'gov-csec' ".to_string(),
+        redirect_uri: "http://127.0.0.1:0/callback".to_string(),
+        preset: BoxCloudPreset::GovCloud,
+        endpoints: BoxCloudPreset::GovCloud.endpoints(),
+        timeout: Duration::from_secs(30),
+        open_browser: false,
+    });
+
+    let mut gen_url = None;
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline2 {
+        if let Some(UiEvent::AuthUrlGenerated(u)) = bridge.try_recv() {
+            gen_url = Some(u);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let url = gen_url.expect("expected GovCloud authorize URL");
+    assert!(url.starts_with("https://account.box-gov.com/api/oauth2/authorize?"));
+    assert!(url.contains("client_id=gov-cid"));
+
+    let saved_oauth = OAuth2ClientConfig::load(&paths.oauth_client_path()).unwrap();
+    assert_eq!(saved_oauth.client_id, "gov-cid");
+    assert_eq!(saved_oauth.client_secret, "gov-csec");
+    assert_eq!(saved_oauth.cloud_preset, BoxCloudPreset::GovCloud);
+    assert_eq!(saved_oauth.api_base_url, "https://api.box-gov.com");
+
+    assert!(bridge.cancel_auth_login());
+}
+
+#[test]
+fn test_ipc_bridge_serializes_status_actions_fifo_retries_sync_busy_and_honors_cancel() {
+    use openboxsync_core::ipc::{DaemonPhase, QueueMetricsDto};
+    use openboxsync_core::platform::{split_ipc_server_stream, IpcServerListener};
+    use openboxsync_core::startup::AuthHealth;
+    use std::sync::atomic::AtomicUsize;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let tmp = TempDir::new().unwrap();
+    let state_root = tmp.path().join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let paths = AppPaths::from_root(&state_root);
+    let sock_path = paths.socket_path();
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let seen_prefixes = Arc::new(StdMutex::new(Vec::<String>::new()));
+
+    let in_flight_srv = Arc::clone(&in_flight);
+    let max_in_flight_srv = Arc::clone(&max_in_flight);
+    let seen_prefixes_srv = Arc::clone(&seen_prefixes);
+    let sock_for_srv = sock_path.clone();
+    let state_root_str = state_root.display().to_string();
+
+    let srv_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let srv_handle = srv_rt.spawn(async move {
+        let listener = IpcServerListener::bind(&sock_for_srv).await.unwrap();
+        let _ = ready_tx.send(());
+        let mut item3_attempts = 0usize;
+
+        for _ in 0..3 {
+            let Ok(stream) = listener.accept().await else {
+                break;
+            };
+            let active_now = in_flight_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight_srv.fetch_max(active_now, Ordering::SeqCst);
+
+            let (r, mut w) = split_ipc_server_stream(stream);
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let req: IpcRequest = serde_json::from_str(&line).unwrap();
+
+            let resp = match req {
+                IpcRequest::DeselectSubtree {
+                    rel_path_prefix, ..
+                } => {
+                    seen_prefixes_srv
+                        .lock()
+                        .unwrap()
+                        .push(rel_path_prefix.clone());
+                    if rel_path_prefix == "Item1" {
+                        // Hold briefly so Item2 cancel is already recorded before Item1 ends.
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    if rel_path_prefix == "Item3" && item3_attempts == 0 {
+                        item3_attempts += 1;
+                        IpcResponse::Error {
+                            code: "sync_busy".to_string(),
+                            message: "background sync busy".to_string(),
+                        }
+                    } else {
+                        IpcResponse::Ok(IpcPayload::Ack {
+                            message: format!("Skipped '{rel_path_prefix}'"),
+                            status: DaemonStatus {
+                                pid: 1,
+                                version: Some(openboxsync_core::APP_VERSION.to_string()),
+                                uptime_secs: 1,
+                                state_root: state_root_str.clone(),
+                                phase: DaemonPhase::Idle,
+                                paused: false,
+                                headless_mode: false,
+                                system_mode: false,
+                                autostart_enabled: false,
+                                desktop_shortcut_enabled: false,
+                                badges_enabled: false,
+                                notification_mode: NotificationMode::default(),
+                                default_shared_link_access: SharedLinkAccess::default(),
+                                allowed_shared_link_access_levels: Vec::new(),
+                                auth_configured: true,
+                                auth_health: AuthHealth::Healthy,
+                                watched_roots_count: 1,
+                                roots: Vec::new(),
+                                queue: QueueMetricsDto::default(),
+                                active_transfers: Vec::new(),
+                                recent_transfers: Vec::new(),
+                                active_operation: None,
+                                queued_operations: Vec::new(),
+                                queued_operations_total: 0,
+                                pending_conflicts: 0,
+                                rejected_uploads_count: 0,
+                                warnings: Vec::new(),
+                                recovery_issues: Vec::new(),
+                                circuit_breaker: None,
+                                circuit_breakers: Vec::new(),
+                                move_rejections: Vec::new(),
+                                update_status: None,
+                                transfer_settings: None,
+                                api_telemetry: None,
+                                alert_email: None,
+                                max_upload_size_bytes: None,
+                                last_sync_at: None,
+                                last_error: None,
+                            },
+                        })
+                    }
+                }
+                other => panic!("unexpected mock request: {other:?}"),
+            };
+
+            let mut bytes = serde_json::to_vec(&resp).unwrap();
+            bytes.push(b'\n');
+            w.write_all(&bytes).await.unwrap();
+            w.flush().await.unwrap();
+            in_flight_srv.fetch_sub(1, Ordering::SeqCst);
+        }
+    });
+    ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    let bridge = IpcBridge::new_with_retry_delay(
+        paths,
+        "http://127.0.0.1:1".to_string(),
+        Duration::from_millis(25),
+    )
+    .unwrap();
+
+    for (id, rel) in [(1, "Item1"), (2, "Item2"), (3, "Item3")] {
+        bridge.enqueue_status_action(
+            id,
+            StatusActionSpec::DeselectSubtree {
+                root_id: 1,
+                root_name: "Box".to_string(),
+                rel_path_prefix: rel.to_string(),
+                dirty_policy: DeselectDirtyPolicyDto::AbortIfDirty,
+            },
+        );
+    }
+    // Cancel Item2 before Item1 finishes -> Item2 must never hit the socket!
+    bridge.cancel_queued_action(2);
+
+    let mut events_log: Vec<(u64, &'static str)> = Vec::new();
+    let mut saw_retry_progress = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && events_log.len() < 5 {
+        if let Some(ev) = bridge.try_recv() {
+            match ev {
+                UiEvent::ActionJobStarted { id } => events_log.push((id, "started")),
+                UiEvent::ActionJobProgress { id, detail } => {
+                    if id == 3 && detail.contains("Waiting for background sync") {
+                        saw_retry_progress = true;
+                    }
+                }
+                UiEvent::ActionJobFinished { id, outcome } => {
+                    let tag = match *outcome {
+                        ActionJobOutcome::DeselectDone { .. } => "done",
+                        ActionJobOutcome::Cancelled => "cancelled",
+                        other => panic!("unexpected outcome for id={id}: {other:?}"),
+                    };
+                    events_log.push((id, tag));
+                }
+                _ => {}
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    srv_rt.block_on(srv_handle).unwrap();
+    assert_eq!(
+        max_in_flight.load(Ordering::SeqCst),
+        1,
+        "queued mutations must execute strictly one at a time (never concurrently)"
+    );
+    assert!(
+        saw_retry_progress,
+        "expected cooperative sync_busy retry progress event for Item3"
+    );
+    assert_eq!(
+        events_log,
+        vec![
+            (1, "started"),
+            (1, "done"),
+            (2, "cancelled"),
+            (3, "started"),
+            (3, "done"),
+        ]
+    );
+    assert_eq!(
+        *seen_prefixes.lock().unwrap(),
+        vec![
+            "Item1".to_string(),
+            "Item3".to_string(),
+            "Item3".to_string(),
+        ],
+        "Item2 must be skipped without hitting daemon, and Item3 must retry once after sync_busy"
+    );
+}
+
+#[test]
+fn test_ipc_bridge_superseding_auth_login_suppresses_stale_cancelled_event() {
+    let p1_sock = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port1 = p1_sock.local_addr().unwrap().port();
+    drop(p1_sock);
+    let p2_sock = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port2 = p2_sock.local_addr().unwrap().port();
+    drop(p2_sock);
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("state"));
+    let bridge = IpcBridge::new(paths, "http://127.0.0.1:1".to_string()).unwrap();
+
+    // Start login #1 on port1 and wait until its loopback listener is active.
+    bridge.start_native_oauth_login_with_options(
+        "cid-one".to_string(),
+        "csec-one".to_string(),
+        format!("http://127.0.0.1:{port1}/callback"),
+        Duration::from_secs(60),
+        false,
+    );
+    let deadline1 = std::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_url1 = false;
+    while std::time::Instant::now() < deadline1 {
+        if let Some(UiEvent::AuthUrlGenerated(u)) = bridge.try_recv() {
+            if u.contains("cid-one") {
+                saw_url1 = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_url1, "expected AuthUrlGenerated for login #1");
+
+    // Immediately supersede login #1 with login #2 on port2.
+    bridge.start_native_oauth_login_with_options(
+        "cid-two".to_string(),
+        "csec-two".to_string(),
+        format!("http://127.0.0.1:{port2}/callback"),
+        Duration::from_secs(60),
+        false,
+    );
+
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_url2 = false;
+    let mut saw_stale_cancel = false;
+    while std::time::Instant::now() < deadline2 {
+        if let Some(ev) = bridge.try_recv() {
+            match ev {
+                UiEvent::AuthUrlGenerated(u) if u.contains("cid-two") => {
+                    saw_url2 = true;
+                    break;
+                }
+                UiEvent::AuthFlowCancelled => {
+                    saw_stale_cancel = true;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Drain briefly to make sure no delayed `AuthFlowCancelled` from login #1 arrives.
+    std::thread::sleep(Duration::from_millis(60));
+    while let Some(ev) = bridge.try_recv() {
+        if matches!(ev, UiEvent::AuthFlowCancelled) {
+            saw_stale_cancel = true;
+        }
+    }
+    assert!(saw_url2, "expected AuthUrlGenerated for login #2");
+    assert!(
+        !saw_stale_cancel,
+        "superseded login #1 must NEVER emit a stale AuthFlowCancelled that clobbers login #2"
+    );
+
+    // Explicit cancel of active login #2 MUST still emit AuthFlowCancelled!
+    assert!(bridge.cancel_auth_login());
+    let deadline3 = std::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_active_cancel = false;
+    while std::time::Instant::now() < deadline3 {
+        if let Some(UiEvent::AuthFlowCancelled) = bridge.try_recv() {
+            saw_active_cancel = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_active_cancel,
+        "explicit cancel of active login #2 must still emit AuthFlowCancelled"
+    );
+}
+
+#[test]
+fn test_ipc_bridge_ignore_path_tester_drops_stale_out_of_order_responses() {
+    use openboxsync_core::platform::{split_ipc_server_stream, IpcServerListener};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let state_root = tmp.path().join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let paths = AppPaths::from_root(&state_root);
+    let sock_for_srv = paths.socket_path();
+
+    let srv_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let srv_handle = srv_rt.spawn(async move {
+        let listener = IpcServerListener::bind(&sock_for_srv).await.unwrap();
+        let _ = ready_tx.send(());
+        let mut conns = Vec::new();
+        for _ in 0..2 {
+            let Ok(stream) = listener.accept().await else {
+                break;
+            };
+            conns.push(tokio::spawn(async move {
+                let (r, mut w) = split_ipc_server_stream(stream);
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: IpcRequest = serde_json::from_str(&line).unwrap();
+                if let IpcRequest::TestIgnorePath { sample_path, .. } = req {
+                    if sample_path == "slow-stale.log" {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    let resp = IpcResponse::Ok(IpcPayload::IgnorePathTested(Box::new(
+                        IgnorePathTestResultDto {
+                            sample_path: sample_path.clone(),
+                            is_dir: false,
+                            root_id: None,
+                            root_name: None,
+                            current: openboxsync_core::ignore::IgnorePathEvaluation {
+                                ignored: sample_path.ends_with(".log"),
+                                matched_layer: None,
+                                matched_pattern: None,
+                                matched_ancestor_dir: None,
+                                kept_by_negation: false,
+                            },
+                            draft_pattern: None,
+                            draft_evaluation: None,
+                            draft_tracked_preview: None,
+                        },
+                    )));
+                    let mut bytes = serde_json::to_vec(&resp).unwrap();
+                    bytes.push(b'\n');
+                    w.write_all(&bytes).await.unwrap();
+                    w.flush().await.unwrap();
+                }
+            }));
+        }
+        for c in conns {
+            let _ = c.await;
+        }
+    });
+    ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    let bridge = IpcBridge::new(paths, "http://127.0.0.1:1".to_string()).unwrap();
+    bridge.test_ignore_path(None, "slow-stale.log".to_string(), false, None, None);
+    bridge.test_ignore_path(None, "fast-fresh.rs".to_string(), false, None, None);
+
+    srv_rt.block_on(srv_handle).unwrap();
+    // Allow both spawned bridge tasks to complete and enqueue any events.
+    std::thread::sleep(Duration::from_millis(50));
+
+    let mut received = Vec::new();
+    while let Some(ev) = bridge.try_recv() {
+        if let UiEvent::IgnorePathTested(Ok(res)) = ev {
+            received.push(res.sample_path);
+        }
+    }
+    assert_eq!(
+        received,
+        vec!["fast-fresh.rs".to_string()],
+        "delayed stale IgnorePathTested response must be dropped instead of overwriting newer result"
+    );
+}
+
+#[test]
+fn test_ipc_bridge_ignore_rules_offline_fallback_and_restart_retry() {
+    use openboxsync_core::ignore::IgnorePresetId;
+    use openboxsync_core::platform::{split_ipc_server_stream, IpcServerListener};
+    use std::time::Instant;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("ui-offline-ignore.home"));
+    paths.ensure_dirs().unwrap();
+    {
+        let store = StateStore::open_in_app_paths(&paths).unwrap();
+        store.add_global_ignore_rule("*.initial").unwrap();
+    }
+
+    // 1. Daemon completely offline: `refresh_ignore_rules` and `update_ignore_rules` fall back
+    //    to SQLite cleanly with friendly plain-English feedback.
+    let bridge = IpcBridge::new_with_retry_delay(
+        paths.clone(),
+        "http://127.0.0.1:1".to_string(),
+        Duration::from_millis(20),
+    )
+    .unwrap();
+    bridge.refresh_ignore_rules();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut loaded_snap = None;
+    while Instant::now() < deadline {
+        if let Some(UiEvent::IgnoreRulesLoaded(res)) = bridge.try_recv() {
+            loaded_snap = Some(res.expect("offline refresh_ignore_rules must succeed"));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let snap = loaded_snap.expect("timed out waiting for offline IgnoreRulesLoaded");
+    assert!(snap.global_rules.iter().any(|r| r.pattern == "*.initial"));
+
+    bridge.update_ignore_rules(IgnoreRuleMutation::AddGlobalRule {
+        pattern: "*.offline-saved".to_string(),
+    });
+    let mut offline_upd = None;
+    while Instant::now() < deadline {
+        if let Some(UiEvent::IgnoreRulesUpdated { result, .. }) = bridge.try_recv() {
+            offline_upd = Some(result.expect("offline update_ignore_rules must succeed"));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let upd = offline_upd.expect("timed out waiting for offline IgnoreRulesUpdated");
+    assert!(
+        upd.message.contains("saved directly") && !upd.message.contains("run.sock"),
+        "unexpected offline update message: {}",
+        upd.message
+    );
+    assert!(upd
+        .snapshot
+        .global_rules
+        .iter()
+        .any(|r| r.pattern == "*.offline-saved"));
+
+    // 2. Daemon mid-restart: socket is down on attempt 0, then binds 25ms later and answers live.
+    let sock_for_srv = paths.socket_path();
+    let paths_for_srv = paths.clone();
+    let srv_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let srv_handle = srv_rt.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let listener = IpcServerListener::bind(&sock_for_srv).await.unwrap();
+        let stream = listener.accept().await.unwrap();
+        let (r, mut w) = split_ipc_server_stream(stream);
+        let mut reader = BufReader::new(r);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let req: IpcRequest = serde_json::from_str(&line).unwrap();
+        if let IpcRequest::UpdateIgnoreRules { mutation } = req {
+            let store = StateStore::open_in_app_paths(&paths_for_srv).unwrap();
+            let mut res = apply_offline_ignore_mutation(&store, mutation).unwrap();
+            res.message = format!("Live daemon applied: {}", res.message);
+            let resp = IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(Box::new(res)));
+            let mut bytes = serde_json::to_vec(&resp).unwrap();
+            bytes.push(b'\n');
+            w.write_all(&bytes).await.unwrap();
+            w.flush().await.unwrap();
+        }
+    });
+
+    bridge.update_ignore_rules(IgnoreRuleMutation::SetPreset {
+        preset: IgnorePresetId::IdeMetadata,
+        enabled: true,
+    });
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    let mut live_upd = None;
+    while Instant::now() < deadline2 {
+        if let Some(UiEvent::IgnoreRulesUpdated { result, .. }) = bridge.try_recv() {
+            live_upd = Some(result.expect("retried live update_ignore_rules must succeed"));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = srv_rt.block_on(srv_handle);
+    let live_res = live_upd.expect("timed out waiting for retried IgnoreRulesUpdated");
+    assert!(
+        live_res.message.starts_with("Live daemon applied:"),
+        "update_ignore_rules should retry across brief restart gap and hit live daemon, got: {}",
+        live_res.message
+    );
+}

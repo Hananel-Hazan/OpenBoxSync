@@ -34,6 +34,39 @@ impl LocalScanNameConfig {
     }
 }
 
+/// Shared lookup closures and policy flags threaded through local directory scanners.
+pub(super) struct LocalScanPolicy<'a, T, R> {
+    pub(super) is_tracked: &'a T,
+    pub(super) existing_remote_name: &'a R,
+    pub(super) name_cfg: LocalScanNameConfig,
+    pub(super) trust_posix_inodes: bool,
+}
+
+impl<T, R> Clone for LocalScanPolicy<'_, T, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T, R> Copy for LocalScanPolicy<'_, T, R> {}
+
+/// Bounded single-pass subtree probe/scan request starting at a directory whose parent was
+/// already scanned.
+pub(super) struct SubtreeProbeSpec<'a> {
+    pub(super) norm_start: &'a str,
+    pub(super) start_remote_name: Option<String>,
+    pub(super) start_ignore: Arc<IgnoreFilter>,
+    pub(super) limit: usize,
+}
+
+/// Options controlling bounded concurrent remote Box subtree crawls.
+pub(in crate::reconciler) struct RemoteCrawlOptions<'a> {
+    pub(in crate::reconciler) ignore: &'a IgnoreFilter,
+    pub(in crate::reconciler) local_root_for_sub_boxignore: Option<&'a Path>,
+    pub(in crate::reconciler) concurrency: usize,
+    pub(in crate::reconciler) cancel: Option<&'a CancelSignal>,
+}
+
 /// Scans a local sync root directory without hashing unchanged files and without following symlinks,
 /// skipping sibling case-only filename collision newcomers.
 pub fn scan_local_tree(
@@ -105,31 +138,250 @@ where
 {
     let is_tracked = |rel: &str| tracked_rel_paths.is_some_and(|set| set.contains(rel));
     let no_remote = |_: &str| None;
+    let policy = LocalScanPolicy {
+        is_tracked: &is_tracked,
+        existing_remote_name: &no_remote,
+        name_cfg: LocalScanNameConfig::skip_default(),
+        trust_posix_inodes,
+    };
     scan_local_subtree_checked_with_policy_and_lookup_and_progress(
         root_dir,
         start_rel,
         base_ignore,
-        &is_tracked,
-        &no_remote,
-        LocalScanNameConfig::skip_default(),
-        trust_posix_inodes,
+        policy,
         cancel,
         on_progress,
     )
 }
 
+struct ParallelScanContext<'a, F> {
+    initial_dirs: Vec<(PathBuf, String, Arc<IgnoreFilter>)>,
+    initial_dirs_scanned: usize,
+    initial_entries_len: usize,
+    initial_total_bytes: u64,
+    cancel: Option<&'a CancelSignal>,
+    on_progress: &'a mut F,
+}
+
+struct ParallelWorkerOutput {
+    entries: Vec<LocalSnapshotEntry>,
+    collisions: Vec<CaseCollisionWarning>,
+    invalid_names: Vec<InvalidNameWarning>,
+    unreadable: Vec<String>,
+}
+
+fn run_parallel_local_scan_workers<T, R, F>(
+    ctx: ParallelScanContext<'_, F>,
+    policy: LocalScanPolicy<'_, T, R>,
+) -> Result<Vec<ParallelWorkerOutput>, ReconcileError>
+where
+    T: Fn(&str) -> bool + Sync,
+    R: Fn(&str) -> Option<String> + Sync,
+    F: FnMut(LocalScanProgress) + Send,
+{
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4)
+        .min(ctx.initial_dirs.len());
+    struct ParallelScanQueue {
+        pending: VecDeque<(PathBuf, String, Arc<IgnoreFilter>)>,
+        active_workers: usize,
+        aborted: bool,
+    }
+    let queue_lock = std::sync::Mutex::new(ParallelScanQueue {
+        pending: ctx.initial_dirs.into_iter().collect(),
+        active_workers: 0,
+        aborted: false,
+    });
+    let queue_cv = std::sync::Condvar::new();
+    let fatal_err: std::sync::Mutex<Option<ReconcileError>> = std::sync::Mutex::new(None);
+    let shared_dirs = std::sync::atomic::AtomicUsize::new(ctx.initial_dirs_scanned);
+    let shared_entries = std::sync::atomic::AtomicUsize::new(ctx.initial_entries_len);
+    let shared_bytes = std::sync::atomic::AtomicU64::new(ctx.initial_total_bytes);
+    let progress_lock = std::sync::Mutex::new(ctx.on_progress);
+    let cancel = ctx.cancel;
+
+    struct ActiveWorkerGuard<'a> {
+        queue: &'a std::sync::Mutex<ParallelScanQueue>,
+        cv: &'a std::sync::Condvar,
+        armed: bool,
+    }
+
+    impl Drop for ActiveWorkerGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                q.active_workers = q.active_workers.saturating_sub(1);
+                if std::thread::panicking() {
+                    q.aborted = true;
+                }
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    let worker_results: Result<Vec<ParallelWorkerOutput>, ReconcileError> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let q_ref = &queue_lock;
+                let cv_ref = &queue_cv;
+                let err_ref = &fatal_err;
+                let dirs_ref = &shared_dirs;
+                let entries_ref = &shared_entries;
+                let bytes_ref = &shared_bytes;
+                let prog_ref = &progress_lock;
+                handles.push(scope.spawn(move || {
+                    let mut out = ParallelWorkerOutput {
+                        entries: Vec::new(),
+                        collisions: Vec::new(),
+                        invalid_names: Vec::new(),
+                        unreadable: Vec::new(),
+                    };
+                    loop {
+                        let work = {
+                            let mut q = q_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if q.aborted || cancel.is_some_and(CancelSignal::is_cancelled) {
+                                    q.aborted = true;
+                                    cv_ref.notify_all();
+                                    return out;
+                                }
+                                if let Some(item) = q.pending.pop_front() {
+                                    q.active_workers += 1;
+                                    break Some(item);
+                                }
+                                if q.active_workers == 0 {
+                                    cv_ref.notify_all();
+                                    break None;
+                                }
+                                q = cv_ref.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let Some((dir_path, dir_rel, dir_ignore)) = work else {
+                            break;
+                        };
+                        let mut active_guard = ActiveWorkerGuard {
+                            queue: q_ref,
+                            cv: cv_ref,
+                            armed: true,
+                        };
+                        let scan_res = read_and_filter_dir_children_with_boxignore_policy_lookup(
+                            &dir_path, &dir_rel, dir_ignore, policy,
+                        );
+                        match scan_res {
+                            Ok((eff_ignore, batch)) => {
+                                out.collisions.extend(batch.collisions);
+                                out.invalid_names.extend(batch.invalid_names);
+                                out.unreadable.extend(batch.unreadable);
+                                let mut new_dirs = Vec::new();
+                                let mut added_entries = 0usize;
+                                let mut added_bytes = 0u64;
+                                for (full_path, snap) in batch.kept {
+                                    let is_dir = snap.item_type == ItemType::Folder;
+                                    if !is_dir {
+                                        added_bytes = added_bytes.saturating_add(snap.size);
+                                    }
+                                    if is_dir {
+                                        let rel_path = snap.rel_path.clone();
+                                        out.entries.push(snap);
+                                        new_dirs.push((
+                                            full_path,
+                                            rel_path,
+                                            Arc::clone(&eff_ignore),
+                                        ));
+                                    } else {
+                                        out.entries.push(snap);
+                                    }
+                                    added_entries += 1;
+                                }
+                                {
+                                    let mut q = q_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                    q.active_workers = q.active_workers.saturating_sub(1);
+                                    active_guard.armed = false;
+                                    if !new_dirs.is_empty() && !q.aborted {
+                                        q.pending.extend(new_dirs);
+                                        cv_ref.notify_all();
+                                    } else if q.pending.is_empty() && q.active_workers == 0 {
+                                        cv_ref.notify_all();
+                                    }
+                                }
+                                let d_now = dirs_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                                let e_now = entries_ref.fetch_add(added_entries, Ordering::Relaxed)
+                                    + added_entries;
+                                let b_now = bytes_ref.fetch_add(added_bytes, Ordering::Relaxed)
+                                    + added_bytes;
+                                if d_now.is_multiple_of(250) {
+                                    if let Ok(mut cb) = prog_ref.try_lock() {
+                                        (*cb)(LocalScanProgress {
+                                            dirs_scanned: d_now,
+                                            entries_found: e_now,
+                                            total_bytes: b_now,
+                                            current_path: (!dir_rel.is_empty()).then_some(dir_rel),
+                                        });
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                {
+                                    let mut guard =
+                                        err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                    if guard.is_none() {
+                                        *guard = Some(err);
+                                    }
+                                }
+                                let mut q = q_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                q.active_workers = q.active_workers.saturating_sub(1);
+                                active_guard.armed = false;
+                                q.aborted = true;
+                                cv_ref.notify_all();
+                                return out;
+                            }
+                        }
+                    }
+                    out
+                }));
+            }
+            let mut outputs = Vec::with_capacity(handles.len());
+            let mut panic_err: Option<ReconcileError> = None;
+            for h in handles {
+                match h.join() {
+                    Ok(out) => outputs.push(out),
+                    Err(_) => {
+                        if panic_err.is_none() {
+                            panic_err = Some(ReconcileError::Io(io::Error::other(
+                                "local scan worker thread panicked",
+                            )));
+                        }
+                    }
+                }
+            }
+            if let Some(err) = panic_err {
+                Err(err)
+            } else {
+                Ok(outputs)
+            }
+        });
+    let worker_outputs = worker_results?;
+
+    if let Some(err) = fatal_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+    if cancel.is_some_and(CancelSignal::is_cancelled) {
+        return Err(ReconcileError::Cancelled);
+    }
+    Ok(worker_outputs)
+}
+
 /// Policy-aware local subtree scanner supporting opt-in `BackupUploadOnly` safe filename mapping
 /// (`IncompatibleNamePolicy::SafeMap`) and `SafeMap -> Skip` tracked-item preservation with lazy
 /// `Sync` lookup closures (zero extra allocations or DB calls on default `Skip` roots).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn scan_local_subtree_checked_with_policy_and_lookup_and_progress<T, R, F>(
     root_dir: &Path,
     start_rel: &str,
     base_ignore: &IgnoreFilter,
-    is_tracked: &T,
-    existing_remote_name: &R,
-    name_cfg: LocalScanNameConfig,
-    trust_posix_inodes: bool,
+    policy: LocalScanPolicy<'_, T, R>,
     cancel: Option<&CancelSignal>,
     mut on_progress: F,
 ) -> Result<LocalScanOutput, ReconcileError>
@@ -202,10 +454,7 @@ where
             root_dir,
             parent_rel,
             base_ignore,
-            is_tracked,
-            existing_remote_name,
-            name_cfg,
-            trust_posix_inodes,
+            policy,
         )?;
         if let Some(col) = sibling_scan
             .case_collisions
@@ -246,7 +495,7 @@ where
             .unwrap_or(&norm_start)
             .to_string();
         let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
-        let (dev, ino) = extract_dev_ino(&full_start, &meta, trust_posix_inodes);
+        let (dev, ino) = extract_dev_ino(&full_start, &meta, policy.trust_posix_inodes);
 
         entries.push(LocalSnapshotEntry {
             rel_path: norm_start.clone(),
@@ -277,13 +526,7 @@ where
             return Err(ReconcileError::Cancelled);
         }
         let (eff_ignore, batch) = read_and_filter_dir_children_with_boxignore_policy_lookup(
-            &dir_path,
-            &dir_rel,
-            dir_ignore,
-            is_tracked,
-            existing_remote_name,
-            name_cfg,
-            trust_posix_inodes,
+            &dir_path, &dir_rel, dir_ignore, policy,
         )?;
         case_collisions.extend(batch.collisions);
         invalid_names.extend(batch.invalid_names);
@@ -312,213 +555,17 @@ where
     }
 
     if stack.len() >= 2 {
-        let worker_count = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(2, 4)
-            .min(stack.len());
-        struct ParallelScanQueue {
-            pending: VecDeque<(PathBuf, String, Arc<IgnoreFilter>)>,
-            active_workers: usize,
-            aborted: bool,
-        }
-        let queue_lock = std::sync::Mutex::new(ParallelScanQueue {
-            pending: stack.into_iter().collect(),
-            active_workers: 0,
-            aborted: false,
-        });
-        let queue_cv = std::sync::Condvar::new();
-        let fatal_err: std::sync::Mutex<Option<ReconcileError>> = std::sync::Mutex::new(None);
-        let shared_dirs = std::sync::atomic::AtomicUsize::new(dirs_scanned);
-        let shared_entries = std::sync::atomic::AtomicUsize::new(entries.len());
-        let shared_bytes = std::sync::atomic::AtomicU64::new(total_bytes);
-        let progress_lock = std::sync::Mutex::new(&mut on_progress);
-
-        struct ParallelWorkerOutput {
-            entries: Vec<LocalSnapshotEntry>,
-            collisions: Vec<CaseCollisionWarning>,
-            invalid_names: Vec<InvalidNameWarning>,
-            unreadable: Vec<String>,
-        }
-
-        struct ActiveWorkerGuard<'a> {
-            queue: &'a std::sync::Mutex<ParallelScanQueue>,
-            cv: &'a std::sync::Condvar,
-            armed: bool,
-        }
-
-        impl Drop for ActiveWorkerGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                    q.active_workers = q.active_workers.saturating_sub(1);
-                    if std::thread::panicking() {
-                        q.aborted = true;
-                    }
-                    self.cv.notify_all();
-                }
-            }
-        }
-
-        let worker_results: Result<Vec<ParallelWorkerOutput>, ReconcileError> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(worker_count);
-                for _ in 0..worker_count {
-                    let q_ref = &queue_lock;
-                    let cv_ref = &queue_cv;
-                    let err_ref = &fatal_err;
-                    let dirs_ref = &shared_dirs;
-                    let entries_ref = &shared_entries;
-                    let bytes_ref = &shared_bytes;
-                    let prog_ref = &progress_lock;
-                    handles.push(scope.spawn(move || {
-                        let mut out = ParallelWorkerOutput {
-                            entries: Vec::new(),
-                            collisions: Vec::new(),
-                            invalid_names: Vec::new(),
-                            unreadable: Vec::new(),
-                        };
-                        loop {
-                            let work = {
-                                let mut q = q_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                loop {
-                                    if q.aborted || cancel.is_some_and(CancelSignal::is_cancelled) {
-                                        q.aborted = true;
-                                        cv_ref.notify_all();
-                                        return out;
-                                    }
-                                    if let Some(item) = q.pending.pop_front() {
-                                        q.active_workers += 1;
-                                        break Some(item);
-                                    }
-                                    if q.active_workers == 0 {
-                                        cv_ref.notify_all();
-                                        break None;
-                                    }
-                                    q = cv_ref.wait(q).unwrap_or_else(|e| e.into_inner());
-                                }
-                            };
-                            let Some((dir_path, dir_rel, dir_ignore)) = work else {
-                                break;
-                            };
-                            let mut active_guard = ActiveWorkerGuard {
-                                queue: q_ref,
-                                cv: cv_ref,
-                                armed: true,
-                            };
-                            let scan_res =
-                                read_and_filter_dir_children_with_boxignore_policy_lookup(
-                                    &dir_path,
-                                    &dir_rel,
-                                    dir_ignore,
-                                    is_tracked,
-                                    existing_remote_name,
-                                    name_cfg,
-                                    trust_posix_inodes,
-                                );
-                            match scan_res {
-                                Ok((eff_ignore, batch)) => {
-                                    out.collisions.extend(batch.collisions);
-                                    out.invalid_names.extend(batch.invalid_names);
-                                    out.unreadable.extend(batch.unreadable);
-                                    let mut new_dirs = Vec::new();
-                                    let mut added_entries = 0usize;
-                                    let mut added_bytes = 0u64;
-                                    for (full_path, snap) in batch.kept {
-                                        let is_dir = snap.item_type == ItemType::Folder;
-                                        if !is_dir {
-                                            added_bytes = added_bytes.saturating_add(snap.size);
-                                        }
-                                        if is_dir {
-                                            let rel_path = snap.rel_path.clone();
-                                            out.entries.push(snap);
-                                            new_dirs.push((
-                                                full_path,
-                                                rel_path,
-                                                Arc::clone(&eff_ignore),
-                                            ));
-                                        } else {
-                                            out.entries.push(snap);
-                                        }
-                                        added_entries += 1;
-                                    }
-                                    {
-                                        let mut q = q_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                        q.active_workers = q.active_workers.saturating_sub(1);
-                                        active_guard.armed = false;
-                                        if !new_dirs.is_empty() && !q.aborted {
-                                            q.pending.extend(new_dirs);
-                                            cv_ref.notify_all();
-                                        } else if q.pending.is_empty() && q.active_workers == 0 {
-                                            cv_ref.notify_all();
-                                        }
-                                    }
-                                    let d_now = dirs_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                                    let e_now = entries_ref
-                                        .fetch_add(added_entries, Ordering::Relaxed)
-                                        + added_entries;
-                                    let b_now = bytes_ref.fetch_add(added_bytes, Ordering::Relaxed)
-                                        + added_bytes;
-                                    if d_now.is_multiple_of(250) {
-                                        if let Ok(mut cb) = prog_ref.try_lock() {
-                                            (*cb)(LocalScanProgress {
-                                                dirs_scanned: d_now,
-                                                entries_found: e_now,
-                                                total_bytes: b_now,
-                                                current_path: (!dir_rel.is_empty())
-                                                    .then_some(dir_rel),
-                                            });
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    {
-                                        let mut guard =
-                                            err_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                        if guard.is_none() {
-                                            *guard = Some(err);
-                                        }
-                                    }
-                                    let mut q = q_ref.lock().unwrap_or_else(|e| e.into_inner());
-                                    q.active_workers = q.active_workers.saturating_sub(1);
-                                    active_guard.armed = false;
-                                    q.aborted = true;
-                                    cv_ref.notify_all();
-                                    return out;
-                                }
-                            }
-                        }
-                        out
-                    }));
-                }
-                let mut outputs = Vec::with_capacity(handles.len());
-                let mut panic_err: Option<ReconcileError> = None;
-                for h in handles {
-                    match h.join() {
-                        Ok(out) => outputs.push(out),
-                        Err(_) => {
-                            if panic_err.is_none() {
-                                panic_err = Some(ReconcileError::Io(io::Error::other(
-                                    "local scan worker thread panicked",
-                                )));
-                            }
-                        }
-                    }
-                }
-                if let Some(err) = panic_err {
-                    Err(err)
-                } else {
-                    Ok(outputs)
-                }
-            });
-        let worker_outputs = worker_results?;
-
-        if let Some(err) = fatal_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            return Err(err);
-        }
-        if cancel.is_some_and(CancelSignal::is_cancelled) {
-            return Err(ReconcileError::Cancelled);
-        }
+        let worker_outputs = run_parallel_local_scan_workers(
+            ParallelScanContext {
+                initial_dirs: stack,
+                initial_dirs_scanned: dirs_scanned,
+                initial_entries_len: entries.len(),
+                initial_total_bytes: total_bytes,
+                cancel,
+                on_progress: &mut on_progress,
+            },
+            policy,
+        )?;
         for w in worker_outputs {
             entries.extend(w.entries);
             case_collisions.extend(w.collisions);
@@ -531,13 +578,7 @@ where
                 return Err(ReconcileError::Cancelled);
             }
             let (eff_ignore, batch) = read_and_filter_dir_children_with_boxignore_policy_lookup(
-                &dir_path,
-                &dir_rel,
-                dir_ignore,
-                is_tracked,
-                existing_remote_name,
-                name_cfg,
-                trust_posix_inodes,
+                &dir_path, &dir_rel, dir_ignore, policy,
             )?;
             case_collisions.extend(batch.collisions);
             invalid_names.extend(batch.invalid_names);
@@ -615,27 +656,21 @@ where
     F: Fn(&str) -> bool,
 {
     let no_remote = |_: &str| None;
-    scan_local_direct_children_checked_with_policy_lookup(
-        root_dir,
-        dir_rel,
-        base_ignore,
+    let policy = LocalScanPolicy {
         is_tracked,
-        &no_remote,
-        LocalScanNameConfig::skip_default(),
+        existing_remote_name: &no_remote,
+        name_cfg: LocalScanNameConfig::skip_default(),
         trust_posix_inodes,
-    )
+    };
+    scan_local_direct_children_checked_with_policy_lookup(root_dir, dir_rel, base_ignore, policy)
 }
 
 /// Policy-aware variant of [`scan_local_direct_children_checked_with_lookup`].
-#[allow(clippy::too_many_arguments)]
 pub(super) fn scan_local_direct_children_checked_with_policy_lookup<F, R>(
     root_dir: &Path,
     dir_rel: &str,
     base_ignore: &IgnoreFilter,
-    is_tracked: &F,
-    existing_remote_name: &R,
-    name_cfg: LocalScanNameConfig,
-    trust_posix_inodes: bool,
+    policy: LocalScanPolicy<'_, F, R>,
 ) -> Result<(Arc<IgnoreFilter>, LocalScanOutput), ReconcileError>
 where
     F: Fn(&str) -> bool,
@@ -647,25 +682,18 @@ where
         root_dir,
         &norm_dir,
         parent_ignore,
-        is_tracked,
-        existing_remote_name,
-        name_cfg,
-        trust_posix_inodes,
+        policy,
     )
 }
 
 /// Fast variant of [`scan_local_direct_children_checked_with_policy_lookup`] accepting an
 /// already-layered `parent_ignore` from the enclosing DFS traversal (zero redundant ancestor
 /// `.boxignore` syscalls and zero `IgnoreFilter` DFA clones unless `dir_rel/.boxignore` exists).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn scan_local_direct_children_with_parent_ignore_and_policy<F, R>(
     root_dir: &Path,
     norm_dir: &str,
     parent_ignore: Arc<IgnoreFilter>,
-    is_tracked: &F,
-    existing_remote_name: &R,
-    name_cfg: LocalScanNameConfig,
-    trust_posix_inodes: bool,
+    policy: LocalScanPolicy<'_, F, R>,
 ) -> Result<(Arc<IgnoreFilter>, LocalScanOutput), ReconcileError>
 where
     F: Fn(&str) -> bool,
@@ -685,10 +713,7 @@ where
         &dir_path,
         norm_dir,
         parent_ignore,
-        is_tracked,
-        existing_remote_name,
-        name_cfg,
-        trust_posix_inodes,
+        policy,
     )?;
     let mut entries: Vec<LocalSnapshotEntry> = batch.kept.into_iter().map(|(_, s)| s).collect();
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -734,10 +759,12 @@ pub(super) fn probe_backup_top_level_units(
         root_dir,
         "",
         base_ignore,
-        &no_tracked,
-        &no_remote,
-        name_cfg,
-        trust_posix_inodes,
+        LocalScanPolicy {
+            is_tracked: &no_tracked,
+            existing_remote_name: &no_remote,
+            name_cfg,
+            trust_posix_inodes,
+        },
     )?;
     let mut counted = direct.entries.len();
     if counted >= threshold {
@@ -951,23 +978,22 @@ pub(super) enum SubtreeProbeResult {
 /// was already scanned (so sibling case collisions and ignore rules at the parent level were
 /// already resolved). Collects the full `LocalScanOutput` in one disk walk if `<= limit` entries,
 /// or bails out immediately with `ExceedsLimit` as soon as more than `limit` entries are seen.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn probe_or_scan_small_subtree_with_parent_ignore<F, R>(
     root_dir: &Path,
-    norm_start: &str,
-    start_remote_name: Option<String>,
-    start_ignore: Arc<IgnoreFilter>,
-    is_tracked: &F,
-    existing_remote_name: &R,
-    name_cfg: LocalScanNameConfig,
-    trust_posix_inodes: bool,
-    limit: usize,
+    spec: SubtreeProbeSpec<'_>,
+    policy: LocalScanPolicy<'_, F, R>,
     cancel: Option<&CancelSignal>,
 ) -> Result<SubtreeProbeResult, ReconcileError>
 where
     F: Fn(&str) -> bool,
     R: Fn(&str) -> Option<String>,
 {
+    let SubtreeProbeSpec {
+        norm_start,
+        start_remote_name,
+        start_ignore,
+        limit,
+    } = spec;
     check_cancelled(cancel)?;
     if start_ignore.matches_builtin_or_db_exclusion_local(norm_start) {
         return Ok(SubtreeProbeResult::Small(LocalScanOutput::default()));
@@ -1004,7 +1030,7 @@ where
         .unwrap_or(norm_start)
         .to_string();
     let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
-    let (dev, ino) = extract_dev_ino(&full_start, &meta, trust_posix_inodes);
+    let (dev, ino) = extract_dev_ino(&full_start, &meta, policy.trust_posix_inodes);
 
     let mut entries = Vec::new();
     entries.push(LocalSnapshotEntry {
@@ -1027,13 +1053,7 @@ where
     while let Some((dir_path, dir_rel, dir_ignore)) = stack.pop() {
         check_cancelled(cancel)?;
         let (child_ignore, batch) = read_and_filter_dir_children_with_boxignore_policy_lookup(
-            &dir_path,
-            &dir_rel,
-            dir_ignore,
-            is_tracked,
-            existing_remote_name,
-            name_cfg,
-            trust_posix_inodes,
+            &dir_path, &dir_rel, dir_ignore, policy,
         )?;
         case_collisions.extend(batch.collisions);
         invalid_names.extend(batch.invalid_names);
@@ -1074,15 +1094,11 @@ pub(super) struct FilteredDirBatch {
 /// Reads and filters a directory's immediate children while loading any nested `.boxignore`
 /// **only** when `.boxignore` actually appears in the `read_dir` entries (eliminating 188K+
 /// redundant `openat(ENOENT)` syscalls on directories without a `.boxignore` file).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn read_and_filter_dir_children_with_boxignore_policy_lookup<F, R>(
     dir_path: &Path,
     dir_rel: &str,
     mut dir_ignore: Arc<IgnoreFilter>,
-    is_tracked: &F,
-    existing_remote_name: &R,
-    name_cfg: LocalScanNameConfig,
-    trust_posix_inodes: bool,
+    policy: LocalScanPolicy<'_, F, R>,
 ) -> Result<(Arc<IgnoreFilter>, FilteredDirBatch), ReconcileError>
 where
     F: Fn(&str) -> bool,
@@ -1141,15 +1157,8 @@ where
             Arc::make_mut(&mut dir_ignore).add_boxignore_file(dir_rel, &content);
         }
     }
-    let mut batch = filter_read_dir_entries_with_lookup_and_policy(
-        children,
-        dir_rel,
-        &dir_ignore,
-        is_tracked,
-        existing_remote_name,
-        name_cfg,
-        trust_posix_inodes,
-    )?;
+    let mut batch =
+        filter_read_dir_entries_with_lookup_and_policy(children, dir_rel, &dir_ignore, policy)?;
     if !unreadable.is_empty() {
         unreadable.extend(batch.unreadable);
         batch.unreadable = unreadable;
@@ -1259,15 +1268,18 @@ pub(super) fn filter_read_dir_entries_with_lookup_and_policy<F, R>(
     mut children: Vec<fs::DirEntry>,
     dir_rel: &str,
     dir_ignore: &IgnoreFilter,
-    is_tracked: &F,
-    existing_remote_name: &R,
-    name_cfg: LocalScanNameConfig,
-    trust_posix_inodes: bool,
+    policy: LocalScanPolicy<'_, F, R>,
 ) -> Result<FilteredDirBatch, ReconcileError>
 where
     F: Fn(&str) -> bool,
     R: Fn(&str) -> Option<String>,
 {
+    let LocalScanPolicy {
+        is_tracked,
+        existing_remote_name,
+        name_cfg,
+        trust_posix_inodes,
+    } = policy;
     let mut unreadable = Vec::new();
     let mut invalid_names = Vec::new();
     children.sort_by_key(|e| e.file_name());
@@ -1703,30 +1715,25 @@ where
     F: FnMut(RemoteCrawlProgress),
     P: FnMut(&BoxEntry, &str) -> bool,
 {
-    fetch_remote_subtrees_concurrent_with_local_boxignores(
+    fetch_remote_subtrees_with_options(
         client,
         seeds,
-        ignore,
-        None,
-        concurrency,
-        cancel,
+        RemoteCrawlOptions {
+            ignore,
+            local_root_for_sub_boxignore: None,
+            concurrency,
+            cancel,
+        },
         include_folder,
         on_progress,
     )
     .await
 }
 
-/// Variant of [`fetch_remote_subtrees_concurrent_with_folder_filter`] that also dynamically loads
-/// nested `<local_root>/<subfolder>/.boxignore` files (including `!negation` overrides) when
-/// crawling Box folders that exist on local disk.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn fetch_remote_subtrees_concurrent_with_local_boxignores<F, P>(
+pub(in crate::reconciler) async fn fetch_remote_subtrees_with_options<F, P>(
     client: &BoxApiClient,
     seeds: Vec<(String, String)>,
-    ignore: &IgnoreFilter,
-    local_root_for_sub_boxignore: Option<&Path>,
-    concurrency: usize,
-    cancel: Option<&CancelSignal>,
+    options: RemoteCrawlOptions<'_>,
     mut include_folder: P,
     mut on_progress: F,
 ) -> Result<Vec<RemoteSnapshotEntry>, ReconcileError>
@@ -1734,6 +1741,12 @@ where
     F: FnMut(RemoteCrawlProgress),
     P: FnMut(&BoxEntry, &str) -> bool,
 {
+    let RemoteCrawlOptions {
+        ignore,
+        local_root_for_sub_boxignore,
+        concurrency,
+        cancel,
+    } = options;
     let max_concurrency = concurrency.max(1);
     let mut out = Vec::new();
     let mut pending: VecDeque<(String, String, IgnoreFilter)> = seeds
@@ -2360,10 +2373,12 @@ mod safe_namemap_scanner_tests {
             root,
             "",
             &ignore,
-            &no_tracked,
-            &no_remote,
-            safe_cfg,
-            true,
+            LocalScanPolicy {
+                is_tracked: &no_tracked,
+                existing_remote_name: &no_remote,
+                name_cfg: safe_cfg,
+                trust_posix_inodes: true,
+            },
             None,
             |_| {},
         )
@@ -2449,14 +2464,18 @@ mod safe_namemap_scanner_tests {
 
         // Mark `svd_v11_V1.mat` already tracked cleanly so it deterministically wins.
         let tracked_initial: HashSet<String> = ["svd_v11_V1.mat".to_string()].into_iter().collect();
+        let is_tracked_initial = |rel: &str| tracked_initial.contains(rel);
+        let no_remote = |_: &str| None;
         let out1 = scan_local_subtree_checked_with_policy_and_lookup_and_progress(
             root,
             "",
             &ignore,
-            &|rel| tracked_initial.contains(rel),
-            &|_| None,
-            safe_cfg,
-            true,
+            LocalScanPolicy {
+                is_tracked: &is_tracked_initial,
+                existing_remote_name: &no_remote,
+                name_cfg: safe_cfg,
+                trust_posix_inodes: true,
+            },
             None,
             |_| {},
         )
@@ -2493,14 +2512,18 @@ mod safe_namemap_scanner_tests {
                 .into_iter()
                 .collect();
 
+        let is_tracked_both = |rel: &str| tracked_both.contains(rel);
+        let get_remote = |rel: &str| remote_map.get(rel).cloned();
         let out2 = scan_local_subtree_checked_with_policy_and_lookup_and_progress(
             root,
             "",
             &ignore,
-            &|rel| tracked_both.contains(rel),
-            &|rel| remote_map.get(rel).cloned(),
-            safe_cfg,
-            true,
+            LocalScanPolicy {
+                is_tracked: &is_tracked_both,
+                existing_remote_name: &get_remote,
+                name_cfg: safe_cfg,
+                trust_posix_inodes: true,
+            },
             None,
             |_| {},
         )
@@ -2547,14 +2570,18 @@ mod safe_namemap_scanner_tests {
             policy: IncompatibleNamePolicy::Skip,
             preserve_tracked_invalid_names: true,
         };
+        let is_tracked = |rel: &str| tracked.contains(rel);
+        let get_remote = |rel: &str| remote_map.get(rel).cloned();
         let out = scan_local_subtree_checked_with_policy_and_lookup_and_progress(
             root,
             "",
             &ignore,
-            &|rel| tracked.contains(rel),
-            &|rel| remote_map.get(rel).cloned(),
-            toggled_cfg,
-            true,
+            LocalScanPolicy {
+                is_tracked: &is_tracked,
+                existing_remote_name: &get_remote,
+                name_cfg: toggled_cfg,
+                trust_posix_inodes: true,
+            },
             None,
             |_| {},
         )
@@ -2610,24 +2637,28 @@ mod worker_safety_tests {
         let root_owned = root.to_path_buf();
 
         std::thread::spawn(move || {
+            let no_tracked = |_: &str| false;
+            let panic_remote = |rel: &str| {
+                if rel == "dir_03/file.txt"
+                    && !panic_once.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    panic!("simulated local scan worker panic");
+                }
+                None
+            };
             let res = scan_local_subtree_checked_with_policy_and_lookup_and_progress(
                 &root_owned,
                 "",
                 &ignore,
-                &|_| false,
-                &|rel| {
-                    if rel == "dir_03/file.txt"
-                        && !panic_once.swap(true, std::sync::atomic::Ordering::SeqCst)
-                    {
-                        panic!("simulated local scan worker panic");
-                    }
-                    None
+                LocalScanPolicy {
+                    is_tracked: &no_tracked,
+                    existing_remote_name: &panic_remote,
+                    name_cfg: LocalScanNameConfig {
+                        policy: IncompatibleNamePolicy::Skip,
+                        preserve_tracked_invalid_names: true,
+                    },
+                    trust_posix_inodes: true,
                 },
-                LocalScanNameConfig {
-                    policy: IncompatibleNamePolicy::Skip,
-                    preserve_tracked_invalid_names: true,
-                },
-                true,
                 None,
                 |_| {},
             );
