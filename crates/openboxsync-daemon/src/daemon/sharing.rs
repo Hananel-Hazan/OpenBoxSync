@@ -584,6 +584,7 @@ impl DaemonController {
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(format_utc(Utc::now())),
                 updated_at: format_utc(Utc::now()),
+                remote_name: None,
             };
             let _ = self.store.upsert_tracked_item(&tracked_folder);
             prev_parent_id = Some(cur_parent_id);
@@ -693,6 +694,7 @@ impl DaemonController {
             sync_state: SyncState::Synced,
             last_synced_at: Some(format_utc(Utc::now())),
             updated_at: format_utc(Utc::now()),
+            remote_name: None,
         };
         let _ = self.store.upsert_tracked_item(&tracked_file);
         Ok(entry)

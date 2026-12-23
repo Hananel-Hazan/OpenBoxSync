@@ -934,6 +934,18 @@ impl DaemonController {
                     },
                 }
             }
+            IpcRequest::SetIncompatibleNamePolicy { root_id, policy } => {
+                match self.set_incompatible_name_policy(root_id, policy).await {
+                    Ok(message) => {
+                        let status = self.build_status().await;
+                        IpcResponse::Ok(IpcPayload::Ack { message, status })
+                    }
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.to_string(),
+                        message,
+                    },
+                }
+            }
             IpcRequest::SetRootScanPriority { root_id, priority } => {
                 match self.set_root_scan_priority(root_id, priority).await {
                     Ok(message) => {
@@ -1905,6 +1917,10 @@ impl DaemonController {
                 let _ = self.store.set_root_oversized_file_policy(
                     updated_mode.id,
                     openboxsync_core::split_backup::OversizedFilePolicy::Skip,
+                );
+                let _ = self.store.set_root_incompatible_name_policy(
+                    updated_mode.id,
+                    openboxsync_core::safe_namemap::IncompatibleNamePolicy::Skip,
                 );
             }
             if old_mode != sync_mode || path_changed {
@@ -2971,6 +2987,78 @@ impl DaemonController {
         };
         Ok(format!(
             "Updated backup root #{} '{}' -> oversized-file policy {}{sizing_note}{cleared_note}",
+            root.id,
+            root.name,
+            policy.short_label()
+        ))
+    }
+
+    pub(super) async fn set_incompatible_name_policy(
+        &self,
+        root_id: i64,
+        policy: openboxsync_core::safe_namemap::IncompatibleNamePolicy,
+    ) -> Result<String, (&'static str, String)> {
+        let root = self
+            .store
+            .get_sync_root(root_id)
+            .map_err(|e| ("db_error", e.to_string()))?
+            .ok_or(("not_found", format!("Sync root #{root_id} not found")))?;
+        if root.sync_mode != SyncMode::BackupUploadOnly {
+            return Err((
+                "unsupported_mode",
+                format!(
+                    "Root #{} '{}' is in {} mode; Box-incompatible filename safe mapping applies strictly to `backup-upload-only` roots.",
+                    root.id,
+                    root.name,
+                    root.sync_mode.as_str()
+                ),
+            ));
+        }
+        let prev = self
+            .store
+            .get_root_incompatible_name_policy(root.id)
+            .unwrap_or_default();
+        self.store
+            .set_root_incompatible_name_policy(root.id, policy)
+            .map_err(|e| ("db_error", e.to_string()))?;
+
+        let mut cleared_count = 0usize;
+        if policy.is_safe_map() {
+            let mut cleared = self
+                .store
+                .delete_rejected_uploads_by_reason(
+                    root.id,
+                    openboxsync_core::db::UploadRejectionReason::InvalidName,
+                )
+                .map_err(|e| ("db_error", e.to_string()))?;
+            let cleared_case = self
+                .store
+                .delete_rejected_uploads_by_reason(
+                    root.id,
+                    openboxsync_core::db::UploadRejectionReason::CaseCollision,
+                )
+                .map_err(|e| ("db_error", e.to_string()))?;
+            cleared.extend(cleared_case);
+            cleared_count = cleared.len();
+            if !cleared.is_empty() {
+                invalidate_backup_checkpoint_for_prefixes(&self.store, root.id, &cleared);
+            }
+            self.reconcile_alert_incidents().await;
+        } else if prev.is_safe_map() {
+            // Keep existing tracked/mapped Box items untouched; reconcile alert state.
+            self.reconcile_alert_incidents().await;
+        }
+
+        self.refresh_tray().await;
+        let cleared_note = if cleared_count > 0 {
+            format!(
+                "; cleared {cleared_count} previous filename/case-collision skip(s) for re-upload on next scan"
+            )
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "Updated backup root #{} '{}' -> Box-incompatible filename policy {}{cleared_note}",
             root.id,
             root.name,
             policy.short_label()

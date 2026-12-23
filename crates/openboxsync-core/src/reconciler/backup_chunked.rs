@@ -1,19 +1,21 @@
 use super::executor::{
     execute_single_transfer_action, DeferredHeavySliceSink, DeferredHeavyUploadTask,
-    FolderMapScope, RejectedScope, TransferOutcomeKind, UPLOAD_DB_BATCH_FLUSH_INTERVAL,
-    UPLOAD_DB_BATCH_MAX_ITEMS, UPLOAD_HEARTBEAT_LOG_INTERVAL, UPLOAD_HEARTBEAT_LOG_ITEMS,
+    DirtyNameMapTracker, FolderMapScope, RejectedScope, TransferOutcomeKind,
+    UPLOAD_DB_BATCH_FLUSH_INTERVAL, UPLOAD_DB_BATCH_MAX_ITEMS, UPLOAD_HEARTBEAT_LOG_INTERVAL,
+    UPLOAD_HEARTBEAT_LOG_ITEMS,
 };
 use super::planner::{
-    coalesce_rel_prefixes, is_equal_or_under_any_prefix, parent_rel_of,
+    coalesce_rel_prefixes, is_equal_or_under_any_prefix, normalize_local_rel_path, parent_rel_of,
     remote_snapshot_from_tracked,
 };
 use super::scanner::{
     extract_dev_ino, ignore_for_rel_prefix, probe_or_scan_small_subtree_with_parent_ignore,
-    probe_subtree_exceeds_limit, scan_local_direct_children_checked,
-    scan_local_direct_children_checked_with_lookup, scan_local_direct_children_with_parent_ignore,
-    SubtreeProbeResult,
+    probe_subtree_exceeds_limit, scan_local_direct_children_checked_with_policy_lookup,
+    scan_local_direct_children_with_parent_ignore_and_policy,
+    scan_local_subtree_checked_with_policy_and_lookup_and_progress, SubtreeProbeResult,
 };
 use super::*;
+use crate::safe_namemap::{is_reserved_namemap_filename, IncompatibleNamePolicy};
 use crate::split_backup::OversizedFilePolicy;
 use std::collections::VecDeque;
 use tokio::task::JoinSet;
@@ -46,7 +48,7 @@ pub fn invalidate_backup_checkpoint_for_prefixes(
     if affected_prefixes.is_empty()
         || affected_prefixes
             .iter()
-            .any(|p| normalize_rel_path(p).is_empty())
+            .any(|p| normalize_local_rel_path(p).is_empty())
     {
         let _ = store.delete_meta(&key);
         return;
@@ -61,7 +63,7 @@ pub fn invalidate_backup_checkpoint_for_prefixes(
     let mut touched_units: HashSet<String> = HashSet::new();
     let mut touched_root_files = false;
     for raw_pfx in affected_prefixes {
-        let norm = normalize_rel_path(raw_pfx);
+        let norm = normalize_local_rel_path(raw_pfx);
         if norm.is_empty() {
             let _ = store.delete_meta(&key);
             return;
@@ -347,6 +349,8 @@ pub(super) struct BackupHeavyTransferPipeline {
     root_name: String,
     root_sync_mode: SyncMode,
     oversized_policy: OversizedFilePolicy,
+    name_policy: IncompatibleNamePolicy,
+    guard_reserved_namemap: bool,
     yield_probe: Option<BackupYieldProbe>,
     root_box_folder_id: Arc<str>,
     root_dir: Arc<Path>,
@@ -365,6 +369,7 @@ pub(super) struct BackupHeavyTransferPipeline {
     pending_upload_items: Vec<TrackedItem>,
     pending_upload_activities: Vec<NewActivityEntry>,
     pending_clear_rejected: Vec<String>,
+    dirty_namemap_parents: DirtyNameMapTracker,
     last_upload_flush: std::time::Instant,
     last_ckpt_save: std::time::Instant,
     ckpt_dirty: bool,
@@ -397,6 +402,20 @@ impl BackupHeavyTransferPipeline {
         } else {
             OversizedFilePolicy::Skip
         };
+        let name_policy = if root.sync_mode == SyncMode::BackupUploadOnly {
+            engine
+                .store
+                .get_root_incompatible_name_policy(root.id)
+                .unwrap_or_default()
+        } else {
+            IncompatibleNamePolicy::Skip
+        };
+        let guard_reserved_namemap = root.sync_mode == SyncMode::BackupUploadOnly
+            && (name_policy.is_safe_map()
+                || engine
+                    .store
+                    .has_mapped_names_for_root(root.id)
+                    .unwrap_or(false));
         let pipeline_cancel = CancelSignal::new();
         let cancel_forwarder = ext_cancel.map(|ext| {
             if ext.is_cancelled() {
@@ -423,6 +442,8 @@ impl BackupHeavyTransferPipeline {
             root_name: root.name.clone(),
             root_sync_mode: root.sync_mode,
             oversized_policy,
+            name_policy,
+            guard_reserved_namemap,
             yield_probe: yield_probe.cloned(),
             root_box_folder_id: Arc::from(root.box_folder_id.as_str()),
             root_dir: Arc::from(root_dir),
@@ -441,6 +462,7 @@ impl BackupHeavyTransferPipeline {
             pending_upload_items: Vec::with_capacity(UPLOAD_DB_BATCH_MAX_ITEMS),
             pending_upload_activities: Vec::with_capacity(UPLOAD_DB_BATCH_MAX_ITEMS),
             pending_clear_rejected: Vec::new(),
+            dirty_namemap_parents: DirtyNameMapTracker::new(root.id),
             last_upload_flush: now,
             last_ckpt_save: now,
             ckpt_dirty: false,
@@ -526,6 +548,8 @@ impl BackupHeavyTransferPipeline {
             let root_id = self.root_id;
             let root_sync_mode = self.root_sync_mode;
             let oversized_policy = self.oversized_policy;
+            let name_policy = self.name_policy;
+            let guard_reserved_namemap = self.guard_reserved_namemap;
             let yield_probe_c = self.yield_probe.clone();
             let root_box_folder_id = Arc::clone(&self.root_box_folder_id);
             let root_dir = Arc::clone(&self.root_dir);
@@ -575,6 +599,8 @@ impl BackupHeavyTransferPipeline {
                                 trust_inodes,
                                 local_write_hook.as_ref(),
                                 oversized_policy,
+                                name_policy,
+                                guard_reserved_namemap,
                                 Some(&cancel_c),
                                 yield_probe_c.as_ref(),
                                 task.action,
@@ -694,21 +720,30 @@ impl BackupHeavyTransferPipeline {
                     }
                 }
                 match kind {
-                    TransferOutcomeKind::Uploaded => {
-                        self.completed_totals.uploads += 1;
-                        self.completed_totals.actions_executed += 1;
-                        self.actions_since_ckpt += 1;
-                        self.total_actions_observed += 1;
-                    }
-                    TransferOutcomeKind::UploadedBatched {
-                        tracked,
-                        activity,
-                        clear_rejected_rel,
+                    TransferOutcomeKind::Uploaded {
+                        namemap_dirty_parent,
                     } => {
                         self.completed_totals.uploads += 1;
                         self.completed_totals.actions_executed += 1;
                         self.actions_since_ckpt += 1;
                         self.total_actions_observed += 1;
+                        if let Some((pid, prel)) = namemap_dirty_parent {
+                            self.dirty_namemap_parents.mark(&engine.store, pid, prel);
+                        }
+                    }
+                    TransferOutcomeKind::UploadedBatched {
+                        tracked,
+                        activity,
+                        clear_rejected_rel,
+                        namemap_dirty_parent,
+                    } => {
+                        self.completed_totals.uploads += 1;
+                        self.completed_totals.actions_executed += 1;
+                        self.actions_since_ckpt += 1;
+                        self.total_actions_observed += 1;
+                        if let Some((pid, prel)) = namemap_dirty_parent {
+                            self.dirty_namemap_parents.mark(&engine.store, pid, prel);
+                        }
                         self.pending_upload_items.push(*tracked);
                         self.pending_upload_activities.push(*activity);
                         if let Some(rej_rel) = clear_rejected_rel {
@@ -724,10 +759,15 @@ impl BackupHeavyTransferPipeline {
                         self.completed_totals.uploads_rejected += 1;
                         self.saw_rejected = true;
                     }
-                    TransferOutcomeKind::AdoptedExisting => {
+                    TransferOutcomeKind::AdoptedExisting {
+                        namemap_dirty_parent,
+                    } => {
                         self.completed_totals.actions_executed += 1;
                         self.actions_since_ckpt += 1;
                         self.total_actions_observed += 1;
+                        if let Some((pid, prel)) = namemap_dirty_parent {
+                            self.dirty_namemap_parents.mark(&engine.store, pid, prel);
+                        }
                     }
                     TransferOutcomeKind::SkippedTransientLocal => {}
                     TransferOutcomeKind::YieldedSplitBackup => {
@@ -748,11 +788,43 @@ impl BackupHeavyTransferPipeline {
         }
     }
 
-    fn advance_contiguous_cursor(
+    fn persist_dirty_namemap_parents_best_effort(&mut self, engine: &SyncEngine) {
+        self.dirty_namemap_parents
+            .persist_all_best_effort(&engine.store);
+    }
+
+    async fn flush_dirty_namemap_parents_now(
+        &mut self,
+        engine: &SyncEngine,
+        ext_cancel: Option<&CancelSignal>,
+    ) -> Result<(), ReconcileError> {
+        if self.dirty_namemap_parents.is_empty() {
+            return Ok(());
+        }
+        if self.pipeline_cancel.is_cancelled()
+            || self.saw_external_cancel
+            || ext_cancel.is_some_and(CancelSignal::is_cancelled)
+        {
+            self.persist_dirty_namemap_parents_best_effort(engine);
+            return Ok(());
+        }
+        let dirty = self.dirty_namemap_parents.take_all();
+        let rej = engine
+            .flush_dirty_namemap_parents(self.root_id, &self.root_dir, dirty, ext_cancel)
+            .await?;
+        if rej > 0 {
+            self.completed_totals.uploads_rejected += rej;
+            self.saw_rejected = true;
+        }
+        Ok(())
+    }
+
+    async fn advance_contiguous_cursor(
         &mut self,
         engine: &SyncEngine,
         ckpt_key: Option<&str>,
         force_save: bool,
+        ext_cancel: Option<&CancelSignal>,
     ) -> Result<(), ReconcileError> {
         let mut advanced = false;
         while self
@@ -774,12 +846,17 @@ impl BackupHeavyTransferPipeline {
                 || self.last_ckpt_save.elapsed() >= BACKUP_CHECKPOINT_SAVE_INTERVAL)
         {
             self.flush_pending_db(engine);
+            self.flush_dirty_namemap_parents_now(engine, ext_cancel)
+                .await?;
             engine.save_backup_checkpoint(ckpt_key, &self.durable_ckpt)?;
             self.maybe_refresh_persisted_last_sync(engine, force_save);
             self.ckpt_dirty = false;
             self.actions_since_ckpt = 0;
             self.last_ckpt_save = std::time::Instant::now();
         } else if force_save {
+            self.flush_pending_db(engine);
+            self.flush_dirty_namemap_parents_now(engine, ext_cancel)
+                .await?;
             self.maybe_refresh_persisted_last_sync(engine, true);
         }
         Ok(())
@@ -799,7 +876,7 @@ impl BackupHeavyTransferPipeline {
         }
     }
 
-    fn poll_completed_nonblocking(
+    async fn poll_completed_nonblocking(
         &mut self,
         engine: &SyncEngine,
         ckpt_key: Option<&str>,
@@ -810,7 +887,8 @@ impl BackupHeavyTransferPipeline {
                 self.handle_joined_result(engine, slice_id, res, ext_cancel);
             }
         }
-        self.advance_contiguous_cursor(engine, ckpt_key, false)?;
+        self.advance_contiguous_cursor(engine, ckpt_key, false, ext_cancel)
+            .await?;
         self.release_pools_if_heavy_drained_idle();
         Ok(())
     }
@@ -835,7 +913,10 @@ impl BackupHeavyTransferPipeline {
             }
         }
         self.flush_pending_db(engine);
-        let _ = self.advance_contiguous_cursor(engine, ckpt_key, true);
+        self.persist_dirty_namemap_parents_best_effort(engine);
+        let _ = self
+            .advance_contiguous_cursor(engine, ckpt_key, true, ext_cancel)
+            .await;
         self.had_active_heavy_since_pool_trim = false;
         release_idle_transfer_pools_and_trim_heap();
         if self.saw_external_cancel || ext_cancel.is_some_and(CancelSignal::is_cancelled) {
@@ -861,7 +942,8 @@ impl BackupHeavyTransferPipeline {
     ) -> Result<(), ReconcileError> {
         self.actions_since_ckpt += fast_actions_in_slice;
         self.total_actions_observed += fast_actions_in_slice;
-        self.poll_completed_nonblocking(engine, ckpt_key, ext_cancel)?;
+        self.poll_completed_nonblocking(engine, ckpt_key, ext_cancel)
+            .await?;
         self.check_error_and_unwind_if_needed(engine, ckpt_key, ext_cancel)
             .await?;
 
@@ -881,7 +963,8 @@ impl BackupHeavyTransferPipeline {
                 cursor_after: cursor,
                 remaining_heavy: heavy_count,
             });
-            self.advance_contiguous_cursor(engine, ckpt_key, force_save)?;
+            self.advance_contiguous_cursor(engine, ckpt_key, force_save, ext_cancel)
+                .await?;
         }
         self.pump_spawns(engine, progress);
 
@@ -897,7 +980,8 @@ impl BackupHeavyTransferPipeline {
             if let Ok((done_slice_id, res)) = joined {
                 self.handle_joined_result(engine, done_slice_id, res, ext_cancel);
             }
-            self.advance_contiguous_cursor(engine, ckpt_key, false)?;
+            self.advance_contiguous_cursor(engine, ckpt_key, false, ext_cancel)
+                .await?;
             self.pump_spawns(engine, progress);
         }
 
@@ -932,10 +1016,12 @@ impl BackupHeavyTransferPipeline {
             if let Ok((slice_id, res)) = joined {
                 self.handle_joined_result(engine, slice_id, res, ext_cancel);
             }
-            self.advance_contiguous_cursor(engine, ckpt_key, false)?;
+            self.advance_contiguous_cursor(engine, ckpt_key, false, ext_cancel)
+                .await?;
         }
         self.flush_pending_db(engine);
-        self.advance_contiguous_cursor(engine, ckpt_key, true)?;
+        self.advance_contiguous_cursor(engine, ckpt_key, true, ext_cancel)
+            .await?;
         self.had_active_heavy_since_pool_trim = false;
         release_idle_transfer_pools_and_trim_heap();
         if self.saw_external_cancel || ext_cancel.is_some_and(CancelSignal::is_cancelled) {
@@ -970,7 +1056,8 @@ impl BackupHeavyTransferPipeline {
             }
         }
         self.flush_pending_db(engine);
-        self.advance_contiguous_cursor(engine, ckpt_key, true)?;
+        self.advance_contiguous_cursor(engine, ckpt_key, true, ext_cancel)
+            .await?;
         if drained_heavy_uploads > 0 {
             self.durable_ckpt.active_unit_uploads = self
                 .durable_ckpt
@@ -1004,7 +1091,10 @@ impl BackupHeavyTransferPipeline {
             }
         }
         self.flush_pending_db(engine);
-        let _ = self.advance_contiguous_cursor(engine, ckpt_key, true);
+        self.persist_dirty_namemap_parents_best_effort(engine);
+        let _ = self
+            .advance_contiguous_cursor(engine, ckpt_key, true, ext_cancel)
+            .await;
         self.had_active_heavy_since_pool_trim = false;
         release_idle_transfer_pools_and_trim_heap();
     }
@@ -1056,8 +1146,13 @@ impl SyncEngine {
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
+        Box::pin(async move {
         check_cancelled(cancel)?;
         let ckpt_key = backup_checkpoint_meta_key(root.id);
+        let name_cfg = self.backup_scan_name_config(root);
+        let recovery_namemap_rejections = self
+            .flush_pending_namemap_parents_if_any(root, root_dir, cancel)
+            .await?;
         let mut checkpoint = existing_ckpt.unwrap_or_else(|| BackupScanCheckpoint {
             completed_units: Vec::new(),
             started_at: format_utc(Utc::now()),
@@ -1070,8 +1165,9 @@ impl SyncEngine {
         // roots with 1M+ loose files at root level never preload all root files into RAM.
         let direct_tracked_folders = self.store.list_direct_tracked_subfolders(root.id, "")?;
         let store_for_lookup = Arc::clone(&self.store);
+        let mapped_rel_names = self.store.list_mapped_rel_paths_for_root(root.id)?;
         let root_id_for_lookup = root.id;
-        let (_, direct_scan) = scan_local_direct_children_checked_with_lookup(
+        let (_, direct_scan) = scan_local_direct_children_checked_with_policy_lookup(
             root_dir,
             "",
             base_ignore,
@@ -1082,6 +1178,8 @@ impl SyncEngine {
                     .flatten()
                     .is_some()
             },
+            &|rel| mapped_rel_names.get(rel).cloned(),
+            name_cfg,
             trust_inodes,
         )?;
         let root_existing_rejected: Vec<RejectedUpload> = self
@@ -1100,10 +1198,16 @@ impl SyncEngine {
 
         let mut root_files: Vec<LocalSnapshotEntry> = Vec::new();
         let mut top_dirs: Vec<String> = Vec::new();
+        let mut top_dir_remote_names: HashMap<String, String> = HashMap::new();
         for entry in direct_scan.entries {
             match entry.item_type {
                 ItemType::File => root_files.push(entry),
-                ItemType::Folder => top_dirs.push(entry.rel_path),
+                ItemType::Folder => {
+                    if let Some(rn) = entry.remote_name {
+                        top_dir_remote_names.insert(entry.rel_path.clone(), rn);
+                    }
+                    top_dirs.push(entry.rel_path);
+                }
             }
         }
         let root_file_names: HashSet<String> =
@@ -1113,8 +1217,10 @@ impl SyncEngine {
         let mut swapped_root_folder_to_file: Vec<String> = Vec::new();
         for base in direct_tracked_folders {
             if base_ignore.is_box_id_excluded(&base.box_id)
-                || base_ignore
-                    .should_ignore_local_dir_on_disk(&base.rel_path, &root_dir.join(&base.rel_path))
+                || base_ignore.should_ignore_local_dir_on_disk(
+                    &base.rel_path,
+                    &rel_path_to_local_path(root_dir, &base.rel_path),
+                )
             {
                 ignored_top_dirs.push(base.rel_path);
             } else if !top_dir_set.contains(&base.rel_path) {
@@ -1135,6 +1241,7 @@ impl SyncEngine {
 
         let mut totals = SyncRunTotals {
             actions_executed: pre_untracked_actions,
+            uploads_rejected: recovery_namemap_rejections,
             case_collisions_skipped: root_case_collisions,
             ..Default::default()
         };
@@ -1323,7 +1430,8 @@ impl SyncEngine {
                     Some(eff_total_units),
                 );
 
-                let top_exists_as_dir = to_os_fs_path(&root_dir.join(top_dir)).is_dir();
+                let top_exists_as_dir =
+                    to_os_fs_path(&rel_path_to_local_path(root_dir, top_dir)).is_dir();
                 let resuming_this_unit =
                     checkpoint.active_unit.as_deref() == Some(top_dir.as_str());
                 let window_limit = self.backup_streaming_window_size.max(1);
@@ -1355,12 +1463,14 @@ impl SyncEngine {
                             let probe_root = root_dir.to_path_buf();
                             let probe_dir = top_dir.clone();
                             let probe_ignore = base_ignore.clone();
+                            let probe_name_cfg = self.backup_scan_name_config(root);
                             let probe_cancel = cancel.cloned();
                             let probe_res = tokio::task::spawn_blocking(move || {
                                 probe_subtree_exceeds_limit(
                                     &probe_root,
                                     &probe_dir,
                                     &probe_ignore,
+                                    probe_name_cfg,
                                     window_limit,
                                     probe_cancel.as_ref(),
                                 )
@@ -1392,6 +1502,7 @@ impl SyncEngine {
                             root,
                             root_dir,
                             top_dir,
+                            top_dir_remote_names.get(top_dir).cloned(),
                             trust_inodes,
                             base_ignore,
                             &mut checkpoint,
@@ -1531,14 +1642,34 @@ impl SyncEngine {
             // Fast `< 1 ms` top-level re-check to catch any brand-new top-level folders created
             // while earlier subtrees were uploading before finalizing the pass.
             check_cancelled(cancel)?;
-            let refreshed =
-                scan_local_direct_children_checked(root_dir, "", base_ignore, None, trust_inodes)?;
-            let mut newly_appeared: Vec<String> = refreshed
-                .entries
-                .into_iter()
-                .filter(|e| e.item_type == ItemType::Folder && !completed_set.contains(&e.rel_path))
-                .map(|e| e.rel_path)
-                .collect();
+            let refresh_name_cfg = self.backup_scan_name_config(root);
+            let store_for_lookup = Arc::clone(&self.store);
+            let refresh_mapped_rel_names = self.store.list_mapped_rel_paths_for_root(root.id)?;
+            let root_id_for_lookup = root.id;
+            let (_, refreshed) = scan_local_direct_children_checked_with_policy_lookup(
+                root_dir,
+                "",
+                base_ignore,
+                &|rel| {
+                    store_for_lookup
+                        .get_tracked_item_by_rel_path(root_id_for_lookup, rel)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                },
+                &|rel| refresh_mapped_rel_names.get(rel).cloned(),
+                refresh_name_cfg,
+                trust_inodes,
+            )?;
+            let mut newly_appeared: Vec<String> = Vec::new();
+            for entry in refreshed.entries {
+                if entry.item_type == ItemType::Folder && !completed_set.contains(&entry.rel_path) {
+                    if let Some(rn) = entry.remote_name {
+                        top_dir_remote_names.insert(entry.rel_path.clone(), rn);
+                    }
+                    newly_appeared.push(entry.rel_path);
+                }
+            }
             if newly_appeared.is_empty() {
                 break;
             }
@@ -1563,6 +1694,8 @@ impl SyncEngine {
         trim_allocator_heap_with_store(Some(&self.store));
 
         Ok(totals.into_report())
+        })
+        .await
     }
 
     /// Reconciles a small (`<= backup_streaming_window_size`) local subtree in one atomic pass,
@@ -1580,108 +1713,159 @@ impl SyncEngine {
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
-        check_cancelled(cancel)?;
-        let untrack_rep = self
-            .untrack_ignored_async(root.id, root_dir, Some(dir_rel), &[])
-            .await?;
-        let pre_untracked = untrack_rep.untracked_files + untrack_rep.untracked_folders;
+        Box::pin(async move {
+            check_cancelled(cancel)?;
+            let untrack_rep = self
+                .untrack_ignored_async(root.id, root_dir, Some(dir_rel), &[])
+                .await?;
+            let pre_untracked = untrack_rep.untracked_files + untrack_rep.untracked_folders;
 
-        let unit_baseline = self.store.list_tracked_items_by_prefix(root.id, dir_rel)?;
-        let unit_tracked_rels: HashSet<String> =
-            unit_baseline.iter().map(|b| b.rel_path.clone()).collect();
+            let name_cfg = self.backup_scan_name_config(root);
+            let unit_baseline = self.store.list_tracked_items_by_prefix(root.id, dir_rel)?;
+            let unit_tracked_rels: HashSet<String> =
+                unit_baseline.iter().map(|b| b.rel_path.clone()).collect();
+            let unit_remote_names: Option<HashMap<String, String>> =
+                if name_cfg.preserve_tracked_invalid_names {
+                    Some(
+                        unit_baseline
+                            .iter()
+                            .filter_map(|b| {
+                                b.remote_name
+                                    .as_ref()
+                                    .map(|rn| (b.rel_path.clone(), rn.clone()))
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
 
-        let scan_root_dir = root_dir.to_path_buf();
-        let scan_dir = dir_rel.to_string();
-        let scan_ignore = base_ignore.clone();
-        let scan_cancel = cancel.cloned();
-        let scan_progress = progress.cloned();
-        let scan_root_name = root.name.clone();
-        let scan_res = tokio::task::spawn_blocking(move || {
-            scan_local_subtree_checked_with_progress(
-                &scan_root_dir,
-                &scan_dir,
-                &scan_ignore,
-                Some(&unit_tracked_rels),
-                trust_inodes,
-                scan_cancel.as_ref(),
-                |p| {
-                    if p.dirs_scanned > 0 && p.dirs_scanned % 250 == 0 {
-                        emit_progress(
-                            scan_progress.as_ref(),
-                            format!(
-                                "Checking local changes in '{}/{}' ({} folders)",
-                                scan_root_name, scan_dir, p.dirs_scanned
-                            ),
-                            Some(p.dirs_scanned),
-                            None,
-                        );
+            let scan_root_dir = root_dir.to_path_buf();
+            let scan_dir = dir_rel.to_string();
+            let scan_ignore = base_ignore.clone();
+            let scan_store = Arc::clone(&self.store);
+            let scan_root_id = root.id;
+            let scan_cancel = cancel.cloned();
+            let scan_progress = progress.cloned();
+            let scan_root_name = root.name.clone();
+            let scan_res = tokio::task::spawn_blocking(move || {
+                let is_in_unit = |rel: &str| {
+                    rel == scan_dir
+                        || (rel.len() > scan_dir.len()
+                            && rel.starts_with(&scan_dir)
+                            && rel.as_bytes()[scan_dir.len()] == b'/')
+                };
+                let is_tracked = |rel: &str| {
+                    if is_in_unit(rel) {
+                        unit_tracked_rels.contains(rel)
+                    } else {
+                        scan_store
+                            .get_tracked_item_by_rel_path(scan_root_id, rel)
+                            .ok()
+                            .flatten()
+                            .is_some()
                     }
-                },
-            )
+                };
+                let existing_remote_name = |rel: &str| {
+                    let map = unit_remote_names.as_ref()?;
+                    if is_in_unit(rel) {
+                        map.get(rel).cloned()
+                    } else {
+                        scan_store
+                            .get_tracked_item_remote_name_by_rel_path(scan_root_id, rel)
+                            .ok()
+                            .flatten()
+                    }
+                };
+                scan_local_subtree_checked_with_policy_and_lookup_and_progress(
+                    &scan_root_dir,
+                    &scan_dir,
+                    &scan_ignore,
+                    &is_tracked,
+                    &existing_remote_name,
+                    name_cfg,
+                    trust_inodes,
+                    scan_cancel.as_ref(),
+                    |p| {
+                        if p.dirs_scanned > 0 && p.dirs_scanned % 250 == 0 {
+                            emit_progress(
+                                scan_progress.as_ref(),
+                                format!(
+                                    "Checking local changes in '{}/{}' ({} folders)",
+                                    scan_root_name, scan_dir, p.dirs_scanned
+                                ),
+                                Some(p.dirs_scanned),
+                                None,
+                            );
+                        }
+                    },
+                )
+            })
+            .await
+            .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))?;
+            let scan_out = match scan_res {
+                Ok(out) => out,
+                Err(ReconcileError::Io(ref io_err))
+                    if matches!(
+                        io_err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    tracing::info!(
+                        root = %root.name,
+                        dir_rel,
+                        "local subtree vanished during backup scan; treating as empty for this pass"
+                    );
+                    LocalScanOutput::default()
+                }
+                Err(err) => return Err(err),
+            };
+            check_cancelled(cancel)?;
+
+            if !scan_out.unreadable_prefixes.is_empty() {
+                log_unreadable_scan_prefixes(&self.store, root.id, &scan_out.unreadable_prefixes);
+            }
+            let unit_existing_rejected = self
+                .store
+                .list_rejected_uploads_by_prefix(root.id, dir_rel)?;
+            let unit_case_collisions = self.sync_scan_warnings(
+                root.id,
+                &unit_existing_rejected,
+                &scan_out.case_collisions,
+                &scan_out.invalid_names,
+            )?;
+            drop(unit_existing_rejected);
+
+            let mut totals = SyncRunTotals {
+                actions_executed: pre_untracked,
+                ..Default::default()
+            };
+            let rep = self
+                .reconcile_backup_unit_slice_with_scope_inner(
+                    root,
+                    root_dir,
+                    trust_inodes,
+                    base_ignore,
+                    None,
+                    unit_baseline,
+                    scan_out.entries,
+                    &scan_out.unreadable_prefixes,
+                    FolderMapScope::PrefixAndAncestors(dir_rel),
+                    RejectedScope::Prefix(dir_rel),
+                    unit_case_collisions,
+                    remaining_delete_budget,
+                    None,
+                    yield_probe,
+                    cancel,
+                    progress,
+                )
+                .await?;
+            if let Some(breaker) = totals.add_completed(rep) {
+                return Ok(breaker);
+            }
+            Ok(totals.into_report())
         })
         .await
-        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))?;
-        let scan_out = match scan_res {
-            Ok(out) => out,
-            Err(ReconcileError::Io(ref io_err))
-                if matches!(
-                    io_err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                tracing::info!(
-                    root = %root.name,
-                    dir_rel,
-                    "local subtree vanished during backup scan; treating as empty for this pass"
-                );
-                LocalScanOutput::default()
-            }
-            Err(err) => return Err(err),
-        };
-        check_cancelled(cancel)?;
-
-        if !scan_out.unreadable_prefixes.is_empty() {
-            log_unreadable_scan_prefixes(&self.store, root.id, &scan_out.unreadable_prefixes);
-        }
-        let unit_existing_rejected = self
-            .store
-            .list_rejected_uploads_by_prefix(root.id, dir_rel)?;
-        let unit_case_collisions = self.sync_scan_warnings(
-            root.id,
-            &unit_existing_rejected,
-            &scan_out.case_collisions,
-            &scan_out.invalid_names,
-        )?;
-        drop(unit_existing_rejected);
-
-        let mut totals = SyncRunTotals {
-            actions_executed: pre_untracked,
-            ..Default::default()
-        };
-        let rep = self
-            .reconcile_backup_unit_slice_with_scope_inner(
-                root,
-                root_dir,
-                trust_inodes,
-                base_ignore,
-                None,
-                unit_baseline,
-                scan_out.entries,
-                &scan_out.unreadable_prefixes,
-                FolderMapScope::PrefixAndAncestors(dir_rel),
-                RejectedScope::Prefix(dir_rel),
-                unit_case_collisions,
-                remaining_delete_budget,
-                None,
-                yield_probe,
-                cancel,
-                progress,
-            )
-            .await?;
-        if let Some(breaker) = totals.add_completed(rep) {
-            return Ok(breaker);
-        }
-        Ok(totals.into_report())
     }
 
     /// Ensures every strict ancestor folder of `rel_path` (e.g. `a`, `a/b` for `a/b/c`) exists on
@@ -1698,7 +1882,7 @@ impl SyncEngine {
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<(bool, SyncRunReport), ReconcileError> {
-        let norm = normalize_rel_path(rel_path);
+        let norm = normalize_local_rel_path(rel_path);
         let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
         if parts.len() <= 1 {
             return Ok((true, SyncRunReport::empty_completed()));
@@ -1715,6 +1899,7 @@ impl SyncEngine {
                     root,
                     root_dir,
                     &accum,
+                    None,
                     trust_inodes,
                     base_ignore,
                     remaining_delete_budget,
@@ -1751,6 +1936,7 @@ impl SyncEngine {
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
+        Box::pin(async move {
         check_cancelled(cancel)?;
         let mut combined: Vec<String> =
             Vec::with_capacity(dirty_prefixes.len() + shallow_dirs.len());
@@ -1759,7 +1945,9 @@ impl SyncEngine {
 
         if shallow_root_scan
             || combined.is_empty()
-            || combined.iter().any(|p| normalize_rel_path(p).is_empty())
+            || combined
+                .iter()
+                .any(|p| normalize_local_rel_path(p).is_empty())
         {
             return self
                 .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
@@ -1773,6 +1961,10 @@ impl SyncEngine {
         self.verify_sync_root_marker(root, &root_dir)?;
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
         let base_ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
+        let name_cfg = self.backup_scan_name_config(root);
+        let recovery_namemap_rejections = self
+            .flush_pending_namemap_parents_if_any(root, &root_dir, cancel)
+            .await?;
         let backup_delete_policy = self
             .store
             .get_root_backup_delete_policy(root.id)
@@ -1781,11 +1973,14 @@ impl SyncEngine {
         let mut remaining_delete_budget =
             StreamingDeleteBudget::new(self.resolve_root_delete_limit(root));
         let window_limit = self.backup_streaming_window_size.max(1);
-        let mut totals = SyncRunTotals::default();
+        let mut totals = SyncRunTotals {
+            uploads_rejected: recovery_namemap_rejections,
+            ..Default::default()
+        };
 
         for pfx in prefixes {
             check_cancelled(cancel)?;
-            let full_path = root_dir.join(&pfx);
+            let full_path = rel_path_to_local_path(&root_dir, &pfx);
             let os_path = to_os_fs_path(&full_path);
 
             match fs::symlink_metadata(&os_path) {
@@ -1920,12 +2115,14 @@ impl SyncEngine {
                         let probe_root = root_dir.clone();
                         let probe_dir = pfx.clone();
                         let probe_ignore = base_ignore.clone();
+                        let probe_name_cfg = self.backup_scan_name_config(root);
                         let probe_cancel = cancel.cloned();
                         let probe_res = tokio::task::spawn_blocking(move || {
                             probe_subtree_exceeds_limit(
                                 &probe_root,
                                 &probe_dir,
                                 &probe_ignore,
+                                probe_name_cfg,
                                 window_limit,
                                 probe_cancel.as_ref(),
                             )
@@ -1957,6 +2154,7 @@ impl SyncEngine {
                             root,
                             &root_dir,
                             &pfx,
+                            None,
                             trust_inodes,
                             &base_ignore,
                             &mut ephemeral_ckpt,
@@ -1996,9 +2194,76 @@ impl SyncEngine {
                         continue;
                     }
                     let name = pfx.rsplit_once('/').map(|(_, n)| n).unwrap_or(pfx.as_str());
-                    if validate_box_item_name(name).is_err() {
-                        continue;
-                    }
+                    let parent_rel = parent_rel_of(&pfx);
+                    let snap = if name_cfg.is_zero_overhead_skip() {
+                        if validate_box_item_name(name).is_err() {
+                            continue;
+                        }
+                        let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
+                        let (dev, ino) = extract_dev_ino(&full_path, &meta, trust_inodes);
+                        LocalSnapshotEntry {
+                            rel_path: pfx.clone(),
+                            name: name.to_string(),
+                            item_type: ItemType::File,
+                            size: meta.len(),
+                            mtime_ns,
+                            dev,
+                            ino,
+                            sha1: None,
+                            remote_name: None,
+                        }
+                    } else {
+                        let store_for_lookup = Arc::clone(&self.store);
+                        let mapped_rel_names =
+                            self.store.list_mapped_rel_paths_for_root(root.id)?;
+                        let root_id_for_lookup = root.id;
+                        let (_, parent_scan) =
+                            scan_local_direct_children_checked_with_policy_lookup(
+                                &root_dir,
+                                parent_rel,
+                                &base_ignore,
+                                &|rel| {
+                                    store_for_lookup
+                                        .get_tracked_item_by_rel_path(root_id_for_lookup, rel)
+                                        .ok()
+                                        .flatten()
+                                        .is_some()
+                                },
+                                &|rel| mapped_rel_names.get(rel).cloned(),
+                                name_cfg,
+                                trust_inodes,
+                            )?;
+                        if let Some(found) = parent_scan
+                            .entries
+                            .into_iter()
+                            .find(|e| e.rel_path == pfx && e.item_type == ItemType::File)
+                        {
+                            found
+                        } else {
+                            let existing_rej: Vec<RejectedUpload> = self
+                                .store
+                                .get_rejected_upload(root.id, &pfx)?
+                                .into_iter()
+                                .collect();
+                            let pfx_collisions: Vec<CaseCollisionWarning> = parent_scan
+                                .case_collisions
+                                .into_iter()
+                                .filter(|c| c.skipped_rel_path == pfx)
+                                .collect();
+                            let pfx_invalids: Vec<InvalidNameWarning> = parent_scan
+                                .invalid_names
+                                .into_iter()
+                                .filter(|i| i.skipped_rel_path == pfx)
+                                .collect();
+                            totals.case_collisions_skipped += self.sync_scan_warnings(
+                                root.id,
+                                &existing_rej,
+                                &pfx_collisions,
+                                &pfx_invalids,
+                            )?;
+                            continue;
+                        }
+                    };
                     let (anc_ok, anc_rep) = self
                         .ensure_backup_ancestors_tracked(
                             root,
@@ -2017,24 +2282,11 @@ impl SyncEngine {
                     if !anc_ok {
                         continue;
                     }
-                    let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
-                    let (dev, ino) = extract_dev_ino(&full_path, &meta, trust_inodes);
-                    let snap = LocalSnapshotEntry {
-                        rel_path: pfx.clone(),
-                        name: name.to_string(),
-                        item_type: ItemType::File,
-                        size: meta.len(),
-                        mtime_ns,
-                        dev,
-                        ino,
-                        sha1: None,
-                    };
                     let unit_baseline: Vec<TrackedItem> = self
                         .store
                         .get_tracked_item_by_rel_path(root.id, &pfx)?
                         .into_iter()
                         .collect();
-                    let parent_rel = parent_rel_of(&pfx);
                     let folder_scope = if parent_rel.is_empty() {
                         FolderMapScope::None
                     } else {
@@ -2068,6 +2320,8 @@ impl SyncEngine {
 
         trim_allocator_heap_with_store(Some(&self.store));
         Ok(totals.into_report())
+        })
+        .await
     }
 
     /// Streams a huge (`> backup_streaming_window_size`) top-level `BackupUploadOnly` directory
@@ -2081,6 +2335,7 @@ impl SyncEngine {
         root: &SyncRoot,
         root_dir: &Path,
         top_dir: &str,
+        top_dir_remote_name: Option<String>,
         trust_inodes: bool,
         base_ignore: &IgnoreFilter,
         checkpoint: &mut BackupScanCheckpoint,
@@ -2090,8 +2345,44 @@ impl SyncEngine {
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
+        Box::pin(async move {
         check_cancelled(cancel)?;
         let window_limit = self.backup_streaming_window_size.max(1);
+        let name_cfg = self.backup_scan_name_config(root);
+        let resolved_top_dir_remote_name =
+            if top_dir_remote_name.is_some() || name_cfg.is_zero_overhead_skip() {
+                top_dir_remote_name
+            } else {
+                let parent_rel = parent_rel_of(top_dir);
+                let store_for_lookup = Arc::clone(&self.store);
+                let mapped_rel_names = self
+                    .store
+                    .list_mapped_rel_paths_for_root(root.id)
+                    .unwrap_or_default();
+                let root_id_for_lookup = root.id;
+                scan_local_direct_children_checked_with_policy_lookup(
+                    root_dir,
+                    parent_rel,
+                    base_ignore,
+                    &|rel| {
+                        store_for_lookup
+                            .get_tracked_item_by_rel_path(root_id_for_lookup, rel)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    },
+                    &|rel| mapped_rel_names.get(rel).cloned(),
+                    name_cfg,
+                    trust_inodes,
+                )
+                .ok()
+                .and_then(|(_, scan)| {
+                    scan.entries
+                        .into_iter()
+                        .find(|e| e.rel_path == top_dir && e.item_type == ItemType::Folder)
+                        .and_then(|e| e.remote_name)
+                })
+            };
         if checkpoint.active_unit.as_deref() != Some(top_dir) {
             checkpoint.active_unit = Some(top_dir.to_string());
             checkpoint.active_unit_dir_cursor = None;
@@ -2131,10 +2422,13 @@ impl SyncEngine {
             uploads_at_last_unit_hb: 0,
         };
         let top_parent_ignore = Arc::new(ignore_for_rel_prefix(root_dir, top_dir, base_ignore));
-        let mut dir_stack: Vec<(String, Arc<IgnoreFilter>)> =
-            vec![(top_dir.to_string(), top_parent_ignore)];
+        let mut dir_stack: Vec<(String, Option<String>, Arc<IgnoreFilter>)> = vec![(
+            top_dir.to_string(),
+            resolved_top_dir_remote_name,
+            top_parent_ignore,
+        )];
 
-        while let Some((dir_rel, parent_ignore)) = dir_stack.pop() {
+        while let Some((dir_rel, dir_remote_name, parent_ignore)) = dir_stack.pop() {
             if let Err(err) = check_cancelled(cancel) {
                 pipeline
                     .abort_and_flush_best_effort(self, ckpt_key, cancel)
@@ -2151,7 +2445,7 @@ impl SyncEngine {
                 continue;
             }
 
-            if !to_os_fs_path(&root_dir.join(&dir_rel)).is_dir() {
+            if !to_os_fs_path(&rel_path_to_local_path(root_dir, &dir_rel)).is_dir() {
                 if let Some(breaker) = self
                     .flush_coalesced_small_subtrees(
                         root,
@@ -2249,15 +2543,19 @@ impl SyncEngine {
                     SubtreeProbeResult::ExceedsLimit
                 } else {
                     let store_for_lookup = Arc::clone(&self.store);
+                    let mapped_rel_names =
+                        Arc::new(self.store.list_mapped_rel_paths_for_root(root.id)?);
                     let root_id_for_lookup = root.id;
                     let probe_root = root_dir.to_path_buf();
                     let probe_dir = dir_rel.clone();
+                    let probe_dir_rn = dir_remote_name.clone();
                     let probe_ignore = Arc::clone(&parent_ignore);
                     let probe_cancel = cancel.cloned();
                     match tokio::task::spawn_blocking(move || {
                         probe_or_scan_small_subtree_with_parent_ignore(
                             &probe_root,
                             &probe_dir,
+                            probe_dir_rn,
                             probe_ignore,
                             &|rel| {
                                 store_for_lookup
@@ -2266,6 +2564,8 @@ impl SyncEngine {
                                     .flatten()
                                     .is_some()
                             },
+                            &|rel| mapped_rel_names.get(rel).cloned(),
+                            name_cfg,
                             trust_inodes,
                             small_subtree_cap,
                             probe_cancel.as_ref(),
@@ -2470,12 +2770,13 @@ impl SyncEngine {
             // Split directory `dir_rel`: scan ONLY its immediate children (zero-extra-syscall
             // `.boxignore` detection reusing `parent_ignore` + lazy SQLite case-collision lookup).
             let store_for_lookup = Arc::clone(&self.store);
+            let mapped_rel_names = Arc::new(self.store.list_mapped_rel_paths_for_root(root.id)?);
             let root_id_for_lookup = root.id;
             let scan_root_dir = root_dir.to_path_buf();
             let scan_dir_rel = dir_rel.clone();
             let scan_parent_ignore = Arc::clone(&parent_ignore);
             let (dir_ignore, direct_scan) = match tokio::task::spawn_blocking(move || {
-                scan_local_direct_children_with_parent_ignore(
+                scan_local_direct_children_with_parent_ignore_and_policy(
                     &scan_root_dir,
                     &scan_dir_rel,
                     scan_parent_ignore,
@@ -2486,6 +2787,8 @@ impl SyncEngine {
                             .flatten()
                             .is_some()
                     },
+                    &|rel| mapped_rel_names.get(rel).cloned(),
+                    name_cfg,
                     trust_inodes,
                 )
             })
@@ -2561,15 +2864,15 @@ impl SyncEngine {
             }
 
             let mut dir_files: Vec<LocalSnapshotEntry> = Vec::new();
-            let mut local_subdirs: Vec<String> = Vec::new();
+            let mut local_subdirs: Vec<(String, Option<String>)> = Vec::new();
             for entry in direct_scan.entries {
                 match entry.item_type {
                     ItemType::File => dir_files.push(entry),
-                    ItemType::Folder => local_subdirs.push(entry.rel_path),
+                    ItemType::Folder => local_subdirs.push((entry.rel_path, entry.remote_name)),
                 }
             }
             dir_files.sort_by(|a, b| a.name.cmp(&b.name));
-            local_subdirs.sort_by(|a, b| cmp_rel_path_components(a, b));
+            local_subdirs.sort_by(|a, b| cmp_rel_path_components(&a.0, &b.0));
 
             if resume_action == BackupResumeDirAction::ProcessNormally {
                 // If `dir_rel` was previously tracked as a File (File -> Folder swap), drain
@@ -2599,6 +2902,7 @@ impl SyncEngine {
                         root,
                         root_dir,
                         &dir_rel,
+                        dir_remote_name.as_deref(),
                         trust_inodes,
                         base_ignore,
                         remaining_delete_budget,
@@ -2676,7 +2980,7 @@ impl SyncEngine {
                 // 3. Reconcile ignored or missing direct tracked subfolders BEFORE direct files
                 //    so Folder -> File type-swaps clear the remote Box folder before upload.
                 let local_subdir_set: HashSet<&str> =
-                    local_subdirs.iter().map(String::as_str).collect();
+                    local_subdirs.iter().map(|(p, _)| p.as_str()).collect();
                 let direct_tracked_subfolders = self
                     .store
                     .list_direct_tracked_subfolders(root.id, &dir_rel)?;
@@ -2691,7 +2995,7 @@ impl SyncEngine {
                     if dir_ignore.is_box_id_excluded(&sub.box_id)
                         || dir_ignore.should_ignore_local_dir_on_disk(
                             &sub.rel_path,
-                            &root_dir.join(&sub.rel_path),
+                            &rel_path_to_local_path(root_dir, &sub.rel_path),
                         )
                     {
                         let rep = match self
@@ -2852,8 +3156,8 @@ impl SyncEngine {
 
             // Push child subdirectories in reverse sorted order so `pop()` visits them in
             // strictly ascending component order, sharing `Arc<IgnoreFilter>` at O(1) cost.
-            for sub_rel in local_subdirs.into_iter().rev() {
-                dir_stack.push((sub_rel, Arc::clone(&dir_ignore)));
+            for (sub_rel, sub_rn) in local_subdirs.into_iter().rev() {
+                dir_stack.push((sub_rel, sub_rn, Arc::clone(&dir_ignore)));
             }
         }
 
@@ -2891,6 +3195,8 @@ impl SyncEngine {
         );
         *checkpoint = pipeline.durable_ckpt().clone();
         Ok(stream_state.totals.into_report())
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2910,177 +3216,182 @@ impl SyncEngine {
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<Option<SyncRunReport>, ReconcileError> {
-        if stream_state.pending_small.prefixes.is_empty() {
-            if force_save {
-                pipeline.advance_contiguous_cursor(self, ckpt_key, true)?;
+        Box::pin(async move {
+            if stream_state.pending_small.prefixes.is_empty() {
+                if force_save {
+                    pipeline
+                        .advance_contiguous_cursor(self, ckpt_key, true, cancel)
+                        .await?;
+                }
+                return Ok(None);
             }
-            return Ok(None);
-        }
 
-        let batch = std::mem::take(&mut stream_state.pending_small);
-        if !batch.unreadable_prefixes.is_empty() {
-            log_unreadable_scan_prefixes(&self.store, root.id, &batch.unreadable_prefixes);
-        }
-        let batch_case_collisions = if stream_state.root_may_have_rejected
-            || !batch.case_collisions.is_empty()
-            || !batch.invalid_names.is_empty()
-        {
-            if !batch.case_collisions.is_empty() || !batch.invalid_names.is_empty() {
-                stream_state.root_may_have_rejected = true;
+            let batch = std::mem::take(&mut stream_state.pending_small);
+            if !batch.unreadable_prefixes.is_empty() {
+                log_unreadable_scan_prefixes(&self.store, root.id, &batch.unreadable_prefixes);
             }
-            let mut existing_rejected = Vec::new();
-            if stream_state.root_may_have_rejected {
-                for pfx in &batch.prefixes {
-                    match self.store.list_rejected_uploads_by_prefix(root.id, pfx) {
-                        Ok(rows) => existing_rejected.extend(rows),
-                        Err(err) => {
-                            pipeline
-                                .abort_and_flush_best_effort(self, ckpt_key, cancel)
-                                .await;
-                            return Err(err.into());
+            let batch_case_collisions = if stream_state.root_may_have_rejected
+                || !batch.case_collisions.is_empty()
+                || !batch.invalid_names.is_empty()
+            {
+                if !batch.case_collisions.is_empty() || !batch.invalid_names.is_empty() {
+                    stream_state.root_may_have_rejected = true;
+                }
+                let mut existing_rejected = Vec::new();
+                if stream_state.root_may_have_rejected {
+                    for pfx in &batch.prefixes {
+                        match self.store.list_rejected_uploads_by_prefix(root.id, pfx) {
+                            Ok(rows) => existing_rejected.extend(rows),
+                            Err(err) => {
+                                pipeline
+                                    .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                                    .await;
+                                return Err(err.into());
+                            }
                         }
                     }
                 }
-            }
-            match self.sync_scan_warnings(
-                root.id,
-                &existing_rejected,
-                &batch.case_collisions,
-                &batch.invalid_names,
-            ) {
-                Ok(n) => n,
+                match self.sync_scan_warnings(
+                    root.id,
+                    &existing_rejected,
+                    &batch.case_collisions,
+                    &batch.invalid_names,
+                ) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        pipeline
+                            .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                            .await;
+                        return Err(err);
+                    }
+                }
+            } else {
+                0
+            };
+
+            let flush_yield_probe = pipeline.yield_probe.clone();
+            let mut heavy_sink = DeferredHeavySliceSink::default();
+            let rep = match self
+                .reconcile_backup_unit_slice_with_scope_inner(
+                    root,
+                    root_dir,
+                    trust_inodes,
+                    base_ignore,
+                    None,
+                    batch.baseline,
+                    batch.entries,
+                    &batch.unreadable_prefixes,
+                    FolderMapScope::MultiplePrefixes(&batch.prefixes),
+                    RejectedScope::MultiplePrefixes(&batch.prefixes),
+                    batch_case_collisions,
+                    remaining_delete_budget,
+                    Some(&mut heavy_sink),
+                    flush_yield_probe.as_ref(),
+                    cancel,
+                    progress,
+                )
+                .await
+            {
+                Ok(r) => r,
                 Err(err) => {
                     pipeline
                         .abort_and_flush_best_effort(self, ckpt_key, cancel)
                         .await;
                     return Err(err);
                 }
-            }
-        } else {
-            0
-        };
+            };
 
-        let flush_yield_probe = pipeline.yield_probe.clone();
-        let mut heavy_sink = DeferredHeavySliceSink::default();
-        let rep = match self
-            .reconcile_backup_unit_slice_with_scope_inner(
-                root,
-                root_dir,
-                trust_inodes,
-                base_ignore,
-                None,
-                batch.baseline,
-                batch.entries,
-                &batch.unreadable_prefixes,
-                FolderMapScope::MultiplePrefixes(&batch.prefixes),
-                RejectedScope::MultiplePrefixes(&batch.prefixes),
-                batch_case_collisions,
-                remaining_delete_budget,
-                Some(&mut heavy_sink),
-                flush_yield_probe.as_ref(),
-                cancel,
-                progress,
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
+            let batch_actions = match &rep {
+                SyncRunReport::Completed {
+                    actions_executed,
+                    uploads_rejected,
+                    case_collisions_skipped,
+                    ..
+                } => {
+                    if *uploads_rejected > 0 || *case_collisions_skipped > 0 {
+                        stream_state.root_may_have_rejected = true;
+                    }
+                    *actions_executed + batch.pre_untracked
+                }
+                SyncRunReport::CircuitBreakerTripped { .. } => 0,
+            };
+            stream_state.totals.actions_executed += batch.pre_untracked;
+            if let Some(breaker) = stream_state.totals.add_completed(rep) {
+                pipeline
+                    .abort_and_flush_best_effort(self, ckpt_key, cancel)
+                    .await;
+                return Ok(Some(breaker));
+            }
+
+            if flush_yield_probe
+                .as_ref()
+                .is_some_and(BackupYieldProbe::did_yield)
+            {
+                pipeline
+                    .yield_and_drain_in_flight(self, ckpt_key, cancel)
+                    .await?;
+                pipeline.take_totals_into(
+                    &mut stream_state.totals,
+                    &mut stream_state.root_may_have_rejected,
+                );
+                return Ok(None);
+            }
+
+            planned_ckpt.active_unit_dir_cursor = batch.last_dir_rel;
+            planned_ckpt.active_unit_cursor_children_pending = false;
+            planned_ckpt.active_flat_dir = None;
+            planned_ckpt.active_flat_file_cursor = None;
+            planned_ckpt.active_unit_uploads = stream_state.cumulative_unit_uploads();
+
+            if let Err(err) = pipeline
+                .enqueue_slice(
+                    self,
+                    ckpt_key,
+                    heavy_sink.tasks,
+                    Some(planned_ckpt.clone()),
+                    batch_actions,
+                    force_save,
+                    cancel,
+                    progress,
+                )
+                .await
+            {
                 pipeline
                     .abort_and_flush_best_effort(self, ckpt_key, cancel)
                     .await;
                 return Err(err);
             }
-        };
-
-        let batch_actions = match &rep {
-            SyncRunReport::Completed {
-                actions_executed,
-                uploads_rejected,
-                case_collisions_skipped,
-                ..
-            } => {
-                if *uploads_rejected > 0 || *case_collisions_skipped > 0 {
-                    stream_state.root_may_have_rejected = true;
-                }
-                *actions_executed + batch.pre_untracked
-            }
-            SyncRunReport::CircuitBreakerTripped { .. } => 0,
-        };
-        stream_state.totals.actions_executed += batch.pre_untracked;
-        if let Some(breaker) = stream_state.totals.add_completed(rep) {
-            pipeline
-                .abort_and_flush_best_effort(self, ckpt_key, cancel)
-                .await;
-            return Ok(Some(breaker));
-        }
-
-        if flush_yield_probe
-            .as_ref()
-            .is_some_and(BackupYieldProbe::did_yield)
-        {
-            pipeline
-                .yield_and_drain_in_flight(self, ckpt_key, cancel)
-                .await?;
             pipeline.take_totals_into(
                 &mut stream_state.totals,
                 &mut stream_state.root_may_have_rejected,
             );
-            return Ok(None);
-        }
+            planned_ckpt.active_unit_uploads = stream_state.cumulative_unit_uploads();
+            if batch_actions > 0 && force_save {
+                trim_allocator_heap_with_store(Some(&self.store));
+            }
 
-        planned_ckpt.active_unit_dir_cursor = batch.last_dir_rel;
-        planned_ckpt.active_unit_cursor_children_pending = false;
-        planned_ckpt.active_flat_dir = None;
-        planned_ckpt.active_flat_file_cursor = None;
-        planned_ckpt.active_unit_uploads = stream_state.cumulative_unit_uploads();
+            let unit_uploads_since_hb = stream_state
+                .totals
+                .uploads
+                .saturating_sub(stream_state.uploads_at_last_unit_hb);
+            let unit_hb_elapsed = stream_state.last_unit_heartbeat.elapsed();
+            if should_emit_upload_heartbeat(unit_uploads_since_hb, unit_hb_elapsed) {
+                let elapsed_secs = unit_hb_elapsed.as_secs_f64().max(0.001);
+                let rate = unit_uploads_since_hb as f64 / elapsed_secs;
+                tracing::info!(
+                    root = %root.name,
+                    unit = %top_dir,
+                    unit_uploads = stream_state.cumulative_unit_uploads(),
+                    files_per_sec = format_args!("{rate:.2}"),
+                    "streaming backup unit progress heartbeat"
+                );
+                stream_state.last_unit_heartbeat = std::time::Instant::now();
+                stream_state.uploads_at_last_unit_hb = stream_state.totals.uploads;
+            }
 
-        if let Err(err) = pipeline
-            .enqueue_slice(
-                self,
-                ckpt_key,
-                heavy_sink.tasks,
-                Some(planned_ckpt.clone()),
-                batch_actions,
-                force_save,
-                cancel,
-                progress,
-            )
-            .await
-        {
-            pipeline
-                .abort_and_flush_best_effort(self, ckpt_key, cancel)
-                .await;
-            return Err(err);
-        }
-        pipeline.take_totals_into(
-            &mut stream_state.totals,
-            &mut stream_state.root_may_have_rejected,
-        );
-        planned_ckpt.active_unit_uploads = stream_state.cumulative_unit_uploads();
-        if batch_actions > 0 && force_save {
-            trim_allocator_heap_with_store(Some(&self.store));
-        }
-
-        let unit_uploads_since_hb = stream_state
-            .totals
-            .uploads
-            .saturating_sub(stream_state.uploads_at_last_unit_hb);
-        let unit_hb_elapsed = stream_state.last_unit_heartbeat.elapsed();
-        if should_emit_upload_heartbeat(unit_uploads_since_hb, unit_hb_elapsed) {
-            let elapsed_secs = unit_hb_elapsed.as_secs_f64().max(0.001);
-            let rate = unit_uploads_since_hb as f64 / elapsed_secs;
-            tracing::info!(
-                root = %root.name,
-                unit = %top_dir,
-                unit_uploads = stream_state.cumulative_unit_uploads(),
-                files_per_sec = format_args!("{rate:.2}"),
-                "streaming backup unit progress heartbeat"
-            );
-            stream_state.last_unit_heartbeat = std::time::Instant::now();
-            stream_state.uploads_at_last_unit_hb = stream_state.totals.uploads;
-        }
-
-        Ok(None)
+            Ok(None)
+        })
+        .await
     }
 
     /// Ensures a split directory `dir_rel` exists on Box and in SQLite `tracked_items` before
@@ -3092,6 +3403,7 @@ impl SyncEngine {
         root: &SyncRoot,
         root_dir: &Path,
         dir_rel: &str,
+        known_remote_name: Option<&str>,
         trust_inodes: bool,
         base_ignore: &IgnoreFilter,
         remaining_delete_budget: &mut StreamingDeleteBudget,
@@ -3106,11 +3418,85 @@ impl SyncEngine {
             }
         }
 
-        let full_path = root_dir.join(dir_rel);
+        let full_path = rel_path_to_local_path(root_dir, dir_rel);
         let os_path = to_os_fs_path(&full_path);
         let meta = match fs::symlink_metadata(&os_path) {
             Ok(m) if m.is_dir() => m,
             _ => return Ok((None, SyncRunReport::empty_completed())),
+        };
+        let resolved_remote_name = if let Some(rn) = known_remote_name {
+            Some(rn.to_string())
+        } else {
+            let name_cfg = self.backup_scan_name_config(root);
+            if name_cfg.is_zero_overhead_skip() {
+                None
+            } else {
+                let parent_rel = parent_rel_of(dir_rel);
+                let store_for_lookup = Arc::clone(&self.store);
+                let mapped_rel_names = self.store.list_mapped_rel_paths_for_root(root.id)?;
+                let root_id_for_lookup = root.id;
+                let (_, parent_scan) = scan_local_direct_children_checked_with_policy_lookup(
+                    root_dir,
+                    parent_rel,
+                    base_ignore,
+                    &|rel| {
+                        store_for_lookup
+                            .get_tracked_item_by_rel_path(root_id_for_lookup, rel)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    },
+                    &|rel| mapped_rel_names.get(rel).cloned(),
+                    name_cfg,
+                    trust_inodes,
+                )?;
+                let Some(found) = parent_scan
+                    .entries
+                    .into_iter()
+                    .find(|e| e.rel_path == dir_rel && e.item_type == ItemType::Folder)
+                else {
+                    let existing_rej: Vec<RejectedUpload> = self
+                        .store
+                        .get_rejected_upload(root.id, dir_rel)?
+                        .into_iter()
+                        .collect();
+                    let dir_collisions: Vec<CaseCollisionWarning> = parent_scan
+                        .case_collisions
+                        .into_iter()
+                        .filter(|c| c.skipped_rel_path == dir_rel)
+                        .collect();
+                    let dir_invalids: Vec<InvalidNameWarning> = parent_scan
+                        .invalid_names
+                        .into_iter()
+                        .filter(|i| i.skipped_rel_path == dir_rel)
+                        .collect();
+                    let skipped = self.sync_scan_warnings(
+                        root.id,
+                        &existing_rej,
+                        &dir_collisions,
+                        &dir_invalids,
+                    )?;
+                    return Ok((
+                        None,
+                        SyncRunReport::Completed {
+                            actions_executed: 0,
+                            uploads: 0,
+                            downloads: 0,
+                            remote_moves: 0,
+                            local_moves: 0,
+                            remote_deletes: 0,
+                            local_deletes: 0,
+                            small_conflicts_resolved: 0,
+                            large_conflicts_flagged: 0,
+                            read_only_preserved: 0,
+                            read_only_restored: 0,
+                            uploads_rejected: 0,
+                            case_collisions_skipped: skipped,
+                        },
+                    ));
+                };
+                found.remote_name
+            }
         };
         let name = dir_rel
             .rsplit_once('/')
@@ -3128,6 +3514,7 @@ impl SyncEngine {
             dev,
             ino,
             sha1: None,
+            remote_name: resolved_remote_name,
         };
 
         // Defensive File -> Folder type-swap: delete old tracked File before creating Folder.
@@ -3296,6 +3683,24 @@ impl SyncEngine {
                     let removed = self
                         .store
                         .delete_tracked_items_by_prefix(root.id, dir_rel)?;
+                    let namemap_rejections = if root.sync_mode == SyncMode::BackupUploadOnly
+                        && tracked_folder.remote_name.is_some()
+                    {
+                        let parent_id = tracked_folder
+                            .parent_box_id
+                            .clone()
+                            .unwrap_or_else(|| root.box_folder_id.clone());
+                        let parent_rel = parent_rel_of(dir_rel).to_string();
+                        self.flush_dirty_namemap_parents(
+                            root.id,
+                            root_dir,
+                            BTreeMap::from([(parent_id, parent_rel)]),
+                            cancel,
+                        )
+                        .await?
+                    } else {
+                        0
+                    };
                     return Ok(SyncRunReport::Completed {
                         actions_executed: removed,
                         uploads: 0,
@@ -3308,7 +3713,7 @@ impl SyncEngine {
                         large_conflicts_flagged: 0,
                         read_only_preserved: 0,
                         read_only_restored: 0,
-                        uploads_rejected: 0,
+                        uploads_rejected: namemap_rejections,
                         case_collisions_skipped: 0,
                     });
                 }
@@ -3351,6 +3756,24 @@ impl SyncEngine {
                         let _ = self
                             .store
                             .delete_tracked_items_by_prefix(root.id, dir_rel)?;
+                        let namemap_rejections = if root.sync_mode == SyncMode::BackupUploadOnly
+                            && tracked_folder.remote_name.is_some()
+                        {
+                            let parent_id = tracked_folder
+                                .parent_box_id
+                                .clone()
+                                .unwrap_or_else(|| root.box_folder_id.clone());
+                            let parent_rel = parent_rel_of(dir_rel).to_string();
+                            self.flush_dirty_namemap_parents(
+                                root.id,
+                                root_dir,
+                                BTreeMap::from([(parent_id, parent_rel)]),
+                                cancel,
+                            )
+                            .await?
+                        } else {
+                            0
+                        };
                         remaining_delete_budget.record_deleted_folder(
                             dir_rel,
                             file_count,
@@ -3387,7 +3810,7 @@ impl SyncEngine {
                             large_conflicts_flagged: 0,
                             read_only_preserved: 0,
                             read_only_restored: 0,
-                            uploads_rejected: 0,
+                            uploads_rejected: namemap_rejections,
                             case_collisions_skipped: 0,
                         })
                     }
@@ -3398,6 +3821,24 @@ impl SyncEngine {
                 let removed = self
                     .store
                     .delete_tracked_items_by_prefix(root.id, dir_rel)?;
+                let namemap_rejections = if root.sync_mode == SyncMode::BackupUploadOnly
+                    && tracked_folder.remote_name.is_some()
+                {
+                    let parent_id = tracked_folder
+                        .parent_box_id
+                        .clone()
+                        .unwrap_or_else(|| root.box_folder_id.clone());
+                    let parent_rel = parent_rel_of(dir_rel).to_string();
+                    self.flush_dirty_namemap_parents(
+                        root.id,
+                        root_dir,
+                        BTreeMap::from([(parent_id, parent_rel)]),
+                        cancel,
+                    )
+                    .await?
+                } else {
+                    0
+                };
                 Ok(SyncRunReport::Completed {
                     actions_executed: removed,
                     uploads: 0,
@@ -3410,7 +3851,7 @@ impl SyncEngine {
                     large_conflicts_flagged: 0,
                     read_only_preserved: 0,
                     read_only_restored: 0,
-                    uploads_rejected: 0,
+                    uploads_rejected: namemap_rejections,
                     case_collisions_skipped: 0,
                 })
             }
@@ -3444,6 +3885,7 @@ impl SyncEngine {
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
+        Box::pin(async move {
         check_cancelled(cancel)?;
         let window_size = self
             .backup_streaming_window_size
@@ -3654,6 +4096,8 @@ impl SyncEngine {
         }
 
         Ok(totals.into_report())
+        })
+        .await
     }
 
     /// Reconciles and executes a single bounded unit or rolling-window slice for a
@@ -3718,436 +4162,469 @@ impl SyncEngine {
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
-        let backup_delete_policy = if root.sync_mode == SyncMode::BackupUploadOnly {
-            self.store
-                .get_root_backup_delete_policy(root.id)
-                .unwrap_or_default()
-        } else {
-            BackupDeletePolicy::MirrorWithGuard
-        };
-        let keep_deleted_on_box = root.sync_mode == SyncMode::BackupUploadOnly
-            && backup_delete_policy == BackupDeletePolicy::KeepOnBox;
-
-        let local_by_rel: HashMap<&str, &LocalSnapshotEntry> = unit_local
-            .iter()
-            .map(|e| (e.rel_path.as_str(), e))
-            .collect();
-        let baseline_by_rel: HashMap<&str, &TrackedItem> = unit_baseline
-            .iter()
-            .map(|b| (b.rel_path.as_str(), b))
-            .collect();
-
-        let mut scoped_baseline_by_id: HashMap<String, TrackedItem> = HashMap::new();
-        let mut scoped_local_by_rel: HashMap<String, LocalSnapshotEntry> = HashMap::new();
-        let mut missing_folders: Vec<&TrackedItem> = Vec::new();
-        let mut missing_or_modified_files: Vec<&TrackedItem> = Vec::new();
-
-        let mut sub_ignore_cache: HashMap<String, IgnoreFilter> = HashMap::new();
-        for base in &unit_baseline {
-            if !unreadable_prefixes.is_empty()
-                && is_equal_or_under_any_prefix(&base.rel_path, unreadable_prefixes)
-            {
-                continue;
-            }
-            let eff_ignore = if let Some(known) = known_dir_ignore {
-                known
+        Box::pin(async move {
+            let backup_delete_policy = if root.sync_mode == SyncMode::BackupUploadOnly {
+                self.store
+                    .get_root_backup_delete_policy(root.id)
+                    .unwrap_or_default()
             } else {
-                let parent_rel = base.rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-                if parent_rel.is_empty() {
-                    base_ignore
+                BackupDeletePolicy::MirrorWithGuard
+            };
+            let keep_deleted_on_box = root.sync_mode == SyncMode::BackupUploadOnly
+                && backup_delete_policy == BackupDeletePolicy::KeepOnBox;
+
+            let local_by_rel: HashMap<&str, &LocalSnapshotEntry> = unit_local
+                .iter()
+                .map(|e| (e.rel_path.as_str(), e))
+                .collect();
+            let baseline_by_rel: HashMap<&str, &TrackedItem> = unit_baseline
+                .iter()
+                .map(|b| (b.rel_path.as_str(), b))
+                .collect();
+
+            let mut scoped_baseline_by_id: HashMap<String, TrackedItem> = HashMap::new();
+            let mut scoped_local_by_rel: HashMap<String, LocalSnapshotEntry> = HashMap::new();
+            let mut missing_folders: Vec<&TrackedItem> = Vec::new();
+            let mut missing_or_modified_files: Vec<&TrackedItem> = Vec::new();
+
+            let mut sub_ignore_cache: HashMap<String, IgnoreFilter> = HashMap::new();
+            for base in &unit_baseline {
+                if !unreadable_prefixes.is_empty()
+                    && is_equal_or_under_any_prefix(&base.rel_path, unreadable_prefixes)
+                {
+                    continue;
+                }
+                let eff_ignore = if let Some(known) = known_dir_ignore {
+                    known
                 } else {
-                    sub_ignore_cache
-                        .entry(parent_rel.to_string())
-                        .or_insert_with(|| {
-                            ignore_for_rel_prefix(root_dir, &base.rel_path, base_ignore)
-                        })
-                }
-            };
-            let is_dir_item = base.item_type == ItemType::Folder;
-            if eff_ignore.is_box_id_excluded(&base.box_id)
-                || eff_ignore.should_ignore_local(&base.rel_path, is_dir_item)
-                || (!local_by_rel.contains_key(base.rel_path.as_str())
-                    && eff_ignore.skips_detected_python_conda_envs()
-                    && eff_ignore.should_ignore_local_with_disk_root(
-                        root_dir,
-                        &base.rel_path,
-                        is_dir_item,
-                    ))
-            {
-                scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
-                continue;
-            }
-            if let Some(loc) = local_by_rel.get(base.rel_path.as_str()) {
-                let unchanged_locally = base.item_type == loc.item_type
-                    && matches!(
-                        base.sync_state,
-                        SyncState::Synced | SyncState::ConflictPendingUser
-                    )
-                    && (base.item_type == ItemType::Folder
-                        || (base.size == loc.size as i64
-                            && base.local_mtime_ns == Some(loc.mtime_ns)));
-                if !unchanged_locally {
-                    scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
-                    scoped_local_by_rel.insert(loc.rel_path.clone(), (*loc).clone());
-                    if base.item_type == ItemType::File {
-                        missing_or_modified_files.push(base);
+                    let parent_rel = base.rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                    if parent_rel.is_empty() {
+                        base_ignore
                     } else {
-                        missing_folders.push(base);
+                        sub_ignore_cache
+                            .entry(parent_rel.to_string())
+                            .or_insert_with(|| {
+                                ignore_for_rel_prefix(root_dir, &base.rel_path, base_ignore)
+                            })
+                    }
+                };
+                let is_dir_item = base.item_type == ItemType::Folder;
+                if eff_ignore.is_box_id_excluded(&base.box_id)
+                    || eff_ignore.should_ignore_local(&base.rel_path, is_dir_item)
+                    || (!local_by_rel.contains_key(base.rel_path.as_str())
+                        && eff_ignore.skips_detected_python_conda_envs()
+                        && eff_ignore.should_ignore_local_with_disk_root(
+                            root_dir,
+                            &base.rel_path,
+                            is_dir_item,
+                        ))
+                {
+                    scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
+                    continue;
+                }
+                if let Some(loc) = local_by_rel.get(base.rel_path.as_str()) {
+                    let unchanged_locally = base.item_type == loc.item_type
+                        && matches!(
+                            base.sync_state,
+                            SyncState::Synced | SyncState::ConflictPendingUser
+                        )
+                        && (base.item_type == ItemType::Folder
+                            || (base.size == loc.size as i64
+                                && base.local_mtime_ns == Some(loc.mtime_ns)));
+                    if !unchanged_locally {
+                        scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
+                        scoped_local_by_rel.insert(loc.rel_path.clone(), (*loc).clone());
+                        if base.item_type == ItemType::File {
+                            missing_or_modified_files.push(base);
+                        } else {
+                            missing_folders.push(base);
+                        }
+                    }
+                } else {
+                    scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
+                    if !keep_deleted_on_box {
+                        match base.item_type {
+                            ItemType::Folder => missing_folders.push(base),
+                            ItemType::File => missing_or_modified_files.push(base),
+                        }
                     }
                 }
-            } else {
-                scoped_baseline_by_id.insert(base.box_id.clone(), base.clone());
-                if !keep_deleted_on_box {
-                    match base.item_type {
-                        ItemType::Folder => missing_folders.push(base),
-                        ItemType::File => missing_or_modified_files.push(base),
+            }
+            drop(local_by_rel);
+            drop(sub_ignore_cache);
+
+            for loc in unit_local {
+                if !baseline_by_rel.contains_key(loc.rel_path.as_str()) {
+                    scoped_local_by_rel.insert(loc.rel_path.clone(), loc);
+                }
+            }
+
+            if scoped_baseline_by_id.is_empty() && scoped_local_by_rel.is_empty() {
+                return Ok(SyncRunReport::Completed {
+                    actions_executed: 0,
+                    uploads: 0,
+                    downloads: 0,
+                    remote_moves: 0,
+                    local_moves: 0,
+                    remote_deletes: 0,
+                    local_deletes: 0,
+                    small_conflicts_resolved: 0,
+                    large_conflicts_flagged: 0,
+                    read_only_preserved: 0,
+                    read_only_restored: 0,
+                    uploads_rejected: 0,
+                    case_collisions_skipped,
+                });
+            }
+
+            let shared_sha1_cache: HashMap<String, Option<String>> = HashMap::new();
+            let mut scoped_baseline: Vec<TrackedItem> =
+                scoped_baseline_by_id.into_values().collect();
+            scoped_baseline.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            let mut scoped_local: Vec<LocalSnapshotEntry> =
+                scoped_local_by_rel.into_values().collect();
+            scoped_local.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+            let (pre_folder_moves, scoped_baseline, scoped_local, shared_sha1_cache) = self
+                .detect_folder_moves_blocking(
+                    root_dir,
+                    base_ignore,
+                    trust_inodes,
+                    scoped_baseline,
+                    scoped_local,
+                    shared_sha1_cache,
+                    cancel,
+                )
+                .await?;
+            let mut pre_moved_box_ids: HashSet<String> = HashSet::new();
+            for mv in &pre_folder_moves {
+                pre_moved_box_ids.insert(mv.folder_box_id.clone());
+                for (child_box_id, _) in &mv.matched_descendants {
+                    pre_moved_box_ids.insert(child_box_id.clone());
+                }
+            }
+
+            let mut remote_by_id: HashMap<String, RemoteSnapshotEntry> = HashMap::new();
+            let mut parent_listing_cache: HashMap<String, Vec<BoxEntry>> = HashMap::new();
+
+            if !pre_moved_box_ids.is_empty() {
+                for b in &scoped_baseline {
+                    if pre_moved_box_ids.contains(&b.box_id) {
+                        remote_by_id.insert(b.box_id.clone(), remote_snapshot_from_tracked(b));
                     }
                 }
             }
-        }
-        drop(local_by_rel);
-        drop(sub_ignore_cache);
 
-        for loc in unit_local {
-            if !baseline_by_rel.contains_key(loc.rel_path.as_str()) {
-                scoped_local_by_rel.insert(loc.rel_path.clone(), loc);
-            }
-        }
+            let unmatched_missing_folder_rels: Vec<String> = missing_folders
+                .iter()
+                .filter(|f| !pre_moved_box_ids.contains(&f.box_id))
+                .map(|f| f.rel_path.clone())
+                .collect();
+            let topmost_missing_folder_rels: Vec<String> =
+                coalesce_rel_prefixes(&unmatched_missing_folder_rels).unwrap_or_default();
+            let mut covered_folder_prefixes: Vec<String> = Vec::new();
 
-        if scoped_baseline_by_id.is_empty() && scoped_local_by_rel.is_empty() {
-            return Ok(SyncRunReport::Completed {
-                actions_executed: 0,
-                uploads: 0,
-                downloads: 0,
-                remote_moves: 0,
-                local_moves: 0,
-                remote_deletes: 0,
-                local_deletes: 0,
-                small_conflicts_resolved: 0,
-                large_conflicts_flagged: 0,
-                read_only_preserved: 0,
-                read_only_restored: 0,
-                uploads_rejected: 0,
-                case_collisions_skipped,
-            });
-        }
-
-        let shared_sha1_cache: HashMap<String, Option<String>> = HashMap::new();
-        let mut scoped_baseline: Vec<TrackedItem> = scoped_baseline_by_id.into_values().collect();
-        scoped_baseline.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-        let mut scoped_local: Vec<LocalSnapshotEntry> = scoped_local_by_rel.into_values().collect();
-        scoped_local.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-
-        let (pre_folder_moves, scoped_baseline, scoped_local, shared_sha1_cache) = self
-            .detect_folder_moves_blocking(
-                root_dir,
-                base_ignore,
-                trust_inodes,
-                scoped_baseline,
-                scoped_local,
-                shared_sha1_cache,
-                cancel,
-            )
-            .await?;
-        let mut pre_moved_box_ids: HashSet<String> = HashSet::new();
-        for mv in &pre_folder_moves {
-            pre_moved_box_ids.insert(mv.folder_box_id.clone());
-            for (child_box_id, _) in &mv.matched_descendants {
-                pre_moved_box_ids.insert(child_box_id.clone());
-            }
-        }
-
-        let mut remote_by_id: HashMap<String, RemoteSnapshotEntry> = HashMap::new();
-        let mut parent_listing_cache: HashMap<String, Vec<BoxEntry>> = HashMap::new();
-
-        if !pre_moved_box_ids.is_empty() {
-            for b in &scoped_baseline {
-                if pre_moved_box_ids.contains(&b.box_id) {
-                    remote_by_id.insert(b.box_id.clone(), remote_snapshot_from_tracked(b));
+            for (idx, rel) in topmost_missing_folder_rels.iter().enumerate() {
+                check_cancelled(cancel)?;
+                let Some(tracked) = baseline_by_rel.get(rel.as_str()).copied() else {
+                    continue;
+                };
+                emit_progress(
+                    progress,
+                    format!(
+                        "Checking removed folder ({}/{}): {rel}",
+                        idx + 1,
+                        topmost_missing_folder_rels.len()
+                    ),
+                    Some(idx + 1),
+                    Some(topmost_missing_folder_rels.len()),
+                );
+                match await_cancellable_api(cancel, self.client.get_folder_info(&tracked.box_id))
+                    .await
+                {
+                    Ok(entry) => {
+                        let is_active = entry.item_status.as_deref().is_none_or(|s| s == "active");
+                        if is_active {
+                            let pfx_ignore = ignore_for_rel_prefix(root_dir, rel, base_ignore);
+                            remote_by_id.insert(
+                                entry.id.clone(),
+                                RemoteSnapshotEntry {
+                                    box_id: entry.id.clone(),
+                                    parent_box_id: entry
+                                        .parent
+                                        .as_ref()
+                                        .map(|p| p.id.clone())
+                                        .or_else(|| tracked.parent_box_id.clone()),
+                                    rel_path: rel.clone(),
+                                    name: if tracked.remote_name.is_some() {
+                                        tracked.name.clone()
+                                    } else {
+                                        entry.name.clone()
+                                    },
+                                    item_type: ItemType::Folder,
+                                    size: 0,
+                                    sha1: None,
+                                    etag: entry.etag.clone(),
+                                    modified_at: entry.modified_at.clone(),
+                                    content_modified_at: entry.content_modified_at.clone(),
+                                },
+                            );
+                            let sub_entries = fetch_remote_subtrees_concurrent(
+                                &self.client,
+                                vec![(tracked.box_id.clone(), rel.clone())],
+                                &pfx_ignore,
+                                DEFAULT_REMOTE_CRAWL_CONCURRENCY,
+                                cancel,
+                                |_| {},
+                            )
+                            .await?;
+                            let remap_backup_entries = root.sync_mode == SyncMode::BackupUploadOnly
+                                && !self.backup_scan_name_config(root).is_zero_overhead_skip();
+                            let base_by_id: HashMap<&str, &TrackedItem> = if remap_backup_entries {
+                                scoped_baseline
+                                    .iter()
+                                    .map(|b| (b.box_id.as_str(), b))
+                                    .collect()
+                            } else {
+                                HashMap::new()
+                            };
+                            for mut sub in sub_entries {
+                                if remap_backup_entries {
+                                    if sub.item_type == ItemType::File
+                                        && is_reserved_namemap_filename(&sub.name)
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(b) = base_by_id.get(sub.box_id.as_str()) {
+                                        if sub.rel_path != b.rel_path {
+                                            sub.rel_path = b.rel_path.clone();
+                                            sub.name = b.name.clone();
+                                        }
+                                    }
+                                }
+                                remote_by_id.insert(sub.box_id.clone(), sub);
+                            }
+                        }
+                        covered_folder_prefixes.push(rel.clone());
+                    }
+                    Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {
+                        covered_folder_prefixes.push(rel.clone());
+                    }
+                    Err(err) => return Err(err),
                 }
             }
-        }
 
-        let unmatched_missing_folder_rels: Vec<String> = missing_folders
-            .iter()
-            .filter(|f| !pre_moved_box_ids.contains(&f.box_id))
-            .map(|f| f.rel_path.clone())
-            .collect();
-        let topmost_missing_folder_rels: Vec<String> =
-            coalesce_rel_prefixes(&unmatched_missing_folder_rels).unwrap_or_default();
-        let mut covered_folder_prefixes: Vec<String> = Vec::new();
+            let remaining_files: Vec<&TrackedItem> = missing_or_modified_files
+                .into_iter()
+                .filter(|f| {
+                    !pre_moved_box_ids.contains(&f.box_id)
+                        && !is_equal_or_under_any_prefix(&f.rel_path, &covered_folder_prefixes)
+                })
+                .collect();
+            let _ = self
+                .verify_changed_tracked_files_step3b(
+                    root,
+                    remaining_files,
+                    &baseline_by_rel,
+                    &scoped_local,
+                    &mut parent_listing_cache,
+                    &mut remote_by_id,
+                    false,
+                    cancel,
+                    progress,
+                )
+                .await?;
 
-        for (idx, rel) in topmost_missing_folder_rels.iter().enumerate() {
             check_cancelled(cancel)?;
-            let Some(tracked) = baseline_by_rel.get(rel.as_str()).copied() else {
-                continue;
-            };
-            emit_progress(
-                progress,
-                format!(
-                    "Checking removed folder ({}/{}): {rel}",
-                    idx + 1,
-                    topmost_missing_folder_rels.len()
-                ),
-                Some(idx + 1),
-                Some(topmost_missing_folder_rels.len()),
-            );
-            match await_cancellable_api(cancel, self.client.get_folder_info(&tracked.box_id)).await
-            {
-                Ok(entry) => {
-                    let is_active = entry.item_status.as_deref().is_none_or(|s| s == "active");
-                    if is_active {
-                        let pfx_ignore = ignore_for_rel_prefix(root_dir, rel, base_ignore);
-                        remote_by_id.insert(
-                            entry.id.clone(),
-                            RemoteSnapshotEntry {
-                                box_id: entry.id.clone(),
-                                parent_box_id: entry
-                                    .parent
-                                    .as_ref()
-                                    .map(|p| p.id.clone())
-                                    .or_else(|| tracked.parent_box_id.clone()),
-                                rel_path: rel.clone(),
-                                name: entry.name.clone(),
-                                item_type: ItemType::Folder,
-                                size: 0,
-                                sha1: None,
-                                etag: entry.etag.clone(),
-                                modified_at: entry.modified_at.clone(),
-                                content_modified_at: entry.content_modified_at.clone(),
-                            },
-                        );
-                        let sub_entries = fetch_remote_subtrees_concurrent(
-                            &self.client,
-                            vec![(tracked.box_id.clone(), rel.clone())],
-                            &pfx_ignore,
-                            DEFAULT_REMOTE_CRAWL_CONCURRENCY,
-                            cancel,
-                            |_| {},
-                        )
-                        .await?;
-                        for sub in sub_entries {
-                            remote_by_id.insert(sub.box_id.clone(), sub);
-                        }
-                    }
-                    covered_folder_prefixes.push(rel.clone());
-                }
-                Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {
-                    covered_folder_prefixes.push(rel.clone());
-                }
-                Err(err) => return Err(err),
-            }
-        }
+            drop(missing_folders);
+            drop(baseline_by_rel);
+            drop(unit_baseline);
+            drop(parent_listing_cache);
+            drop(pre_folder_moves);
+            drop(pre_moved_box_ids);
 
-        let remaining_files: Vec<&TrackedItem> = missing_or_modified_files
-            .into_iter()
-            .filter(|f| {
-                !pre_moved_box_ids.contains(&f.box_id)
-                    && !is_equal_or_under_any_prefix(&f.rel_path, &covered_folder_prefixes)
-            })
-            .collect();
-        let _ = self
-            .verify_changed_tracked_files_step3b(
-                root,
-                remaining_files,
-                &baseline_by_rel,
-                &scoped_local,
-                &mut parent_listing_cache,
-                &mut remote_by_id,
-                false,
-                cancel,
-                progress,
-            )
-            .await?;
+            let mut remote_entries: Vec<RemoteSnapshotEntry> = remote_by_id.into_values().collect();
+            remote_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-        check_cancelled(cancel)?;
-        drop(missing_folders);
-        drop(baseline_by_rel);
-        drop(unit_baseline);
-        drop(parent_listing_cache);
-        drop(pre_folder_moves);
-        drop(pre_moved_box_ids);
+            let mut effective_policy = self.policy.clone();
+            effective_policy.max_local_deletes_per_batch = remaining_delete_budget.remaining;
 
-        let mut remote_entries: Vec<RemoteSnapshotEntry> = remote_by_id.into_values().collect();
-        remote_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-
-        let mut effective_policy = self.policy.clone();
-        effective_policy.max_local_deletes_per_batch = remaining_delete_budget.remaining;
-
-        let (outcome, scoped_baseline, scoped_local_opt, remote_entries) = self
-            .reconcile_three_way_blocking_with_policy(
-                root.id,
-                root_dir,
-                trust_inodes,
-                scoped_baseline,
-                Some(scoped_local),
-                remote_entries,
-                shared_sha1_cache,
-                effective_policy,
-                cancel,
-            )
-            .await?;
-        let scoped_local = scoped_local_opt.unwrap_or_default();
-        let planned_delete_size_map: HashMap<String, u64> =
-            if !remaining_delete_budget.is_unlimited() {
-                if let ReconcileOutcome::Planned { ref actions } = outcome {
-                    let has_file_deletes = actions.iter().any(|a| {
-                        matches!(
-                            a,
-                            SyncAction::DeleteRemote {
-                                item_type: ItemType::File,
-                                ..
+            let (outcome, scoped_baseline, scoped_local_opt, remote_entries) = self
+                .reconcile_three_way_blocking_with_policy(
+                    root.id,
+                    root_dir,
+                    trust_inodes,
+                    scoped_baseline,
+                    Some(scoped_local),
+                    remote_entries,
+                    shared_sha1_cache,
+                    effective_policy,
+                    cancel,
+                )
+                .await?;
+            let scoped_local = scoped_local_opt.unwrap_or_default();
+            let planned_delete_size_map: HashMap<String, u64> =
+                if !remaining_delete_budget.is_unlimited() {
+                    if let ReconcileOutcome::Planned { ref actions } = outcome {
+                        let has_file_deletes = actions.iter().any(|a| {
+                            matches!(
+                                a,
+                                SyncAction::DeleteRemote {
+                                    item_type: ItemType::File,
+                                    ..
+                                }
+                            )
+                        });
+                        if has_file_deletes {
+                            let mut sizes: HashMap<String, u64> = remote_entries
+                                .iter()
+                                .filter(|r| r.item_type == ItemType::File)
+                                .map(|r| (r.rel_path.clone(), r.size))
+                                .collect();
+                            for b in &scoped_baseline {
+                                if b.item_type == ItemType::File {
+                                    sizes.insert(b.rel_path.clone(), b.size.max(0) as u64);
+                                }
                             }
-                        )
-                    });
-                    if has_file_deletes {
-                        let mut sizes: HashMap<String, u64> = remote_entries
-                            .iter()
-                            .filter(|r| r.item_type == ItemType::File)
-                            .map(|r| (r.rel_path.clone(), r.size))
-                            .collect();
-                        for b in &scoped_baseline {
-                            if b.item_type == ItemType::File {
-                                sizes.insert(b.rel_path.clone(), b.size.max(0) as u64);
-                            }
+                            sizes
+                        } else {
+                            HashMap::new()
                         }
-                        sizes
                     } else {
                         HashMap::new()
                     }
                 } else {
                     HashMap::new()
-                }
-            } else {
-                HashMap::new()
-            };
-        drop(scoped_baseline);
-        drop(remote_entries);
-
-        match outcome {
-            ReconcileOutcome::CircuitBreakerTripped {
-                sync_root_id: _,
-                detected_file_deletes,
-                total_bytes,
-                limit: _,
-                topmost_missing_prefixes,
-                folder_summaries,
-                sample_paths,
-            } => {
-                let configured_limit = remaining_delete_budget.configured_limit;
-                let cumulative_so_far = remaining_delete_budget.consumed();
-                let (merged_bytes, merged_summaries) =
-                    remaining_delete_budget.merge_into_trip_summary(total_bytes, folder_summaries);
-                Ok(self.record_circuit_breaker(
-                    root,
-                    cumulative_so_far + detected_file_deletes,
-                    cumulative_so_far,
-                    merged_bytes,
-                    configured_limit,
-                    topmost_missing_prefixes,
-                    merged_summaries,
-                    sample_paths,
-                ))
-            }
-            ReconcileOutcome::Planned { actions } => {
-                let rejected = if self.store.has_rejected_uploads_for_root(root.id)? {
-                    match rejected_scope {
-                        RejectedScope::Prefix(prefix) => self
-                            .store
-                            .list_rejected_uploads_by_prefix(root.id, prefix)?,
-                        RejectedScope::MultiplePrefixes(prefixes) => {
-                            let mut out = Vec::new();
-                            for prefix in prefixes {
-                                out.extend(
-                                    self.store
-                                        .list_rejected_uploads_by_prefix(root.id, prefix)?,
-                                );
-                            }
-                            out
-                        }
-                        RejectedScope::DirectChildrenOf("") => self
-                            .store
-                            .list_rejected_uploads_for_root(root.id)?
-                            .into_iter()
-                            .filter(|r| parent_rel_of(&r.rel_path).is_empty())
-                            .collect(),
-                        RejectedScope::DirectChildrenOf(dir_rel) => self
-                            .store
-                            .list_rejected_uploads_by_prefix(root.id, dir_rel)?
-                            .into_iter()
-                            .filter(|r| parent_rel_of(&r.rel_path) == dir_rel)
-                            .collect(),
-                    }
-                } else {
-                    Vec::new()
                 };
-                let filtered_actions = self.filter_unchanged_rejected_actions(
-                    root.id,
-                    &scoped_local,
-                    &rejected,
-                    actions,
-                )?;
-                drop(scoped_local);
-                drop(rejected);
-                if filtered_actions.is_empty() {
-                    return Ok(SyncRunReport::Completed {
-                        actions_executed: 0,
-                        uploads: 0,
-                        downloads: 0,
-                        remote_moves: 0,
-                        local_moves: 0,
-                        remote_deletes: 0,
-                        local_deletes: 0,
-                        small_conflicts_resolved: 0,
-                        large_conflicts_flagged: 0,
-                        read_only_preserved: 0,
-                        read_only_restored: 0,
-                        uploads_rejected: 0,
-                        case_collisions_skipped,
-                    });
-                }
-                let planned_deleted_files: Vec<(String, u64)> =
-                    if remaining_delete_budget.is_unlimited() {
-                        Vec::new()
-                    } else {
-                        filtered_actions
-                            .iter()
-                            .filter_map(|a| match a {
-                                SyncAction::DeleteRemote {
-                                    rel_path,
-                                    item_type: ItemType::File,
-                                    ..
-                                } => Some((
-                                    rel_path.clone(),
-                                    planned_delete_size_map.get(rel_path).copied().unwrap_or(0),
-                                )),
-                                _ => None,
-                            })
-                            .collect()
-                    };
-                drop(planned_delete_size_map);
-                trim_allocator_heap_with_store(Some(&self.store));
-                let report = self
-                    .execute_plan_with_hooks_scoped_and_heavy_sink(
+            drop(scoped_baseline);
+            drop(remote_entries);
+
+            match outcome {
+                ReconcileOutcome::CircuitBreakerTripped {
+                    sync_root_id: _,
+                    detected_file_deletes,
+                    total_bytes,
+                    limit: _,
+                    topmost_missing_prefixes,
+                    folder_summaries,
+                    sample_paths,
+                } => {
+                    let configured_limit = remaining_delete_budget.configured_limit;
+                    let cumulative_so_far = remaining_delete_budget.consumed();
+                    let (merged_bytes, merged_summaries) = remaining_delete_budget
+                        .merge_into_trip_summary(total_bytes, folder_summaries);
+                    Ok(self.record_circuit_breaker(
                         root,
-                        root_dir,
-                        trust_inodes,
-                        case_collisions_skipped,
-                        filtered_actions,
-                        folder_scope,
-                        deferred_heavy_sink,
-                        yield_probe,
-                        cancel,
-                        progress,
-                    )
-                    .await?;
-                if !yield_probe.is_some_and(BackupYieldProbe::did_yield) {
-                    remaining_delete_budget.record_deleted_files(&planned_deleted_files);
+                        cumulative_so_far + detected_file_deletes,
+                        cumulative_so_far,
+                        merged_bytes,
+                        configured_limit,
+                        topmost_missing_prefixes,
+                        merged_summaries,
+                        sample_paths,
+                    ))
                 }
-                trim_allocator_heap_with_store(Some(&self.store));
-                Ok(report)
+                ReconcileOutcome::Planned { actions } => {
+                    let rejected = if self.store.has_rejected_uploads_for_root(root.id)? {
+                        match rejected_scope {
+                            RejectedScope::Prefix(prefix) => self
+                                .store
+                                .list_rejected_uploads_by_prefix(root.id, prefix)?,
+                            RejectedScope::MultiplePrefixes(prefixes) => {
+                                let mut out = Vec::new();
+                                for prefix in prefixes {
+                                    out.extend(
+                                        self.store
+                                            .list_rejected_uploads_by_prefix(root.id, prefix)?,
+                                    );
+                                }
+                                out
+                            }
+                            RejectedScope::DirectChildrenOf("") => self
+                                .store
+                                .list_rejected_uploads_for_root(root.id)?
+                                .into_iter()
+                                .filter(|r| parent_rel_of(&r.rel_path).is_empty())
+                                .collect(),
+                            RejectedScope::DirectChildrenOf(dir_rel) => self
+                                .store
+                                .list_rejected_uploads_by_prefix(root.id, dir_rel)?
+                                .into_iter()
+                                .filter(|r| parent_rel_of(&r.rel_path) == dir_rel)
+                                .collect(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let filtered_actions = self.filter_unchanged_rejected_actions(
+                        root.id,
+                        &scoped_local,
+                        &rejected,
+                        actions,
+                    )?;
+                    drop(scoped_local);
+                    drop(rejected);
+                    if filtered_actions.is_empty() {
+                        return Ok(SyncRunReport::Completed {
+                            actions_executed: 0,
+                            uploads: 0,
+                            downloads: 0,
+                            remote_moves: 0,
+                            local_moves: 0,
+                            remote_deletes: 0,
+                            local_deletes: 0,
+                            small_conflicts_resolved: 0,
+                            large_conflicts_flagged: 0,
+                            read_only_preserved: 0,
+                            read_only_restored: 0,
+                            uploads_rejected: 0,
+                            case_collisions_skipped,
+                        });
+                    }
+                    let planned_deleted_files: Vec<(String, u64)> =
+                        if remaining_delete_budget.is_unlimited() {
+                            Vec::new()
+                        } else {
+                            filtered_actions
+                                .iter()
+                                .filter_map(|a| match a {
+                                    SyncAction::DeleteRemote {
+                                        rel_path,
+                                        item_type: ItemType::File,
+                                        ..
+                                    } => Some((
+                                        rel_path.clone(),
+                                        planned_delete_size_map.get(rel_path).copied().unwrap_or(0),
+                                    )),
+                                    _ => None,
+                                })
+                                .collect()
+                        };
+                    drop(planned_delete_size_map);
+                    trim_allocator_heap_with_store(Some(&self.store));
+                    let report = self
+                        .execute_plan_with_hooks_scoped_and_heavy_sink(
+                            root,
+                            root_dir,
+                            trust_inodes,
+                            case_collisions_skipped,
+                            filtered_actions,
+                            folder_scope,
+                            deferred_heavy_sink,
+                            yield_probe,
+                            cancel,
+                            progress,
+                        )
+                        .await?;
+                    if !yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                        remaining_delete_budget.record_deleted_files(&planned_deleted_files);
+                    }
+                    trim_allocator_heap_with_store(Some(&self.store));
+                    Ok(report)
+                }
             }
-        }
+        })
+        .await
     }
 }
 
@@ -4165,6 +4642,7 @@ mod tests {
             dev: None,
             ino: None,
             sha1: None,
+            remote_name: None,
         }
     }
 

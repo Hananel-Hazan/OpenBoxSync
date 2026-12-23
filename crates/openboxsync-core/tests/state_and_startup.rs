@@ -109,6 +109,7 @@ fn test_deselect_10k_rows_shrinks_sqlite_file_on_disk() {
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         })
         .collect();
 

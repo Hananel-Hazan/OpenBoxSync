@@ -76,6 +76,7 @@ Append `--json` to any command for machine-readable scripting output:
 ./OpenBoxSync-x86_64.AppImage roots set-priority <ID_OR_PATH> <high|normal|low>
 ./OpenBoxSync-x86_64.AppImage roots set-delete-policy <ID_OR_PATH|all> <mirror|smart|smart:MAX:PCT%|limit:N|unlimited|keep-on-box>
 ./OpenBoxSync-x86_64.AppImage roots set-oversized-policy <ID_OR_PATH_OR_NAME|all> <skip|split|split:SIZE> [--part-size <SIZE>] [--json]
+./OpenBoxSync-x86_64.AppImage roots set-name-policy <ID_OR_PATH_OR_NAME|all> <skip|safe-map> [--json]
 ./OpenBoxSync-x86_64.AppImage roots move <ID_OR_PATH> <NEW_DIR> [--as-override] [--no-move-files]
 ./OpenBoxSync-x86_64.AppImage roots remove <ID_OR_PATH> [--dirty-policy abort|upload|discard]
 ./OpenBoxSync-x86_64.AppImage deselect-subtree <PATH> [--root-id <ID>] [--dirty-policy abort|upload|discard]
@@ -132,6 +133,16 @@ By default (`skip`), files larger than your Box account's single-file upload lim
 - **Adaptive sizing & `0 B` temp disk usage:** Streams directly from the source file into `<name>.openboxsync-split/` on Box (`part_0001.bin`…, plain-text `RESTORE.txt`, and atomic last-uploaded `MANIFEST.json`). Part size adapts automatically to `<= 50%` of your Box account's live `max_upload_size` bounded to `[64 MiB, 25 GiB]` (optional `--part-size <SIZE>` override `>= 1 MiB`, auto-clamped to `<= 80%`), and steps down dynamically if a shared-folder owner enforces a tighter cap.
 - **Automatic & standalone recovery:** `openboxsync restore` automatically detects and streams committed `.openboxsync-split/` folders back into their original files with SHA-256 verification. Standalone `openboxsync restore-split` rejoins or `--verify-only` checks either a downloaded local `.openboxsync-split/` directory (no Box login or SQLite database needed) or a remote `box:<FOLDER_ID>`.
 - **Automatic retry on opt-in:** Switching a backup root from `skip` to `split` automatically clears prior `file_size_limit_exceeded` skips and invalidates affected backup checkpoints so oversized files are uploaded on the next scan.
+
+### Opt-In Safe Filename Mapping (`BackupUploadOnly` Roots)
+
+By default (`skip`), files and folders with Box-forbidden names (trailing spaces, newlines/control characters, backslashes, `> 255` characters) or case-only Linux sibling collisions (`report.pdf` and `Report.pdf` in the same directory) are skipped and logged. On read-only `BackupUploadOnly` roots only, you can opt into deterministic safe filename mapping via `openboxsync roots set-name-policy <ID|PATH|all> safe-map [--json]` (or the **Box-incompatible names** inline toggle inside **My Folders**; portable via `config export` / `config import`):
+
+- **Zero-clutter per-folder sidecar (`.openboxsync-namemap.json`):** Mapped items upload under deterministic Box-safe and Windows-NTFS-safe names (`<sanitized_stem>.obs-name-<8hex>[.<ext>]`), and OpenBoxSync writes a compact `schema_version: 1` `.openboxsync-namemap.json` sidecar **only** inside Box folders that contain `>= 1` mapped child item (normal folders receive zero extra files or API calls). When the last mapped child is removed, the sidecar is trashed automatically; existing non-OpenBoxSync user files named `.openboxsync-namemap.json` are never overwritten.
+- **Composes with oversized-file splitting:** When a mapped file is also larger than Box's upload limit on a root with `split` enabled, it is stored as `<mapped_name>.openboxsync-split/` and recorded under that split folder key in `.openboxsync-namemap.json`, so `openboxsync restore` both reassembles and restores the exact original filename in one pass.
+- **SQLite-free disaster recovery & cross-platform safety:** `openboxsync restore` automatically reads `.openboxsync-namemap.json` directly from Box (no SQLite state required), restores exact original filenames on Linux for trailing spaces, embedded newlines, and mixed-case siblings, strictly rejects path-traversal entries (`""`, `.`, `..`, `/`, `\0`), and falls back deterministically to the Box-safe name with an explicit warning for literal-backslash (`\`) names and Windows/case-insensitive NTFS incompatibilities.
+- **Automatic retry on opt-in & non-destructive revert:** Switching from `skip` to `safe-map` automatically clears prior `invalid_name` and `case_collision` rejections and selectively invalidates affected backup checkpoints so those files back up on the next scan. Switching back from `safe-map` to `skip` leaves already backed-up mapped items untouched.
+- **Scope boundary:** `safe-map` solves Box filename and case-sensitivity limits only. It does **not** bypass Box content-based `403 Security Filter` (WAF) upload blocks (which reject file payloads, not filenames) or raw non-UTF-8 POSIX byte filenames.
 
 ---
 

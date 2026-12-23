@@ -17,6 +17,7 @@ use openboxsync_core::ipc::{
     RootStatusSummary,
 };
 use openboxsync_core::paths::open_url_on_host;
+use openboxsync_core::safe_namemap::IncompatibleNamePolicy;
 use openboxsync_core::split_backup::OversizedFilePolicy;
 use openboxsync_core::transfers::format_human_bytes;
 use std::path::{Path, PathBuf};
@@ -843,6 +844,44 @@ fn render_mount_point_card(
                             part_size_bytes: None,
                         },
                     );
+                }
+            });
+
+            let current_name_policy = root
+                .incompatible_name_policy
+                .as_deref()
+                .and_then(IncompatibleNamePolicy::parse)
+                .unwrap_or(IncompatibleNamePolicy::Skip);
+            let is_safe_map = current_name_policy.is_safe_map();
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(24.0);
+                muted_text(ui, palette, "Box-incompatible names:");
+                if ui
+                    .add_enabled(
+                        !root_busy,
+                        egui::SelectableLabel::new(!is_safe_map, "Skip (default)"),
+                    )
+                    .on_hover_text(
+                        "Skip files and folders whose names Box rejects (trailing spaces, newlines, backslashes, > 255 chars) or mixed-case Linux siblings, and report them in Activity & Errors.",
+                    )
+                    .clicked()
+                    && is_safe_map
+                {
+                    bridge.set_incompatible_name_policy(root.id, IncompatibleNamePolicy::Skip);
+                }
+                if ui
+                    .add_enabled(
+                        !root_busy,
+                        egui::SelectableLabel::new(is_safe_map, "Safe-map"),
+                    )
+                    .on_hover_text(
+                        "Map Box-forbidden filenames (trailing spaces, newlines, backslashes, > 255 chars) and mixed-case Linux siblings to Box-safe names with a per-folder .openboxsync-namemap.json sidecar restored automatically by `openboxsync restore`. Note: Box content-based 403 security filter blocks are not filename issues.",
+                    )
+                    .clicked()
+                    && !is_safe_map
+                {
+                    bridge.set_incompatible_name_policy(root.id, IncompatibleNamePolicy::SafeMap);
                 }
             });
         }
@@ -3560,6 +3599,7 @@ mod tests {
             scan_priority: openboxsync_core::db::RootScanPriority::Normal,
             backup_delete_policy: None,
             oversized_file_policy: None,
+            incompatible_name_policy: None,
             backup_progress: None,
             excluded_rel_paths: vec!["ExcludedFolder".to_string()],
             excluded_box_ids: Vec::new(),

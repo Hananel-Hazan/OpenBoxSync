@@ -1333,6 +1333,15 @@ pub fn sweep_stale_rejected_uploads_sync_with_cursor(
         let local_path =
             openboxsync_core::platform::fs_safety::rel_path_to_local_path(root_dir, &row.rel_path);
         let os_path = openboxsync_core::platform::fs_safety::to_os_fs_path(&local_path);
+        let is_remote_reserved_sidecar_conflict = row.reason
+            == openboxsync_core::db::UploadRejectionReason::NameConflict
+            && row.size == 0
+            && row.mtime_ns == 0
+            && row
+                .rel_path
+                .rsplit('/')
+                .next()
+                .is_some_and(openboxsync_core::safe_namemap::is_reserved_namemap_filename);
         let is_stale = match std::fs::symlink_metadata(&os_path) {
             Err(e)
                 if matches!(
@@ -1340,7 +1349,7 @@ pub fn sweep_stale_rejected_uploads_sync_with_cursor(
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                 ) =>
             {
-                true
+                !is_remote_reserved_sidecar_conflict
             }
             Err(_) => false,
             Ok(meta) => match row.item_type {
@@ -1646,6 +1655,7 @@ mod tests {
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_str.clone()),
                 updated_at: now_str.clone(),
+                remote_name: None,
             });
         }
         store.bulk_upsert_tracked_items(&tracked).unwrap();
@@ -2162,6 +2172,43 @@ mod tests {
         let ok_remaining = store.list_rejected_uploads_for_root(root_ok.id).unwrap();
         assert_eq!(ok_remaining.len(), 1);
         assert_eq!(ok_remaining[0].rel_path, "unchanged_file.txt");
+
+        // Remote non-sidecar collision guard: a `NameConflict` row on `.openboxsync-namemap.json`
+        // with `size == 0 && mtime_ns == 0` represents a Box-side user file collision (not a local file),
+        // so `sweep_stale_rejected_uploads_sync` must NOT clear it on local `NotFound`, whereas a local
+        // case-variant `.OPENBOXSYNC-NAMEMAP.JSON` row with non-zero size/mtime DOES clear once removed!
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root_ok.id,
+                rel_path: "sub/.openboxsync-namemap.json".to_string(),
+                item_type: ItemType::File,
+                size: 0,
+                mtime_ns: 0,
+                reason: UploadRejectionReason::NameConflict,
+                message: "remote Box folder already has non-OpenBoxSync .openboxsync-namemap.json"
+                    .to_string(),
+            })
+            .unwrap();
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root_ok.id,
+                rel_path: "sub/.OPENBOXSYNC-NAMEMAP.JSON".to_string(),
+                item_type: ItemType::File,
+                size: 16,
+                mtime_ns: 42,
+                reason: UploadRejectionReason::NameConflict,
+                message: "local folder already contains .OPENBOXSYNC-NAMEMAP.JSON".to_string(),
+            })
+            .unwrap();
+        let cleared_sidecar = sweep_stale_rejected_uploads_sync(&store, &state_root, 200);
+        assert_eq!(cleared_sidecar, 1);
+        let ok_after_sidecar = store.list_rejected_uploads_for_root(root_ok.id).unwrap();
+        assert!(ok_after_sidecar
+            .iter()
+            .any(|r| r.rel_path == "sub/.openboxsync-namemap.json"));
+        assert!(!ok_after_sidecar
+            .iter()
+            .any(|r| r.rel_path == "sub/.OPENBOXSYNC-NAMEMAP.JSON"));
         let unmounted_remaining = store
             .list_rejected_uploads_for_root(root_unmounted.id)
             .unwrap();

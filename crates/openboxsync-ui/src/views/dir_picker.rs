@@ -687,6 +687,7 @@ mod tests {
             scan_priority: openboxsync_core::db::RootScanPriority::Normal,
             backup_delete_policy: None,
             oversized_file_policy: None,
+            incompatible_name_policy: None,
             backup_progress: None,
             excluded_rel_paths: Vec::new(),
             excluded_box_ids: Vec::new(),

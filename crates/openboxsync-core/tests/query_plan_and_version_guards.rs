@@ -248,6 +248,7 @@ fn test_25k_item_scale_badge_batch_prefix_lookup_and_folder_relocate_budgets() {
             sync_state: SyncState::Synced,
             last_synced_at: Some(now_s.clone()),
             updated_at: now_s.clone(),
+            remote_name: None,
         });
         for f in 0..100 {
             let file_rel = format!("{dir_rel}/report_{f:03}.csv");
@@ -268,6 +269,7 @@ fn test_25k_item_scale_badge_batch_prefix_lookup_and_folder_relocate_budgets() {
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_s.clone()),
                 updated_at: now_s.clone(),
+                remote_name: None,
             });
         }
     }
@@ -327,6 +329,7 @@ fn test_25k_item_scale_badge_batch_prefix_lookup_and_folder_relocate_budgets() {
             local_mtime_ns: None,
             local_dev: None,
             local_ino: None,
+            new_remote_name: None,
         })
         .unwrap();
     let reloc_ms = t_reloc.elapsed().as_millis();

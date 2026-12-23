@@ -3161,6 +3161,7 @@ async fn test_ten_thousand_file_skip_zero_regression_benchmark() {
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_str.clone()),
                 updated_at: now_str.clone(),
+                remote_name: None,
             });
         }
         // Insert all 10,000 files.
@@ -3210,6 +3211,7 @@ async fn test_ten_thousand_file_skip_zero_regression_benchmark() {
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_str.clone()),
                 updated_at: now_str.clone(),
+                remote_name: None,
             });
         }
     }

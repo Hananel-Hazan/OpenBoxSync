@@ -1085,15 +1085,44 @@ pub(crate) async fn upload_file_smart_with_activity_mode(
     config: &TransferConfig,
     log_activity_inline: bool,
 ) -> Result<(UploadOutcome, NewActivityEntry), TransferError> {
-    let file_name = Path::new(req.rel_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| {
-            TransferError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid relative path: {}", req.rel_path),
-            ))
-        })?;
+    upload_file_smart_with_box_name_and_activity_mode(
+        client,
+        store,
+        store_arc,
+        req,
+        None,
+        config,
+        log_activity_inline,
+    )
+    .await
+}
+
+/// Variant of [`upload_file_smart_with_activity_mode`] accepting an optional Box-safe filename
+/// override (used by opt-in `BackupUploadOnly` safe filename mapping so Box receives the safe
+/// mapped name while `req.rel_path` stays the exact local Linux path in SQLite and activity logs).
+pub(crate) async fn upload_file_smart_with_box_name_and_activity_mode(
+    client: &BoxApiClient,
+    store: &StateStore,
+    store_arc: Option<&Arc<StateStore>>,
+    req: &UploadRequest<'_>,
+    box_file_name_override: Option<&str>,
+    config: &TransferConfig,
+    log_activity_inline: bool,
+) -> Result<(UploadOutcome, NewActivityEntry), TransferError> {
+    let file_name = match box_file_name_override {
+        Some(name) if !name.is_empty() => name,
+        _ => req
+            .rel_path
+            .rsplit('/')
+            .next()
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| {
+                TransferError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid relative path: {}", req.rel_path),
+                ))
+            })?,
+    };
 
     let local_os_path = to_os_fs_path(req.local_path);
     let rel_path_owned = req.rel_path.to_string();

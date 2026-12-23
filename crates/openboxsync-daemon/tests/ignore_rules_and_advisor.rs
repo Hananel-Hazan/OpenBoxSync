@@ -110,6 +110,7 @@ fn make_tracked_item(
         sync_state: SyncState::Synced,
         last_synced_at: Some(now_s.to_string()),
         updated_at: now_s.to_string(),
+        remote_name: None,
     }
 }
 

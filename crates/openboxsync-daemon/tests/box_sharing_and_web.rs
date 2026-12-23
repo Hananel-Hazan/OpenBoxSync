@@ -106,6 +106,7 @@ fn seed_tracked_file(
             sync_state: SyncState::Synced,
             last_synced_at: Some("2026-12-01T12:00:00Z".to_string()),
             updated_at: "2026-12-01T12:00:00Z".to_string(),
+            remote_name: None,
         })
         .unwrap();
 }

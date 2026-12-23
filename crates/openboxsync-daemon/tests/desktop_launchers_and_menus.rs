@@ -381,6 +381,7 @@ async fn test_real_glib_gio_desktop_launchers_thunar_uca_six_item_menu_and_pytho
             sync_state: openboxsync_core::db::SyncState::Synced,
             last_synced_at: Some("2026-12-01T12:00:00Z".to_string()),
             updated_at: "2026-12-01T12:00:00Z".to_string(),
+            remote_name: None,
         })
         .unwrap();
     drop(store);

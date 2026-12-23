@@ -19,6 +19,7 @@ pub mod queue;
 pub mod recipe;
 pub mod reconciler;
 pub mod restore;
+pub mod safe_namemap;
 pub mod service;
 pub mod sharing;
 pub mod split_backup;

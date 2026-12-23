@@ -3676,6 +3676,17 @@ pub(super) fn build_root_summary_from_store(
     } else {
         None
     };
+    let incompatible_name_policy = if r.sync_mode == SyncMode::BackupUploadOnly {
+        Some(
+            store
+                .get_root_incompatible_name_policy(r.id)
+                .unwrap_or_default()
+                .as_meta_string()
+                .to_string(),
+        )
+    } else {
+        None
+    };
     let backup_progress = if matches!(
         r.sync_mode,
         SyncMode::BackupUploadOnly | SyncMode::LowFreqClone
@@ -3698,6 +3709,7 @@ pub(super) fn build_root_summary_from_store(
         scan_priority,
         backup_delete_policy,
         oversized_file_policy,
+        incompatible_name_policy,
         backup_progress,
         excluded_rel_paths,
         excluded_box_ids,

@@ -31,6 +31,7 @@ fn make_mock_items(sync_root_id: i64, prefix: &str, count: usize) -> Vec<Tracked
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         })
         .collect()
 }
@@ -232,6 +233,7 @@ fn test_count_and_list_all_tracked_items_by_state_across_roots() {
         sync_state: state,
         last_synced_at: None,
         updated_at: now.clone(),
+        remote_name: None,
     };
 
     store
@@ -407,6 +409,7 @@ fn test_enum_parse_errors_and_meta_exclusion_tracked_helpers() {
         sync_state: SyncState::Synced,
         last_synced_at: Some(now.clone()),
         updated_at: now.clone(),
+        remote_name: None,
     };
     let item_other = TrackedItem {
         box_id: "item-other".to_string(),
@@ -425,6 +428,7 @@ fn test_enum_parse_errors_and_meta_exclusion_tracked_helpers() {
         sync_state: SyncState::Synced,
         last_synced_at: Some(now.clone()),
         updated_at: now,
+        remote_name: None,
     };
     store
         .bulk_upsert_tracked_items(&[item_special.clone(), item_other])
@@ -526,6 +530,7 @@ fn test_tracked_prefix_folders_and_direct_children_queries() {
         sync_state: SyncState::Synced,
         last_synced_at: None,
         updated_at: format_utc(Utc::now()),
+        remote_name: None,
     };
 
     store
@@ -925,6 +930,7 @@ fn test_bounded_prefix_and_state_badge_queries_handle_sibling_prefixes_and_caps(
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         });
     }
     // Empty folder `only_dirs/sub` (folder row only, no file rows)
@@ -945,6 +951,7 @@ fn test_bounded_prefix_and_state_badge_queries_handle_sibling_prefixes_and_caps(
         sync_state: SyncState::Synced,
         last_synced_at: Some(now.clone()),
         updated_at: now.clone(),
+        remote_name: None,
     });
     // Sibling prefixes with pending/error states must NOT bleed into `proj`.
     for (id, rel, st) in [
@@ -973,6 +980,7 @@ fn test_bounded_prefix_and_state_badge_queries_handle_sibling_prefixes_and_caps(
             sync_state: st,
             last_synced_at: None,
             updated_at: now.clone(),
+            remote_name: None,
         });
     }
     store.bulk_upsert_tracked_items(&batch).unwrap();
@@ -1248,6 +1256,7 @@ fn test_relocate_tracked_folder_subtree_rewrites_unicode_descendants_exclusions_
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "fld-sub".to_string(),
@@ -1266,6 +1275,7 @@ fn test_relocate_tracked_folder_subtree_rewrites_unicode_descendants_exclusions_
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "f-he".to_string(),
@@ -1284,6 +1294,7 @@ fn test_relocate_tracked_folder_subtree_rewrites_unicode_descendants_exclusions_
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "fld-sibling".to_string(),
@@ -1302,6 +1313,7 @@ fn test_relocate_tracked_folder_subtree_rewrites_unicode_descendants_exclusions_
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now,
+                remote_name: None,
             },
         ])
         .unwrap();
@@ -1334,6 +1346,7 @@ fn test_relocate_tracked_folder_subtree_rewrites_unicode_descendants_exclusions_
             local_mtime_ns: Some(12345),
             local_dev: Some(2),
             local_ino: Some(99),
+            new_remote_name: None,
         })
         .unwrap();
     assert_eq!(rewritten, 3);
@@ -1384,6 +1397,7 @@ fn test_relocate_tracked_folder_subtree_rewrites_unicode_descendants_exclusions_
             local_mtime_ns: None,
             local_dev: None,
             local_ino: None,
+            new_remote_name: None,
         })
         .unwrap();
     let nested_fld = store.get_tracked_item_by_box_id("fld-he").unwrap().unwrap();
@@ -1434,6 +1448,7 @@ fn test_tracked_root_counts_triggers_and_disk_badge_batch_snapshot() {
             sync_state: SyncState::Synced,
             last_synced_at: Some(now_s.clone()),
             updated_at: now_s.clone(),
+            remote_name: None,
         },
         TrackedItem {
             box_id: "f-a1".to_string(),
@@ -1452,6 +1467,7 @@ fn test_tracked_root_counts_triggers_and_disk_badge_batch_snapshot() {
             sync_state: SyncState::Synced,
             last_synced_at: Some(now_s.clone()),
             updated_at: now_s.clone(),
+            remote_name: None,
         },
         TrackedItem {
             box_id: "f-b1".to_string(),
@@ -1470,6 +1486,7 @@ fn test_tracked_root_counts_triggers_and_disk_badge_batch_snapshot() {
             sync_state: SyncState::PendingUpload,
             last_synced_at: Some(now_s.clone()),
             updated_at: now_s.clone(),
+            remote_name: None,
         },
     ];
     store.bulk_upsert_tracked_items(&items).unwrap();
@@ -1558,6 +1575,7 @@ fn test_global_ignores_presets_non_destructive_untrack_and_noisy_folder_advisor(
         sync_state: SyncState::Synced,
         last_synced_at: Some(now_s.clone()),
         updated_at: now_s.clone(),
+        remote_name: None,
     };
 
     store
@@ -1788,6 +1806,7 @@ fn test_dedicated_readonly_wal_readers_never_block_behind_active_writer_and_hint
             sync_state: SyncState::Synced,
             last_synced_at: Some(now_s.clone()),
             updated_at: now_s.clone(),
+            remote_name: None,
         })
         .unwrap();
 

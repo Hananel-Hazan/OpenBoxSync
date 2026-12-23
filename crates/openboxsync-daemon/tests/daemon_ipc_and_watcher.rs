@@ -709,6 +709,7 @@ async fn test_inotify_subfolder_edit_uses_scoped_reconcile_without_listing_sibli
                 sync_state: openboxsync_core::db::SyncState::Synced,
                 last_synced_at: None,
                 updated_at: openboxsync_core::db::format_utc(Utc::now()),
+                remote_name: None,
             })
             .unwrap();
     }
@@ -1144,6 +1145,7 @@ async fn test_top_level_cross_folder_moves_use_shallow_scan_and_pair_without_cra
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         },
         TrackedItem {
             box_id: "fld-sibling".to_string(),
@@ -1162,6 +1164,7 @@ async fn test_top_level_cross_folder_moves_use_shallow_scan_and_pair_without_cra
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         },
         TrackedItem {
             box_id: "f-sib-keep".to_string(),
@@ -1180,6 +1183,7 @@ async fn test_top_level_cross_folder_moves_use_shallow_scan_and_pair_without_cra
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         },
     ];
 
@@ -1206,6 +1210,7 @@ async fn test_top_level_cross_folder_moves_use_shallow_scan_and_pair_without_cra
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         });
     }
     store.bulk_upsert_tracked_items(&tracked).unwrap();
@@ -1410,6 +1415,7 @@ async fn test_collaborated_403_move_rollback_notifies_suppresses_echo_and_copies
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "fld-archive".to_string(),
@@ -1428,6 +1434,7 @@ async fn test_collaborated_403_move_rollback_notifies_suppresses_echo_and_copies
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "f-shared-doc".to_string(),
@@ -1446,6 +1453,7 @@ async fn test_collaborated_403_move_rollback_notifies_suppresses_echo_and_copies
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now,
+                remote_name: None,
             },
         ])
         .unwrap();

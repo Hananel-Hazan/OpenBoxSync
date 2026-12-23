@@ -1,10 +1,144 @@
-use super::planner::{is_equal_or_under_any_prefix, is_strict_descendant_of, parent_rel_of};
+use super::planner::{
+    is_equal_or_under_any_prefix, is_strict_descendant_of, normalize_local_rel_path, parent_rel_of,
+};
 use super::scanner::{check_windows_incompatible_remote_path, ignore_for_rel_prefix};
 use super::*;
+use crate::safe_namemap::{
+    build_expected_namemap_entries, clear_pending_namemap_parents, encode_safe_box_name,
+    is_reserved_namemap_filename, load_pending_namemap_parents, record_pending_namemap_parents,
+    sync_box_folder_namemap, IncompatibleNamePolicy, SafeNameMapError, BACKUP_NAMEMAP_FILENAME,
+};
 use crate::split_backup::{
     split_folder_name_for, update_split_backup_manifest_after_rename, upload_split_backup,
     OversizedFilePolicy, SplitBackupError, SplitBackupUploadOutcome, SplitBackupUploadRequest,
 };
+use crate::transfers::upload_file_smart_with_box_name_and_activity_mode;
+
+fn reserved_namemap_conflict_message(rel_path: &str) -> String {
+    format!(
+        "Cannot back up '{rel_path}': filename '{BACKUP_NAMEMAP_FILENAME}' is reserved by OpenBoxSync safe filename mapping sidecars. Rename or ignore this file to clear the conflict."
+    )
+}
+
+/// Computes the optional Box-safe `remote_name` for creating, healing, or moving/renaming an item
+/// into `(target_parent_box_id, target_parent_rel)` on a `BackupUploadOnly` root.
+///
+/// Returns `Ok(None)` when `local_name` is Box-valid and non-colliding, `Ok(Some(safe_name))`
+/// when safe mapping is required (or preserves `existing_remote_name` when unchanged), or
+/// `Err(reason)` when `local_name` violates Box naming rules under `IncompatibleNamePolicy::Skip`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_backup_target_remote_name(
+    store: &StateStore,
+    root_id: i64,
+    root_dir: &Path,
+    target_parent_box_id: &str,
+    target_parent_rel: &str,
+    local_name: &str,
+    item_type: ItemType,
+    exclude_box_id: Option<&str>,
+    existing_local_name: Option<&str>,
+    existing_remote_name: Option<&str>,
+    name_policy: IncompatibleNamePolicy,
+) -> Result<Option<String>, String> {
+    let invalid_err = validate_box_item_name(local_name).err();
+    if let Some(err) = invalid_err {
+        if !name_policy.is_safe_map() {
+            if existing_local_name == Some(local_name) {
+                if let Some(prev_rn) = existing_remote_name {
+                    if validate_box_item_name(prev_rn).is_ok()
+                        && !is_reserved_namemap_filename(prev_rn)
+                    {
+                        return Ok(Some(prev_rn.to_string()));
+                    }
+                }
+            }
+            return Err(err.to_string());
+        }
+    }
+    if !name_policy.is_safe_map() && existing_remote_name.is_none() {
+        return Ok(None);
+    }
+
+    let local_lower = local_name.to_lowercase();
+    let parent_dir = if target_parent_rel.is_empty() {
+        root_dir.to_path_buf()
+    } else {
+        rel_path_to_local_path(root_dir, target_parent_rel)
+    };
+    let mut sibling_box_names_lower: HashSet<String> = HashSet::new();
+    let mut has_case_collision = false;
+
+    if let Ok(rd) = fs::read_dir(to_os_fs_path(&parent_dir)) {
+        for ent in rd.flatten() {
+            let fname_os = ent.file_name();
+            let Some(sib_name) = fname_os.to_str() else {
+                continue;
+            };
+            if sib_name == local_name || is_builtin_local_ignored_name(sib_name) {
+                continue;
+            }
+            if let Ok(ft) = ent.file_type() {
+                if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+                    continue;
+                }
+            }
+            if validate_box_item_name(sib_name).is_ok() {
+                let sib_lower = sib_name.to_lowercase();
+                if sib_lower == local_lower {
+                    has_case_collision = true;
+                }
+                sibling_box_names_lower.insert(sib_lower);
+            }
+        }
+    }
+
+    if invalid_err.is_some()
+        || has_case_collision
+        || existing_remote_name.is_some()
+        || name_policy.is_safe_map()
+    {
+        if let Ok(tracked_siblings) =
+            store.list_direct_tracked_children(root_id, target_parent_box_id, target_parent_rel)
+        {
+            for sib in tracked_siblings {
+                if exclude_box_id.is_some_and(|ex| sib.box_id == ex) {
+                    continue;
+                }
+                let eff_box = sib.remote_name.as_deref().unwrap_or(&sib.name);
+                let eff_lower = eff_box.to_lowercase();
+                if eff_lower == local_lower {
+                    has_case_collision = true;
+                }
+                sibling_box_names_lower.insert(eff_lower);
+            }
+        }
+    }
+
+    if invalid_err.is_none() && !has_case_collision {
+        return Ok(None);
+    }
+
+    if existing_local_name == Some(local_name) {
+        if let Some(prev_rn) = existing_remote_name {
+            if validate_box_item_name(prev_rn).is_ok()
+                && !is_reserved_namemap_filename(prev_rn)
+                && !sibling_box_names_lower.contains(&prev_rn.to_lowercase())
+            {
+                return Ok(Some(prev_rn.to_string()));
+            }
+        }
+    }
+
+    if !name_policy.is_safe_map() {
+        return Ok(None);
+    }
+
+    Ok(Some(encode_safe_box_name(
+        local_name,
+        item_type,
+        &sibling_box_names_lower,
+    )))
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum FolderMapScope<'a> {
@@ -58,7 +192,7 @@ pub(super) fn is_equal_or_under_any_prefix_ci(
     if prefixes_lower.is_empty() {
         return false;
     }
-    let norm_lower = normalize_rel_path(rel_path).to_ascii_lowercase();
+    let norm_lower = normalize_local_rel_path(rel_path).to_ascii_lowercase();
     if norm_lower.is_empty() {
         return false;
     }
@@ -84,6 +218,69 @@ enum ParentBoxResolution {
     },
 }
 
+/// Deduplicated, crash-safe tracker for parent Box folders whose `.openboxsync-namemap.json`
+/// sidecar needs synchronization.
+///
+/// Persists each newly-dirtied `(parent_box_id, parent_rel)` pair into SQLite `meta`
+/// (`pending_namemap_parents:<root_id>`) immediately on first observation — before mapped
+/// `TrackedItem` rows commit — so even a mid-batch `SIGKILL`, cancellation, or transient API
+/// error never loses a pending sidecar update while keeping at most 1 `meta` write per dirty
+/// parent per batch (`0` overhead when no mapped items are touched).
+pub(super) struct DirtyNameMapTracker {
+    root_id: i64,
+    dirty: BTreeMap<String, String>,
+    persisted: HashSet<String>,
+}
+
+impl DirtyNameMapTracker {
+    pub(super) fn new(root_id: i64) -> Self {
+        Self {
+            root_id,
+            dirty: BTreeMap::new(),
+            persisted: HashSet::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.dirty.is_empty()
+    }
+
+    pub(super) fn mark(&mut self, store: &StateStore, parent_box_id: String, parent_rel: String) {
+        let needs_persist = self.persisted.insert(parent_box_id.clone())
+            || self.dirty.get(&parent_box_id).map(String::as_str) != Some(parent_rel.as_str());
+        self.dirty.insert(parent_box_id.clone(), parent_rel.clone());
+        if needs_persist {
+            let _ =
+                record_pending_namemap_parents(store, self.root_id, &[(parent_box_id, parent_rel)]);
+        }
+    }
+
+    pub(super) fn remove_deleted_folder(&mut self, store: &StateStore, folder_box_id: &str) {
+        self.dirty.remove(folder_box_id);
+        if self.persisted.remove(folder_box_id) {
+            let _ =
+                clear_pending_namemap_parents(store, self.root_id, &[folder_box_id.to_string()]);
+        }
+    }
+
+    pub(super) fn persist_all_best_effort(&self, store: &StateStore) {
+        if !self.dirty.is_empty() {
+            let pairs: Vec<(String, String)> = self
+                .dirty
+                .iter()
+                .map(|(pid, rel)| (pid.clone(), rel.clone()))
+                .collect();
+            let _ = record_pending_namemap_parents(store, self.root_id, &pairs);
+        }
+    }
+
+    pub(super) fn take_all(&mut self) -> BTreeMap<String, String> {
+        self.persisted.clear();
+        std::mem::take(&mut self.dirty)
+    }
+}
+
 struct FolderAndMoveExecState {
     folder_id_map: HashMap<String, String>,
     rejected_folder_prefixes: Vec<(String, UploadRejectionReason, String)>,
@@ -94,6 +291,9 @@ struct FolderAndMoveExecState {
     batch_relocated_prefixes: Vec<(String, String)>,
     reverted_403_folder_prefixes: Vec<(String, String)>,
     recovered_403_box_ids: HashSet<String>,
+    name_policy: IncompatibleNamePolicy,
+    guard_reserved_namemap: bool,
+    dirty_namemap_parents: DirtyNameMapTracker,
     actions_executed: usize,
     downloads: usize,
     remote_move_count: usize,
@@ -208,14 +408,18 @@ async fn resolve_or_heal_parent_box_id(
     client: &BoxApiClient,
     store: &StateStore,
     root_id: i64,
+    sync_mode: SyncMode,
     root_box_folder_id: &str,
     root_dir: &Path,
     rel_path: &str,
     trust_inodes: bool,
+    name_policy: IncompatibleNamePolicy,
+    guard_reserved_namemap: bool,
     folder_id_map: &mut HashMap<String, String>,
     skipped_vanished_folder_prefixes: &mut Vec<String>,
     rejected_folder_prefixes: &mut Vec<(String, UploadRejectionReason, String)>,
     blocked_replacement_paths_lower: &HashSet<String>,
+    dirty_namemap_parents: &mut DirtyNameMapTracker,
     uploads_rejected: &mut usize,
     cancel: Option<&CancelSignal>,
 ) -> Result<ParentBoxResolution, ReconcileError> {
@@ -289,7 +493,7 @@ async fn resolve_or_heal_parent_box_id(
 
     // Local ancestors exist on disk: lazily hydrate from SQLite or heal missing ancestor folders
     // on Box shallowest-first so concurrent local directory churn never aborts the root.
-    let norm = normalize_rel_path(rel_path);
+    let norm = normalize_local_rel_path(rel_path);
     let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
     if parts.len() <= 1 {
         return Ok(ParentBoxResolution::Found(root_box_folder_id.to_string()));
@@ -378,9 +582,84 @@ async fn resolve_or_heal_parent_box_id(
         };
         let anc_mtime_ns = metadata_mtime_ns(&anc_meta).unwrap_or(0);
 
+        if guard_reserved_namemap && is_reserved_namemap_filename(segment) {
+            let warn_msg = reserved_namemap_conflict_message(&accum);
+            record_upload_rejection(
+                store,
+                root_id,
+                &accum,
+                ItemType::Folder,
+                0,
+                anc_mtime_ns,
+                UploadRejectionReason::NameConflict,
+                "name_conflict",
+                &warn_msg,
+            )?;
+            rejected_folder_prefixes.push((
+                accum.clone(),
+                UploadRejectionReason::NameConflict,
+                warn_msg,
+            ));
+            *uploads_rejected += 1;
+            return Ok(ParentBoxResolution::RejectedParent {
+                ancestor_prefix: accum,
+                reason: UploadRejectionReason::NameConflict,
+            });
+        }
+
+        let anc_parent_rel = parent_rel_of(&accum);
+        let anc_remote_name = if sync_mode == SyncMode::BackupUploadOnly
+            && (name_policy.is_safe_map() || validate_box_item_name(segment).is_err())
+        {
+            match resolve_backup_target_remote_name(
+                store,
+                root_id,
+                root_dir,
+                &current_parent,
+                anc_parent_rel,
+                segment,
+                ItemType::Folder,
+                None,
+                None,
+                None,
+                name_policy,
+            ) {
+                Ok(rn) => rn,
+                Err(invalid_reason) => {
+                    let warn_msg = format!(
+                        "Skipped '{accum}' because its name is unsupported by Box ({invalid_reason})"
+                    );
+                    record_upload_rejection(
+                        store,
+                        root_id,
+                        &accum,
+                        ItemType::Folder,
+                        0,
+                        anc_mtime_ns,
+                        UploadRejectionReason::InvalidName,
+                        "invalid_name",
+                        &warn_msg,
+                    )?;
+                    rejected_folder_prefixes.push((
+                        accum.clone(),
+                        UploadRejectionReason::InvalidName,
+                        warn_msg,
+                    ));
+                    *uploads_rejected += 1;
+                    return Ok(ParentBoxResolution::RejectedParent {
+                        ancestor_prefix: accum,
+                        reason: UploadRejectionReason::InvalidName,
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        let effective_box_segment = anc_remote_name.as_deref().unwrap_or(segment);
+
         let created = match await_cancellable_api(
             cancel,
-            create_or_adopt_remote_folder(client, &current_parent, segment),
+            create_or_adopt_remote_folder(client, &current_parent, effective_box_segment),
         )
         .await
         {
@@ -532,15 +811,23 @@ async fn resolve_or_heal_parent_box_id(
             Err(err) => return Err(err),
         };
 
-        let local_snap = snapshot_single_local_with_inodes(&anc_local, &accum, trust_inodes).ok();
-        store.upsert_tracked_item(&tracked_from_box_entry(
+        let mut local_snap =
+            snapshot_single_local_with_inodes(&anc_local, &accum, trust_inodes).ok();
+        if let Some(ref mut snap) = local_snap {
+            snap.remote_name = anc_remote_name.clone();
+        }
+        let tracked = tracked_from_box_entry(
             root_id,
             &created,
             &accum,
             local_snap.as_ref(),
             None,
             Some(&current_parent),
-        ))?;
+        );
+        if tracked.remote_name.is_some() {
+            dirty_namemap_parents.mark(store, current_parent.clone(), anc_parent_rel.to_string());
+        }
+        store.upsert_tracked_item(&tracked)?;
         folder_id_map.insert(accum.clone(), created.id.clone());
         current_parent = created.id;
     }
@@ -615,6 +902,197 @@ fn resolve_transfer_parent_or_skip_vanished(
 }
 
 impl SyncEngine {
+    /// Persists `dirty_parents` to SQLite crash-recovery metadata first, synchronizes each Box
+    /// folder's `.openboxsync-namemap.json` sidecar against current SQLite `tracked_items`, and
+    /// clears flushed parents. Returns the number of `NameConflict` rejections recorded when a
+    /// colliding local file or non-sidecar remote Box item prevents sidecar update.
+    pub(super) async fn flush_dirty_namemap_parents(
+        &self,
+        root_id: i64,
+        root_dir: &Path,
+        dirty_parents: BTreeMap<String, String>,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<usize, ReconcileError> {
+        Box::pin(async move {
+        if dirty_parents.is_empty() {
+            return Ok(0);
+        }
+        let pairs: Vec<(String, String)> = dirty_parents
+            .iter()
+            .map(|(pid, rel)| (pid.clone(), rel.clone()))
+            .collect();
+        record_pending_namemap_parents(&self.store, root_id, &pairs)?;
+
+        let mut sidecar_rejections = 0usize;
+        for (parent_box_id, fallback_parent_rel) in dirty_parents {
+            check_cancelled(cancel)?;
+            let parent_rel_path = if fallback_parent_rel.is_empty() {
+                fallback_parent_rel
+            } else {
+                self.store
+                    .get_tracked_item_by_box_id(&parent_box_id)?
+                    .map(|t| t.rel_path)
+                    .unwrap_or(fallback_parent_rel)
+            };
+            let sidecar_rel = if parent_rel_path.is_empty() {
+                BACKUP_NAMEMAP_FILENAME.to_string()
+            } else {
+                format!("{parent_rel_path}/{BACKUP_NAMEMAP_FILENAME}")
+            };
+            let expected = build_expected_namemap_entries(&self.store, root_id, &parent_box_id)?;
+            let parent_local_dir = if parent_rel_path.is_empty() {
+                root_dir.to_path_buf()
+            } else {
+                rel_path_to_local_path(root_dir, &parent_rel_path)
+            };
+            match sync_box_folder_namemap(
+                &self.client,
+                &parent_box_id,
+                Some(&parent_local_dir),
+                &parent_rel_path,
+                &expected,
+                cancel,
+            )
+            .await
+            {
+                Ok(_) => {
+                    clear_pending_namemap_parents(
+                        &self.store,
+                        root_id,
+                        std::slice::from_ref(&parent_box_id),
+                    )?;
+                    let _ = self.store.delete_rejected_upload(root_id, &sidecar_rel);
+                }
+                Err(SafeNameMapError::Cancelled) => return Err(ReconcileError::Cancelled),
+                Err(SafeNameMapError::Api(BoxApiError::NotFound(_))) => {
+                    // Parent Box folder was deleted concurrently; clear pending entry cleanly.
+                    clear_pending_namemap_parents(
+                        &self.store,
+                        root_id,
+                        std::slice::from_ref(&parent_box_id),
+                    )?;
+                    let _ = self.store.delete_rejected_upload(root_id, &sidecar_rel);
+                }
+                Err(SafeNameMapError::LocalSidecarCollision {
+                    dir_rel,
+                    colliding_name,
+                }) => {
+                    let collision_rel = if dir_rel.is_empty() {
+                        colliding_name
+                    } else {
+                        format!("{dir_rel}/{colliding_name}")
+                    };
+                    let local_sidecar = rel_path_to_local_path(root_dir, &collision_rel);
+                    let (item_type, size, mtime_ns) =
+                        fs::symlink_metadata(to_os_fs_path(&local_sidecar))
+                            .ok()
+                            .map(|m| {
+                                let is_dir = m.is_dir();
+                                (
+                                    if is_dir {
+                                        ItemType::Folder
+                                    } else {
+                                        ItemType::File
+                                    },
+                                    if is_dir { 0 } else { m.len() },
+                                    metadata_mtime_ns(&m).unwrap_or(0),
+                                )
+                            })
+                            .unwrap_or((ItemType::File, 0, 0));
+                    let warn_msg = reserved_namemap_conflict_message(&collision_rel);
+                    record_upload_rejection(
+                        &self.store,
+                        root_id,
+                        &collision_rel,
+                        item_type,
+                        size,
+                        mtime_ns,
+                        UploadRejectionReason::NameConflict,
+                        "name_conflict",
+                        &warn_msg,
+                    )?;
+                    sidecar_rejections += 1;
+                }
+                Err(SafeNameMapError::RemoteNonSidecarCollision { folder_id, detail }) => {
+                    if expected.is_empty() {
+                        // OpenBoxSync no longer needs a sidecar in this folder; stop retrying
+                        // while leaving the user's pre-existing Box file completely untouched.
+                        clear_pending_namemap_parents(
+                            &self.store,
+                            root_id,
+                            std::slice::from_ref(&parent_box_id),
+                        )?;
+                        let _ = self.store.delete_rejected_upload(root_id, &sidecar_rel);
+                    } else {
+                        let warn_msg = format!(
+                            "Cannot write OpenBoxSync name-map sidecar '{sidecar_rel}' in Box folder '{folder_id}': existing Box item is not a valid OpenBoxSync name map ({detail}); refusing to overwrite."
+                        );
+                        record_upload_rejection(
+                            &self.store,
+                            root_id,
+                            &sidecar_rel,
+                            ItemType::File,
+                            0,
+                            0,
+                            UploadRejectionReason::NameConflict,
+                            "name_conflict",
+                            &warn_msg,
+                        )?;
+                        sidecar_rejections += 1;
+                    }
+                }
+                Err(SafeNameMapError::Api(BoxApiError::Forbidden { message, .. })) => {
+                    let warn_msg = format!(
+                        "Cannot update OpenBoxSync name-map sidecar '{sidecar_rel}': Box folder is read-only (HTTP 403: {message})."
+                    );
+                    let _ = self.store.log_activity(&NewActivityEntry {
+                        level: ActivityLevel::Warn,
+                        category: "upload_rejected".to_string(),
+                        sync_root_id: Some(root_id),
+                        box_id: Some(parent_box_id.clone()),
+                        rel_path: Some(sidecar_rel),
+                        message: warn_msg,
+                        details_json: None,
+                    });
+                    clear_pending_namemap_parents(
+                        &self.store,
+                        root_id,
+                        std::slice::from_ref(&parent_box_id),
+                    )?;
+                }
+                Err(SafeNameMapError::Api(err)) => return Err(ReconcileError::Api(err)),
+                Err(SafeNameMapError::Db(err)) => return Err(ReconcileError::Db(err)),
+                Err(SafeNameMapError::Io(err)) => return Err(ReconcileError::Io(err)),
+                Err(SafeNameMapError::InvalidManifest(msg)) => {
+                    return Err(ReconcileError::Io(io::Error::other(msg)));
+                }
+            }
+        }
+        Ok(sidecar_rejections)
+        })
+        .await
+    }
+
+    /// Crash-recovery helper flushing any `pending_namemap_parents:<root_id>` left over by an
+    /// interrupted backup pass (`O(1)` single `meta` lookup — empty 99.999% of the time).
+    pub(super) async fn flush_pending_namemap_parents_if_any(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<usize, ReconcileError> {
+        if root.sync_mode != SyncMode::BackupUploadOnly {
+            return Ok(0);
+        }
+        let pending = load_pending_namemap_parents(&self.store, root.id)?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let map: BTreeMap<String, String> = pending.into_iter().collect();
+        self.flush_dirty_namemap_parents(root.id, root_dir, map, cancel)
+            .await
+    }
+
     pub(super) fn sync_scan_warnings(
         &self,
         sync_root_id: i64,
@@ -952,8 +1430,29 @@ impl SyncEngine {
         } else {
             OversizedFilePolicy::Skip
         };
+        let name_policy = if root.sync_mode == SyncMode::BackupUploadOnly {
+            self.store
+                .get_root_incompatible_name_policy(root.id)
+                .unwrap_or_default()
+        } else {
+            IncompatibleNamePolicy::Skip
+        };
+        let has_mapped_names = root.sync_mode == SyncMode::BackupUploadOnly
+            && self
+                .store
+                .has_mapped_names_for_root(root.id)
+                .unwrap_or(false);
+        let guard_reserved_namemap = root.sync_mode == SyncMode::BackupUploadOnly
+            && (name_policy.is_safe_map() || has_mapped_names);
         let actions = if root.sync_mode == SyncMode::BackupUploadOnly {
-            transform_actions_for_backup_upload_only(root_dir, trust_inodes, actions)
+            transform_actions_for_backup_upload_only(
+                &self.store,
+                root.id,
+                root_dir,
+                trust_inodes,
+                has_mapped_names,
+                actions,
+            )
         } else {
             actions
         };
@@ -1292,6 +1791,8 @@ impl SyncEngine {
 
         let mut rejected_folder_prefixes: Vec<(String, UploadRejectionReason, String)> = Vec::new();
         let mut blocked_replacement_paths_lower: HashSet<String> = HashSet::new();
+        let mut dirty_namemap_parents = DirtyNameMapTracker::new(root.id);
+        let mut deleted_folder_box_ids: HashSet<String> = HashSet::new();
 
         if !pre_replacement_deletes.is_empty() {
             check_cancelled(cancel)?;
@@ -1312,6 +1813,25 @@ impl SyncEngine {
                     etag,
                 } = action
                 {
+                    let deleted_mapped_parent = if root.sync_mode == SyncMode::BackupUploadOnly
+                        && self
+                            .store
+                            .has_mapped_names_for_root(root.id)
+                            .unwrap_or(false)
+                    {
+                        self.store
+                            .get_tracked_item_by_box_id(&box_id)?
+                            .filter(|t| t.remote_name.is_some())
+                            .map(|t| {
+                                (
+                                    t.parent_box_id
+                                        .unwrap_or_else(|| root.box_folder_id.clone()),
+                                    parent_rel_of(&rel_path).to_string(),
+                                )
+                            })
+                    } else {
+                        None
+                    };
                     let res = self
                         .delete_remote_item_or_split_backup(
                             root,
@@ -1324,6 +1844,11 @@ impl SyncEngine {
                         Ok(()) | Err(BoxApiError::NotFound(_)) => {
                             if item_type == ItemType::Folder {
                                 folder_id_map.remove(&rel_path);
+                                deleted_folder_box_ids.insert(box_id.clone());
+                                dirty_namemap_parents.remove_deleted_folder(&self.store, &box_id);
+                            }
+                            if let Some((pid, prel)) = deleted_mapped_parent {
+                                dirty_namemap_parents.mark(&self.store, pid, prel);
                             }
                             self.store.delete_tracked_item(&box_id)?;
                             remote_delete_count += 1;
@@ -1379,6 +1904,9 @@ impl SyncEngine {
             batch_relocated_prefixes: Vec::new(),
             reverted_403_folder_prefixes: Vec::new(),
             recovered_403_box_ids: HashSet::new(),
+            name_policy,
+            guard_reserved_namemap,
+            dirty_namemap_parents,
             actions_executed,
             downloads,
             remote_move_count,
@@ -1627,6 +2155,7 @@ impl SyncEngine {
             blocked_replacement_paths_lower,
             reverted_403_folder_prefixes,
             recovered_403_box_ids,
+            mut dirty_namemap_parents,
             actions_executed: fm_actions_executed,
             downloads: fm_downloads,
             remote_move_count: fm_remote_move_count,
@@ -1686,6 +2215,7 @@ impl SyncEngine {
                     sync_state: SyncState::ConflictPendingUser,
                     last_synced_at: None,
                     updated_at: format_utc(Utc::now()),
+                    remote_name: None,
                 });
                 item.sync_state = SyncState::ConflictPendingUser;
                 item.etag = remote.etag.clone().or(item.etag);
@@ -1717,6 +2247,22 @@ impl SyncEngine {
             match &mut action {
                 SyncAction::UploadFileVersion { box_id, local, .. } => {
                     if recovered_403_box_ids.contains(box_id) {
+                        continue;
+                    }
+                    if guard_reserved_namemap && is_reserved_namemap_filename(&local.name) {
+                        let warn_msg = reserved_namemap_conflict_message(&local.rel_path);
+                        record_upload_rejection(
+                            &self.store,
+                            root.id,
+                            &local.rel_path,
+                            ItemType::File,
+                            local.size,
+                            local.mtime_ns,
+                            UploadRejectionReason::NameConflict,
+                            "name_conflict",
+                            &warn_msg,
+                        )?;
+                        uploads_rejected += 1;
                         continue;
                     }
                     if is_equal_or_under_any_prefix(
@@ -1765,14 +2311,18 @@ impl SyncEngine {
                         &self.client,
                         &self.store,
                         root.id,
+                        root.sync_mode,
                         &root.box_folder_id,
                         root_dir,
                         &local.rel_path,
                         trust_inodes,
+                        name_policy,
+                        guard_reserved_namemap,
                         &mut folder_id_map,
                         &mut skipped_vanished_folder_prefixes,
                         &mut rejected_folder_prefixes,
                         &blocked_replacement_paths_lower,
+                        &mut dirty_namemap_parents,
                         &mut uploads_rejected,
                         cancel,
                     )
@@ -1804,6 +2354,22 @@ impl SyncEngine {
                     }
                 }
                 SyncAction::UploadNewFile { local } => {
+                    if guard_reserved_namemap && is_reserved_namemap_filename(&local.name) {
+                        let warn_msg = reserved_namemap_conflict_message(&local.rel_path);
+                        record_upload_rejection(
+                            &self.store,
+                            root.id,
+                            &local.rel_path,
+                            ItemType::File,
+                            local.size,
+                            local.mtime_ns,
+                            UploadRejectionReason::NameConflict,
+                            "name_conflict",
+                            &warn_msg,
+                        )?;
+                        uploads_rejected += 1;
+                        continue;
+                    }
                     if is_equal_or_under_any_prefix_ci(
                         &local.rel_path,
                         &blocked_replacement_paths_lower,
@@ -1850,14 +2416,18 @@ impl SyncEngine {
                         &self.client,
                         &self.store,
                         root.id,
+                        root.sync_mode,
                         &root.box_folder_id,
                         root_dir,
                         &local.rel_path,
                         trust_inodes,
+                        name_policy,
+                        guard_reserved_namemap,
                         &mut folder_id_map,
                         &mut skipped_vanished_folder_prefixes,
                         &mut rejected_folder_prefixes,
                         &blocked_replacement_paths_lower,
+                        &mut dirty_namemap_parents,
                         &mut uploads_rejected,
                         cancel,
                     )
@@ -2187,6 +2757,8 @@ impl SyncEngine {
                             trust_inodes,
                             local_write_hook.as_ref(),
                             oversized_policy,
+                            name_policy,
+                            guard_reserved_namemap,
                             Some(&cancel_c),
                             yield_probe_c.as_ref(),
                             action,
@@ -2250,17 +2822,26 @@ impl SyncEngine {
                         Ok(kind) => {
                             consecutive_outage_errors = 0;
                             match kind {
-                                TransferOutcomeKind::Uploaded => {
+                                TransferOutcomeKind::Uploaded {
+                                    namemap_dirty_parent,
+                                } => {
                                     uploads += 1;
                                     actions_executed += 1;
+                                    if let Some((pid, prel)) = namemap_dirty_parent {
+                                        dirty_namemap_parents.mark(&self.store, pid, prel);
+                                    }
                                 }
                                 TransferOutcomeKind::UploadedBatched {
                                     tracked,
                                     activity,
                                     clear_rejected_rel,
+                                    namemap_dirty_parent,
                                 } => {
                                     uploads += 1;
                                     actions_executed += 1;
+                                    if let Some((pid, prel)) = namemap_dirty_parent {
+                                        dirty_namemap_parents.mark(&self.store, pid, prel);
+                                    }
                                     pending_upload_items.push(*tracked);
                                     pending_upload_activities.push(*activity);
                                     if let Some(rej_rel) = clear_rejected_rel {
@@ -2365,8 +2946,13 @@ impl SyncEngine {
                                 TransferOutcomeKind::UploadRejected => {
                                     uploads_rejected += 1;
                                 }
-                                TransferOutcomeKind::AdoptedExisting => {
+                                TransferOutcomeKind::AdoptedExisting {
+                                    namemap_dirty_parent,
+                                } => {
                                     actions_executed += 1;
+                                    if let Some((pid, prel)) = namemap_dirty_parent {
+                                        dirty_namemap_parents.mark(&self.store, pid, prel);
+                                    }
                                 }
                                 TransferOutcomeKind::SkippedTransientLocal => {}
                                 TransferOutcomeKind::YieldedSplitBackup => {
@@ -2416,12 +3002,23 @@ impl SyncEngine {
             }
         }
         if saw_external_cancel || cancel.is_some_and(CancelSignal::is_cancelled) {
+            dirty_namemap_parents.persist_all_best_effort(&self.store);
             return Err(ReconcileError::Cancelled);
         }
         if let Some(err) = first_fatal_err {
+            dirty_namemap_parents.persist_all_best_effort(&self.store);
             return Err(err);
         }
         if saw_split_yield {
+            if !dirty_namemap_parents.is_empty() {
+                for del_fid in &deleted_folder_box_ids {
+                    dirty_namemap_parents.remove_deleted_folder(&self.store, del_fid);
+                }
+                let dirty_map = dirty_namemap_parents.take_all();
+                uploads_rejected += self
+                    .flush_dirty_namemap_parents(root.id, root_dir, dirty_map, cancel)
+                    .await?;
+            }
             return Ok(SyncRunReport::Completed {
                 actions_executed,
                 uploads,
@@ -2490,7 +3087,7 @@ impl SyncEngine {
             if let Ok(excls) = self.store.list_exclusion_rules(root.id) {
                 for ex in excls {
                     if ex.rule_type == ExclusionRuleType::RelPath {
-                        let norm = normalize_rel_path(&ex.pattern);
+                        let norm = normalize_local_rel_path(&ex.pattern);
                         if !norm.is_empty() {
                             protected_prefixes.push(norm);
                         }
@@ -2569,6 +3166,26 @@ impl SyncEngine {
                     continue;
                 }
 
+                let deleted_mapped_parent = if root.sync_mode == SyncMode::BackupUploadOnly
+                    && self
+                        .store
+                        .has_mapped_names_for_root(root.id)
+                        .unwrap_or(false)
+                {
+                    self.store
+                        .get_tracked_item_by_box_id(&folder_box_id)?
+                        .filter(|t| t.remote_name.is_some())
+                        .map(|t| {
+                            (
+                                t.parent_box_id
+                                    .unwrap_or_else(|| root.box_folder_id.clone()),
+                                parent_rel_of(&folder_rel).to_string(),
+                            )
+                        })
+                } else {
+                    None
+                };
+
                 emit_progress(
                     progress,
                     format!(
@@ -2584,6 +3201,17 @@ impl SyncEngine {
                     .await
                 {
                     Ok(()) | Err(BoxApiError::NotFound(_)) => {
+                        deleted_folder_box_ids.insert(folder_box_id.clone());
+                        dirty_namemap_parents.remove_deleted_folder(&self.store, &folder_box_id);
+                        for t in &tracked_under {
+                            if t.item_type == ItemType::Folder {
+                                deleted_folder_box_ids.insert(t.box_id.clone());
+                                dirty_namemap_parents.remove_deleted_folder(&self.store, &t.box_id);
+                            }
+                        }
+                        if let Some((pid, prel)) = deleted_mapped_parent {
+                            dirty_namemap_parents.mark(&self.store, pid, prel);
+                        }
                         let _ = self.store.deselect_subtree(root.id, &folder_rel)?;
                         let _ = self.store.delete_tracked_item(&folder_box_id)?;
                         let item_count = descendant_count + 1;
@@ -2651,6 +3279,25 @@ impl SyncEngine {
                         Some(idx + 1),
                         Some(total_remote_deletes),
                     );
+                    let deleted_mapped_parent = if root.sync_mode == SyncMode::BackupUploadOnly
+                        && self
+                            .store
+                            .has_mapped_names_for_root(root.id)
+                            .unwrap_or(false)
+                    {
+                        self.store
+                            .get_tracked_item_by_box_id(&box_id)?
+                            .filter(|t| t.remote_name.is_some())
+                            .map(|t| {
+                                (
+                                    t.parent_box_id
+                                        .unwrap_or_else(|| root.box_folder_id.clone()),
+                                    parent_rel_of(&rel_path).to_string(),
+                                )
+                            })
+                    } else {
+                        None
+                    };
                     let res = self
                         .delete_remote_item_or_split_backup(
                             root,
@@ -2661,6 +3308,13 @@ impl SyncEngine {
                         .await?;
                     match res {
                         Ok(()) | Err(BoxApiError::NotFound(_)) => {
+                            if item_type == ItemType::Folder {
+                                deleted_folder_box_ids.insert(box_id.clone());
+                                dirty_namemap_parents.remove_deleted_folder(&self.store, &box_id);
+                            }
+                            if let Some((pid, prel)) = deleted_mapped_parent {
+                                dirty_namemap_parents.mark(&self.store, pid, prel);
+                            }
                             self.store.delete_tracked_item(&box_id)?;
                             remote_delete_count += 1;
                             actions_executed += 1;
@@ -2838,6 +3492,16 @@ impl SyncEngine {
             }
         }
 
+        if !dirty_namemap_parents.is_empty() {
+            for del_fid in &deleted_folder_box_ids {
+                dirty_namemap_parents.remove_deleted_folder(&self.store, del_fid);
+            }
+            let dirty_map = dirty_namemap_parents.take_all();
+            uploads_rejected += self
+                .flush_dirty_namemap_parents(root.id, root_dir, dirty_map, cancel)
+                .await?;
+        }
+
         Ok(SyncRunReport::Completed {
             actions_executed,
             uploads,
@@ -2870,6 +3534,28 @@ impl SyncEngine {
         let mut ready_items = Vec::with_capacity(level_items.len());
         let mut skipped_folder_rejections: Vec<NewRejectedUpload> = Vec::new();
         for (rel_path, name, local) in level_items {
+            if state.guard_reserved_namemap && is_reserved_namemap_filename(&name) {
+                let warn_msg = reserved_namemap_conflict_message(&rel_path);
+                record_upload_rejection(
+                    &self.store,
+                    root.id,
+                    &rel_path,
+                    ItemType::Folder,
+                    0,
+                    local.mtime_ns,
+                    UploadRejectionReason::NameConflict,
+                    "name_conflict",
+                    &warn_msg,
+                )?;
+                state.rejected_folder_prefixes.push((
+                    rel_path,
+                    UploadRejectionReason::NameConflict,
+                    warn_msg,
+                ));
+                state.uploads_rejected += 1;
+                state.completed_create_remote += 1;
+                continue;
+            }
             if is_equal_or_under_any_prefix_ci(&rel_path, &state.blocked_replacement_paths_lower) {
                 state.completed_create_remote += 1;
                 continue;
@@ -2961,14 +3647,18 @@ impl SyncEngine {
                 &self.client,
                 &self.store,
                 root.id,
+                root.sync_mode,
                 &root.box_folder_id,
                 root_dir,
                 &rel_path,
                 trust_inodes,
+                state.name_policy,
+                state.guard_reserved_namemap,
                 &mut state.folder_id_map,
                 &mut state.skipped_vanished_folder_prefixes,
                 &mut state.rejected_folder_prefixes,
                 &state.blocked_replacement_paths_lower,
+                &mut state.dirty_namemap_parents,
                 &mut state.uploads_rejected,
                 cancel,
             )
@@ -3024,9 +3714,17 @@ impl SyncEngine {
                 let Some((rel_path, name, local, parent_id)) = pending_iter.next() else {
                     break;
                 };
+                let effective_box_name = local
+                    .remote_name
+                    .as_deref()
+                    .filter(|rn| *rn != name.as_str())
+                    .map(str::to_string)
+                    .unwrap_or(name);
                 let client = self.client.clone();
                 in_flight.push(async move {
-                    let res = create_or_adopt_remote_folder(&client, &parent_id, &name).await;
+                    let res =
+                        create_or_adopt_remote_folder(&client, &parent_id, &effective_box_name)
+                            .await;
                     (rel_path, local, parent_id, res)
                 });
             }
@@ -3114,14 +3812,22 @@ impl SyncEngine {
                     state
                         .folder_id_map
                         .insert(rel_path.clone(), entry.id.clone());
-                    pending_tracked_batch.push(tracked_from_box_entry(
+                    let tracked = tracked_from_box_entry(
                         root.id,
                         &entry,
                         &rel_path,
                         Some(&local),
                         None,
                         Some(&parent_id),
-                    ));
+                    );
+                    if tracked.remote_name.is_some() {
+                        state.dirty_namemap_parents.mark(
+                            &self.store,
+                            parent_id.clone(),
+                            parent_rel_of(&rel_path).to_string(),
+                        );
+                    }
+                    pending_tracked_batch.push(tracked);
                     state.actions_executed += 1;
                     if pending_tracked_batch.len() >= FOLDER_CREATE_DB_BATCH_SIZE {
                         self.store
@@ -3427,7 +4133,38 @@ impl SyncEngine {
             return Ok(());
         }
 
-        let local_snap = snapshot_single_local_with_inodes(&dst, &to_rel_path, trust_inodes).ok();
+        let mut local_snap =
+            snapshot_single_local_with_inodes(&dst, &to_rel_path, trust_inodes).ok();
+
+        if state.guard_reserved_namemap && is_reserved_namemap_filename(&new_name) {
+            let (sz, mt) = local_snap
+                .as_ref()
+                .map(|s| (s.size, s.mtime_ns))
+                .unwrap_or((0, 0));
+            let warn_msg = reserved_namemap_conflict_message(&to_rel_path);
+            record_upload_rejection(
+                &self.store,
+                root.id,
+                &to_rel_path,
+                item_type,
+                sz,
+                mt,
+                UploadRejectionReason::NameConflict,
+                "name_conflict",
+                &warn_msg,
+            )?;
+            if item_type == ItemType::Folder {
+                state.rejected_folder_prefixes.push((
+                    to_rel_path,
+                    UploadRejectionReason::NameConflict,
+                    warn_msg,
+                ));
+            } else {
+                state.recovered_403_box_ids.insert(box_id);
+            }
+            state.uploads_rejected += 1;
+            return Ok(());
+        }
 
         let split_rec_opt = if item_type == ItemType::File
             && root.sync_mode == SyncMode::BackupUploadOnly
@@ -3441,8 +4178,101 @@ impl SyncEngine {
             None
         };
 
+        let existing_tracked_before_move = if root.sync_mode == SyncMode::BackupUploadOnly
+            && (state.guard_reserved_namemap || split_rec_opt.is_some())
+        {
+            self.store.get_tracked_item_by_box_id(&box_id)?
+        } else {
+            None
+        };
+        let old_remote_name = existing_tracked_before_move
+            .as_ref()
+            .and_then(|t| t.remote_name.clone());
+        let old_local_name = existing_tracked_before_move
+            .as_ref()
+            .map(|t| t.name.clone());
+        let old_parent_rel = parent_rel_of(&from_rel_path).to_string();
+        let old_parent_box_id = existing_tracked_before_move
+            .as_ref()
+            .and_then(|t| t.parent_box_id.clone())
+            .or_else(|| {
+                resolve_parent_box_id(&from_rel_path, &root.box_folder_id, &state.folder_id_map)
+                    .ok()
+            })
+            .unwrap_or_else(|| root.box_folder_id.clone());
+
         if let Some(split_rec) = split_rec_opt {
-            let new_split_folder_name = split_folder_name_for(&new_name);
+            let new_parent_opt: Option<String> = match resolve_or_heal_parent_box_id(
+                &self.client,
+                &self.store,
+                root.id,
+                root.sync_mode,
+                &root.box_folder_id,
+                root_dir,
+                &to_rel_path,
+                trust_inodes,
+                state.name_policy,
+                state.guard_reserved_namemap,
+                &mut state.folder_id_map,
+                &mut state.skipped_vanished_folder_prefixes,
+                &mut state.rejected_folder_prefixes,
+                &state.blocked_replacement_paths_lower,
+                &mut state.dirty_namemap_parents,
+                &mut state.uploads_rejected,
+                cancel,
+            )
+            .await?
+            {
+                ParentBoxResolution::Found(pid) => Some(pid),
+                ParentBoxResolution::VanishedLocal => return Ok(()),
+                ParentBoxResolution::RejectedParent { .. } => None,
+            };
+
+            let target_parent_rel = parent_rel_of(&to_rel_path);
+            let target_remote_name = if let Some(ref target_parent_id) = new_parent_opt {
+                match resolve_backup_target_remote_name(
+                    &self.store,
+                    root.id,
+                    root_dir,
+                    target_parent_id,
+                    target_parent_rel,
+                    &new_name,
+                    ItemType::File,
+                    Some(&box_id),
+                    old_local_name.as_deref(),
+                    old_remote_name.as_deref(),
+                    state.name_policy,
+                ) {
+                    Ok(rn) => rn,
+                    Err(invalid_reason) => {
+                        let (sz, mt) = local_snap
+                            .as_ref()
+                            .map(|s| (s.size, s.mtime_ns))
+                            .unwrap_or((split_rec.total_size, 0));
+                        let warn_msg = format!(
+                            "Skipped moving split backup '{from_rel_path}' -> '{to_rel_path}' because its new name is unsupported by Box ({invalid_reason})"
+                        );
+                        record_upload_rejection(
+                            &self.store,
+                            root.id,
+                            &to_rel_path,
+                            ItemType::File,
+                            sz,
+                            mt,
+                            UploadRejectionReason::InvalidName,
+                            "invalid_name",
+                            &warn_msg,
+                        )?;
+                        state.recovered_403_box_ids.insert(box_id);
+                        state.uploads_rejected += 1;
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
+            };
+            let effective_box_target_name = target_remote_name.as_deref().unwrap_or(&new_name);
+            let new_split_folder_name = split_folder_name_for(effective_box_target_name);
             let dst_parent_dir = dst.parent().unwrap_or(root_dir);
             if has_local_sibling_ci_async(dst_parent_dir, &new_split_folder_name).await {
                 let (sz, mt) = local_snap
@@ -3467,28 +4297,6 @@ impl SyncEngine {
                 state.uploads_rejected += 1;
                 return Ok(());
             }
-
-            let new_parent_opt: Option<String> = match resolve_or_heal_parent_box_id(
-                &self.client,
-                &self.store,
-                root.id,
-                &root.box_folder_id,
-                root_dir,
-                &to_rel_path,
-                trust_inodes,
-                &mut state.folder_id_map,
-                &mut state.skipped_vanished_folder_prefixes,
-                &mut state.rejected_folder_prefixes,
-                &state.blocked_replacement_paths_lower,
-                &mut state.uploads_rejected,
-                cancel,
-            )
-            .await?
-            {
-                ParentBoxResolution::Found(pid) => Some(pid),
-                ParentBoxResolution::VanishedLocal => return Ok(()),
-                ParentBoxResolution::RejectedParent { .. } => None,
-            };
 
             let move_res = match new_parent_opt.as_deref() {
                 Some(target_parent_id) => {
@@ -3526,11 +4334,11 @@ impl SyncEngine {
                     .map_err(split_backup_error_to_reconcile_error)?;
 
                     let now = format_utc(Utc::now());
-                    let existing_tracked = self.store.get_tracked_item_by_box_id(&box_id)?;
+                    let existing_tracked = existing_tracked_before_move;
                     let updated_tracked = TrackedItem {
                         box_id: split_rec.split_folder_box_id.clone(),
                         sync_root_id: root.id,
-                        parent_box_id: Some(target_parent_id),
+                        parent_box_id: Some(target_parent_id.clone()),
                         item_type: ItemType::File,
                         rel_path: to_rel_path.clone(),
                         name: new_name.clone(),
@@ -3569,8 +4377,26 @@ impl SyncEngine {
                         sync_state: SyncState::Synced,
                         last_synced_at: Some(now.clone()),
                         updated_at: now,
+                        remote_name: target_remote_name.clone(),
                     };
+                    if old_remote_name.is_some() {
+                        state.dirty_namemap_parents.mark(
+                            &self.store,
+                            old_parent_box_id,
+                            old_parent_rel,
+                        );
+                    }
+                    if target_remote_name.is_some() {
+                        state.dirty_namemap_parents.mark(
+                            &self.store,
+                            target_parent_id,
+                            target_parent_rel.to_string(),
+                        );
+                    }
                     self.store.upsert_tracked_item(&updated_tracked)?;
+                    if old_remote_name.is_some() && target_remote_name.is_none() {
+                        self.store.refresh_mapped_names_hint();
+                    }
                     state.remote_move_count += 1;
                     state.actions_executed += 1;
                 }
@@ -3659,14 +4485,18 @@ impl SyncEngine {
             &self.client,
             &self.store,
             root.id,
+            root.sync_mode,
             &root.box_folder_id,
             root_dir,
             &to_rel_path,
             trust_inodes,
+            state.name_policy,
+            state.guard_reserved_namemap,
             &mut state.folder_id_map,
             &mut state.skipped_vanished_folder_prefixes,
             &mut state.rejected_folder_prefixes,
             &state.blocked_replacement_paths_lower,
+            &mut state.dirty_namemap_parents,
             &mut state.uploads_rejected,
             cancel,
         )
@@ -3682,6 +4512,66 @@ impl SyncEngine {
             ParentBoxResolution::RejectedParent { .. } => None,
         };
 
+        let target_parent_rel = parent_rel_of(&to_rel_path);
+        let target_remote_name = if root.sync_mode == SyncMode::BackupUploadOnly {
+            if let Some(ref target_parent_id) = new_parent_opt {
+                match resolve_backup_target_remote_name(
+                    &self.store,
+                    root.id,
+                    root_dir,
+                    target_parent_id,
+                    target_parent_rel,
+                    &new_name,
+                    item_type,
+                    Some(&box_id),
+                    old_local_name.as_deref(),
+                    old_remote_name.as_deref(),
+                    state.name_policy,
+                ) {
+                    Ok(rn) => rn,
+                    Err(invalid_reason) => {
+                        let (sz, mt) = local_snap
+                            .as_ref()
+                            .map(|s| (s.size, s.mtime_ns))
+                            .unwrap_or((0, 0));
+                        let warn_msg = format!(
+                            "Skipped moving '{from_rel_path}' -> '{to_rel_path}' because its new name is unsupported by Box ({invalid_reason})"
+                        );
+                        record_upload_rejection(
+                            &self.store,
+                            root.id,
+                            &to_rel_path,
+                            item_type,
+                            sz,
+                            mt,
+                            UploadRejectionReason::InvalidName,
+                            "invalid_name",
+                            &warn_msg,
+                        )?;
+                        if item_type == ItemType::Folder {
+                            state.rejected_folder_prefixes.push((
+                                to_rel_path,
+                                UploadRejectionReason::InvalidName,
+                                warn_msg,
+                            ));
+                        } else {
+                            state.recovered_403_box_ids.insert(box_id);
+                        }
+                        state.uploads_rejected += 1;
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let effective_box_target_name = target_remote_name.as_deref().unwrap_or(&new_name);
+        if let Some(ref mut snap) = local_snap {
+            snap.remote_name = target_remote_name.clone();
+        }
+
         let mut move_res = match new_parent_opt.as_deref() {
             Some(new_parent_id) => match item_type {
                 ItemType::File => {
@@ -3689,7 +4579,7 @@ impl SyncEngine {
                         .move_or_rename_file(
                             &box_id,
                             Some(new_parent_id),
-                            Some(&new_name),
+                            Some(effective_box_target_name),
                             etag.as_deref(),
                         )
                         .await
@@ -3699,7 +4589,7 @@ impl SyncEngine {
                         .move_or_rename_folder(
                             &box_id,
                             Some(new_parent_id),
-                            Some(&new_name),
+                            Some(effective_box_target_name),
                             etag.as_deref(),
                         )
                         .await
@@ -3725,10 +4615,14 @@ impl SyncEngine {
                         .item_status
                         .as_deref()
                         .is_none_or(|s| s == "active");
-                    let expected_old_name = Path::new(&from_rel_path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
+                    let expected_old_local_name = from_rel_path
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
                         .unwrap_or(&from_rel_path);
+                    let expected_old_name = old_remote_name
+                        .as_deref()
+                        .unwrap_or(expected_old_local_name);
                     let expected_old_parent = resolve_parent_box_id(
                         &from_rel_path,
                         &root.box_folder_id,
@@ -3746,7 +4640,7 @@ impl SyncEngine {
                             .move_or_rename_folder(
                                 &box_id,
                                 Some(new_parent_id),
-                                Some(&new_name),
+                                Some(effective_box_target_name),
                                 remote_folder.etag.as_deref(),
                             )
                             .await;
@@ -3758,6 +4652,20 @@ impl SyncEngine {
         match move_res {
             Ok(entry) => {
                 let new_parent_id = new_parent_opt.unwrap_or_else(|| root.box_folder_id.clone());
+                if old_remote_name.is_some() {
+                    state.dirty_namemap_parents.mark(
+                        &self.store,
+                        old_parent_box_id,
+                        old_parent_rel,
+                    );
+                }
+                if target_remote_name.is_some() {
+                    state.dirty_namemap_parents.mark(
+                        &self.store,
+                        new_parent_id.clone(),
+                        target_parent_rel.to_string(),
+                    );
+                }
                 if item_type == ItemType::Folder {
                     // If an ancestor folder already moved earlier in this pass (`A -> X`),
                     // `folder_id_map` already remapped `"A/B"` to `"X/B"`; resolve the
@@ -3789,7 +4697,7 @@ impl SyncEngine {
                         .folder_id_map
                         .insert(to_rel_path.clone(), box_id.clone());
 
-                    let mapped_entry = tracked_from_box_entry(
+                    let mut mapped_entry = tracked_from_box_entry(
                         root.id,
                         &entry,
                         &to_rel_path,
@@ -3797,6 +4705,10 @@ impl SyncEngine {
                         None,
                         Some(&new_parent_id),
                     );
+                    if target_remote_name.is_some() {
+                        mapped_entry.name = new_name.clone();
+                        mapped_entry.remote_name = target_remote_name.clone();
+                    }
                     if self
                         .store
                         .relocate_tracked_folder_subtree(&FolderSubtreeRelocation {
@@ -3811,6 +4723,7 @@ impl SyncEngine {
                             local_mtime_ns: mapped_entry.local_mtime_ns,
                             local_dev: mapped_entry.local_dev,
                             local_ino: mapped_entry.local_ino,
+                            new_remote_name: target_remote_name.as_deref(),
                         })
                         .is_ok()
                     {
@@ -3819,19 +4732,30 @@ impl SyncEngine {
                             .push((from_rel_path.clone(), to_rel_path.clone()));
                     } else {
                         self.store.upsert_tracked_item(&mapped_entry)?;
+                        if old_remote_name.is_some() && target_remote_name.is_none() {
+                            self.store.refresh_mapped_names_hint();
+                        }
                     }
                     state
                         .moved_folder_prefixes
                         .push((from_rel_path, to_rel_path.clone()));
                 } else {
-                    self.store.upsert_tracked_item(&tracked_from_box_entry(
+                    let mut tracked = tracked_from_box_entry(
                         root.id,
                         &entry,
                         &to_rel_path,
                         local_snap.as_ref(),
                         None,
                         Some(&new_parent_id),
-                    ))?;
+                    );
+                    if target_remote_name.is_some() {
+                        tracked.name = new_name.clone();
+                        tracked.remote_name = target_remote_name.clone();
+                    }
+                    self.store.upsert_tracked_item(&tracked)?;
+                    if old_remote_name.is_some() && target_remote_name.is_none() {
+                        self.store.refresh_mapped_names_hint();
+                    }
                 }
                 state.remote_move_count += 1;
                 state.actions_executed += 1;
@@ -4386,7 +5310,7 @@ impl SyncEngine {
         rel_path_prefix: &str,
         dirty_policy: DeselectDirtyPolicy,
     ) -> Result<DeselectReport, ReconcileError> {
-        let trimmed = normalize_rel_path(rel_path_prefix);
+        let trimmed = normalize_local_rel_path(rel_path_prefix);
         if trimmed.is_empty() {
             return Err(ReconcileError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -4421,7 +5345,7 @@ impl SyncEngine {
             }
         }
 
-        let target_path = root_dir.join(&trimmed);
+        let target_path = rel_path_to_local_path(&root_dir, &trimmed);
         let mut dirty_files: Vec<(String, Option<&TrackedItem>)> = Vec::new();
 
         if let Ok(meta) = fs::symlink_metadata(&target_path) {
@@ -4464,7 +5388,7 @@ impl SyncEngine {
                     if l.item_type != ItemType::File {
                         continue;
                     }
-                    let full_path = root_dir.join(&l.rel_path);
+                    let full_path = rel_path_to_local_path(&root_dir, &l.rel_path);
                     let base_opt = tracked_by_rel.get(l.rel_path.as_str()).copied();
                     if is_snapshot_dirty_for_deselect(
                         &full_path,
@@ -4867,7 +5791,7 @@ impl SyncEngine {
         rel_path_prefix: &str,
         protect_non_builtin_ignored: bool,
     ) -> Result<Vec<String>, ReconcileError> {
-        let trimmed = normalize_rel_path(rel_path_prefix);
+        let trimmed = normalize_local_rel_path(rel_path_prefix);
         if trimmed.is_empty() {
             return Err(ReconcileError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -4949,12 +5873,12 @@ impl SyncEngine {
         if protect_non_builtin_ignored {
             for ex in &all_exclusions {
                 if ex.rule_type == ExclusionRuleType::RelPath {
-                    let ex_norm = normalize_rel_path(&ex.pattern);
+                    let ex_norm = normalize_local_rel_path(&ex.pattern);
                     if !is_under_nested_online(&ex_norm)
                         && ex_norm
                             .strip_prefix(&trimmed)
                             .is_some_and(|rest| rest.starts_with('/'))
-                        && fs::symlink_metadata(root_dir.join(&ex_norm)).is_ok()
+                        && fs::symlink_metadata(rel_path_to_local_path(&root_dir, &ex_norm)).is_ok()
                         && seen_dirty.insert(ex_norm.clone())
                     {
                         dirty_paths.push(ex_norm);
@@ -4963,14 +5887,14 @@ impl SyncEngine {
             }
         }
 
-        let target_path = root_dir.join(&trimmed);
+        let target_path = rel_path_to_local_path(&root_dir, &trimmed);
         if let Ok(meta) = fs::symlink_metadata(&target_path) {
             if meta.is_dir() && !meta.file_type().is_symlink() {
                 let mut exclusions: Vec<_> = all_exclusions
                     .into_iter()
                     .filter(|r| {
                         !(r.rule_type == ExclusionRuleType::RelPath
-                            && normalize_rel_path(&r.pattern) == trimmed)
+                            && normalize_local_rel_path(&r.pattern) == trimmed)
                     })
                     .collect();
                 for nested in &nested_online_rels {
@@ -4999,7 +5923,7 @@ impl SyncEngine {
                     if l.item_type != ItemType::File {
                         continue;
                     }
-                    let full_path = root_dir.join(&l.rel_path);
+                    let full_path = rel_path_to_local_path(&root_dir, &l.rel_path);
                     let base_opt = tracked_by_rel.get(l.rel_path.as_str()).copied();
                     if is_snapshot_dirty_for_deselect(
                         &full_path,
@@ -5059,7 +5983,7 @@ impl SyncEngine {
         root: &SyncRoot,
         rel_path_prefix: &str,
     ) -> Result<DeselectReport, ReconcileError> {
-        let trimmed = normalize_rel_path(rel_path_prefix);
+        let trimmed = normalize_local_rel_path(rel_path_prefix);
         let dirty_paths = self.find_dirty_local_paths_for_subtree(root, &trimmed)?;
         if !dirty_paths.is_empty() {
             return Err(ReconcileError::DirtyLocalEdits {
@@ -5085,10 +6009,10 @@ impl SyncEngine {
                 "cannot dehydrate subfolder inside read-only backup source directory",
             )));
         }
-        let trimmed = normalize_rel_path(rel_path_prefix);
+        let trimmed = normalize_local_rel_path(rel_path_prefix);
         let root_dir = effective_sync_root_path(root).to_path_buf();
         self.verify_sync_root_marker(root, &root_dir)?;
-        let target_dir = root_dir.join(&trimmed);
+        let target_dir = rel_path_to_local_path(&root_dir, &trimmed);
         if target_dir.is_dir() {
             for entry in fs::read_dir(&target_dir)? {
                 let entry = entry?;
@@ -5159,10 +6083,22 @@ impl SyncEngine {
 }
 
 pub(super) fn transform_actions_for_backup_upload_only(
+    store: &StateStore,
+    root_id: i64,
     root_dir: &Path,
     trust_inodes: bool,
+    has_mapped_names: bool,
     actions: Vec<SyncAction>,
 ) -> Vec<SyncAction> {
+    let attach_existing_remote_name = |mut snap: LocalSnapshotEntry| -> LocalSnapshotEntry {
+        if has_mapped_names && snap.remote_name.is_none() {
+            snap.remote_name = store
+                .get_tracked_item_remote_name_by_rel_path(root_id, &snap.rel_path)
+                .ok()
+                .flatten();
+        }
+        snap
+    };
     let mut out = Vec::with_capacity(actions.len());
     for action in actions {
         match action {
@@ -5176,10 +6112,11 @@ pub(super) fn transform_actions_for_backup_upload_only(
                 ..
             } => {
                 out.push(SyncAction::UntrackItem { box_id });
-                let local_path = root_dir.join(&from_rel_path);
+                let local_path = rel_path_to_local_path(root_dir, &from_rel_path);
                 if let Ok(snap) =
                     snapshot_single_local_with_inodes(&local_path, &from_rel_path, trust_inodes)
                 {
+                    let snap = attach_existing_remote_name(snap);
                     match snap.item_type {
                         ItemType::Folder if item_type == ItemType::Folder => {
                             out.push(SyncAction::CreateRemoteFolder {
@@ -5196,11 +6133,12 @@ pub(super) fn transform_actions_for_backup_upload_only(
                 }
             }
             SyncAction::DownloadFile { remote } => {
-                let local_path = root_dir.join(&remote.rel_path);
+                let local_path = rel_path_to_local_path(root_dir, &remote.rel_path);
                 if let Ok(snap) =
                     snapshot_single_local_with_inodes(&local_path, &remote.rel_path, trust_inodes)
                 {
                     if snap.item_type == ItemType::File {
+                        let snap = attach_existing_remote_name(snap);
                         out.push(SyncAction::UploadFileVersion {
                             box_id: remote.box_id,
                             etag: remote.etag,
@@ -5221,11 +6159,12 @@ pub(super) fn transform_actions_for_backup_upload_only(
                 remote,
                 ..
             } => {
-                let local_path = root_dir.join(&rel_path);
+                let local_path = rel_path_to_local_path(root_dir, &rel_path);
                 if let Ok(snap) =
                     snapshot_single_local_with_inodes(&local_path, &rel_path, trust_inodes)
                 {
                     if snap.item_type == ItemType::File {
+                        let snap = attach_existing_remote_name(snap);
                         out.push(SyncAction::UploadFileVersion {
                             box_id,
                             etag: remote.etag,
@@ -5240,10 +6179,11 @@ pub(super) fn transform_actions_for_backup_upload_only(
                 box_id, rel_path, ..
             } => {
                 out.push(SyncAction::UntrackItem { box_id });
-                let local_path = root_dir.join(&rel_path);
+                let local_path = rel_path_to_local_path(root_dir, &rel_path);
                 if let Ok(snap) =
                     snapshot_single_local_with_inodes(&local_path, &rel_path, trust_inodes)
                 {
+                    let snap = attach_existing_remote_name(snap);
                     match snap.item_type {
                         ItemType::Folder => out.push(SyncAction::CreateRemoteFolder {
                             local: Box::new(snap),
@@ -5261,11 +6201,14 @@ pub(super) fn transform_actions_for_backup_upload_only(
 }
 
 pub(super) enum TransferOutcomeKind {
-    Uploaded,
+    Uploaded {
+        namemap_dirty_parent: Option<(String, String)>,
+    },
     UploadedBatched {
         tracked: Box<TrackedItem>,
         activity: Box<NewActivityEntry>,
         clear_rejected_rel: Option<String>,
+        namemap_dirty_parent: Option<(String, String)>,
     },
     Downloaded,
     SmallConflictResolved {
@@ -5274,7 +6217,9 @@ pub(super) enum TransferOutcomeKind {
     LargeConflictFlagged,
     ReadOnlyPreserved,
     UploadRejected,
-    AdoptedExisting,
+    AdoptedExisting {
+        namemap_dirty_parent: Option<(String, String)>,
+    },
     SkippedTransientLocal,
     YieldedSplitBackup,
 }
@@ -5293,6 +6238,7 @@ pub(super) fn snapshot_from_upload_outcome(
         dev: if trust_inodes { up.source_dev } else { None },
         ino: if trust_inodes { up.source_ino } else { None },
         sha1: Some(up.file_sha1_hex.clone()),
+        remote_name: fallback.remote_name.clone(),
     }
 }
 
@@ -5514,11 +6460,16 @@ async fn run_split_backup_upload_action(
     replace_target: SplitReplaceTarget<'_>,
 ) -> Result<TransferOutcomeKind, ReconcileError> {
     let rel_path = local.rel_path.as_str();
+    let effective_remote_name = local
+        .remote_name
+        .as_deref()
+        .filter(|rn| *rn != local.name.as_str());
+    let effective_box_name = effective_remote_name.unwrap_or(&local.name);
     let req = SplitBackupUploadRequest {
         sync_root_id: root_id,
         rel_path,
         parent_folder_id: parent_id,
-        effective_box_name: &local.name,
+        effective_box_name,
         original_name: &local.name,
         local_path,
         trust_inodes,
@@ -5531,11 +6482,12 @@ async fn run_split_backup_upload_action(
 
     match Box::pin(upload_split_backup(client, store, &req, transfer_cfg)).await {
         Ok(SplitBackupUploadOutcome::Committed {
-            tracked,
+            mut tracked,
             activity,
             split_folder_box_id,
             ..
         }) => {
+            tracked.remote_name = effective_remote_name.map(str::to_string);
             match replace_target {
                 SplitReplaceTarget::None => {}
                 SplitReplaceTarget::ExistingSplitFolder { old_box_id } => {
@@ -5569,6 +6521,10 @@ async fn run_split_backup_upload_action(
                     let _ = store.delete_tracked_item(old_box_id)?;
                 }
             }
+            let namemap_dirty_parent = tracked
+                .remote_name
+                .is_some()
+                .then(|| (parent_id.to_string(), parent_rel_of(rel_path).to_string()));
             let clear_rejected_rel = existing_rejected_file_rels
                 .contains(rel_path)
                 .then(|| rel_path.to_string());
@@ -5576,6 +6532,7 @@ async fn run_split_backup_upload_action(
                 tracked,
                 activity,
                 clear_rejected_rel,
+                namemap_dirty_parent,
             })
         }
         Ok(SplitBackupUploadOutcome::YieldedBetweenParts { .. }) => {
@@ -5779,6 +6736,8 @@ pub(super) async fn execute_single_transfer_action(
     trust_inodes: bool,
     local_write_hook: Option<&LocalWriteHook>,
     oversized_policy: OversizedFilePolicy,
+    name_policy: IncompatibleNamePolicy,
+    guard_reserved_namemap: bool,
     cancel: Option<&CancelSignal>,
     yield_probe: Option<&BackupYieldProbe>,
     action: SyncAction,
@@ -5787,6 +6746,24 @@ pub(super) async fn execute_single_transfer_action(
         SyncAction::UploadNewFile { local } => {
             let local = *local;
             let rel_path = local.rel_path.clone();
+            if sync_mode == SyncMode::BackupUploadOnly
+                && guard_reserved_namemap
+                && is_reserved_namemap_filename(&local.name)
+            {
+                let warn_msg = reserved_namemap_conflict_message(&rel_path);
+                record_upload_rejection(
+                    store,
+                    root_id,
+                    &rel_path,
+                    ItemType::File,
+                    local.size,
+                    local.mtime_ns,
+                    UploadRejectionReason::NameConflict,
+                    "name_conflict",
+                    &warn_msg,
+                )?;
+                return Ok(TransferOutcomeKind::UploadRejected);
+            }
             let Some(parent_id) = resolve_transfer_parent_or_skip_vanished(
                 store,
                 root_id,
@@ -5800,6 +6777,11 @@ pub(super) async fn execute_single_transfer_action(
             };
             let local_path = rel_path_to_local_path(root_dir, &rel_path);
             let mtime_rfc = format_mtime_ns_rfc3339(local.mtime_ns);
+            let box_name_override = local
+                .remote_name
+                .as_deref()
+                .filter(|rn| *rn != local.name.as_str());
+            let effective_box_name = box_name_override.unwrap_or(&local.name);
             if sync_mode == SyncMode::BackupUploadOnly
                 && oversized_policy.is_split()
                 && client
@@ -5825,23 +6807,37 @@ pub(super) async fn execute_single_transfer_action(
                 ))
                 .await;
             }
-            let res = upload_file_smart_with_activity_mode(
-                client,
-                store,
-                Some(store),
-                &UploadRequest {
-                    sync_root_id: root_id,
-                    rel_path: &rel_path,
-                    parent_folder_id: &parent_id,
-                    existing_file_id: None,
-                    if_match_etag: None,
-                    local_path: &local_path,
-                    content_modified_at: mtime_rfc.as_deref(),
-                },
-                transfer_cfg,
-                false,
-            )
-            .await;
+            let req = UploadRequest {
+                sync_root_id: root_id,
+                rel_path: &rel_path,
+                parent_folder_id: &parent_id,
+                existing_file_id: None,
+                if_match_etag: None,
+                local_path: &local_path,
+                content_modified_at: mtime_rfc.as_deref(),
+            };
+            let res = if let Some(override_name) = box_name_override {
+                upload_file_smart_with_box_name_and_activity_mode(
+                    client,
+                    store,
+                    Some(store),
+                    &req,
+                    Some(override_name),
+                    transfer_cfg,
+                    false,
+                )
+                .await
+            } else {
+                upload_file_smart_with_activity_mode(
+                    client,
+                    store,
+                    Some(store),
+                    &req,
+                    transfer_cfg,
+                    false,
+                )
+                .await
+            };
 
             match res {
                 Ok((up, activity)) => {
@@ -5868,6 +6864,10 @@ pub(super) async fn execute_single_transfer_action(
                         Some(up.file_sha1_hex),
                         Some(&parent_id),
                     );
+                    let namemap_dirty_parent = tracked
+                        .remote_name
+                        .is_some()
+                        .then(|| (parent_id.clone(), parent_rel_of(&rel_path).to_string()));
                     let clear_rejected_rel = existing_rejected_file_rels
                         .contains(&rel_path)
                         .then_some(rel_path);
@@ -5875,6 +6875,7 @@ pub(super) async fn execute_single_transfer_action(
                         tracked: Box::new(tracked),
                         activity: Box::new(activity),
                         clear_rejected_rel,
+                        namemap_dirty_parent,
                     })
                 }
                 Err(TransferError::Api(BoxApiError::Forbidden { code, message, .. })) => {
@@ -6004,12 +7005,12 @@ pub(super) async fn execute_single_transfer_action(
                                 if !is_active {
                                     continue;
                                 }
-                                if entry.item_type == "file" && entry.name == local.name {
+                                if entry.item_type == "file" && entry.name == effective_box_name {
                                     exact_file = Some(entry);
                                     break;
                                 }
                                 if listed_sibling_collision.is_none()
-                                    && entry.name.eq_ignore_ascii_case(&local.name)
+                                    && entry.name.eq_ignore_ascii_case(effective_box_name)
                                 {
                                     listed_sibling_collision = Some((entry.item_type, entry.name));
                                 }
@@ -6023,7 +7024,7 @@ pub(super) async fn execute_single_transfer_action(
                     };
 
                     if let Some(remote_entry) = resolved_remote_file {
-                        if remote_entry.name == local.name {
+                        if remote_entry.name == effective_box_name {
                             let remote_size = remote_entry.size.unwrap_or(0);
                             let same_content = remote_size == local.size
                                 && match remote_entry.sha1.as_deref() {
@@ -6034,27 +7035,36 @@ pub(super) async fn execute_single_transfer_action(
                                 };
                             if same_content {
                                 let _ = store.delete_rejected_upload(root_id, &rel_path);
-                                let fresh_local = snapshot_single_local_with_inodes(
+                                let mut fresh_local = snapshot_single_local_with_inodes(
                                     &local_path,
                                     &rel_path,
                                     trust_inodes,
                                 )
-                                .unwrap_or(local);
-                                store.upsert_tracked_item(&tracked_from_box_entry(
+                                .unwrap_or_else(|_| local.clone());
+                                fresh_local.remote_name = local.remote_name.clone();
+                                let tracked = tracked_from_box_entry(
                                     root_id,
                                     &remote_entry,
                                     &rel_path,
                                     Some(&fresh_local),
                                     remote_entry.sha1.clone(),
                                     Some(&parent_id),
-                                ))?;
-                                return Ok(TransferOutcomeKind::AdoptedExisting);
+                                );
+                                let namemap_dirty_parent =
+                                    tracked.remote_name.is_some().then(|| {
+                                        (parent_id.clone(), parent_rel_of(&rel_path).to_string())
+                                    });
+                                store.upsert_tracked_item(&tracked)?;
+                                return Ok(TransferOutcomeKind::AdoptedExisting {
+                                    namemap_dirty_parent,
+                                });
                             }
 
                             if sync_mode == SyncMode::BackupUploadOnly {
-                                let retry_res = upload_file_smart(
+                                let retry_res = upload_file_smart_with_box_name_and_activity_mode(
                                     client,
                                     store,
+                                    Some(store),
                                     &UploadRequest {
                                         sync_root_id: root_id,
                                         rel_path: &rel_path,
@@ -6064,23 +7074,35 @@ pub(super) async fn execute_single_transfer_action(
                                         local_path: &local_path,
                                         content_modified_at: mtime_rfc.as_deref(),
                                     },
+                                    box_name_override,
                                     transfer_cfg,
+                                    true,
                                 )
                                 .await;
                                 return match retry_res {
-                                    Ok(up) => {
+                                    Ok((up, _)) => {
                                         let _ = store.delete_rejected_upload(root_id, &rel_path);
                                         let uploaded_snap =
                                             snapshot_from_upload_outcome(&up, &local, trust_inodes);
-                                        store.upsert_tracked_item(&tracked_from_box_entry(
+                                        let tracked = tracked_from_box_entry(
                                             root_id,
                                             &up.entry,
                                             &rel_path,
                                             Some(&uploaded_snap),
                                             Some(up.file_sha1_hex),
                                             Some(&parent_id),
-                                        ))?;
-                                        Ok(TransferOutcomeKind::Uploaded)
+                                        );
+                                        let namemap_dirty_parent =
+                                            tracked.remote_name.is_some().then(|| {
+                                                (
+                                                    parent_id.clone(),
+                                                    parent_rel_of(&rel_path).to_string(),
+                                                )
+                                            });
+                                        store.upsert_tracked_item(&tracked)?;
+                                        Ok(TransferOutcomeKind::Uploaded {
+                                            namemap_dirty_parent,
+                                        })
                                     }
                                     Err(TransferError::Api(BoxApiError::Forbidden {
                                         message,
@@ -6172,6 +7194,7 @@ pub(super) async fn execute_single_transfer_action(
                                     sync_state: SyncState::ConflictPendingUser,
                                     last_synced_at: None,
                                     updated_at: format_utc(Utc::now()),
+                                    remote_name: None,
                                 };
                                 store.upsert_tracked_item(&item)?;
                                 return Ok(TransferOutcomeKind::LargeConflictFlagged);
@@ -6290,8 +7313,26 @@ pub(super) async fn execute_single_transfer_action(
             etag,
             local,
         } => {
-            let local = *local;
+            let mut local = *local;
             let rel_path = local.rel_path.clone();
+            if sync_mode == SyncMode::BackupUploadOnly
+                && guard_reserved_namemap
+                && is_reserved_namemap_filename(&local.name)
+            {
+                let warn_msg = reserved_namemap_conflict_message(&rel_path);
+                record_upload_rejection(
+                    store,
+                    root_id,
+                    &rel_path,
+                    ItemType::File,
+                    local.size,
+                    local.mtime_ns,
+                    UploadRejectionReason::NameConflict,
+                    "name_conflict",
+                    &warn_msg,
+                )?;
+                return Ok(TransferOutcomeKind::UploadRejected);
+            }
             let Some(parent_id) = resolve_transfer_parent_or_skip_vanished(
                 store,
                 root_id,
@@ -6303,6 +7344,20 @@ pub(super) async fn execute_single_transfer_action(
             else {
                 return Ok(TransferOutcomeKind::SkippedTransientLocal);
             };
+            if sync_mode == SyncMode::BackupUploadOnly
+                && (name_policy.is_safe_map()
+                    || store.has_mapped_names_for_root(root_id).unwrap_or(false))
+            {
+                let db_remote_name = store
+                    .get_tracked_item_by_box_id(&box_id)?
+                    .and_then(|t| t.remote_name);
+                local.remote_name = db_remote_name.or(local.remote_name);
+            }
+            let box_name_override = local
+                .remote_name
+                .as_deref()
+                .filter(|rn| *rn != local.name.as_str());
+            let effective_box_name = box_name_override.unwrap_or(&local.name);
             let local_path = rel_path_to_local_path(root_dir, &rel_path);
             let mtime_rfc = format_mtime_ns_rfc3339(local.mtime_ns);
             let existing_split = if sync_mode == SyncMode::BackupUploadOnly
@@ -6319,7 +7374,7 @@ pub(super) async fn execute_single_transfer_action(
                     .cached_max_upload_size_bytes()
                     .is_none_or(|cap| local.size <= cap)
                 {
-                    let normal_res = upload_file_smart_with_activity_mode(
+                    let normal_res = upload_file_smart_with_box_name_and_activity_mode(
                         client,
                         store,
                         Some(store),
@@ -6332,6 +7387,7 @@ pub(super) async fn execute_single_transfer_action(
                             local_path: &local_path,
                             content_modified_at: mtime_rfc.as_deref(),
                         },
+                        box_name_override,
                         transfer_cfg,
                         false,
                     )
@@ -6362,6 +7418,10 @@ pub(super) async fn execute_single_transfer_action(
                                 Some(up.file_sha1_hex),
                                 Some(&parent_id),
                             );
+                            let namemap_dirty_parent = tracked
+                                .remote_name
+                                .is_some()
+                                .then(|| (parent_id.clone(), parent_rel_of(&rel_path).to_string()));
                             let clear_rejected_rel = existing_rejected_file_rels
                                 .contains(&rel_path)
                                 .then_some(rel_path);
@@ -6369,6 +7429,7 @@ pub(super) async fn execute_single_transfer_action(
                                 tracked: Box::new(tracked),
                                 activity: Box::new(activity),
                                 clear_rejected_rel,
+                                namemap_dirty_parent,
                             })
                         }
                         Err(TransferError::Api(BoxApiError::FileSizeLimitExceeded {
@@ -6500,14 +7561,14 @@ pub(super) async fn execute_single_transfer_action(
                                 items.into_iter().find(|e| {
                                     e.item_status.as_deref().is_none_or(|s| s == "active")
                                         && e.item_type == "file"
-                                        && e.name == local.name
+                                        && e.name == effective_box_name
                                 })
                             } else {
                                 None
                             };
 
                             if let Some(remote_entry) = resolved_remote_file {
-                                if remote_entry.name == local.name {
+                                if remote_entry.name == effective_box_name {
                                     let remote_size = remote_entry.size.unwrap_or(0);
                                     let same_content = remote_size == local.size
                                         && match remote_entry.sha1.as_deref() {
@@ -6534,40 +7595,55 @@ pub(super) async fn execute_single_transfer_action(
                                         }
                                         let _ = store.delete_tracked_item(&box_id)?;
                                         let _ = store.delete_rejected_upload(root_id, &rel_path);
-                                        let fresh_local = snapshot_single_local_with_inodes(
+                                        let mut fresh_local = snapshot_single_local_with_inodes(
                                             &local_path,
                                             &rel_path,
                                             trust_inodes,
                                         )
-                                        .unwrap_or(local);
-                                        store.upsert_tracked_item(&tracked_from_box_entry(
+                                        .unwrap_or_else(|_| local.clone());
+                                        fresh_local.remote_name = local.remote_name.clone();
+                                        let tracked = tracked_from_box_entry(
                                             root_id,
                                             &remote_entry,
                                             &rel_path,
                                             Some(&fresh_local),
                                             remote_entry.sha1.clone(),
                                             Some(&parent_id),
-                                        ))?;
-                                        return Ok(TransferOutcomeKind::AdoptedExisting);
+                                        );
+                                        let namemap_dirty_parent =
+                                            tracked.remote_name.is_some().then(|| {
+                                                (
+                                                    parent_id.clone(),
+                                                    parent_rel_of(&rel_path).to_string(),
+                                                )
+                                            });
+                                        store.upsert_tracked_item(&tracked)?;
+                                        return Ok(TransferOutcomeKind::AdoptedExisting {
+                                            namemap_dirty_parent,
+                                        });
                                     }
 
-                                    let overwrite_res = upload_file_smart(
-                                        client,
-                                        store,
-                                        &UploadRequest {
-                                            sync_root_id: root_id,
-                                            rel_path: &rel_path,
-                                            parent_folder_id: &parent_id,
-                                            existing_file_id: Some(&remote_entry.id),
-                                            if_match_etag: remote_entry.etag.as_deref(),
-                                            local_path: &local_path,
-                                            content_modified_at: mtime_rfc.as_deref(),
-                                        },
-                                        transfer_cfg,
-                                    )
-                                    .await;
+                                    let overwrite_res =
+                                        upload_file_smart_with_box_name_and_activity_mode(
+                                            client,
+                                            store,
+                                            Some(store),
+                                            &UploadRequest {
+                                                sync_root_id: root_id,
+                                                rel_path: &rel_path,
+                                                parent_folder_id: &parent_id,
+                                                existing_file_id: Some(&remote_entry.id),
+                                                if_match_etag: remote_entry.etag.as_deref(),
+                                                local_path: &local_path,
+                                                content_modified_at: mtime_rfc.as_deref(),
+                                            },
+                                            box_name_override,
+                                            transfer_cfg,
+                                            true,
+                                        )
+                                        .await;
                                     return match overwrite_res {
-                                        Ok(up) => {
+                                        Ok((up, _)) => {
                                             match client.delete_folder(&box_id, true, None).await {
                                                 Ok(()) | Err(BoxApiError::NotFound(_)) => {}
                                                 Err(BoxApiError::Forbidden { message, .. }) => {
@@ -6589,15 +7665,25 @@ pub(super) async fn execute_single_transfer_action(
                                                 &local,
                                                 trust_inodes,
                                             );
-                                            store.upsert_tracked_item(&tracked_from_box_entry(
+                                            let tracked = tracked_from_box_entry(
                                                 root_id,
                                                 &up.entry,
                                                 &rel_path,
                                                 Some(&uploaded_snap),
                                                 Some(up.file_sha1_hex),
                                                 Some(&parent_id),
-                                            ))?;
-                                            Ok(TransferOutcomeKind::Uploaded)
+                                            );
+                                            let namemap_dirty_parent =
+                                                tracked.remote_name.is_some().then(|| {
+                                                    (
+                                                        parent_id.clone(),
+                                                        parent_rel_of(&rel_path).to_string(),
+                                                    )
+                                                });
+                                            store.upsert_tracked_item(&tracked)?;
+                                            Ok(TransferOutcomeKind::Uploaded {
+                                                namemap_dirty_parent,
+                                            })
                                         }
                                         Err(TransferError::Api(
                                             BoxApiError::FileSizeLimitExceeded { .. },
@@ -6773,7 +7859,7 @@ pub(super) async fn execute_single_transfer_action(
                 .await;
             }
 
-            let res = upload_file_smart_with_activity_mode(
+            let res = upload_file_smart_with_box_name_and_activity_mode(
                 client,
                 store,
                 Some(store),
@@ -6786,6 +7872,7 @@ pub(super) async fn execute_single_transfer_action(
                     local_path: &local_path,
                     content_modified_at: mtime_rfc.as_deref(),
                 },
+                box_name_override,
                 transfer_cfg,
                 false,
             )
@@ -6823,15 +7910,17 @@ pub(super) async fn execute_single_transfer_action(
                         tracked: Box::new(tracked),
                         activity: Box::new(activity),
                         clear_rejected_rel,
+                        namemap_dirty_parent: None,
                     })
                 }
                 Err(TransferError::Api(BoxApiError::NotFound(_))) => {
                     // Remote file was deleted/trashed on Box before our version upload landed:
                     // untrack the vanished Box ID and re-upload cleanly as a fresh file.
                     let _ = store.delete_tracked_item(&box_id)?;
-                    let fresh_res = upload_file_smart(
+                    let fresh_res = upload_file_smart_with_box_name_and_activity_mode(
                         client,
                         store,
+                        Some(store),
                         &UploadRequest {
                             sync_root_id: root_id,
                             rel_path: &rel_path,
@@ -6841,23 +7930,32 @@ pub(super) async fn execute_single_transfer_action(
                             local_path: &local_path,
                             content_modified_at: mtime_rfc.as_deref(),
                         },
+                        box_name_override,
                         transfer_cfg,
+                        true,
                     )
                     .await;
                     match fresh_res {
-                        Ok(up) => {
+                        Ok((up, _)) => {
                             let _ = store.delete_rejected_upload(root_id, &rel_path);
                             let uploaded_snap =
                                 snapshot_from_upload_outcome(&up, &local, trust_inodes);
-                            store.upsert_tracked_item(&tracked_from_box_entry(
+                            let tracked = tracked_from_box_entry(
                                 root_id,
                                 &up.entry,
                                 &rel_path,
                                 Some(&uploaded_snap),
                                 Some(up.file_sha1_hex),
                                 Some(&parent_id),
-                            ))?;
-                            Ok(TransferOutcomeKind::Uploaded)
+                            );
+                            let namemap_dirty_parent = tracked
+                                .remote_name
+                                .is_some()
+                                .then(|| (parent_id.clone(), parent_rel_of(&rel_path).to_string()));
+                            store.upsert_tracked_item(&tracked)?;
+                            Ok(TransferOutcomeKind::Uploaded {
+                                namemap_dirty_parent,
+                            })
                         }
                         Err(TransferError::Api(BoxApiError::Forbidden {
                             code, message, ..
@@ -7207,9 +8305,10 @@ pub(super) async fn execute_single_transfer_action(
                     // (or overwrite cleanly with authoritative local version in BackupUploadOnly mode).
                     let remote_entry = client.get_file_info(&box_id).await?;
                     if sync_mode == SyncMode::BackupUploadOnly {
-                        let retry_res = upload_file_smart(
+                        let retry_res = upload_file_smart_with_box_name_and_activity_mode(
                             client,
                             store,
+                            Some(store),
                             &UploadRequest {
                                 sync_root_id: root_id,
                                 rel_path: &rel_path,
@@ -7219,11 +8318,13 @@ pub(super) async fn execute_single_transfer_action(
                                 local_path: &local_path,
                                 content_modified_at: mtime_rfc.as_deref(),
                             },
+                            box_name_override,
                             transfer_cfg,
+                            true,
                         )
                         .await;
                         return match retry_res {
-                            Ok(up) => {
+                            Ok((up, _)) => {
                                 let _ = store.delete_rejected_upload(root_id, &rel_path);
                                 let uploaded_snap =
                                     snapshot_from_upload_outcome(&up, &local, trust_inodes);
@@ -7235,7 +8336,9 @@ pub(super) async fn execute_single_transfer_action(
                                     Some(up.file_sha1_hex),
                                     Some(&parent_id),
                                 ))?;
-                                Ok(TransferOutcomeKind::Uploaded)
+                                Ok(TransferOutcomeKind::Uploaded {
+                                    namemap_dirty_parent: None,
+                                })
                             }
                             Err(TransferError::Api(BoxApiError::Forbidden {
                                 code,
@@ -7327,6 +8430,7 @@ pub(super) async fn execute_single_transfer_action(
                             sync_state: SyncState::ConflictPendingUser,
                             last_synced_at: None,
                             updated_at: format_utc(Utc::now()),
+                            remote_name: None,
                         };
                         store.upsert_tracked_item(&item)?;
                         Ok(TransferOutcomeKind::LargeConflictFlagged)
@@ -7556,6 +8660,7 @@ pub(super) async fn resolve_small_conflict_transfer(
                 dev: if trust_inodes { up.source_dev } else { None },
                 ino: if trust_inodes { up.source_ino } else { None },
                 sha1: Some(up.file_sha1_hex.clone()),
+                remote_name: None,
             };
             store.upsert_tracked_item(&tracked_from_box_entry(
                 root_id,
@@ -7805,7 +8910,7 @@ pub(crate) fn resolve_parent_box_id(
     root_box_folder_id: &str,
     folder_id_map: &HashMap<String, String>,
 ) -> Result<String, ReconcileError> {
-    let norm = normalize_rel_path(rel_path);
+    let norm = normalize_local_rel_path(rel_path);
     match norm.rsplit_once('/') {
         None => Ok(root_box_folder_id.to_string()),
         Some((parent_rel, _)) => folder_id_map
@@ -8184,6 +9289,7 @@ pub(crate) fn tracked_from_remote_and_path(
         sync_state: SyncState::Synced,
         last_synced_at: Some(format_utc(Utc::now())),
         updated_at: format_utc(Utc::now()),
+        remote_name: None,
     })
 }
 
@@ -8210,6 +9316,7 @@ pub(crate) fn tracked_from_remote_and_local(
         sync_state: SyncState::Synced,
         last_synced_at: Some(now.clone()),
         updated_at: now,
+        remote_name: None,
     }
 }
 
@@ -8241,6 +9348,7 @@ pub(crate) fn tracked_from_download(
         sync_state: SyncState::Synced,
         last_synced_at: Some(now.clone()),
         updated_at: now,
+        remote_name: None,
     }
 }
 
@@ -8291,6 +9399,17 @@ pub(crate) fn tracked_from_box_entry(
     } else {
         ItemType::File
     };
+    let (item_name, remote_name) = match local.and_then(|l| l.remote_name.as_deref()) {
+        Some(rn) => {
+            let local_name = local.map(|l| l.name.as_str()).unwrap_or(&entry.name);
+            if rn != local_name {
+                (local_name.to_string(), Some(rn.to_string()))
+            } else {
+                (entry.name.clone(), None)
+            }
+        }
+        None => (entry.name.clone(), None),
+    };
     TrackedItem {
         box_id: entry.id.clone(),
         sync_root_id,
@@ -8302,7 +9421,7 @@ pub(crate) fn tracked_from_box_entry(
             .or_else(|| fallback_parent_box_id.map(str::to_string)),
         item_type,
         rel_path: rel_path.to_string(),
-        name: entry.name.clone(),
+        name: item_name,
         size: entry.size.or_else(|| local.map(|l| l.size)).unwrap_or(0) as i64,
         sha1: entry
             .sha1
@@ -8317,6 +9436,7 @@ pub(crate) fn tracked_from_box_entry(
         sync_state: SyncState::Synced,
         last_synced_at: Some(now.clone()),
         updated_at: now,
+        remote_name,
     }
 }
 
@@ -8361,6 +9481,7 @@ mod tests {
             dev: None,
             ino: None,
             sha1: None,
+            remote_name: None,
         }
     }
 
@@ -8375,6 +9496,7 @@ mod tests {
             dev: None,
             ino: None,
             sha1: None,
+            remote_name: None,
         }
     }
 
@@ -8457,6 +9579,7 @@ mod tests {
                     sync_state: SyncState::Synced,
                     last_synced_at: Some(now.clone()),
                     updated_at: now.clone(),
+                    remote_name: None,
                 })
                 .unwrap();
         }
@@ -8749,5 +9872,1078 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[cfg(not(windows))]
+    mod safe_namemap_reconciler_tests {
+        use super::*;
+        use crate::db::BackupDeletePolicy;
+        use crate::safe_namemap::{
+            load_pending_namemap_parents, BackupNameMapManifest, IncompatibleNamePolicy,
+            BACKUP_NAMEMAP_FILENAME,
+        };
+        use crate::split_backup::{
+            split_folder_name_for, OversizedFilePolicy, SplitBackupManifest,
+            SPLIT_BACKUP_MANIFEST_NAME,
+        };
+        use std::sync::Mutex;
+
+        #[derive(Debug, Clone)]
+        struct MockItem {
+            id: String,
+            parent_id: String,
+            item_type: String,
+            name: String,
+            etag: u64,
+            content: Vec<u8>,
+            trashed: bool,
+        }
+
+        struct MockBoxState {
+            next_id: u64,
+            items: HashMap<String, MockItem>,
+            max_upload_size: Option<u64>,
+            request_count: usize,
+        }
+
+        impl MockBoxState {
+            fn new(max_upload_size: Option<u64>) -> Self {
+                let mut items = HashMap::new();
+                items.insert(
+                    "0".to_string(),
+                    MockItem {
+                        id: "0".to_string(),
+                        parent_id: String::new(),
+                        item_type: "folder".to_string(),
+                        name: "All Files".to_string(),
+                        etag: 0,
+                        content: Vec::new(),
+                        trashed: false,
+                    },
+                );
+                Self {
+                    next_id: 100,
+                    items,
+                    max_upload_size,
+                    request_count: 0,
+                }
+            }
+
+            fn alloc_id(&mut self, prefix: &str) -> String {
+                self.next_id += 1;
+                format!("{prefix}-{}", self.next_id)
+            }
+
+            fn find_active_child_ci(&self, parent_id: &str, name: &str) -> Option<&MockItem> {
+                self.items.values().find(|it| {
+                    !it.trashed && it.parent_id == parent_id && it.name.eq_ignore_ascii_case(name)
+                })
+            }
+
+            fn active_children(&self, parent_id: &str) -> Vec<MockItem> {
+                let mut out: Vec<MockItem> = self
+                    .items
+                    .values()
+                    .filter(|it| !it.trashed && it.parent_id == parent_id)
+                    .cloned()
+                    .collect();
+                out.sort_by(|a, b| a.name.cmp(&b.name));
+                out
+            }
+
+            fn item_json(it: &MockItem) -> serde_json::Value {
+                let mut obj = serde_json::json!({
+                    "id": it.id,
+                    "type": it.item_type,
+                    "name": it.name,
+                    "etag": it.etag.to_string(),
+                    "item_status": if it.trashed { "trashed" } else { "active" },
+                });
+                if !it.parent_id.is_empty() {
+                    obj["parent"] = serde_json::json!({ "id": it.parent_id });
+                }
+                if it.item_type == "file" {
+                    let sha1 = hex::encode(FastSha1::digest(&it.content));
+                    obj["size"] = serde_json::json!(it.content.len() as u64);
+                    obj["sha1"] = serde_json::json!(sha1);
+                }
+                obj
+            }
+
+            fn trash_subtree(&mut self, id: &str) {
+                let mut stack = vec![id.to_string()];
+                while let Some(cur) = stack.pop() {
+                    if let Some(it) = self.items.get_mut(&cur) {
+                        it.trashed = true;
+                    }
+                    let children: Vec<String> = self
+                        .items
+                        .values()
+                        .filter(|it| !it.trashed && it.parent_id == cur)
+                        .map(|it| it.id.clone())
+                        .collect();
+                    stack.extend(children);
+                }
+            }
+        }
+
+        fn parse_multipart(req: &wiremock::Request) -> (Option<serde_json::Value>, Vec<u8>) {
+            let ct = req
+                .headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let boundary = ct
+                .split(';')
+                .find_map(|p| p.trim().strip_prefix("boundary="))
+                .map(|b| b.trim_matches('"'))
+                .expect("multipart content-type must include boundary");
+            let delim = format!("--{boundary}").into_bytes();
+            let body = &req.body;
+            let mut attrs: Option<serde_json::Value> = None;
+            let mut file_bytes: Vec<u8> = Vec::new();
+
+            let mut pos = 0usize;
+            let mut positions = Vec::new();
+            while pos + delim.len() <= body.len() {
+                if &body[pos..pos + delim.len()] == delim.as_slice() {
+                    positions.push(pos);
+                    pos += delim.len();
+                } else {
+                    pos += 1;
+                }
+            }
+            for win in positions.windows(2) {
+                let mut part = &body[win[0] + delim.len()..win[1]];
+                if let Some(rest) = part.strip_prefix(b"\r\n") {
+                    part = rest;
+                }
+                if let Some(rest) = part.strip_suffix(b"\r\n") {
+                    part = rest;
+                }
+                let Some(sep) = part.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&part[..sep]);
+                let payload = &part[sep + 4..];
+                if headers.contains("name=\"attributes\"") {
+                    attrs = serde_json::from_slice(payload).ok();
+                } else if headers.contains("name=\"file\"") {
+                    file_bytes = payload.to_vec();
+                }
+            }
+            (attrs, file_bytes)
+        }
+
+        async fn mount_stateful_box_mock(
+            server: &wiremock::MockServer,
+            state: Arc<Mutex<MockBoxState>>,
+        ) {
+            let st = Arc::clone(&state);
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(move |req: &wiremock::Request| {
+                    let mut guard = st.lock().unwrap();
+                    guard.request_count += 1;
+                    let method = req.method.as_str();
+                    let path = req.url.path();
+
+                    if method == "GET" && path == "/2.0/users/me" {
+                        return wiremock::ResponseTemplate::new(200).set_body_json(
+                            serde_json::json!({
+                                "id": "u-1",
+                                "name": "Test User",
+                                "login": "test@example.com",
+                                "max_upload_size": guard.max_upload_size.unwrap_or(5_000_000_000u64)
+                            }),
+                        );
+                    }
+
+                    // POST /2.0/folders (create folder)
+                    if method == "POST" && path == "/2.0/folders" {
+                        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                        let name = body["name"].as_str().unwrap().to_string();
+                        let parent_id = body["parent"]["id"].as_str().unwrap().to_string();
+                        if validate_box_item_name(&name).is_err() {
+                            return wiremock::ResponseTemplate::new(400).set_body_json(
+                                serde_json::json!({
+                                    "type": "error",
+                                    "status": 400,
+                                    "code": "bad_request",
+                                    "message": format!("Invalid Box folder name: {name}")
+                                }),
+                            );
+                        }
+                        if let Some(existing) = guard.find_active_child_ci(&parent_id, &name) {
+                            let conflict_id = existing.id.clone();
+                            let conflict_type = existing.item_type.clone();
+                            return wiremock::ResponseTemplate::new(409).set_body_json(
+                                serde_json::json!({
+                                    "type": "error",
+                                    "status": 409,
+                                    "code": "item_name_in_use",
+                                    "message": "Item with the same name already exists",
+                                    "context_info": {
+                                        "conflicts": [{
+                                            "id": conflict_id,
+                                            "type": conflict_type,
+                                            "name": existing.name
+                                        }]
+                                    }
+                                }),
+                            );
+                        }
+                        let id = guard.alloc_id("folder");
+                        let item = MockItem {
+                            id: id.clone(),
+                            parent_id,
+                            item_type: "folder".to_string(),
+                            name,
+                            etag: 0,
+                            content: Vec::new(),
+                            trashed: false,
+                        };
+                        let json = MockBoxState::item_json(&item);
+                        guard.items.insert(id, item);
+                        return wiremock::ResponseTemplate::new(201).set_body_json(json);
+                    }
+
+                    // GET /2.0/folders/{id}/items
+                    if method == "GET"
+                        && path.starts_with("/2.0/folders/")
+                        && path.ends_with("/items")
+                    {
+                        let fid = &path["/2.0/folders/".len()..path.len() - "/items".len()];
+                        if !guard.items.get(fid).is_some_and(|f| !f.trashed) {
+                            return wiremock::ResponseTemplate::new(404);
+                        }
+                        let children: Vec<serde_json::Value> = guard
+                            .active_children(fid)
+                            .iter()
+                            .map(MockBoxState::item_json)
+                            .collect();
+                        let count = children.len();
+                        return wiremock::ResponseTemplate::new(200).set_body_json(
+                            serde_json::json!({
+                                "entries": children,
+                                "total_count": count
+                            }),
+                        );
+                    }
+
+                    // GET /2.0/folders/{id}
+                    if method == "GET" && path.starts_with("/2.0/folders/") {
+                        let fid = &path["/2.0/folders/".len()..];
+                        return match guard.items.get(fid) {
+                            Some(it) if !it.trashed => wiremock::ResponseTemplate::new(200)
+                                .set_body_json(MockBoxState::item_json(it)),
+                            _ => wiremock::ResponseTemplate::new(404),
+                        };
+                    }
+
+                    // PUT /2.0/folders/{id}
+                    if method == "PUT" && path.starts_with("/2.0/folders/") {
+                        let fid = &path["/2.0/folders/".len()..];
+                        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                        let Some(cur) = guard.items.get(fid).cloned() else {
+                            return wiremock::ResponseTemplate::new(404);
+                        };
+                        let new_name = body["name"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or(cur.name);
+                        let new_parent = body["parent"]["id"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or(cur.parent_id);
+                        if validate_box_item_name(&new_name).is_err() {
+                            return wiremock::ResponseTemplate::new(400);
+                        }
+                        if let Some(ex) = guard.find_active_child_ci(&new_parent, &new_name) {
+                            if ex.id != fid {
+                                return wiremock::ResponseTemplate::new(409).set_body_json(
+                                    serde_json::json!({
+                                        "type": "error",
+                                        "status": 409,
+                                        "code": "item_name_in_use",
+                                        "message": "Conflict"
+                                    }),
+                                );
+                            }
+                        }
+                        let it = guard.items.get_mut(fid).unwrap();
+                        it.name = new_name;
+                        it.parent_id = new_parent;
+                        it.etag += 1;
+                        let json = MockBoxState::item_json(it);
+                        return wiremock::ResponseTemplate::new(200).set_body_json(json);
+                    }
+
+                    // DELETE /2.0/folders/{id}
+                    if method == "DELETE" && path.starts_with("/2.0/folders/") {
+                        let fid = &path["/2.0/folders/".len()..];
+                        if !guard.items.get(fid).is_some_and(|i| !i.trashed) {
+                            return wiremock::ResponseTemplate::new(404);
+                        }
+                        guard.trash_subtree(fid);
+                        return wiremock::ResponseTemplate::new(204);
+                    }
+
+                    // POST /api/2.0/files/content (upload new file)
+                    if method == "POST" && path == "/api/2.0/files/content" {
+                        let (attrs_opt, content) = parse_multipart(req);
+                        let attrs = attrs_opt.expect("upload attributes part");
+                        let name = attrs["name"].as_str().unwrap().to_string();
+                        let parent_id = attrs["parent"]["id"].as_str().unwrap().to_string();
+                        if validate_box_item_name(&name).is_err() {
+                            return wiremock::ResponseTemplate::new(400).set_body_json(
+                                serde_json::json!({
+                                    "type": "error",
+                                    "status": 400,
+                                    "code": "bad_request",
+                                    "message": format!("Invalid Box file name: {name}")
+                                }),
+                            );
+                        }
+                        if let Some(limit) = guard.max_upload_size {
+                            if content.len() as u64 > limit {
+                                return wiremock::ResponseTemplate::new(413).set_body_json(
+                                    serde_json::json!({
+                                        "type": "error",
+                                        "status": 413,
+                                        "code": "file_size_limit_exceeded",
+                                        "message": "File size limit exceeded"
+                                    }),
+                                );
+                            }
+                        }
+                        if let Some(existing) = guard.find_active_child_ci(&parent_id, &name) {
+                            return wiremock::ResponseTemplate::new(409).set_body_json(
+                                serde_json::json!({
+                                    "type": "error",
+                                    "status": 409,
+                                    "code": "item_name_in_use",
+                                    "message": "Item with the same name already exists",
+                                    "context_info": {
+                                        "conflicts": [{
+                                            "id": existing.id,
+                                            "type": existing.item_type,
+                                            "name": existing.name
+                                        }]
+                                    }
+                                }),
+                            );
+                        }
+                        let id = guard.alloc_id("file");
+                        let item = MockItem {
+                            id: id.clone(),
+                            parent_id,
+                            item_type: "file".to_string(),
+                            name,
+                            etag: 0,
+                            content,
+                            trashed: false,
+                        };
+                        let json = MockBoxState::item_json(&item);
+                        guard.items.insert(id, item);
+                        return wiremock::ResponseTemplate::new(201)
+                            .set_body_json(serde_json::json!({ "entries": [json] }));
+                    }
+
+                    // POST /api/2.0/files/{id}/content (upload new version)
+                    if method == "POST"
+                        && path.starts_with("/api/2.0/files/")
+                        && path.ends_with("/content")
+                    {
+                        let fid = &path["/api/2.0/files/".len()..path.len() - "/content".len()];
+                        let (attrs_opt, content) = parse_multipart(req);
+                        if let Some(limit) = guard.max_upload_size {
+                            if content.len() as u64 > limit {
+                                return wiremock::ResponseTemplate::new(413).set_body_json(
+                                    serde_json::json!({
+                                        "type": "error",
+                                        "status": 413,
+                                        "code": "file_size_limit_exceeded",
+                                        "message": "File size limit exceeded"
+                                    }),
+                                );
+                            }
+                        }
+                        let Some(it) = guard.items.get_mut(fid) else {
+                            return wiremock::ResponseTemplate::new(404);
+                        };
+                        if it.trashed {
+                            return wiremock::ResponseTemplate::new(404);
+                        }
+                        if let Some(new_name) = attrs_opt
+                            .as_ref()
+                            .and_then(|a| a.get("name"))
+                            .and_then(|n| n.as_str())
+                        {
+                            if validate_box_item_name(new_name).is_err() {
+                                return wiremock::ResponseTemplate::new(400);
+                            }
+                            it.name = new_name.to_string();
+                        }
+                        it.content = content;
+                        it.etag += 1;
+                        let json = MockBoxState::item_json(it);
+                        return wiremock::ResponseTemplate::new(201)
+                            .set_body_json(serde_json::json!({ "entries": [json] }));
+                    }
+
+                    // GET /2.0/files/{id}/content
+                    if method == "GET"
+                        && path.starts_with("/2.0/files/")
+                        && path.ends_with("/content")
+                    {
+                        let fid = &path["/2.0/files/".len()..path.len() - "/content".len()];
+                        return match guard.items.get(fid) {
+                            Some(it) if !it.trashed => wiremock::ResponseTemplate::new(200)
+                                .set_body_bytes(it.content.clone()),
+                            _ => wiremock::ResponseTemplate::new(404),
+                        };
+                    }
+
+                    // GET /2.0/files/{id}
+                    if method == "GET" && path.starts_with("/2.0/files/") {
+                        let fid = &path["/2.0/files/".len()..];
+                        return match guard.items.get(fid) {
+                            Some(it) if !it.trashed => wiremock::ResponseTemplate::new(200)
+                                .set_body_json(MockBoxState::item_json(it)),
+                            _ => wiremock::ResponseTemplate::new(404),
+                        };
+                    }
+
+                    // PUT /2.0/files/{id}
+                    if method == "PUT" && path.starts_with("/2.0/files/") {
+                        let fid = &path["/2.0/files/".len()..];
+                        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                        let Some(cur) = guard.items.get(fid).cloned() else {
+                            return wiremock::ResponseTemplate::new(404);
+                        };
+                        let new_name = body["name"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or(cur.name);
+                        let new_parent = body["parent"]["id"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or(cur.parent_id);
+                        if validate_box_item_name(&new_name).is_err() {
+                            return wiremock::ResponseTemplate::new(400);
+                        }
+                        let it = guard.items.get_mut(fid).unwrap();
+                        it.name = new_name;
+                        it.parent_id = new_parent;
+                        it.etag += 1;
+                        let json = MockBoxState::item_json(it);
+                        return wiremock::ResponseTemplate::new(200).set_body_json(json);
+                    }
+
+                    // DELETE /2.0/files/{id}
+                    if method == "DELETE" && path.starts_with("/2.0/files/") {
+                        let fid = &path["/2.0/files/".len()..];
+                        let Some(it) = guard.items.get_mut(fid) else {
+                            return wiremock::ResponseTemplate::new(404);
+                        };
+                        if it.trashed {
+                            return wiremock::ResponseTemplate::new(404);
+                        }
+                        it.trashed = true;
+                        return wiremock::ResponseTemplate::new(204);
+                    }
+
+                    wiremock::ResponseTemplate::new(501)
+                        .set_body_string(format!("unhandled {method} {path}"))
+                })
+                .mount(server)
+                .await;
+        }
+
+        fn read_box_namemap(
+            state: &Arc<Mutex<MockBoxState>>,
+            parent_id: &str,
+        ) -> Option<BackupNameMapManifest> {
+            let guard = state.lock().unwrap();
+            let item = guard
+                .active_children(parent_id)
+                .into_iter()
+                .find(|it| it.item_type == "file" && it.name == BACKUP_NAMEMAP_FILENAME)?;
+            Some(serde_json::from_slice(&item.content).expect("valid sidecar json"))
+        }
+
+        #[tokio::test]
+        async fn test_safe_map_backup_end_to_end_lifecycle_steady_state_edit_rename_delete() {
+            let server = wiremock::MockServer::start().await;
+            let state = Arc::new(Mutex::new(MockBoxState::new(None)));
+            mount_stateful_box_mock(&server, Arc::clone(&state)).await;
+
+            let tmp = TempDir::new().unwrap();
+            let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+            let sync_dir = tmp.path().join("BackupRoot");
+            fs::create_dir_all(&sync_dir).unwrap();
+            let root = crate::startup::initialize_sync_root(
+                &store,
+                &MountTable::from_mount_points(["/"]),
+                "0",
+                "BackupRoot",
+                SyncMode::BackupUploadOnly,
+                &sync_dir,
+                None,
+            )
+            .unwrap();
+            store
+                .set_root_incompatible_name_policy(root.id, IncompatibleNamePolicy::SafeMap)
+                .unwrap();
+            store
+                .set_root_backup_delete_policy(root.id, BackupDeletePolicy::MirrorWithLimit(50))
+                .unwrap();
+
+            // Clean folder + trailing-space folder (with clean & literal-backslash children) + root case collision.
+            fs::create_dir_all(sync_dir.join("clean_dir")).unwrap();
+            fs::write(sync_dir.join("clean_dir/ok.txt"), b"clean-ok").unwrap();
+            let stitched_dir = sync_dir.join("Image Series Stitched ");
+            fs::create_dir_all(&stitched_dir).unwrap();
+            fs::write(stitched_dir.join("img_001.tif"), b"tiff-1").unwrap();
+            fs::write(stitched_dir.join("a\\b.txt"), b"v1-backslash").unwrap();
+            fs::write(sync_dir.join("svd_v11_V1.mat"), b"winner-v1").unwrap();
+            fs::write(sync_dir.join("svd_v11_v1.mat"), b"loser-v1").unwrap();
+
+            let engine = make_engine(server.uri(), Arc::clone(&store));
+
+            // Pass 1: Initial full backup.
+            let rep1 = engine
+                .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+                .await
+                .unwrap();
+            assert!(matches!(
+                rep1,
+                SyncRunReport::Completed {
+                    uploads: 5,
+                    uploads_rejected: 0,
+                    case_collisions_skipped: 0,
+                    ..
+                }
+            ));
+
+            // Verify tracked rows preserve exact local names & store mapped remote names.
+            let stitched_row = store
+                .get_tracked_item_by_rel_path(root.id, "Image Series Stitched ")
+                .unwrap()
+                .expect("trailing-space folder tracked");
+            assert_eq!(stitched_row.name, "Image Series Stitched ");
+            let stitched_box_name = stitched_row
+                .remote_name
+                .clone()
+                .expect("trailing-space folder must have remote_name");
+            assert!(validate_box_item_name(&stitched_box_name).is_ok());
+
+            let clean_dir_row = store
+                .get_tracked_item_by_rel_path(root.id, "clean_dir")
+                .unwrap()
+                .unwrap();
+            assert_eq!(clean_dir_row.remote_name, None);
+            assert!(
+                read_box_namemap(&state, &clean_dir_row.box_id).is_none(),
+                "clean folder must have ZERO .openboxsync-namemap.json sidecar"
+            );
+
+            let bs_row = store
+                .get_tracked_item_by_rel_path(root.id, "Image Series Stitched /a\\b.txt")
+                .unwrap()
+                .expect("literal-backslash file tracked");
+            assert_eq!(bs_row.name, "a\\b.txt");
+            let bs_box_name = bs_row.remote_name.clone().unwrap();
+
+            // Root sidecar maps trailing-space folder AND whichever case-collision sibling lost.
+            let root_map = read_box_namemap(&state, "0").expect("root sidecar must exist");
+            assert_eq!(root_map.entries.len(), 2);
+            assert_eq!(
+                root_map
+                    .entries
+                    .get(&stitched_box_name)
+                    .map(|e| e.original_name.as_str()),
+                Some("Image Series Stitched ")
+            );
+            let mapped_case_row = [
+                store
+                    .get_tracked_item_by_rel_path(root.id, "svd_v11_V1.mat")
+                    .unwrap()
+                    .unwrap(),
+                store
+                    .get_tracked_item_by_rel_path(root.id, "svd_v11_v1.mat")
+                    .unwrap()
+                    .unwrap(),
+            ]
+            .into_iter()
+            .find(|t| t.remote_name.is_some())
+            .expect("one case-collision sibling must be mapped");
+            let clean_case_row = store
+                .get_tracked_item_by_rel_path(
+                    root.id,
+                    if mapped_case_row.rel_path == "svd_v11_V1.mat" {
+                        "svd_v11_v1.mat"
+                    } else {
+                        "svd_v11_V1.mat"
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(clean_case_row.remote_name, None);
+
+            // Stitched folder sidecar maps ONLY `a\b.txt` (not clean `img_001.tif`).
+            let stitched_map = read_box_namemap(&state, &stitched_row.box_id)
+                .expect("stitched sidecar must exist");
+            assert_eq!(stitched_map.entries.len(), 1);
+            assert_eq!(
+                stitched_map
+                    .entries
+                    .get(&bs_box_name)
+                    .map(|e| e.original_name.as_str()),
+                Some("a\\b.txt")
+            );
+
+            // Pass 2: Steady-state rescan MUST make ZERO Box HTTP requests!
+            let reqs_before_steady = state.lock().unwrap().request_count;
+            let rep2 = engine
+                .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+                .await
+                .unwrap();
+            assert!(matches!(
+                rep2,
+                SyncRunReport::Completed {
+                    actions_executed: 0,
+                    uploads: 0,
+                    ..
+                }
+            ));
+            assert_eq!(
+                state.lock().unwrap().request_count,
+                reqs_before_steady,
+                "steady-state SafeMap backup scan must make 0 Box API calls"
+            );
+
+            // Pass 3: Edit mapped file `Image Series Stitched /a\b.txt` -> preserves box_id & remote_name.
+            fs::write(
+                stitched_dir.join("a\\b.txt"),
+                b"v2-updated-backslash-content",
+            )
+            .unwrap();
+            let rep3 = engine
+                .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+                .await
+                .unwrap();
+            assert!(matches!(rep3, SyncRunReport::Completed { uploads: 1, .. }));
+            let bs_after_edit = store
+                .get_tracked_item_by_rel_path(root.id, "Image Series Stitched /a\\b.txt")
+                .unwrap()
+                .unwrap();
+            assert_eq!(bs_after_edit.box_id, bs_row.box_id);
+            assert_eq!(
+                bs_after_edit.remote_name.as_deref(),
+                Some(bs_box_name.as_str())
+            );
+
+            // Pass 4: Scoped single-file backup of `Image Series Stitched /new\file.txt`.
+            fs::write(stitched_dir.join("new\\file.txt"), b"scoped-bs").unwrap();
+            let rep4 = engine
+                .reconcile_backup_upload_only_scoped_with_hooks(
+                    &root,
+                    &["Image Series Stitched /new\\file.txt".to_string()],
+                    &[],
+                    false,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(rep4, SyncRunReport::Completed { uploads: 1, .. }));
+            let stitched_map4 = read_box_namemap(&state, &stitched_row.box_id).unwrap();
+            assert_eq!(stitched_map4.entries.len(), 2);
+
+            // Pass 5: Rename `a\b.txt` -> clean `clean_ab.txt` & delete `new\file.txt`
+            // -> renames in place on Box, clears remote_name, and auto-trashes empty sidecar!
+            fs::rename(
+                stitched_dir.join("a\\b.txt"),
+                stitched_dir.join("clean_ab.txt"),
+            )
+            .unwrap();
+            fs::remove_file(stitched_dir.join("new\\file.txt")).unwrap();
+            let rep5 = engine
+                .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+                .await
+                .unwrap();
+            assert!(matches!(
+                rep5,
+                SyncRunReport::Completed {
+                    remote_moves: 1,
+                    remote_deletes: 1,
+                    ..
+                }
+            ));
+            let renamed_row = store
+                .get_tracked_item_by_rel_path(root.id, "Image Series Stitched /clean_ab.txt")
+                .unwrap()
+                .unwrap();
+            assert_eq!(renamed_row.box_id, bs_row.box_id);
+            assert_eq!(renamed_row.remote_name, None);
+            assert!(
+                read_box_namemap(&state, &stitched_row.box_id).is_none(),
+                "emptied .openboxsync-namemap.json sidecar must be auto-trashed on Box"
+            );
+
+            // Pass 6: Toggle SafeMap -> Skip, add untracked invalid file `new\bad.txt`, and delete
+            // clean case-collision winner -> tracked mapped items preserved, new invalid skipped!
+            store
+                .set_root_incompatible_name_policy(root.id, IncompatibleNamePolicy::Skip)
+                .unwrap();
+            fs::write(sync_dir.join("new\\bad.txt"), b"skip-me").unwrap();
+            fs::remove_file(sync_dir.join(&clean_case_row.rel_path)).unwrap();
+            let rep6 = engine
+                .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    rep6,
+                    SyncRunReport::Completed {
+                        remote_deletes: 1,
+                        ..
+                    }
+                ),
+                "unexpected rep6: {rep6:?}"
+            );
+            let skipped_new = store
+                .get_rejected_upload(root.id, "new\\bad.txt")
+                .unwrap()
+                .expect("new untracked invalid file must be recorded as InvalidName under Skip");
+            assert_eq!(skipped_new.reason, UploadRejectionReason::InvalidName);
+            // Previously-mapped folder & surviving mapped case-collision sibling MUST remain intact!
+            assert!(store
+                .get_tracked_item_by_rel_path(root.id, "Image Series Stitched ")
+                .unwrap()
+                .is_some());
+            let surviving_mapped = store
+                .get_tracked_item_by_rel_path(root.id, &mapped_case_row.rel_path)
+                .unwrap()
+                .unwrap();
+            assert_eq!(surviving_mapped.remote_name, mapped_case_row.remote_name);
+
+            // Pass 7: Delete remaining mapped items while still on Skip -> sidecar auto-trashes!
+            fs::remove_dir_all(&stitched_dir).unwrap();
+            fs::remove_file(sync_dir.join(&mapped_case_row.rel_path)).unwrap();
+            let rep7 = engine
+                .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+                .await
+                .unwrap();
+            assert!(matches!(rep7, SyncRunReport::Completed { .. }));
+            assert!(
+                read_box_namemap(&state, "0").is_none(),
+                "root sidecar must auto-trash once last mapped item is deleted even after Skip toggle"
+            );
+            assert!(
+                !store.has_mapped_names_for_root(root.id).unwrap(),
+                "root returns to zero-overhead Skip once all mapped rows are gone"
+            );
+        }
+
+        #[tokio::test]
+        async fn test_safe_map_local_and_remote_sidecar_collision_guards_and_recovery() {
+            let server = wiremock::MockServer::start().await;
+            let state = Arc::new(Mutex::new(MockBoxState::new(None)));
+            mount_stateful_box_mock(&server, Arc::clone(&state)).await;
+
+            let tmp = TempDir::new().unwrap();
+            let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+            let sync_dir = tmp.path().join("BackupRoot");
+            fs::create_dir_all(&sync_dir).unwrap();
+            let root = crate::startup::initialize_sync_root(
+                &store,
+                &MountTable::from_mount_points(["/"]),
+                "0",
+                "BackupRoot",
+                SyncMode::BackupUploadOnly,
+                &sync_dir,
+                None,
+            )
+            .unwrap();
+            store
+                .set_root_incompatible_name_policy(root.id, IncompatibleNamePolicy::SafeMap)
+                .unwrap();
+
+            // Direction 1: Local `.openboxsync-namemap.json` collides with sidecar write.
+            fs::write(sync_dir.join(BACKUP_NAMEMAP_FILENAME), b"user-local-file").unwrap();
+            fs::write(sync_dir.join("bad\\file.txt"), b"mapped-payload").unwrap();
+
+            let engine = make_engine(server.uri(), Arc::clone(&store));
+            let rep1 = engine
+                .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+                .await
+                .unwrap();
+            match rep1 {
+                SyncRunReport::Completed {
+                    uploads,
+                    uploads_rejected,
+                    ..
+                } => {
+                    assert_eq!(uploads, 1, "bad\\file.txt still uploads cleanly");
+                    assert!(
+                        uploads_rejected >= 1,
+                        "local .openboxsync-namemap.json must trigger NameConflict rejection"
+                    );
+                }
+                other => panic!("unexpected report: {other:?}"),
+            }
+            let rej = store
+                .get_rejected_upload(root.id, BACKUP_NAMEMAP_FILENAME)
+                .unwrap()
+                .expect("NameConflict rejection must be persisted for .openboxsync-namemap.json");
+            assert_eq!(rej.reason, UploadRejectionReason::NameConflict);
+            assert!(
+                !load_pending_namemap_parents(&store, root.id)
+                    .unwrap()
+                    .is_empty(),
+                "parent must remain queued in pending_namemap_parents until collision clears"
+            );
+            assert!(
+                read_box_namemap(&state, "0").is_none(),
+                "must NOT upload user's local .openboxsync-namemap.json or overwrite Box"
+            );
+
+            // Remove the colliding local file -> Pass 2 self-heals pending sidecar & clears rejection!
+            fs::remove_file(sync_dir.join(BACKUP_NAMEMAP_FILENAME)).unwrap();
+            let rep2 = engine
+                .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+                .await
+                .unwrap();
+            assert!(matches!(
+                rep2,
+                SyncRunReport::Completed {
+                    uploads_rejected: 0,
+                    ..
+                }
+            ));
+            assert!(load_pending_namemap_parents(&store, root.id)
+                .unwrap()
+                .is_empty());
+            assert!(
+                store
+                    .get_rejected_upload(root.id, BACKUP_NAMEMAP_FILENAME)
+                    .unwrap()
+                    .is_none(),
+                "stale NameConflict rejection must clear once sidecar flushes cleanly"
+            );
+            let root_map = read_box_namemap(&state, "0").expect("recovered sidecar on Box");
+            assert_eq!(root_map.entries.len(), 1);
+
+            // Direction 2: Pre-existing Box `.openboxsync-namemap.json` is NOT a valid manifest.
+            fs::create_dir_all(sync_dir.join("sub")).unwrap();
+            fs::write(sync_dir.join("sub/x\\y.txt"), b"sub-mapped").unwrap();
+            // Seed Box folder `sub` with a non-sidecar `.openboxsync-namemap.json`.
+            {
+                let mut g = state.lock().unwrap();
+                let sub_id = g.alloc_id("folder");
+                g.items.insert(
+                    sub_id.clone(),
+                    MockItem {
+                        id: sub_id.clone(),
+                        parent_id: "0".to_string(),
+                        item_type: "folder".to_string(),
+                        name: "sub".to_string(),
+                        etag: 0,
+                        content: Vec::new(),
+                        trashed: false,
+                    },
+                );
+                let user_id = g.alloc_id("file");
+                g.items.insert(
+                    user_id.clone(),
+                    MockItem {
+                        id: user_id,
+                        parent_id: sub_id,
+                        item_type: "file".to_string(),
+                        name: BACKUP_NAMEMAP_FILENAME.to_string(),
+                        etag: 0,
+                        content: b"NOT-A-VALID-MANIFEST".to_vec(),
+                        trashed: false,
+                    },
+                );
+            }
+            let rep3 = engine
+                .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+                .await
+                .unwrap();
+            match rep3 {
+                SyncRunReport::Completed {
+                    uploads,
+                    uploads_rejected,
+                    ..
+                } => {
+                    assert_eq!(uploads, 1);
+                    assert_eq!(uploads_rejected, 1);
+                }
+                other => panic!("unexpected report: {other:?}"),
+            }
+            let sub_rej = store
+                .get_rejected_upload(root.id, "sub/.openboxsync-namemap.json")
+                .unwrap()
+                .expect("remote non-sidecar collision must record NameConflict");
+            assert_eq!(sub_rej.reason, UploadRejectionReason::NameConflict);
+            // Verify Box's existing non-sidecar file was NOT overwritten!
+            let sub_box_id = store
+                .get_tracked_item_by_rel_path(root.id, "sub")
+                .unwrap()
+                .unwrap()
+                .box_id;
+            let remote_raw = state
+                .lock()
+                .unwrap()
+                .active_children(&sub_box_id)
+                .into_iter()
+                .find(|i| i.name == BACKUP_NAMEMAP_FILENAME)
+                .unwrap()
+                .content;
+            assert_eq!(remote_raw, b"NOT-A-VALID-MANIFEST");
+        }
+
+        #[tokio::test]
+        async fn test_safe_map_split_backup_composition_and_chunked_streaming() {
+            let server = wiremock::MockServer::start().await;
+            // Enforce 8 KiB single-file cap so a 10 KiB mapped file splits into 4 KiB parts
+            // while MANIFEST.json (~1 KiB) fits comfortably under the mock cap.
+            let state = Arc::new(Mutex::new(MockBoxState::new(Some(8_192))));
+            mount_stateful_box_mock(&server, Arc::clone(&state)).await;
+
+            let tmp = TempDir::new().unwrap();
+            let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+            let sync_dir = tmp.path().join("BackupRoot");
+            fs::create_dir_all(&sync_dir).unwrap();
+            let root = crate::startup::initialize_sync_root(
+                &store,
+                &MountTable::from_mount_points(["/"]),
+                "0",
+                "BackupRoot",
+                SyncMode::BackupUploadOnly,
+                &sync_dir,
+                None,
+            )
+            .unwrap();
+            store
+                .set_root_incompatible_name_policy(root.id, IncompatibleNamePolicy::SafeMap)
+                .unwrap();
+            store
+                .set_root_oversized_file_policy(
+                    root.id,
+                    OversizedFilePolicy::Split {
+                        part_size_bytes: Some(4_096),
+                    },
+                )
+                .unwrap();
+
+            let stitched = sync_dir.join("Image Series Stitched ");
+            fs::create_dir_all(&stitched).unwrap();
+            fs::write(stitched.join("big\\scan.tif"), vec![b'Z'; 10_000]).unwrap();
+            for i in 0..4 {
+                fs::write(stitched.join(format!("f_{i}.txt")), format!("ok-{i}")).unwrap();
+            }
+
+            let mut engine = make_engine(server.uri(), Arc::clone(&store));
+            // Prime live account max_upload_size cache (1,024 B) & force chunked streaming window.
+            let _ = engine.client.get_current_user_limits().await.unwrap();
+            engine.backup_streaming_window_size = 2;
+
+            let rep1 = engine
+                .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    rep1,
+                    SyncRunReport::Completed {
+                        uploads: 5,
+                        uploads_rejected: 0,
+                        ..
+                    }
+                ),
+                "unexpected split+chunked rep1: {rep1:?}"
+            );
+
+            let stitched_row = store
+                .get_tracked_item_by_rel_path(root.id, "Image Series Stitched ")
+                .unwrap()
+                .unwrap();
+            let big_row = store
+                .get_tracked_item_by_rel_path(root.id, "Image Series Stitched /big\\scan.tif")
+                .unwrap()
+                .unwrap();
+            let big_mapped_name = big_row
+                .remote_name
+                .clone()
+                .expect("oversized invalid file must preserve remote_name");
+            let expected_split_folder_name = split_folder_name_for(&big_mapped_name);
+
+            // Verify sidecar inside mapped folder maps `<mapped>.openboxsync-split` cleanly.
+            let stitched_map = read_box_namemap(&state, &stitched_row.box_id)
+                .expect("stitched folder sidecar must record split+mapped entry");
+            let map_entry = stitched_map
+                .entries
+                .get(&expected_split_folder_name)
+                .expect("sidecar key for split+mapped file must end with .openboxsync-split");
+            assert_eq!(map_entry.original_name, "big\\scan.tif");
+            assert_eq!(map_entry.item_type, ItemType::File);
+
+            // Verify MANIFEST.json inside the split folder stores exact original_name ("big\scan.tif").
+            let manifest_bytes = state
+                .lock()
+                .unwrap()
+                .active_children(&big_row.box_id)
+                .into_iter()
+                .find(|i| i.name == SPLIT_BACKUP_MANIFEST_NAME)
+                .expect("split folder must contain MANIFEST.json")
+                .content;
+            let manifest: SplitBackupManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+            assert_eq!(manifest.original_name, "big\\scan.tif");
+
+            // Rename `big\scan.tif` -> clean `big_clean.tif` -> split folder renames in place,
+            // MANIFEST.json updates, remote_name clears, and empty sidecar auto-trashes!
+            fs::rename(
+                stitched.join("big\\scan.tif"),
+                stitched.join("big_clean.tif"),
+            )
+            .unwrap();
+            let rep2 = engine
+                .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    rep2,
+                    SyncRunReport::Completed {
+                        remote_moves: 1,
+                        uploads_rejected: 0,
+                        ..
+                    }
+                ),
+                "unexpected split rename rep2: {rep2:?}"
+            );
+            let renamed_big = store
+                .get_tracked_item_by_rel_path(root.id, "Image Series Stitched /big_clean.tif")
+                .unwrap()
+                .unwrap();
+            assert_eq!(renamed_big.box_id, big_row.box_id);
+            assert_eq!(renamed_big.remote_name, None);
+            let box_split_folder = state
+                .lock()
+                .unwrap()
+                .items
+                .get(&big_row.box_id)
+                .unwrap()
+                .clone();
+            assert_eq!(box_split_folder.name, "big_clean.tif.openboxsync-split");
+            assert!(
+                read_box_namemap(&state, &stitched_row.box_id).is_none(),
+                "emptied sidecar inside stitched folder must auto-trash after renaming split file to clean name"
+            );
+        }
     }
 }

@@ -1562,6 +1562,9 @@ pub enum RootsSubcommand {
     /// Set oversized-file handling policy for a `backup-upload-only` root (`skip` default, `split` adaptive, or `split:<SIZE>` / `--part-size <SIZE>`)
     #[command(visible_alias = "oversized-policy")]
     SetOversizedPolicy(crate::cli_split::SetOversizedPolicyArgs),
+    /// Set Box-incompatible filename handling policy for a `backup-upload-only` root (`skip` default, or `safe-map`)
+    #[command(visible_alias = "name-policy")]
+    SetNamePolicy(crate::cli_split::SetNamePolicyArgs),
 }
 
 #[derive(Args, Debug)]
@@ -1970,6 +1973,10 @@ pub async fn run_roots_command(
                     updated.id,
                     openboxsync_core::split_backup::OversizedFilePolicy::Skip,
                 );
+                let _ = store.set_root_incompatible_name_policy(
+                    updated.id,
+                    openboxsync_core::safe_namemap::IncompatibleNamePolicy::Skip,
+                );
             }
             if root.sync_mode != mode {
                 clear_backup_scan_checkpoint(&store, updated.id);
@@ -2215,6 +2222,14 @@ pub async fn run_roots_command(
                 paths,
                 system_mode,
                 op_args,
+            ))
+            .await
+        }
+        RootsSubcommand::SetNamePolicy(np_args) => {
+            Box::pin(crate::cli_split::run_set_name_policy(
+                paths,
+                system_mode,
+                np_args,
             ))
             .await
         }
@@ -3514,6 +3529,17 @@ fn offline_root_summary(store: &StateStore, r: &SyncRoot) -> RootStatusSummary {
     } else {
         None
     };
+    let incompatible_name_policy = if r.sync_mode == SyncMode::BackupUploadOnly {
+        Some(
+            store
+                .get_root_incompatible_name_policy(r.id)
+                .unwrap_or_default()
+                .as_meta_string()
+                .to_string(),
+        )
+    } else {
+        None
+    };
     let backup_progress = if matches!(
         r.sync_mode,
         SyncMode::BackupUploadOnly | SyncMode::LowFreqClone
@@ -3535,6 +3561,7 @@ fn offline_root_summary(store: &StateStore, r: &SyncRoot) -> RootStatusSummary {
         scan_priority,
         backup_delete_policy,
         oversized_file_policy,
+        incompatible_name_policy,
         backup_progress,
         excluded_rel_paths,
         excluded_box_ids,
@@ -3718,8 +3745,13 @@ fn print_root_summaries(roots: &[RootStatusSummary]) {
             .as_deref()
             .map(|p| format!(", oversized_policy={p}"))
             .unwrap_or_default();
+        let name_policy_part = r
+            .incompatible_name_policy
+            .as_deref()
+            .map(|p| format!(", name_policy={p}"))
+            .unwrap_or_default();
         println!(
-            "  - #{} [{}] '{}' (box_id={}, mode={}, priority={}{delete_policy_part}{oversized_policy_part}, tracked={}, path={})",
+            "  - #{} [{}] '{}' (box_id={}, mode={}, priority={}{delete_policy_part}{oversized_policy_part}{name_policy_part}, tracked={}, path={})",
             r.id,
             if r.enabled { "enabled" } else { "disabled" },
             r.name,
@@ -4298,6 +4330,7 @@ mod public_status_label_tests {
         );
         assert_eq!(summary.backup_delete_policy.as_deref(), Some("unlimited"));
         assert_eq!(summary.oversized_file_policy.as_deref(), Some("skip"));
+        assert_eq!(summary.incompatible_name_policy.as_deref(), Some("skip"));
         let bp = summary.backup_progress.expect("expected backup_progress");
         assert_eq!(bp.completed_units, 1);
         assert_eq!(bp.total_units, Some(9));

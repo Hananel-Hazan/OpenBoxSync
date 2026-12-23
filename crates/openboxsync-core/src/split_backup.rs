@@ -1868,6 +1868,8 @@ pub async fn upload_split_backup(
             sync_state: SyncState::Synced,
             last_synced_at: Some(now_str.clone()),
             updated_at: now_str,
+            remote_name: (req.effective_box_name != req.original_name)
+                .then(|| req.effective_box_name.to_string()),
         };
         let activity = NewActivityEntry {
             level: ActivityLevel::Info,
@@ -4380,5 +4382,182 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(trav_err, SplitBackupError::InvalidManifest(_)));
+    }
+
+    #[tokio::test]
+    async fn test_upload_split_backup_with_mapped_effective_box_name_and_namemap_composition() {
+        let (_server, _state, client) = start_stateful_mock_box().await;
+        let tmp = TempDir::new().unwrap();
+        let (store, root_id) = make_backup_store_and_root(&tmp);
+
+        // 1. Validate that SplitBackupManifest and RESTORE.txt accept valid Linux original names
+        //    with trailing spaces, newlines, and backslashes while sanitizing RESTORE.txt control chars.
+        for special in [
+            "big archive.tar ",
+            "An epilepsy mutation channel\nexcitability.tar",
+            "snap-foo\\x2dbar.tar",
+        ] {
+            assert!(
+                validate_manifest_original_name(special).is_ok(),
+                "expected validate_manifest_original_name to allow {special:?}"
+            );
+            let m = SplitBackupManifest {
+                schema_version: SPLIT_BACKUP_SCHEMA_VERSION,
+                app_version: crate::APP_VERSION.to_string(),
+                original_name: special.to_string(),
+                total_size: 100,
+                part_size: 100,
+                whole_file_sha256: "a".repeat(64),
+                whole_file_sha1: None,
+                content_modified_at: None,
+                created_at: "2026-06-15T00:00:00Z".to_string(),
+                parts: vec![SplitBackupPartEntry {
+                    index: 1,
+                    name: "part_0001.bin".to_string(),
+                    offset: 0,
+                    size: 100,
+                    sha256: "b".repeat(64),
+                    box_file_id: None,
+                    sha1: None,
+                }],
+            };
+            assert!(m.validate().is_ok());
+            let readme = format_split_restore_readme(&m);
+            assert!(readme.contains("Original file : "));
+            assert!(!readme.contains("channel\nexcitability"));
+        }
+
+        // 2. Cross-platform mapped split upload (e.g. case-collision mapped effective_box_name):
+        //    TrackedItem carries exact `name == original_name` and `remote_name == Some(effective_box_name)`.
+        let payload: Vec<u8> = (0..3000usize).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+        let file_path = tmp.path().join("dataset_v1.zip");
+        fs::write(&file_path, &payload).unwrap();
+        let mapped_box_name = crate::safe_namemap::encode_safe_box_name(
+            "dataset_v1.zip",
+            ItemType::File,
+            &HashSet::new(),
+        );
+
+        let out = upload_split_backup(
+            &client,
+            &store,
+            &SplitBackupUploadRequest {
+                sync_root_id: root_id,
+                rel_path: "dataset_v1.zip",
+                parent_folder_id: "0",
+                effective_box_name: &mapped_box_name,
+                original_name: "dataset_v1.zip",
+                local_path: &file_path,
+                trust_inodes: true,
+                policy: OversizedFilePolicy::Split {
+                    part_size_bytes: Some(1024),
+                },
+                effective_max_upload_size: Some(2048),
+                content_modified_at: None,
+                cancel: None,
+                yield_probe: None,
+            },
+            &TransferConfig {
+                chunked_threshold_bytes: 1024 * 1024,
+                ..TransferConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let tracked = match out {
+            SplitBackupUploadOutcome::Committed { tracked, .. } => *tracked,
+            other => panic!("expected Committed, got {other:?}"),
+        };
+        assert_eq!(tracked.name, "dataset_v1.zip");
+        assert_eq!(
+            tracked.remote_name.as_deref(),
+            Some(mapped_box_name.as_str())
+        );
+        store.upsert_tracked_item(&tracked).unwrap();
+
+        let expected_nm =
+            crate::safe_namemap::build_expected_namemap_entries(store.as_ref(), root_id, "0")
+                .unwrap();
+        let expected_key = split_folder_name_for(&mapped_box_name);
+        let nm_entry = expected_nm
+            .get(&expected_key)
+            .expect("split folder key present in expected namemap entries");
+        assert_eq!(nm_entry.original_name, "dataset_v1.zip");
+        assert_eq!(nm_entry.item_type, ItemType::File);
+
+        // 3. On Unix, also exercise literal trailing-space + newline filename on disk end-to-end.
+        #[cfg(not(windows))]
+        {
+            let weird_orig = "big archive\nv1 .tar";
+            let weird_box = crate::safe_namemap::encode_safe_box_name(
+                weird_orig,
+                ItemType::File,
+                &HashSet::new(),
+            );
+            let weird_path = tmp.path().join(weird_orig);
+            fs::write(&weird_path, &payload).unwrap();
+
+            let weird_out = upload_split_backup(
+                &client,
+                &store,
+                &SplitBackupUploadRequest {
+                    sync_root_id: root_id,
+                    rel_path: weird_orig,
+                    parent_folder_id: "0",
+                    effective_box_name: &weird_box,
+                    original_name: weird_orig,
+                    local_path: &weird_path,
+                    trust_inodes: true,
+                    policy: OversizedFilePolicy::Split {
+                        part_size_bytes: Some(1024),
+                    },
+                    effective_max_upload_size: Some(2048),
+                    content_modified_at: None,
+                    cancel: None,
+                    yield_probe: None,
+                },
+                &TransferConfig {
+                    chunked_threshold_bytes: 1024 * 1024,
+                    ..TransferConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            let (weird_tracked, weird_folder_id) = match weird_out {
+                SplitBackupUploadOutcome::Committed {
+                    tracked,
+                    split_folder_box_id,
+                    ..
+                } => (*tracked, split_folder_box_id),
+                other => panic!("expected Committed, got {other:?}"),
+            };
+            assert_eq!(weird_tracked.name, weird_orig);
+            assert_eq!(
+                weird_tracked.remote_name.as_deref(),
+                Some(weird_box.as_str())
+            );
+            store.upsert_tracked_item(&weird_tracked).unwrap();
+
+            let out_dir = tmp.path().join("weird_restored_dir");
+            fs::create_dir_all(&out_dir).unwrap();
+            let rep = restore_split_backup(
+                Some(&client),
+                &SplitRestoreOptions {
+                    source: SplitRestoreSource::BoxFolder {
+                        folder_id: weird_folder_id,
+                    },
+                    output_path: Some(out_dir.clone()),
+                    verify_only: false,
+                    overwrite: false,
+                    cancel: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(rep.verified_ok);
+            assert_eq!(fs::read(out_dir.join(weird_orig)).unwrap(), payload);
+        }
     }
 }

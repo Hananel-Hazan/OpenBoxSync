@@ -171,6 +171,7 @@ struct QueuedMutationJob {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum UiEvent {
     ExternalActivationRequested(UiActivationSignal),
     DaemonStatusUpdated(Result<DaemonStatus, String>),
@@ -1075,6 +1076,17 @@ impl IpcBridge {
     ) {
         self.spawn_ipc(
             IpcRequest::SetOversizedFilePolicy { root_id, policy },
+            map_ack_feedback,
+        );
+    }
+
+    pub fn set_incompatible_name_policy(
+        &self,
+        root_id: i64,
+        policy: openboxsync_core::safe_namemap::IncompatibleNamePolicy,
+    ) {
+        self.spawn_ipc(
+            IpcRequest::SetIncompatibleNamePolicy { root_id, policy },
             map_ack_feedback,
         );
     }

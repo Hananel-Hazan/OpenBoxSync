@@ -1125,6 +1125,7 @@ async fn test_status_check_exit_codes_4_and_5_with_cli_recovery_and_conflict_res
             sync_state: SyncState::ConflictPendingUser,
             last_synced_at: Some(now_s.clone()),
             updated_at: now_s,
+            remote_name: None,
         })
         .unwrap();
     drop(store);

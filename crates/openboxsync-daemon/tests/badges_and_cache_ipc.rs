@@ -625,6 +625,7 @@ async fn test_query_path_badges_recursive_rollup_across_disk_roots_precedence() 
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_iso.clone()),
                 updated_at: now_iso.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "dir_subb".to_string(),
@@ -643,6 +644,7 @@ async fn test_query_path_badges_recursive_rollup_across_disk_roots_precedence() 
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_iso.clone()),
                 updated_at: now_iso.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "f_spec".to_string(),
@@ -661,6 +663,7 @@ async fn test_query_path_badges_recursive_rollup_across_disk_roots_precedence() 
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_iso.clone()),
                 updated_at: now_iso.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "f_data".to_string(),
@@ -679,6 +682,7 @@ async fn test_query_path_badges_recursive_rollup_across_disk_roots_precedence() 
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_iso.clone()),
                 updated_at: now_iso,
+                remote_name: None,
             },
         ])
         .unwrap();
@@ -1429,6 +1433,7 @@ async fn test_active_two_way_256_path_badge_batch_fast_and_tracks_debounced_edit
             sync_state: SyncState::Synced,
             last_synced_at: Some(now_s.clone()),
             updated_at: now_s.clone(),
+            remote_name: None,
         });
         for f in 0..7 {
             let file_rel = format!("{dir_rel}/file_{f}.txt");
@@ -1460,6 +1465,7 @@ async fn test_active_two_way_256_path_badge_batch_fast_and_tracks_debounced_edit
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_s.clone()),
                 updated_at: now_s.clone(),
+                remote_name: None,
             });
         }
     }
@@ -1654,6 +1660,7 @@ async fn test_badge_stays_syncing_across_queued_watch_op_and_smart_sync_now_skip
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_s.clone()),
                 updated_at: now_s.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "file_edited".to_string(),
@@ -1672,6 +1679,7 @@ async fn test_badge_stays_syncing_across_queued_watch_op_and_smart_sync_now_skip
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_s.clone()),
                 updated_at: now_s.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "file_clean".to_string(),
@@ -1690,6 +1698,7 @@ async fn test_badge_stays_syncing_across_queued_watch_op_and_smart_sync_now_skip
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_s.clone()),
                 updated_at: now_s,
+                remote_name: None,
             },
         ])
         .unwrap();
@@ -1987,6 +1996,7 @@ async fn test_query_path_badges_p99_latency_budget_on_200k_tracked_items_under_a
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_s.clone()),
                 updated_at: now_s.clone(),
+                remote_name: None,
             });
         }
         store.bulk_upsert_tracked_items(&folders).unwrap();
@@ -2018,6 +2028,7 @@ async fn test_query_path_badges_p99_latency_budget_on_200k_tracked_items_under_a
                     sync_state: SyncState::Synced,
                     last_synced_at: None,
                     updated_at: now_s.clone(),
+                    remote_name: None,
                 });
             }
             store.bulk_upsert_tracked_items(&batch).unwrap();

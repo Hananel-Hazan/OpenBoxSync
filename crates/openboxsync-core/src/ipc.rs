@@ -215,6 +215,10 @@ pub struct RootStatusSummary {
     /// or `None` for non-backup roots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oversized_file_policy: Option<String>,
+    /// Configured `BackupUploadOnly` Box-incompatible filename policy (`skip` or `safe_map`),
+    /// or `None` for non-backup roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incompatible_name_policy: Option<String>,
     /// Active incremental backup scan checkpoint progress (if a multi-slice scan is in progress).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_progress: Option<crate::reconciler::BackupCheckpointProgress>,
@@ -2354,6 +2358,10 @@ pub enum IpcRequest {
         root_id: i64,
         policy: crate::split_backup::OversizedFilePolicy,
     },
+    SetIncompatibleNamePolicy {
+        root_id: i64,
+        policy: crate::safe_namemap::IncompatibleNamePolicy,
+    },
     SetRootScanPriority {
         root_id: i64,
         priority: RootScanPriority,
@@ -2877,6 +2885,14 @@ mod tests {
                     part_size_bytes: Some(2 * 1024 * 1024 * 1024),
                 },
             },
+            IpcRequest::SetIncompatibleNamePolicy {
+                root_id: 1,
+                policy: crate::safe_namemap::IncompatibleNamePolicy::Skip,
+            },
+            IpcRequest::SetIncompatibleNamePolicy {
+                root_id: 1,
+                policy: crate::safe_namemap::IncompatibleNamePolicy::SafeMap,
+            },
             IpcRequest::SetRootScanPriority {
                 root_id: 1,
                 priority: RootScanPriority::High,
@@ -2921,6 +2937,7 @@ mod tests {
                 scan_priority: crate::db::RootScanPriority::Normal,
                 backup_delete_policy: None,
                 oversized_file_policy: None,
+                incompatible_name_policy: None,
                 backup_progress: None,
                 excluded_rel_paths: vec!["Archive".to_string()],
                 excluded_box_ids: vec!["fld-arch".to_string()],

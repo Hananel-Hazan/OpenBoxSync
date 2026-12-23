@@ -1781,6 +1781,7 @@ mod tests {
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(wed_str.clone()),
                 updated_at: wed_str.clone(),
+                remote_name: None,
             }])
             .unwrap();
         store
@@ -1843,6 +1844,7 @@ mod tests {
                     sync_state: SyncState::Synced,
                     last_synced_at: Some(sun_str.clone()),
                     updated_at: sun_str.clone(),
+                    remote_name: None,
                 },
                 TrackedItem {
                     box_id: "f-3".to_string(),
@@ -1861,6 +1863,7 @@ mod tests {
                     sync_state: SyncState::Synced,
                     last_synced_at: Some(sun_str.clone()),
                     updated_at: sun_str.clone(),
+                    remote_name: None,
                 },
             ])
             .unwrap();

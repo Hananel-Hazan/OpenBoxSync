@@ -391,6 +391,7 @@ async fn test_resolve_large_conflict_and_recovery_actions_over_ipc() {
             sync_state: SyncState::ConflictPendingUser,
             last_synced_at: None,
             updated_at: format_utc(Utc::now()),
+            remote_name: None,
         })
         .unwrap();
     drop(store);
@@ -551,6 +552,7 @@ async fn test_circuit_breaker_clear_and_ui_smoke_dispatch() {
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         });
     }
     store.bulk_upsert_tracked_items(&items).unwrap();

@@ -34,6 +34,7 @@ fn base_item(id: &str, rel: &str, size: i64, dev: i64, ino: i64) -> TrackedItem 
         sync_state: SyncState::Synced,
         last_synced_at: None,
         updated_at: String::new(),
+        remote_name: None,
     }
 }
 
@@ -67,6 +68,7 @@ fn test_conflict_threshold_500mb_split() {
         dev: Some(1),
         ino: Some(10),
         sha1: None,
+        remote_name: None,
     };
     let small_remote = RemoteSnapshotEntry {
         box_id: "f1".to_string(),
@@ -105,6 +107,7 @@ fn test_conflict_threshold_500mb_split() {
         dev: Some(1),
         ino: Some(20),
         sha1: None,
+        remote_name: None,
     };
     let large_remote = RemoteSnapshotEntry {
         box_id: "f2".to_string(),
@@ -276,6 +279,7 @@ fn test_reconcile_three_way_disables_dev_ino_move_on_non_posix_fs_but_keeps_sha1
             dev: Some(42),
             ino: Some(50),
             sha1: None,
+            remote_name: None,
         },
         LocalSnapshotEntry {
             rel_path: "beta.txt".to_string(),
@@ -286,6 +290,7 @@ fn test_reconcile_three_way_disables_dev_ino_move_on_non_posix_fs_but_keeps_sha1
             dev: Some(42),
             ino: Some(777), // Recycled synthetic inode!
             sha1: None,
+            remote_name: None,
         },
         LocalSnapshotEntry {
             rel_path: "archive/gamma.txt".to_string(),
@@ -296,6 +301,7 @@ fn test_reconcile_three_way_disables_dev_ino_move_on_non_posix_fs_but_keeps_sha1
             dev: Some(42),
             ino: Some(9999), // Changed synthetic inode on exFAT move!
             sha1: None,
+            remote_name: None,
         },
     ];
 

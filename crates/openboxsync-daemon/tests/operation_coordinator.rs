@@ -158,6 +158,7 @@ async fn test_interactive_user_op_preempts_long_background_sync_without_sync_bus
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "file-skip".to_string(),
@@ -176,6 +177,7 @@ async fn test_interactive_user_op_preempts_long_background_sync_without_sync_bus
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now,
+                remote_name: None,
             },
         ])
         .unwrap();
@@ -355,6 +357,7 @@ async fn test_durable_operation_queue_and_dirty_uploads_survive_daemon_restart()
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "file-sl-a".to_string(),
@@ -373,6 +376,7 @@ async fn test_durable_operation_queue_and_dirty_uploads_survive_daemon_restart()
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "file-del-restart".to_string(),
@@ -391,6 +395,7 @@ async fn test_durable_operation_queue_and_dirty_uploads_survive_daemon_restart()
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now,
+                remote_name: None,
             },
         ])
         .unwrap();
@@ -673,6 +678,7 @@ async fn test_circuit_breaker_persists_across_restart_and_resolves_via_skip_and_
         sync_state: SyncState::Synced,
         last_synced_at: Some(now.clone()),
         updated_at: now.clone(),
+        remote_name: None,
     }];
     let mut remote_entries = Vec::new();
     for i in 0..55usize {
@@ -695,6 +701,7 @@ async fn test_circuit_breaker_persists_across_restart_and_resolves_via_skip_and_
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         });
         remote_entries.push(serde_json::json!({
             "id": format!("bf-{i}"),
@@ -819,6 +826,7 @@ async fn test_circuit_breaker_persists_across_restart_and_resolves_via_skip_and_
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             })
             .unwrap();
         save_circuit_breaker_report(
@@ -1105,6 +1113,7 @@ async fn test_stale_circuit_breaker_auto_clears_across_restart_policy_ignore_and
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         });
         for i in 0..count {
             let name = format!("f{i:03}.txt");
@@ -1125,6 +1134,7 @@ async fn test_stale_circuit_breaker_auto_clears_across_restart_policy_ignore_and
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             });
         }
         db.bulk_upsert_tracked_items(&items).unwrap();
@@ -1401,6 +1411,7 @@ async fn test_per_root_circuit_breaker_isolates_paused_root_while_siblings_sync_
             sync_state: SyncState::Synced,
             last_synced_at: Some(now_s.clone()),
             updated_at: now_s.clone(),
+            remote_name: None,
         });
     }
     for i in 0..2_440 {
@@ -1421,6 +1432,7 @@ async fn test_per_root_circuit_breaker_isolates_paused_root_while_siblings_sync_
             sync_state: SyncState::Synced,
             last_synced_at: Some(now_s.clone()),
             updated_at: now_s.clone(),
+            remote_name: None,
         });
     }
     store.bulk_upsert_tracked_items(&rows).unwrap();

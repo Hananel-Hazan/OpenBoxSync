@@ -1198,6 +1198,7 @@ fn test_sqlite_v2_to_v3_lean_index_migration_and_keyset_window_correctness() {
             sync_state: SyncState::Synced,
             last_synced_at: Some(now_s.clone()),
             updated_at: now_s.clone(),
+            remote_name: None,
         });
         for i in 0..200usize {
             let name = format!("file_{i:04}.txt");
@@ -1224,6 +1225,7 @@ fn test_sqlite_v2_to_v3_lean_index_migration_and_keyset_window_correctness() {
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_s.clone()),
                 updated_at: now_s.clone(),
+                remote_name: None,
             });
         }
         // Two direct subfolders of `alpha` (`alpha/sub_b` and `alpha/sub_c`) containing 2,000 nested files
@@ -1247,6 +1249,7 @@ fn test_sqlite_v2_to_v3_lean_index_migration_and_keyset_window_correctness() {
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_s.clone()),
                 updated_at: now_s.clone(),
+                remote_name: None,
             });
             // Grandchild folder `alpha/sub_b/grandchild` (must NOT appear in `list_direct_tracked_subfolders("alpha")`)
             items.push(TrackedItem {
@@ -1266,6 +1269,7 @@ fn test_sqlite_v2_to_v3_lean_index_migration_and_keyset_window_correctness() {
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_s.clone()),
                 updated_at: now_s.clone(),
+                remote_name: None,
             });
             for j in 0..1_000usize {
                 let name = format!("nested_{j:04}.dat");
@@ -1286,6 +1290,7 @@ fn test_sqlite_v2_to_v3_lean_index_migration_and_keyset_window_correctness() {
                     sync_state: SyncState::Synced,
                     last_synced_at: Some(now_s.clone()),
                     updated_at: now_s.clone(),
+                    remote_name: None,
                 });
             }
         }
@@ -1401,6 +1406,7 @@ fn test_sqlite_v2_to_v3_lean_index_migration_and_keyset_window_correctness() {
             sync_state: SyncState::Synced,
             last_synced_at: Some(now_s.clone()),
             updated_at: now_s.clone(),
+            remote_name: None,
         });
         batch_acts.push(NewActivityEntry {
             level: ActivityLevel::Info,
@@ -2697,6 +2703,7 @@ async fn test_pipelined_mixed_lanes_preset_upgrade_custom_envs_yield_rotation_an
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now_str.clone()),
                 updated_at: now_str.clone(),
+                remote_name: None,
             })
             .unwrap();
     };

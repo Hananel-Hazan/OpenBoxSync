@@ -30,6 +30,11 @@ pub struct TrackedItem {
     pub sync_state: SyncState,
     pub last_synced_at: Option<String>,
     pub updated_at: String,
+    /// Optional Box-safe mapped basename for opt-in `BackupUploadOnly` `SafeMap` items (`NULL` in
+    /// SQLite = 0 bytes overhead for 99.999% of normal rows). `rel_path` and `name` always stay
+    /// the exact local filesystem path/basename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +69,7 @@ pub struct FolderSubtreeRelocation<'a> {
     pub local_mtime_ns: Option<i64>,
     pub local_dev: Option<i64>,
     pub local_ino: Option<i64>,
+    pub new_remote_name: Option<&'a str>,
 }
 
 /// Pre-fetched SQLite state for evaluating an entire batch of `QueryPathBadges` paths on one
@@ -83,12 +89,20 @@ impl StateStore {
 
     pub fn upsert_tracked_item(&self, item: &TrackedItem) -> Result<(), DbError> {
         let conn = self.lock_conn();
+        let _mapped_guard = item
+            .remote_name
+            .is_some()
+            .then(|| self.may_have_mapped_names.begin_write_guard());
         upsert_tracked_item_conn(&conn, item)?;
         Ok(())
     }
 
     pub fn bulk_upsert_tracked_items(&self, items: &[TrackedItem]) -> Result<(), DbError> {
         let mut conn = self.lock_conn();
+        let _mapped_guard = items
+            .iter()
+            .any(|i| i.remote_name.is_some())
+            .then(|| self.may_have_mapped_names.begin_write_guard());
         let tx = conn.transaction()?;
         for item in items {
             upsert_tracked_item_conn(&tx, item)?;
@@ -126,6 +140,10 @@ impl StateStore {
             return Ok(());
         }
         let mut conn = self.lock_conn();
+        let _mapped_guard = items
+            .iter()
+            .any(|i| i.remote_name.is_some())
+            .then(|| self.may_have_mapped_names.begin_write_guard());
         let tx = conn.transaction()?;
         for item in items {
             upsert_tracked_item_conn(&tx, item)?;
@@ -182,7 +200,7 @@ impl StateStore {
         let mut sql = String::from(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at
+                    sync_state, last_synced_at, updated_at, remote_name
              FROM tracked_items
              WHERE sync_root_id = ?1",
         );
@@ -251,7 +269,7 @@ impl StateStore {
         let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at
+                    sync_state, last_synced_at, updated_at, remote_name
              FROM tracked_items
              WHERE sync_root_id = ?1
              ORDER BY rel_path ASC;",
@@ -290,7 +308,7 @@ impl StateStore {
             let mut exact_stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
+                        sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
                  WHERE sync_root_id = ?1 AND rel_path = ?2;",
             )?;
@@ -303,7 +321,7 @@ impl StateStore {
             let mut range_stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
+                        sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
                  WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3
                  ORDER BY rel_path ASC;",
@@ -475,7 +493,7 @@ impl StateStore {
             let mut stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
+                        sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
                  WHERE sync_root_id = ?1 AND rel_path = ?2;",
             )?;
@@ -531,7 +549,7 @@ impl StateStore {
         let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at
+                    sync_state, last_synced_at, updated_at, remote_name
              FROM tracked_items
              WHERE sync_root_id = ?1 AND item_type = 'folder'
              ORDER BY rel_path ASC;",
@@ -560,7 +578,7 @@ impl StateStore {
             let mut exact_stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
+                        sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
                  WHERE sync_root_id = ?1 AND rel_path = ?2 AND item_type = 'folder';",
             )?;
@@ -580,7 +598,7 @@ impl StateStore {
             let mut range_stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
+                        sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
                  WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3 AND item_type = 'folder'
                  ORDER BY rel_path ASC;",
@@ -608,7 +626,7 @@ impl StateStore {
             let mut stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
+                        sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
                  WHERE sync_root_id = ?1
                    AND item_type = 'folder'
@@ -628,7 +646,7 @@ impl StateStore {
             let mut stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
+                        sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
                  WHERE sync_root_id = ?1 AND item_type = 'folder'
                  ORDER BY rel_path ASC;",
@@ -660,7 +678,7 @@ impl StateStore {
         let mut exact_stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at
+                    sync_state, last_synced_at, updated_at, remote_name
              FROM tracked_items
              WHERE sync_root_id = ?1 AND rel_path = ?2 AND item_type = 'folder';",
         )?;
@@ -700,7 +718,7 @@ impl StateStore {
             let mut sql = String::from(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
+                        sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
                  WHERE parent_box_id = ?1 AND sync_root_id = ?2",
             );
@@ -744,7 +762,7 @@ impl StateStore {
             let mut sql = String::from(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
+                        sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
                  WHERE sync_root_id = ?1 AND parent_box_id IS NULL",
             );
@@ -909,7 +927,7 @@ impl StateStore {
             let mut stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
+                        sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
                  WHERE parent_box_id = ?1 AND sync_root_id = ?2;",
             )?;
@@ -924,7 +942,7 @@ impl StateStore {
             let mut null_stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
+                        sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
                  WHERE sync_root_id = ?1
                    AND parent_box_id IS NULL
@@ -946,7 +964,7 @@ impl StateStore {
             let mut null_stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
+                        sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
                  WHERE sync_root_id = ?1 AND parent_box_id IS NULL;",
             )?;
@@ -968,7 +986,7 @@ impl StateStore {
         let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at
+                    sync_state, last_synced_at, updated_at, remote_name
              FROM tracked_items
              WHERE box_id = ?1;",
         )?;
@@ -989,7 +1007,7 @@ impl StateStore {
         let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at
+                    sync_state, last_synced_at, updated_at, remote_name
              FROM tracked_items
              WHERE sync_root_id = ?1 AND rel_path = ?2;",
         )?;
@@ -1011,7 +1029,7 @@ impl StateStore {
         let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at
+                    sync_state, last_synced_at, updated_at, remote_name
              FROM tracked_items
              WHERE sync_root_id = ?1
                AND local_dev IS NOT NULL AND local_ino IS NOT NULL
@@ -1035,7 +1053,7 @@ impl StateStore {
         let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at
+                    sync_state, last_synced_at, updated_at, remote_name
              FROM tracked_items
              WHERE sync_root_id = ?1 AND size = ?2 AND item_type = 'file'
              ORDER BY rel_path ASC;",
@@ -1059,6 +1077,9 @@ impl StateStore {
             if split_removed > 0 {
                 self.refresh_split_backups_hint_under_writer_lock(&conn);
             }
+        }
+        if changed > 0 && self.may_have_mapped_names.may_have() {
+            self.refresh_mapped_names_hint_under_writer_lock(&conn);
         }
         Ok(changed > 0)
     }
@@ -1094,6 +1115,9 @@ impl StateStore {
         tx.commit()?;
         if split_removed > 0 {
             self.refresh_split_backups_hint_under_writer_lock(&conn);
+        }
+        if removed > 0 && self.may_have_mapped_names.may_have() {
+            self.refresh_mapped_names_hint_under_writer_lock(&conn);
         }
         Ok(removed)
     }
@@ -1162,6 +1186,9 @@ impl StateStore {
         if split_removed > 0 {
             self.refresh_split_backups_hint_under_writer_lock(&conn);
         }
+        if removed > 0 && self.may_have_mapped_names.may_have() {
+            self.refresh_mapped_names_hint_under_writer_lock(&conn);
+        }
         if removed >= 1_000 {
             let mut stmt = conn.prepare("PRAGMA incremental_vacuum;")?;
             let mut rows = stmt.query([])?;
@@ -1194,7 +1221,16 @@ impl StateStore {
         } else {
             let mut cleaned: Vec<String> = prefixes
                 .iter()
-                .map(|p| p.trim_matches('/').replace('\\', "/"))
+                .map(|p| {
+                    #[cfg(windows)]
+                    {
+                        p.trim_matches('/').replace('\\', "/")
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        p.trim_matches('/').to_string()
+                    }
+                })
                 .filter(|p| !p.is_empty())
                 .collect();
             cleaned.sort();
@@ -1379,6 +1415,10 @@ impl StateStore {
         }
 
         let mut conn = self.lock_conn();
+        let _mapped_guard = reloc
+            .new_remote_name
+            .is_some()
+            .then(|| self.may_have_mapped_names.begin_write_guard());
         let tx = conn.transaction()?;
         let now = format_utc(Utc::now());
 
@@ -1415,6 +1455,7 @@ impl StateStore {
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: reloc.new_remote_name.map(str::to_string),
         };
         upsert_tracked_item_conn(&tx, &folder_item)?;
 
@@ -1541,6 +1582,9 @@ impl StateStore {
         }
 
         tx.commit()?;
+        if reloc.new_remote_name.is_none() && self.may_have_mapped_names.may_have() {
+            self.refresh_mapped_names_hint_under_writer_lock(&conn);
+        }
         Ok(total_updated)
     }
 
@@ -1566,14 +1610,14 @@ impl StateStore {
         let sql = if state == SyncState::Synced {
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at
+                    sync_state, last_synced_at, updated_at, remote_name
              FROM tracked_items
              WHERE sync_root_id = ?1 AND sync_state = ?2
              ORDER BY rel_path ASC;"
         } else {
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at
+                    sync_state, last_synced_at, updated_at, remote_name
              FROM tracked_items
              WHERE sync_state IN ('pending_upload', 'pending_download', 'conflict_pending_user', 'error')
                AND sync_state = ?2
@@ -1622,14 +1666,14 @@ impl StateStore {
         let sql = if state == SyncState::Synced {
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at
+                    sync_state, last_synced_at, updated_at, remote_name
              FROM tracked_items
              WHERE sync_state = ?1
              ORDER BY sync_root_id ASC, rel_path ASC;"
         } else {
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at
+                    sync_state, last_synced_at, updated_at, remote_name
              FROM tracked_items
              WHERE sync_state IN ('pending_upload', 'pending_download', 'conflict_pending_user', 'error')
                AND sync_state = ?1
@@ -1928,12 +1972,14 @@ impl StateStore {
                 return Err(DbError::NotFound(format!("sync_root {sync_root_id}")));
             }
             tx.execute(
-                "DELETE FROM meta WHERE key IN (?1, ?2, ?3, ?4);",
+                "DELETE FROM meta WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6);",
                 params![
                     format!("root_scan_priority:{sync_root_id}"),
                     format!("backup_scan_checkpoint:{sync_root_id}"),
                     format!("backup_delete_policy:{sync_root_id}"),
                     format!("oversized_file_policy:{sync_root_id}"),
+                    format!("incompatible_name_policy:{sync_root_id}"),
+                    format!("pending_namemap_parents:{sync_root_id}"),
                 ],
             )?;
             let cb_belongs_to_root = tx
@@ -1957,6 +2003,9 @@ impl StateStore {
         };
         if self.may_have_split_backups.may_have() {
             self.refresh_split_backups_hint_under_writer_lock(&conn);
+        }
+        if self.may_have_mapped_names.may_have() {
+            self.refresh_mapped_names_hint_under_writer_lock(&conn);
         }
 
         let freed_pages_before_vacuum: i64 =
@@ -2087,6 +2136,9 @@ impl StateStore {
         if self.may_have_split_backups.may_have() {
             self.refresh_split_backups_hint_under_writer_lock(&conn);
         }
+        if self.may_have_mapped_names.may_have() {
+            self.refresh_mapped_names_hint_under_writer_lock(&conn);
+        }
 
         let freed_pages_before_vacuum: i64 =
             conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
@@ -2133,11 +2185,18 @@ impl StateStore {
                     [sync_root_id],
                 )?;
             }
+            tx.execute(
+                "DELETE FROM meta WHERE key = ?1;",
+                [format!("pending_namemap_parents:{sync_root_id}")],
+            )?;
             tx.commit()?;
             (deleted_items, deleted_sessions)
         };
         if self.may_have_split_backups.may_have() {
             self.refresh_split_backups_hint_under_writer_lock(&conn);
+        }
+        if self.may_have_mapped_names.may_have() {
+            self.refresh_mapped_names_hint_under_writer_lock(&conn);
         }
 
         let freed_pages_before_vacuum: i64 =
@@ -2150,6 +2209,118 @@ impl StateStore {
             freed_pages_before_vacuum,
             reclaimed_pages,
         })
+    }
+    /// O(1) lock-free-hint-backed check returning `true` if `sync_root_id` currently has at least
+    /// one tracked item with a non-NULL `remote_name` (uses `idx_tracked_items_remote_name`).
+    pub fn has_mapped_names_for_root(&self, sync_root_id: i64) -> Result<bool, DbError> {
+        if !self.may_have_mapped_names.may_have() {
+            return Ok(false);
+        }
+        let conn = self.lock_read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM tracked_items
+                 WHERE sync_root_id = ?1 AND remote_name IS NOT NULL
+                 LIMIT 1
+             );",
+        )?;
+        Ok(stmt.query_row([sync_root_id], |r| r.get(0))?)
+    }
+
+    /// Lists all tracked items inside `(sync_root_id, parent_box_id)` whose `remote_name IS NOT NULL`,
+    /// using the sparse `idx_tracked_items_remote_name` partial index (`0` rows touched on normal folders).
+    pub fn list_mapped_tracked_items_in_parent(
+        &self,
+        sync_root_id: i64,
+        parent_box_id: &str,
+    ) -> Result<Vec<TrackedItem>, DbError> {
+        if !self.may_have_mapped_names.may_have() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at, remote_name
+             FROM tracked_items
+             WHERE sync_root_id = ?1 AND parent_box_id = ?2 AND remote_name IS NOT NULL
+             ORDER BY rel_path ASC;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, parent_box_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_tracked_item(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Point-lookup returning `Some(remote_name)` if `(sync_root_id, rel_path)` is currently
+    /// tracked with a mapped `remote_name`, or `None` otherwise (`O(1)` lock-free skip when no
+    /// mapped names exist anywhere in SQLite).
+    pub fn get_tracked_item_remote_name_by_rel_path(
+        &self,
+        sync_root_id: i64,
+        rel_path: &str,
+    ) -> Result<Option<String>, DbError> {
+        if !self.may_have_mapped_names.may_have() {
+            return Ok(None);
+        }
+        let conn = self.lock_read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT remote_name
+             FROM tracked_items
+             WHERE sync_root_id = ?1 AND rel_path = ?2 AND remote_name IS NOT NULL;",
+        )?;
+        Ok(stmt
+            .query_row(params![sync_root_id, rel_path], |r| r.get::<_, String>(0))
+            .optional()?)
+    }
+
+    /// Loads `(rel_path -> remote_name)` for all mapped tracked items in `sync_root_id` using the
+    /// sparse `idx_tracked_items_remote_name` partial index (`0` rows touched on normal roots,
+    /// avoiding per-file SQLite point lookups during 500K+ streaming backup scans).
+    pub fn list_mapped_rel_paths_for_root(
+        &self,
+        sync_root_id: i64,
+    ) -> Result<HashMap<String, String>, DbError> {
+        if !self.may_have_mapped_names.may_have() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.lock_read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT rel_path, remote_name
+             FROM tracked_items
+             WHERE sync_root_id = ?1 AND remote_name IS NOT NULL;",
+        )?;
+        let mut rows = stmt.query([sync_root_id])?;
+        let mut out = HashMap::new();
+        while let Some(row) = rows.next()? {
+            out.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+        }
+        Ok(out)
+    }
+
+    /// Refreshes the in-memory `may_have_mapped_names` hint when a mapped item's `remote_name`
+    /// is cleared back to `None` (e.g., renaming an invalid-named file to a clean name).
+    pub fn refresh_mapped_names_hint(&self) {
+        if !self.may_have_mapped_names.may_have() {
+            return;
+        }
+        let conn = self.lock_conn();
+        self.refresh_mapped_names_hint_under_writer_lock(&conn);
+    }
+
+    pub(super) fn refresh_mapped_names_hint_under_writer_lock(&self, conn: &Connection) {
+        let any_left: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM tracked_items WHERE remote_name IS NOT NULL LIMIT 1);",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+        if !any_left {
+            self.may_have_mapped_names.clear_under_writer_lock();
+        }
     }
 }
 
@@ -2179,7 +2350,7 @@ pub(super) fn query_tracked_items_by_prefix_bounded_conn(
             let mut exact_stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
+                        sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
                  WHERE sync_root_id = ?1 AND rel_path = ?2;",
             )?;
@@ -2194,7 +2365,7 @@ pub(super) fn query_tracked_items_by_prefix_bounded_conn(
             let mut range_stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at
+                        sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
                  WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3
                  ORDER BY rel_path ASC
@@ -2210,7 +2381,7 @@ pub(super) fn query_tracked_items_by_prefix_bounded_conn(
         let mut stmt = conn.prepare_cached(
             "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                     size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at
+                    sync_state, last_synced_at, updated_at, remote_name
              FROM tracked_items
              WHERE sync_root_id = ?1
              ORDER BY rel_path ASC
@@ -2273,8 +2444,8 @@ pub(super) fn upsert_tracked_item_conn(
         "INSERT INTO tracked_items (
             box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
             size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-            sync_state, last_synced_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            sync_state, last_synced_at, updated_at, remote_name
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT(box_id) DO UPDATE SET
             sync_root_id = excluded.sync_root_id,
             parent_box_id = excluded.parent_box_id,
@@ -2290,7 +2461,8 @@ pub(super) fn upsert_tracked_item_conn(
             local_ino = excluded.local_ino,
             sync_state = excluded.sync_state,
             last_synced_at = excluded.last_synced_at,
-            updated_at = excluded.updated_at;",
+            updated_at = excluded.updated_at,
+            remote_name = excluded.remote_name;",
     )?;
     stmt.execute(params![
         item.box_id,
@@ -2309,6 +2481,7 @@ pub(super) fn upsert_tracked_item_conn(
         item.sync_state.as_str(),
         item.last_synced_at,
         item.updated_at,
+        item.remote_name,
     ])?;
     Ok(())
 }
@@ -2333,6 +2506,7 @@ pub(super) fn row_to_tracked_item(row: &rusqlite::Row<'_>) -> Result<TrackedItem
         sync_state: SyncState::parse(&sync_state_str)?,
         last_synced_at: row.get(14)?,
         updated_at: row.get(15)?,
+        remote_name: row.get(16)?,
     })
 }
 
@@ -2353,4 +2527,495 @@ pub(super) fn row_to_transfer_session(row: &rusqlite::Row<'_>) -> Result<Transfe
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{ExclusionRuleType, NewSyncRoot, SyncMode};
+    use tempfile::TempDir;
+
+    fn sample_tracked(
+        sync_root_id: i64,
+        box_id: &str,
+        parent_box_id: &str,
+        item_type: ItemType,
+        rel_path: &str,
+        name: &str,
+        remote_name: Option<&str>,
+    ) -> TrackedItem {
+        let now = "2026-06-15T00:00:00Z".to_string();
+        TrackedItem {
+            box_id: box_id.to_string(),
+            sync_root_id,
+            parent_box_id: Some(parent_box_id.to_string()),
+            item_type,
+            rel_path: rel_path.to_string(),
+            name: name.to_string(),
+            size: if item_type == ItemType::File { 128 } else { 0 },
+            sha1: (item_type == ItemType::File).then(|| "a".repeat(40)),
+            etag: Some("1".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: Some(1_700_000_000_000_000_000),
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now,
+            remote_name: remote_name.map(str::to_string),
+        }
+    }
+
+    fn insert_backup_root(store: &StateStore, suffix: &str) -> i64 {
+        store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: format!("root-{suffix}"),
+                name: format!("Backup-{suffix}"),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: format!("/backup/{suffix}"),
+                local_override_path: None,
+                root_marker_uuid: format!("uuid-{suffix}"),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn test_migrate_v5_tracked_remote_name_on_legacy_database() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("legacy_state.sqlite");
+
+        // Build a pre-remote_name legacy SQLite database without the `remote_name` column.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "
+                CREATE TABLE sync_roots (
+                    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                    box_folder_id        TEXT NOT NULL UNIQUE,
+                    name                 TEXT NOT NULL,
+                    sync_mode            TEXT NOT NULL CHECK (sync_mode IN ('active_two_way', 'low_freq_clone', 'online_only', 'backup_upload_only')),
+                    local_path           TEXT NOT NULL UNIQUE,
+                    local_override_path  TEXT,
+                    root_marker_uuid     TEXT NOT NULL UNIQUE,
+                    expected_mount_point TEXT,
+                    expected_device_id   INTEGER,
+                    enabled              INTEGER NOT NULL DEFAULT 1,
+                    last_full_scan_at    TEXT,
+                    created_at           TEXT NOT NULL,
+                    updated_at           TEXT NOT NULL
+                );
+                CREATE TABLE tracked_items (
+                    box_id             TEXT PRIMARY KEY NOT NULL,
+                    sync_root_id       INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+                    parent_box_id      TEXT,
+                    item_type          TEXT NOT NULL CHECK (item_type IN ('file', 'folder')),
+                    rel_path           TEXT NOT NULL,
+                    name               TEXT NOT NULL,
+                    size               INTEGER NOT NULL DEFAULT 0,
+                    sha1               TEXT,
+                    etag               TEXT,
+                    remote_modified_at TEXT,
+                    local_mtime_ns     INTEGER,
+                    local_dev          INTEGER,
+                    local_ino          INTEGER,
+                    sync_state         TEXT NOT NULL DEFAULT 'synced'
+                                       CHECK (sync_state IN ('synced', 'pending_upload', 'pending_download', 'conflict_pending_user', 'error')),
+                    last_synced_at     TEXT,
+                    updated_at         TEXT NOT NULL,
+                    UNIQUE(sync_root_id, rel_path)
+                );
+                INSERT INTO sync_roots (
+                    id, box_folder_id, name, sync_mode, local_path, root_marker_uuid,
+                    enabled, created_at, updated_at
+                ) VALUES (1, 'box-root-1', 'LegacyBackup', 'backup_upload_only', '/legacy', 'uuid-legacy', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO tracked_items (
+                    box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sync_state, updated_at
+                ) VALUES ('legacy-file-1', 1, 'box-root-1', 'file', 'notes.txt', 'notes.txt', 42, 'synced', '2026-01-01T00:00:00Z');
+                ",
+            )
+            .unwrap();
+        }
+
+        // Opening via `StateStore::open` must idempotently add `remote_name` + sparse partial index.
+        let store = StateStore::open(&db_path).unwrap();
+        store.quick_check().unwrap();
+        store.integrity_check().unwrap();
+        {
+            let conn = store.lock_read_conn();
+            let mut stmt = conn.prepare("PRAGMA table_info(tracked_items);").unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(cols.iter().any(|c| c == "remote_name"));
+
+            let idx_exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_tracked_items_remote_name');",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(idx_exists);
+        }
+
+        let legacy_row = store
+            .get_tracked_item_by_box_id("legacy-file-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy_row.remote_name, None);
+        assert!(!store.has_mapped_names_for_root(1).unwrap());
+        assert!(!store.may_have_mapped_names.may_have());
+
+        // Inserting a mapped row round-trips cleanly across close/reopen.
+        let mapped = sample_tracked(
+            1,
+            "mapped-file-1",
+            "box-root-1",
+            ItemType::File,
+            "bad name .txt",
+            "bad name .txt",
+            Some("bad name.obs-name-a1b2c3d4.txt"),
+        );
+        store.upsert_tracked_item(&mapped).unwrap();
+        drop(store);
+
+        let reopened = StateStore::open(&db_path).unwrap();
+        assert!(reopened.may_have_mapped_names.may_have());
+        assert!(reopened.has_mapped_names_for_root(1).unwrap());
+        let fetched = reopened
+            .get_tracked_item_by_box_id("mapped-file-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fetched.remote_name.as_deref(),
+            Some("bad name.obs-name-a1b2c3d4.txt")
+        );
+    }
+
+    #[test]
+    fn test_mapped_name_queries_hint_clearing_and_sparse_index_plan() {
+        let store = StateStore::open_in_memory().unwrap();
+        let root_a = insert_backup_root(&store, "a");
+        let root_b = insert_backup_root(&store, "b");
+
+        assert!(!store.may_have_mapped_names.may_have());
+        assert!(!store.has_mapped_names_for_root(root_a).unwrap());
+        assert!(store
+            .list_mapped_tracked_items_in_parent(root_a, "root-a")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .get_tracked_item_remote_name_by_rel_path(root_a, "a.txt")
+                .unwrap(),
+            None
+        );
+
+        // Verify query plan uses sparse partial index `idx_tracked_items_remote_name`.
+        let plan = store
+            .explain_query_plan(
+                "SELECT box_id FROM tracked_items
+                 WHERE sync_root_id = 1 AND parent_box_id = 'root-a' AND remote_name IS NOT NULL;",
+            )
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("idx_tracked_items_remote_name")),
+            "expected idx_tracked_items_remote_name in query plan: {plan:?}"
+        );
+
+        // Unmapped insert keeps hint false.
+        store
+            .upsert_tracked_item(&sample_tracked(
+                root_a,
+                "plain-1",
+                "root-a",
+                ItemType::File,
+                "plain.txt",
+                "plain.txt",
+                None,
+            ))
+            .unwrap();
+        assert!(!store.may_have_mapped_names.may_have());
+
+        // Mapped insert enables hint & point/parent lookups.
+        store
+            .upsert_tracked_item(&sample_tracked(
+                root_a,
+                "map-1",
+                "root-a",
+                ItemType::File,
+                "Image Series Stitched /a.tif",
+                "a.tif",
+                Some("a.obs-name-11111111.tif"),
+            ))
+            .unwrap();
+        assert!(store.may_have_mapped_names.may_have());
+        assert!(store.has_mapped_names_for_root(root_a).unwrap());
+        assert!(!store.has_mapped_names_for_root(root_b).unwrap());
+        assert_eq!(
+            store
+                .get_tracked_item_remote_name_by_rel_path(root_a, "Image Series Stitched /a.tif")
+                .unwrap()
+                .as_deref(),
+            Some("a.obs-name-11111111.tif")
+        );
+        assert_eq!(
+            store
+                .get_tracked_item_remote_name_by_rel_path(root_a, "plain.txt")
+                .unwrap(),
+            None
+        );
+        let listed = store
+            .list_mapped_tracked_items_in_parent(root_a, "root-a")
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].box_id, "map-1");
+
+        // Preloaded root map (`list_mapped_rel_paths_for_root`) returns exact rel_path -> remote_name.
+        let preloaded = store.list_mapped_rel_paths_for_root(root_a).unwrap();
+        assert_eq!(preloaded.len(), 1);
+        assert_eq!(
+            preloaded
+                .get("Image Series Stitched /a.tif")
+                .map(String::as_str),
+            Some("a.obs-name-11111111.tif")
+        );
+        assert!(store
+            .list_mapped_rel_paths_for_root(root_b)
+            .unwrap()
+            .is_empty());
+
+        // Clearing `remote_name` via upsert + `refresh_mapped_names_hint` clears hint cleanly!
+        store
+            .upsert_tracked_item(&sample_tracked(
+                root_a,
+                "map-1",
+                "root-a",
+                ItemType::File,
+                "Image Series Stitched /a.tif",
+                "a.tif",
+                None,
+            ))
+            .unwrap();
+        store.refresh_mapped_names_hint();
+        assert!(!store.may_have_mapped_names.may_have());
+        assert!(!store.has_mapped_names_for_root(root_a).unwrap());
+
+        // Re-insert mapped row and verify deleting it clears `may_have_mapped_names` back to false!
+        store
+            .upsert_tracked_item(&sample_tracked(
+                root_a,
+                "map-1",
+                "root-a",
+                ItemType::File,
+                "Image Series Stitched /a.tif",
+                "a.tif",
+                Some("a.obs-name-11111111.tif"),
+            ))
+            .unwrap();
+        assert!(store.may_have_mapped_names.may_have());
+        assert!(store.delete_tracked_item("map-1").unwrap());
+        assert!(!store.may_have_mapped_names.may_have());
+        assert!(!store.has_mapped_names_for_root(root_a).unwrap());
+
+        // Verify `clear_tracked_and_sessions_for_root` clears `pending_namemap_parents` + hint!
+        store
+            .upsert_tracked_item(&sample_tracked(
+                root_a,
+                "map-clear",
+                "root-a",
+                ItemType::File,
+                "clear .txt",
+                "clear .txt",
+                Some("clear.obs-name-99999999.txt"),
+            ))
+            .unwrap();
+        store
+            .set_meta(
+                &format!("pending_namemap_parents:{root_a}"),
+                r#"{"root-a":""}"#,
+            )
+            .unwrap();
+        store.clear_tracked_and_sessions_for_root(root_a).unwrap();
+        assert!(store
+            .get_meta(&format!("pending_namemap_parents:{root_a}"))
+            .unwrap()
+            .is_none());
+        assert!(!store.may_have_mapped_names.may_have());
+
+        // Verify hint clearing after `deselect_subtree` and `deselect_sync_root`.
+        store
+            .bulk_upsert_tracked_items(&[
+                sample_tracked(
+                    root_a,
+                    "map-sub",
+                    "root-a",
+                    ItemType::File,
+                    "sub/bad .txt",
+                    "bad .txt",
+                    Some("bad.obs-name-22222222.txt"),
+                ),
+                sample_tracked(
+                    root_b,
+                    "map-b",
+                    "root-b",
+                    ItemType::File,
+                    "other .txt",
+                    "other .txt",
+                    Some("other.obs-name-33333333.txt"),
+                ),
+            ])
+            .unwrap();
+        assert!(store.may_have_mapped_names.may_have());
+        store.deselect_subtree(root_a, "sub").unwrap();
+        assert!(!store.has_mapped_names_for_root(root_a).unwrap());
+        assert!(
+            store.may_have_mapped_names.may_have(),
+            "root_b still has mapped item"
+        );
+        store.deselect_sync_root(root_b).unwrap();
+        assert!(!store.may_have_mapped_names.may_have());
+
+        // Verify hint clearing after `relocate_tracked_folder_subtree` removes mapping.
+        store
+            .upsert_tracked_item(&sample_tracked(
+                root_a,
+                "map-dir",
+                "root-a",
+                ItemType::Folder,
+                "Dir ",
+                "Dir ",
+                Some("Dir.obs-name-44444444"),
+            ))
+            .unwrap();
+        assert!(store.may_have_mapped_names.may_have());
+        store
+            .relocate_tracked_folder_subtree(&FolderSubtreeRelocation {
+                sync_root_id: root_a,
+                folder_box_id: "map-dir",
+                from_rel_path: "Dir ",
+                to_rel_path: "DirClean",
+                new_name: "DirClean",
+                new_parent_box_id: "root-a",
+                etag: Some("2"),
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                new_remote_name: None,
+            })
+            .unwrap();
+        assert!(!store.may_have_mapped_names.may_have());
+    }
+
+    #[test]
+    fn test_update_sync_root_mode_backup_to_two_way_cleans_mapped_rows_meta_and_exclusions() {
+        let store = StateStore::open_in_memory().unwrap();
+        let root_id = insert_backup_root(&store, "switch");
+
+        store
+            .set_meta(&format!("incompatible_name_policy:{root_id}"), "safe_map")
+            .unwrap();
+        store
+            .set_meta(
+                &format!("pending_namemap_parents:{root_id}"),
+                r#"{"root-switch":""}"#,
+            )
+            .unwrap();
+
+        store
+            .bulk_upsert_tracked_items(&[
+                sample_tracked(
+                    root_id,
+                    "clean-file",
+                    "root-switch",
+                    ItemType::File,
+                    "keep.txt",
+                    "keep.txt",
+                    None,
+                ),
+                sample_tracked(
+                    root_id,
+                    "mapped-file",
+                    "root-switch",
+                    ItemType::File,
+                    "bad\nname.pdf",
+                    "bad\nname.pdf",
+                    Some("bad_name.obs-name-11111111.pdf"),
+                ),
+                sample_tracked(
+                    root_id,
+                    "mapped-dir",
+                    "root-switch",
+                    ItemType::Folder,
+                    "Image Series Stitched ",
+                    "Image Series Stitched ",
+                    Some("Image Series Stitched.obs-name-22222222"),
+                ),
+                sample_tracked(
+                    root_id,
+                    "mapped-dir-child",
+                    "mapped-dir",
+                    ItemType::File,
+                    "Image Series Stitched /frame.tif",
+                    "frame.tif",
+                    None,
+                ),
+            ])
+            .unwrap();
+        assert!(store.may_have_mapped_names.may_have());
+
+        let updated = store
+            .update_sync_root_mode(root_id, SyncMode::ActiveTwoWay)
+            .unwrap();
+        assert_eq!(updated.sync_mode, SyncMode::ActiveTwoWay);
+
+        // Normal file stays tracked; mapped file, mapped folder, and mapped folder's child are untracked.
+        assert!(store
+            .get_tracked_item_by_box_id("clean-file")
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get_tracked_item_by_box_id("mapped-file")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_tracked_item_by_box_id("mapped-dir")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_tracked_item_by_box_id("mapped-dir-child")
+            .unwrap()
+            .is_none());
+
+        // BoxItemId exclusions added for both mapped items.
+        let rules = store.list_exclusion_rules(root_id).unwrap();
+        let excluded_ids: HashSet<&str> = rules
+            .iter()
+            .filter(|r| r.rule_type == ExclusionRuleType::BoxItemId)
+            .map(|r| r.pattern.as_str())
+            .collect();
+        assert!(excluded_ids.contains("mapped-file"));
+        assert!(excluded_ids.contains("mapped-dir"));
+
+        // Safe-map meta keys and hint cleared cleanly.
+        assert!(store
+            .get_meta(&format!("incompatible_name_policy:{root_id}"))
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_meta(&format!("pending_namemap_parents:{root_id}"))
+            .unwrap()
+            .is_none());
+        assert!(!store.has_mapped_names_for_root(root_id).unwrap());
+        assert!(!store.may_have_mapped_names.may_have());
+    }
 }

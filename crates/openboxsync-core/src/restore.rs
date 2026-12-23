@@ -360,7 +360,7 @@ fn check_restore_cancelled(cancel: Option<&CancelSignal>) -> Result<(), Transfer
 }
 
 fn normalize_restore_prefix(raw: &str) -> Result<Vec<String>, TransferError> {
-    let trimmed = raw.trim().trim_matches('/');
+    let trimmed = raw.trim_matches('/');
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
@@ -404,7 +404,12 @@ pub async fn execute_verified_restore(
     client: &BoxApiClient,
     opts: &RestoreOptions,
 ) -> Result<RestoreReport, TransferError> {
-    execute_verified_restore_with_decoder(client, opts, &PassthroughFolderNameDecoder).await
+    execute_verified_restore_with_decoder(
+        client,
+        opts,
+        &crate::safe_namemap::BackupNameMapFolderDecoder::for_current_platform(),
+    )
+    .await
 }
 
 /// Performs a verified restore using a caller-supplied [`BackupFolderNameDecoder`] hook.
@@ -437,9 +442,18 @@ pub async fn execute_verified_restore_with_decoder(
     // 1. Resolve optional `--prefix` directly along its ancestor chain (0 sibling folder crawls),
     //    then crawl the targeted Box subtree concurrently.
     let mut folders: Vec<String> = Vec::new();
+    let mut seen_folder_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut files: Vec<RestoreFileSpec> = Vec::new();
     let mut queue: VecDeque<(String, String, Option<Vec<BoxEntry>>)> = VecDeque::new();
     let mut root_crawl_prefix = String::new();
+
+    let restore_target_key = |rel: &str| -> String {
+        if cfg!(windows) {
+            rel.to_lowercase()
+        } else {
+            rel.to_string()
+        }
+    };
 
     if prefix_segments.is_empty() {
         queue.push_back((opts.box_folder_id.clone(), String::new(), None));
@@ -470,10 +484,16 @@ pub async fn execute_verified_restore_with_decoder(
             let mut matched = decoded_children
                 .iter()
                 .find(|c| c.logical_name == *seg)
+                .or_else(|| decoded_children.iter().find(|c| c.box_entry.name == *seg))
                 .or_else(|| {
                     decoded_children
                         .iter()
                         .find(|c| c.logical_name.eq_ignore_ascii_case(seg))
+                })
+                .or_else(|| {
+                    decoded_children
+                        .iter()
+                        .find(|c| c.box_entry.name.eq_ignore_ascii_case(seg))
                 })
                 .cloned();
 
@@ -481,10 +501,18 @@ pub async fn execute_verified_restore_with_decoder(
                 let split_target = split_folder_name_for(seg);
                 matched = decoded_children
                     .iter()
-                    .find(|c| {
-                        c.box_entry.item_type == "folder"
-                            && (c.logical_name.eq_ignore_ascii_case(&split_target)
-                                || c.box_entry.name.eq_ignore_ascii_case(&split_target))
+                    .find(|c| c.box_entry.item_type == "folder" && c.logical_name == split_target)
+                    .or_else(|| {
+                        decoded_children.iter().find(|c| {
+                            c.box_entry.item_type == "folder" && c.box_entry.name == split_target
+                        })
+                    })
+                    .or_else(|| {
+                        decoded_children.iter().find(|c| {
+                            c.box_entry.item_type == "folder"
+                                && (c.logical_name.eq_ignore_ascii_case(&split_target)
+                                    || c.box_entry.name.eq_ignore_ascii_case(&split_target))
+                        })
                     })
                     .cloned();
             }
@@ -502,6 +530,16 @@ pub async fn execute_verified_restore_with_decoder(
             if let Some(w) = child.fallback_warning.as_ref() {
                 report.warnings.push(w.clone());
             }
+            if crate::safe_namemap::is_traversal_unsafe_name(&child.logical_name) {
+                report.files_skipped_unsafe_path += 1;
+                return Err(TransferError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "unsafe restore filename '{}' for Box item '{}'",
+                        child.logical_name, child.box_entry.id
+                    ),
+                )));
+            }
 
             if is_last
                 && child.box_entry.item_type == "folder"
@@ -515,8 +553,22 @@ pub async fn execute_verified_restore_with_decoder(
                         part_box_ids,
                     } => {
                         let fallback_stem = split_folder_fallback_stem(&child);
-                        match resolve_safe_restore_filename(&manifest.original_name, fallback_stem)
+                        let resolved = if child.fallback_warning.is_some()
+                            && child.logical_name == child.box_entry.name
                         {
+                            resolve_safe_restore_filename(fallback_stem, fallback_stem)
+                        } else if child.logical_name != child.box_entry.name
+                            && child.logical_name != manifest.original_name
+                        {
+                            report.warnings.push(format!(
+                                "split backup '{}' MANIFEST.json original_name disagrees with .openboxsync-namemap.json; restoring under safe Box name '{fallback_stem}'",
+                                child.box_entry.name
+                            ));
+                            resolve_safe_restore_filename(fallback_stem, fallback_stem)
+                        } else {
+                            resolve_safe_restore_filename(&manifest.original_name, fallback_stem)
+                        };
+                        match resolved {
                             Ok((safe_name, warn_opt)) => {
                                 if let Some(w) = warn_opt {
                                     report.warnings.push(w);
@@ -557,6 +609,7 @@ pub async fn execute_verified_restore_with_decoder(
                             report.warnings.push(w);
                         }
                         let next_rel = join_rel_path(&cur_rel, &safe_name);
+                        seen_folder_keys.insert(restore_target_key(&next_rel));
                         folders.push(next_rel.clone());
                         root_crawl_prefix = next_rel.clone();
                         queue.push_back((child.box_entry.id, next_rel, Some(entries)));
@@ -586,6 +639,7 @@ pub async fn execute_verified_restore_with_decoder(
             let entry = child.box_entry;
             match entry.item_type.as_str() {
                 "folder" => {
+                    seen_folder_keys.insert(restore_target_key(&next_rel));
                     folders.push(next_rel.clone());
                     if is_last {
                         root_crawl_prefix = next_rel.clone();
@@ -680,6 +734,10 @@ pub async fn execute_verified_restore_with_decoder(
             if let Some(w) = child.fallback_warning.as_ref() {
                 report.warnings.push(w.clone());
             }
+            if crate::safe_namemap::is_traversal_unsafe_name(&child.logical_name) {
+                report.files_skipped_unsafe_path += 1;
+                continue;
+            }
             if child.box_entry.item_type == "folder"
                 && is_split_backup_folder_name(&child.box_entry.name)
             {
@@ -691,8 +749,22 @@ pub async fn execute_verified_restore_with_decoder(
                         part_box_ids,
                     } => {
                         let fallback_stem = split_folder_fallback_stem(&child);
-                        match resolve_safe_restore_filename(&manifest.original_name, fallback_stem)
+                        let resolved = if child.fallback_warning.is_some()
+                            && child.logical_name == child.box_entry.name
                         {
+                            resolve_safe_restore_filename(fallback_stem, fallback_stem)
+                        } else if child.logical_name != child.box_entry.name
+                            && child.logical_name != manifest.original_name
+                        {
+                            report.warnings.push(format!(
+                                "split backup '{}' MANIFEST.json original_name disagrees with .openboxsync-namemap.json; restoring under safe Box name '{fallback_stem}'",
+                                child.box_entry.name
+                            ));
+                            resolve_safe_restore_filename(fallback_stem, fallback_stem)
+                        } else {
+                            resolve_safe_restore_filename(&manifest.original_name, fallback_stem)
+                        };
+                        match resolved {
                             Ok((safe_name, warn_opt)) => {
                                 if let Some(w) = warn_opt {
                                     report.warnings.push(w);
@@ -735,8 +807,17 @@ pub async fn execute_verified_restore_with_decoder(
                                     report.warnings.push(w);
                                 }
                                 let rel_path = join_rel_path(&prefix, &safe_name);
-                                folders.push(rel_path.clone());
-                                queue.push_back((child.box_entry.id, rel_path, Some(entries)));
+                                let fkey = restore_target_key(&rel_path);
+                                if !seen_folder_keys.insert(fkey) {
+                                    report.files_skipped_unsafe_path += 1;
+                                    report.warnings.push(format!(
+                                        "skipping duplicate restore folder target '{}' (box folder {}) to avoid merging folders",
+                                        rel_path, child.box_entry.id
+                                    ));
+                                } else {
+                                    folders.push(rel_path.clone());
+                                    queue.push_back((child.box_entry.id, rel_path, Some(entries)));
+                                }
                             }
                             Err(_) => {
                                 report.files_skipped_unsafe_path += 1;
@@ -764,8 +845,17 @@ pub async fn execute_verified_restore_with_decoder(
             let entry = child.box_entry;
             match entry.item_type.as_str() {
                 "folder" => {
-                    folders.push(rel_path.clone());
-                    queue.push_back((entry.id, rel_path, None));
+                    let fkey = restore_target_key(&rel_path);
+                    if !seen_folder_keys.insert(fkey) {
+                        report.files_skipped_unsafe_path += 1;
+                        report.warnings.push(format!(
+                            "skipping duplicate restore folder target '{}' (box folder {}) to avoid merging folders",
+                            rel_path, entry.id
+                        ));
+                    } else {
+                        folders.push(rel_path.clone());
+                        queue.push_back((entry.id, rel_path, None));
+                    }
                 }
                 "file" => {
                     files.push(RestoreFileSpec {
@@ -800,12 +890,8 @@ pub async fn execute_verified_restore_with_decoder(
     let mut seen_rel_paths: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(files.len());
     for spec in files {
-        let key = if cfg!(windows) {
-            spec.rel_path.to_ascii_lowercase()
-        } else {
-            spec.rel_path.clone()
-        };
-        if !seen_rel_paths.insert(key) {
+        let key = restore_target_key(&spec.rel_path);
+        if seen_folder_keys.contains(&key) || !seen_rel_paths.insert(key) {
             report.files_skipped_unsafe_path += 1;
             report.warnings.push(format!(
                 "skipping duplicate restore target '{}' (box item {}) to avoid colliding writes",
@@ -2076,5 +2162,946 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("mapped readme.txt -> decoded_readme.txt")));
+    }
+
+    #[tokio::test]
+    async fn test_restore_namemap_zero_extra_api_calls_on_normal_folders() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start().await;
+        let payload = b"plain-normal-file";
+        let sha = hex::encode(Sha1::digest(payload));
+        let folder_list_hits = Arc::new(AtomicUsize::new(0));
+        let content_hits = Arc::new(AtomicUsize::new(0));
+
+        let fl = Arc::clone(&folder_list_hits);
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/root-normal/items"))
+            .respond_with(move |_req: &wiremock::Request| {
+                fl.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total_count": 1,
+                    "entries": [
+                        {
+                            "type": "file",
+                            "id": "f-plain",
+                            "name": "plain.txt",
+                            "size": payload.len(),
+                            "sha1": sha,
+                            "item_status": "active"
+                        }
+                    ]
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let ch = Arc::clone(&content_hits);
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/f-plain/content"))
+            .respond_with(move |_req: &wiremock::Request| {
+                ch.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_bytes(payload.to_vec())
+            })
+            .mount(&server)
+            .await;
+
+        let cfg = BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            ..BoxApiConfig::default()
+        };
+        let client = BoxApiClient::new(Arc::new(StaticAuth), cfg).unwrap();
+        let tmp = TempDir::new().unwrap();
+        let target_dir = tmp.path().join("normal_restore");
+
+        let rep = execute_verified_restore(
+            &client,
+            &RestoreOptions {
+                box_folder_id: "root-normal".to_string(),
+                target_dir: target_dir.clone(),
+                prefix: None,
+                dry_run: false,
+                verify_only: false,
+                conflict_policy: RestoreConflictPolicy::SkipExisting,
+                concurrency: 2,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rep.files_downloaded, 1);
+        assert_eq!(rep.files_failed, 0);
+        assert!(rep.warnings.is_empty());
+        assert_eq!(folder_list_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(content_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(target_dir.join("plain.txt")).unwrap(), payload);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_restore_namemap_full_verify_prefix_and_split_composition() {
+        use crate::db::ItemType;
+        use crate::safe_namemap::{
+            encode_safe_box_name, sha256_name_tag, BackupNameMapEntry, BackupNameMapManifest,
+            NameMapReason, BACKUP_NAMEMAP_FILENAME,
+        };
+        use crate::split_backup::{
+            SplitBackupManifest, SplitBackupPartEntry, SPLIT_BACKUP_SCHEMA_VERSION,
+        };
+        use ring::digest as ring_digest;
+        use std::collections::{BTreeMap, HashSet};
+
+        let server = MockServer::start().await;
+
+        let stitched_orig = "Image Series Stitched ";
+        let stitched_box = encode_safe_box_name(stitched_orig, ItemType::Folder, &HashSet::new());
+        let nl_orig = "An epilepsy mutation channel\nexcitability.pdf";
+        let nl_box = encode_safe_box_name(nl_orig, ItemType::File, &HashSet::new());
+        let svd_lower_orig = "svd_v11_v1";
+        let svd_lower_box = encode_safe_box_name(svd_lower_orig, ItemType::File, &HashSet::new());
+        let split_orig = "big archive.tar ";
+        let split_base_box = encode_safe_box_name(split_orig, ItemType::File, &HashSet::new());
+        let split_folder_box = split_folder_name_for(&split_base_box);
+
+        let mut nm_entries = BTreeMap::new();
+        nm_entries.insert(
+            stitched_box.clone(),
+            BackupNameMapEntry {
+                original_name: stitched_orig.to_string(),
+                item_type: ItemType::Folder,
+                reason: NameMapReason::InvalidName,
+                sha256_tag: sha256_name_tag(stitched_orig),
+            },
+        );
+        nm_entries.insert(
+            nl_box.clone(),
+            BackupNameMapEntry {
+                original_name: nl_orig.to_string(),
+                item_type: ItemType::File,
+                reason: NameMapReason::InvalidName,
+                sha256_tag: sha256_name_tag(nl_orig),
+            },
+        );
+        nm_entries.insert(
+            svd_lower_box.clone(),
+            BackupNameMapEntry {
+                original_name: svd_lower_orig.to_string(),
+                item_type: ItemType::File,
+                reason: NameMapReason::CaseCollision,
+                sha256_tag: sha256_name_tag(svd_lower_orig),
+            },
+        );
+        nm_entries.insert(
+            split_folder_box.clone(),
+            BackupNameMapEntry {
+                original_name: split_orig.to_string(),
+                item_type: ItemType::File,
+                reason: NameMapReason::InvalidName,
+                sha256_tag: sha256_name_tag(split_orig),
+            },
+        );
+        let namemap_bytes =
+            serde_json::to_vec_pretty(&BackupNameMapManifest::new(nm_entries)).unwrap();
+
+        let frame_bytes = b"stitched-frame-001";
+        let nl_bytes = b"pdf-payload-with-newline-name";
+        let svd_upper_bytes = b"SVD-UPPER-CONTENT";
+        let svd_lower_bytes = b"svd-lower-content";
+        let sp_part1 = b"mapped-split-part-one-";
+        let sp_part2 = b"mapped-split-part-two!";
+        let mut sp_joined = Vec::new();
+        sp_joined.extend_from_slice(sp_part1);
+        sp_joined.extend_from_slice(sp_part2);
+
+        let split_manifest = SplitBackupManifest {
+            schema_version: SPLIT_BACKUP_SCHEMA_VERSION,
+            app_version: crate::APP_VERSION.to_string(),
+            original_name: split_orig.to_string(),
+            total_size: sp_joined.len() as u64,
+            part_size: sp_part1.len() as u64,
+            whole_file_sha256: hex::encode(
+                ring_digest::digest(&ring_digest::SHA256, &sp_joined).as_ref(),
+            ),
+            whole_file_sha1: Some(hex::encode(Sha1::digest(&sp_joined))),
+            content_modified_at: None,
+            created_at: "2026-06-15T00:00:00Z".to_string(),
+            parts: vec![
+                SplitBackupPartEntry {
+                    index: 1,
+                    name: "part_0001.bin".to_string(),
+                    offset: 0,
+                    size: sp_part1.len() as u64,
+                    sha256: hex::encode(
+                        ring_digest::digest(&ring_digest::SHA256, sp_part1).as_ref(),
+                    ),
+                    box_file_id: Some("sp-p1".to_string()),
+                    sha1: Some(hex::encode(Sha1::digest(sp_part1))),
+                },
+                SplitBackupPartEntry {
+                    index: 2,
+                    name: "part_0002.bin".to_string(),
+                    offset: sp_part1.len() as u64,
+                    size: sp_part2.len() as u64,
+                    sha256: hex::encode(
+                        ring_digest::digest(&ring_digest::SHA256, sp_part2).as_ref(),
+                    ),
+                    box_file_id: Some("sp-p2".to_string()),
+                    sha1: Some(hex::encode(Sha1::digest(sp_part2))),
+                },
+            ],
+        };
+        let split_manifest_bytes = serde_json::to_vec_pretty(&split_manifest).unwrap();
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/root-nm/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 6,
+                "entries": [
+                    { "type": "file", "id": "f-nm", "name": BACKUP_NAMEMAP_FILENAME, "size": namemap_bytes.len(), "item_status": "active" },
+                    { "type": "folder", "id": "d-stitched", "name": stitched_box, "item_status": "active" },
+                    { "type": "file", "id": "f-nl", "name": nl_box, "size": nl_bytes.len(), "sha1": hex::encode(Sha1::digest(nl_bytes)), "item_status": "active" },
+                    { "type": "file", "id": "f-svd-u", "name": "svd_v11_V1", "size": svd_upper_bytes.len(), "sha1": hex::encode(Sha1::digest(svd_upper_bytes)), "item_status": "active" },
+                    { "type": "file", "id": "f-svd-l", "name": svd_lower_box, "size": svd_lower_bytes.len(), "sha1": hex::encode(Sha1::digest(svd_lower_bytes)), "item_status": "active" },
+                    { "type": "folder", "id": "d-split", "name": split_folder_box, "item_status": "active" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/d-stitched/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "entries": [
+                    { "type": "file", "id": "f-frame", "name": "frame001.tif", "size": frame_bytes.len(), "sha1": hex::encode(Sha1::digest(frame_bytes)), "item_status": "active" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/d-split/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 3,
+                "entries": [
+                    { "type": "file", "id": "sp-p1", "name": "part_0001.bin", "size": sp_part1.len(), "item_status": "active" },
+                    { "type": "file", "id": "sp-p2", "name": "part_0002.bin", "size": sp_part2.len(), "item_status": "active" },
+                    { "type": "file", "id": "sp-man", "name": "MANIFEST.json", "size": split_manifest_bytes.len(), "item_status": "active" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/f-nm/content"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(namemap_bytes))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/f-frame/content"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(frame_bytes.to_vec()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/f-nl/content"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(nl_bytes.to_vec()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/f-svd-u/content"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(svd_upper_bytes.to_vec()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/f-svd-l/content"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(svd_lower_bytes.to_vec()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/sp-man/content"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(split_manifest_bytes))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/sp-p1/content"))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(sp_part1.to_vec()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/sp-p2/content"))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(sp_part2.to_vec()))
+            .mount(&server)
+            .await;
+
+        let client = BoxApiClient::new(
+            Arc::new(StaticAuth),
+            BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                ..BoxApiConfig::default()
+            },
+        )
+        .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let target_dir = tmp.path().join("full");
+
+        // 1. Full restore decodes all 5 logical files (and hides `.openboxsync-namemap.json` sidecar).
+        let rep = execute_verified_restore(
+            &client,
+            &RestoreOptions {
+                box_folder_id: "root-nm".to_string(),
+                target_dir: target_dir.clone(),
+                prefix: None,
+                dry_run: false,
+                verify_only: false,
+                conflict_policy: RestoreConflictPolicy::SkipExisting,
+                concurrency: 2,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rep.files_discovered, 5);
+        assert_eq!(rep.files_downloaded, 5);
+        assert_eq!(rep.split_backups_restored, 1);
+        assert_eq!(rep.files_failed, 0);
+        assert!(
+            rep.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            rep.warnings
+        );
+        assert!(!target_dir.join(BACKUP_NAMEMAP_FILENAME).exists());
+        assert_eq!(
+            fs::read(target_dir.join(stitched_orig).join("frame001.tif")).unwrap(),
+            frame_bytes
+        );
+        assert_eq!(fs::read(target_dir.join(nl_orig)).unwrap(), nl_bytes);
+        assert_eq!(
+            fs::read(target_dir.join("svd_v11_V1")).unwrap(),
+            svd_upper_bytes
+        );
+        assert_eq!(
+            fs::read(target_dir.join(svd_lower_orig)).unwrap(),
+            svd_lower_bytes
+        );
+        assert_eq!(fs::read(target_dir.join(split_orig)).unwrap(), sp_joined);
+
+        // 2. `--verify-only` confirms 5/5 verified with 0 missing / 0 mismatched.
+        let audit = execute_verified_restore(
+            &client,
+            &RestoreOptions {
+                box_folder_id: "root-nm".to_string(),
+                target_dir: target_dir.clone(),
+                prefix: None,
+                dry_run: false,
+                verify_only: true,
+                conflict_policy: RestoreConflictPolicy::SkipExisting,
+                concurrency: 2,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(audit.files_skipped_verified, 5);
+        assert_eq!(audit.files_missing, 0);
+        assert_eq!(audit.files_mismatched, 0);
+
+        // 3. `--prefix "Image Series Stitched "` preserves trailing space and restores only that folder!
+        let pfx_dir = tmp.path().join("pfx_stitched");
+        let pfx_rep = execute_verified_restore(
+            &client,
+            &RestoreOptions {
+                box_folder_id: "root-nm".to_string(),
+                target_dir: pfx_dir.clone(),
+                prefix: Some(stitched_orig.to_string()),
+                dry_run: false,
+                verify_only: false,
+                conflict_policy: RestoreConflictPolicy::SkipExisting,
+                concurrency: 2,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pfx_rep.files_downloaded, 1);
+        assert_eq!(
+            fs::read(pfx_dir.join(stitched_orig).join("frame001.tif")).unwrap(),
+            frame_bytes
+        );
+        assert!(!pfx_dir.join("svd_v11_V1").exists());
+
+        // 4. `--prefix "big archive.tar "` matches decoded mapped+split file directly!
+        let pfx_split_dir = tmp.path().join("pfx_split");
+        let pfx_split_rep = execute_verified_restore(
+            &client,
+            &RestoreOptions {
+                box_folder_id: "root-nm".to_string(),
+                target_dir: pfx_split_dir.clone(),
+                prefix: Some(split_orig.to_string()),
+                dry_run: false,
+                verify_only: false,
+                conflict_policy: RestoreConflictPolicy::SkipExisting,
+                concurrency: 2,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pfx_split_rep.files_downloaded, 1);
+        assert_eq!(pfx_split_rep.split_backups_restored, 1);
+        assert_eq!(fs::read(pfx_split_dir.join(split_orig)).unwrap(), sp_joined);
+    }
+
+    #[tokio::test]
+    async fn test_restore_namemap_tampered_traversal_rejected_with_zero_escapes() {
+        use crate::db::ItemType;
+        use crate::safe_namemap::{
+            BackupNameMapEntry, BackupNameMapManifest, NameMapReason, BACKUP_NAMEMAP_FILENAME,
+        };
+        use std::collections::BTreeMap;
+
+        let server = MockServer::start().await;
+        let ok_bytes = b"safe-sibling";
+        let ok_sha = hex::encode(Sha1::digest(ok_bytes));
+
+        let mut nm_entries = BTreeMap::new();
+        let bad_cases = [
+            ("t-1", "evil_up.obs-name-11111111", "../evil.txt", "file"),
+            ("t-2", "evil_sub.obs-name-22222222", "sub/evil.txt", "file"),
+            ("t-3", "evil_dot.obs-name-33333333", ".", "file"),
+            ("t-4", "evil_dotdot.obs-name-44444444", "..", "file"),
+            ("t-5", "evil_nul.obs-name-55555555", "a\0b", "file"),
+            (
+                "t-6",
+                "evil_split.obs-name-66666666.openboxsync-split",
+                "../evil_split.bin",
+                "folder",
+            ),
+        ];
+        for (_, box_name, orig, _) in &bad_cases {
+            nm_entries.insert(
+                (*box_name).to_string(),
+                BackupNameMapEntry {
+                    original_name: (*orig).to_string(),
+                    item_type: ItemType::File,
+                    reason: NameMapReason::InvalidName,
+                    sha256_tag: "deadbeef".to_string(),
+                },
+            );
+        }
+        let namemap_bytes = serde_json::to_vec(&BackupNameMapManifest::new(nm_entries)).unwrap();
+
+        let mut entries_json = vec![
+            serde_json::json!({ "type": "file", "id": "f-nm", "name": BACKUP_NAMEMAP_FILENAME, "size": namemap_bytes.len(), "item_status": "active" }),
+            serde_json::json!({ "type": "file", "id": "f-ok", "name": "good.txt", "size": ok_bytes.len(), "sha1": ok_sha, "item_status": "active" }),
+        ];
+        for (id, box_name, _, itype) in &bad_cases {
+            entries_json.push(serde_json::json!({
+                "type": itype,
+                "id": id,
+                "name": box_name,
+                "size": 10,
+                "item_status": "active"
+            }));
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/root-evil/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": entries_json.len(),
+                "entries": entries_json
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/f-nm/content"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(namemap_bytes))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/f-ok/content"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(ok_bytes.to_vec()))
+            .mount(&server)
+            .await;
+        // Tampered split folder must NEVER even be inspected!
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/t-6/items"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = BoxApiClient::new(
+            Arc::new(StaticAuth),
+            BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                ..BoxApiConfig::default()
+            },
+        )
+        .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let target_dir = tmp.path().join("sandbox_target");
+
+        let rep = execute_verified_restore(
+            &client,
+            &RestoreOptions {
+                box_folder_id: "root-evil".to_string(),
+                target_dir: target_dir.clone(),
+                prefix: None,
+                dry_run: false,
+                verify_only: false,
+                conflict_policy: RestoreConflictPolicy::SkipExisting,
+                concurrency: 2,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rep.files_skipped_unsafe_path, 6);
+        assert_eq!(rep.files_downloaded, 1);
+        assert_eq!(rep.files_failed, 0);
+        assert_eq!(fs::read(target_dir.join("good.txt")).unwrap(), ok_bytes);
+        assert!(!tmp.path().join("evil.txt").exists());
+        assert!(!tmp.path().join("evil_split.bin").exists());
+        assert!(!target_dir.join("sub").exists());
+
+        // Direct `--prefix` targeting a tampered mapped entry must reject with InvalidInput!
+        let pfx_err = execute_verified_restore(
+            &client,
+            &RestoreOptions {
+                box_folder_id: "root-evil".to_string(),
+                target_dir: tmp.path().join("pfx_evil"),
+                prefix: Some("evil_split.obs-name-66666666.openboxsync-split".to_string()),
+                dry_run: false,
+                verify_only: false,
+                conflict_policy: RestoreConflictPolicy::SkipExisting,
+                concurrency: 2,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            pfx_err,
+            TransferError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_restore_namemap_windows_case_insensitive_fallback_and_corrupt_sidecar() {
+        use crate::db::ItemType;
+        use crate::safe_namemap::{
+            encode_safe_box_name, sha256_name_tag, BackupNameMapEntry, BackupNameMapFolderDecoder,
+            BackupNameMapManifest, NameMapReason, BACKUP_NAMEMAP_FILENAME,
+        };
+        use crate::split_backup::{
+            SplitBackupManifest, SplitBackupPartEntry, SPLIT_BACKUP_SCHEMA_VERSION,
+        };
+        use ring::digest as ring_digest;
+        use std::collections::{BTreeMap, HashSet};
+
+        let server = MockServer::start().await;
+
+        let dir_orig = "Image Series Stitched ";
+        let dir_box = encode_safe_box_name(dir_orig, ItemType::Folder, &HashSet::new());
+        let nl_orig = "channel\nexcitability.pdf";
+        let nl_box = encode_safe_box_name(nl_orig, ItemType::File, &HashSet::new());
+        let bs_orig = "snap-foo\\x2dbar.mount";
+        let bs_box = encode_safe_box_name(bs_orig, ItemType::File, &HashSet::new());
+        let svd_orig = "svd_v11_v1";
+        let svd_box = encode_safe_box_name(svd_orig, ItemType::File, &HashSet::new());
+        let split_orig = "big archive.tar ";
+        let split_base_box = encode_safe_box_name(split_orig, ItemType::File, &HashSet::new());
+        let split_folder_box = split_folder_name_for(&split_base_box);
+
+        let mut nm_entries = BTreeMap::new();
+        for (k, orig, kind, reason) in [
+            (
+                &dir_box,
+                dir_orig,
+                ItemType::Folder,
+                NameMapReason::InvalidName,
+            ),
+            (&nl_box, nl_orig, ItemType::File, NameMapReason::InvalidName),
+            (&bs_box, bs_orig, ItemType::File, NameMapReason::InvalidName),
+            (
+                &svd_box,
+                svd_orig,
+                ItemType::File,
+                NameMapReason::CaseCollision,
+            ),
+            (
+                &split_folder_box,
+                split_orig,
+                ItemType::File,
+                NameMapReason::InvalidName,
+            ),
+        ] {
+            nm_entries.insert(
+                k.clone(),
+                BackupNameMapEntry {
+                    original_name: orig.to_string(),
+                    item_type: kind,
+                    reason,
+                    sha256_tag: sha256_name_tag(orig),
+                },
+            );
+        }
+        let namemap_bytes = serde_json::to_vec(&BackupNameMapManifest::new(nm_entries)).unwrap();
+
+        let p_frame = b"win-frame";
+        let p_nl = b"win-nl";
+        let p_bs = b"win-bs";
+        let p_svd_u = b"WIN-SVD-U";
+        let p_svd_l = b"win-svd-l";
+        let p_split = b"win-split-payload-bytes";
+        let p_corrupt_nm = br#"{"user_owned": true, "notes": "keep my file"}"#;
+
+        let split_manifest = SplitBackupManifest {
+            schema_version: SPLIT_BACKUP_SCHEMA_VERSION,
+            app_version: crate::APP_VERSION.to_string(),
+            original_name: split_orig.to_string(),
+            total_size: p_split.len() as u64,
+            part_size: p_split.len() as u64,
+            whole_file_sha256: hex::encode(
+                ring_digest::digest(&ring_digest::SHA256, p_split).as_ref(),
+            ),
+            whole_file_sha1: Some(hex::encode(Sha1::digest(p_split))),
+            content_modified_at: None,
+            created_at: "2026-06-15T00:00:00Z".to_string(),
+            parts: vec![SplitBackupPartEntry {
+                index: 1,
+                name: "part_0001.bin".to_string(),
+                offset: 0,
+                size: p_split.len() as u64,
+                sha256: hex::encode(ring_digest::digest(&ring_digest::SHA256, p_split).as_ref()),
+                box_file_id: Some("w-sp1".to_string()),
+                sha1: Some(hex::encode(Sha1::digest(p_split))),
+            }],
+        };
+        let split_manifest_bytes = serde_json::to_vec(&split_manifest).unwrap();
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/root-win/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 8,
+                "entries": [
+                    { "type": "file", "id": "w-nm", "name": BACKUP_NAMEMAP_FILENAME, "size": namemap_bytes.len(), "item_status": "active" },
+                    { "type": "folder", "id": "w-dir", "name": dir_box, "item_status": "active" },
+                    { "type": "file", "id": "w-nl", "name": nl_box, "size": p_nl.len(), "sha1": hex::encode(Sha1::digest(p_nl)), "item_status": "active" },
+                    { "type": "file", "id": "w-bs", "name": bs_box, "size": p_bs.len(), "sha1": hex::encode(Sha1::digest(p_bs)), "item_status": "active" },
+                    { "type": "file", "id": "w-svd-u", "name": "svd_v11_V1", "size": p_svd_u.len(), "sha1": hex::encode(Sha1::digest(p_svd_u)), "item_status": "active" },
+                    { "type": "file", "id": "w-svd-l", "name": svd_box, "size": p_svd_l.len(), "sha1": hex::encode(Sha1::digest(p_svd_l)), "item_status": "active" },
+                    { "type": "folder", "id": "w-split", "name": split_folder_box, "item_status": "active" },
+                    { "type": "folder", "id": "w-corrupt-dir", "name": "corrupt_sub", "item_status": "active" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/w-dir/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "entries": [
+                    { "type": "file", "id": "w-frame", "name": "frame.tif", "size": p_frame.len(), "sha1": hex::encode(Sha1::digest(p_frame)), "item_status": "active" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/w-split/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 2,
+                "entries": [
+                    { "type": "file", "id": "w-sp1", "name": "part_0001.bin", "size": p_split.len(), "item_status": "active" },
+                    { "type": "file", "id": "w-sp-man", "name": "MANIFEST.json", "size": split_manifest_bytes.len(), "item_status": "active" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        // Subfolder containing a non-OpenBoxSync `.openboxsync-namemap.json` -> preserved as a normal user file with warning!
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/w-corrupt-dir/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "entries": [
+                    { "type": "file", "id": "w-corrupt-nm", "name": BACKUP_NAMEMAP_FILENAME, "size": p_corrupt_nm.len(), "sha1": hex::encode(Sha1::digest(p_corrupt_nm)), "item_status": "active" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        for (fid, bytes, status) in [
+            ("w-nm", namemap_bytes.as_slice(), 200u16),
+            ("w-frame", p_frame.as_slice(), 200),
+            ("w-nl", p_nl.as_slice(), 200),
+            ("w-bs", p_bs.as_slice(), 200),
+            ("w-svd-u", p_svd_u.as_slice(), 200),
+            ("w-svd-l", p_svd_l.as_slice(), 200),
+            ("w-sp-man", split_manifest_bytes.as_slice(), 200),
+            ("w-sp1", p_split.as_slice(), 206),
+            ("w-corrupt-nm", p_corrupt_nm.as_slice(), 200),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/2.0/files/{fid}/content")))
+                .respond_with(ResponseTemplate::new(status).set_body_bytes(bytes.to_vec()))
+                .mount(&server)
+                .await;
+        }
+
+        let client = BoxApiClient::new(
+            Arc::new(StaticAuth),
+            BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                ..BoxApiConfig::default()
+            },
+        )
+        .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let target_dir = tmp.path().join("win_restored");
+
+        let win_decoder = BackupNameMapFolderDecoder {
+            case_insensitive_fs: true,
+            windows_rules: true,
+        };
+        let rep = execute_verified_restore_with_decoder(
+            &client,
+            &RestoreOptions {
+                box_folder_id: "root-win".to_string(),
+                target_dir: target_dir.clone(),
+                prefix: None,
+                dry_run: false,
+                verify_only: false,
+                conflict_policy: RestoreConflictPolicy::SkipExisting,
+                concurrency: 2,
+                cancel: None,
+            },
+            &win_decoder,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rep.files_failed, 0);
+        assert_eq!(rep.files_downloaded, 7);
+        assert_eq!(rep.split_backups_restored, 1);
+
+        // Every Windows-incompatible / case-colliding item restored safely under its Box-safe fallback!
+        assert_eq!(
+            fs::read(target_dir.join(&dir_box).join("frame.tif")).unwrap(),
+            p_frame
+        );
+        assert_eq!(fs::read(target_dir.join(&nl_box)).unwrap(), p_nl);
+        assert_eq!(fs::read(target_dir.join(&bs_box)).unwrap(), p_bs);
+        assert_eq!(fs::read(target_dir.join("svd_v11_V1")).unwrap(), p_svd_u);
+        assert_eq!(fs::read(target_dir.join(&svd_box)).unwrap(), p_svd_l);
+        assert_eq!(fs::read(target_dir.join(&split_base_box)).unwrap(), p_split);
+
+        // Corrupt non-namemap `.openboxsync-namemap.json` preserved as a normal user file!
+        assert_eq!(
+            fs::read(target_dir.join("corrupt_sub").join(BACKUP_NAMEMAP_FILENAME)).unwrap(),
+            p_corrupt_nm
+        );
+
+        // Exactly 1 warning for the split+mapped fallback (no duplicate warnings from restore.rs!)
+        let split_warnings: Vec<&String> = rep
+            .warnings
+            .iter()
+            .filter(|w| w.contains(&split_base_box))
+            .collect();
+        assert_eq!(
+            split_warnings.len(),
+            1,
+            "expected exactly 1 warning for mapped+split fallback, got: {:?}",
+            rep.warnings
+        );
+        assert!(rep.warnings.iter().any(|w| w.contains(&svd_box)));
+        assert!(rep.warnings.iter().any(|w| w.contains("w-corrupt-dir")));
+    }
+
+    #[tokio::test]
+    async fn test_restore_audit_regressions_folder_collision_and_split_manifest_disagreement() {
+        use crate::db::ItemType;
+        use crate::safe_namemap::{
+            encode_safe_box_name, sha256_name_tag, BackupNameMapEntry, BackupNameMapManifest,
+            NameMapReason, BACKUP_NAMEMAP_FILENAME,
+        };
+        use crate::split_backup::{
+            SplitBackupManifest, SplitBackupPartEntry, SPLIT_BACKUP_SCHEMA_VERSION,
+        };
+        use ring::digest as ring_digest;
+        use std::collections::{BTreeMap, HashSet};
+
+        let server = MockServer::start().await;
+
+        let split_base = encode_safe_box_name("legit .bin", ItemType::File, &HashSet::new());
+        let split_folder = split_folder_name_for(&split_base);
+        let evil_dir_box = "evil_docs.obs-name-11111111".to_string();
+
+        // Tampered namemap:
+        // 1. Maps `evil_dir_box` -> `"docs"` (exact collision with unmapped folder `"docs"`!).
+        // 2. Maps `split_folder` -> `"legit .bin"`, while split `MANIFEST.json` claims `"victim.txt"`
+        //    (manifest disagreement -> MUST fall back to `split_base`, never `"victim.txt"`!).
+        let mut nm_entries = BTreeMap::new();
+        nm_entries.insert(
+            evil_dir_box.clone(),
+            BackupNameMapEntry {
+                original_name: "docs".to_string(),
+                item_type: ItemType::Folder,
+                reason: NameMapReason::InvalidName,
+                sha256_tag: sha256_name_tag("docs"),
+            },
+        );
+        nm_entries.insert(
+            split_folder.clone(),
+            BackupNameMapEntry {
+                original_name: "legit .bin".to_string(),
+                item_type: ItemType::File,
+                reason: NameMapReason::InvalidName,
+                sha256_tag: sha256_name_tag("legit .bin"),
+            },
+        );
+        let namemap_bytes = serde_json::to_vec(&BackupNameMapManifest::new(nm_entries)).unwrap();
+
+        let p_docs = b"real-docs-file";
+        let p_evil = b"evil-docs-file";
+        let p_split = b"split-disagreement-payload";
+        let split_manifest = SplitBackupManifest {
+            schema_version: SPLIT_BACKUP_SCHEMA_VERSION,
+            app_version: crate::APP_VERSION.to_string(),
+            original_name: "victim.txt".to_string(),
+            total_size: p_split.len() as u64,
+            part_size: p_split.len() as u64,
+            whole_file_sha256: hex::encode(
+                ring_digest::digest(&ring_digest::SHA256, p_split).as_ref(),
+            ),
+            whole_file_sha1: Some(hex::encode(Sha1::digest(p_split))),
+            content_modified_at: None,
+            created_at: "2026-06-15T00:00:00Z".to_string(),
+            parts: vec![SplitBackupPartEntry {
+                index: 1,
+                name: "part_0001.bin".to_string(),
+                offset: 0,
+                size: p_split.len() as u64,
+                sha256: hex::encode(ring_digest::digest(&ring_digest::SHA256, p_split).as_ref()),
+                box_file_id: Some("sp-part-1".to_string()),
+                sha1: Some(hex::encode(Sha1::digest(p_split))),
+            }],
+        };
+        let split_manifest_bytes = serde_json::to_vec(&split_manifest).unwrap();
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/root-aud/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 4,
+                "entries": [
+                    { "type": "file", "id": "a-nm", "name": BACKUP_NAMEMAP_FILENAME, "size": namemap_bytes.len(), "item_status": "active" },
+                    { "type": "folder", "id": "a-evil-dir", "name": evil_dir_box, "item_status": "active" },
+                    { "type": "folder", "id": "z-real-docs", "name": "docs", "item_status": "active" },
+                    { "type": "folder", "id": "a-split", "name": split_folder, "item_status": "active" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/z-real-docs/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "entries": [
+                    { "type": "file", "id": "f-real-doc", "name": "notes.txt", "size": p_docs.len(), "sha1": hex::encode(Sha1::digest(p_docs)), "item_status": "active" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/a-evil-dir/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "entries": [
+                    { "type": "file", "id": "f-evil-doc", "name": "notes.txt", "size": p_evil.len(), "sha1": hex::encode(Sha1::digest(p_evil)), "item_status": "active" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/a-split/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 2,
+                "entries": [
+                    { "type": "file", "id": "sp-part-1", "name": "part_0001.bin", "size": p_split.len(), "item_status": "active" },
+                    { "type": "file", "id": "sp-man-1", "name": "MANIFEST.json", "size": split_manifest_bytes.len(), "item_status": "active" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        for (fid, bytes, status) in [
+            ("a-nm", namemap_bytes.as_slice(), 200u16),
+            ("f-real-doc", p_docs.as_slice(), 200),
+            ("f-evil-doc", p_evil.as_slice(), 200),
+            ("sp-man-1", split_manifest_bytes.as_slice(), 200),
+            ("sp-part-1", p_split.as_slice(), 206),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/2.0/files/{fid}/content")))
+                .respond_with(ResponseTemplate::new(status).set_body_bytes(bytes.to_vec()))
+                .mount(&server)
+                .await;
+        }
+
+        let client = BoxApiClient::new(
+            Arc::new(StaticAuth),
+            BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                ..BoxApiConfig::default()
+            },
+        )
+        .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let target_dir = tmp.path().join("audit_restore");
+
+        let rep = execute_verified_restore(
+            &client,
+            &RestoreOptions {
+                box_folder_id: "root-aud".to_string(),
+                target_dir: target_dir.clone(),
+                prefix: None,
+                dry_run: false,
+                verify_only: false,
+                conflict_policy: RestoreConflictPolicy::SkipExisting,
+                concurrency: 2,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rep.files_failed, 0);
+        assert_eq!(rep.files_downloaded, 3);
+        // Real `docs/notes.txt` untouched, colliding folder isolated in `evil_dir_box/notes.txt`!
+        assert_eq!(
+            fs::read(target_dir.join("docs").join("notes.txt")).unwrap(),
+            p_docs
+        );
+        assert_eq!(
+            fs::read(target_dir.join(&evil_dir_box).join("notes.txt")).unwrap(),
+            p_evil
+        );
+        // Manifest disagreement fell back safely to `split_base` (never clobbered `victim.txt`)!
+        assert!(!target_dir.join("victim.txt").exists());
+        assert!(!target_dir.join("legit .bin").exists());
+        assert_eq!(fs::read(target_dir.join(&split_base)).unwrap(), p_split);
+        assert!(rep.warnings.iter().any(|w| w.contains("disagrees with")));
     }
 }

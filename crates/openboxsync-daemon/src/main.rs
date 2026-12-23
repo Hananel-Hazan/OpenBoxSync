@@ -1805,9 +1805,15 @@ fn print_status(status: &DaemonStatus) {
                 .filter(|p| p.starts_with("split"))
                 .map(|p| format!(", oversized={p}"))
                 .unwrap_or_default();
+            let name_policy_part = r
+                .incompatible_name_policy
+                .as_deref()
+                .filter(|p| *p == "safe_map")
+                .map(|p| format!(", name_policy={p}"))
+                .unwrap_or_default();
             let progress_part = format_root_backup_progress_tag(r.backup_progress.as_ref());
             println!(
-                "    - [{}] {} (id={}, mode={:?}, priority={}{delete_policy_part}{oversized_policy_part}, inotify={}, tracked={}, path={}){progress_part}",
+                "    - [{}] {} (id={}, mode={:?}, priority={}{delete_policy_part}{oversized_policy_part}{name_policy_part}, inotify={}, tracked={}, path={}){progress_part}",
                 if r.enabled { "enabled" } else { "disabled" },
                 r.name,
                 r.id,
@@ -5515,6 +5521,44 @@ mod tests {
         assert_eq!(ov_all_inner.policy, "skip");
         assert!(ov_all_inner.json);
 
+        let p_np = Cli::try_parse_from([
+            "openboxsync",
+            "--system",
+            "roots",
+            "set-name-policy",
+            "1",
+            "safe-map",
+        ])
+        .unwrap();
+        let Some(Commands::Roots(np_args)) = p_np.command else {
+            panic!("expected Roots set-name-policy");
+        };
+        let RootsSubcommand::SetNamePolicy(np_inner) = np_args.action else {
+            panic!("expected SetNamePolicy");
+        };
+        assert_eq!(np_inner.root, "1");
+        assert_eq!(np_inner.policy, "safe-map");
+        assert!(!np_inner.json);
+
+        let p_np_all = Cli::try_parse_from([
+            "openboxsync",
+            "roots",
+            "name-policy",
+            "all",
+            "skip",
+            "--json",
+        ])
+        .unwrap();
+        let Some(Commands::Roots(np_all_args)) = p_np_all.command else {
+            panic!("expected Roots name-policy all");
+        };
+        let RootsSubcommand::SetNamePolicy(np_all_inner) = np_all_args.action else {
+            panic!("expected SetNamePolicy all");
+        };
+        assert_eq!(np_all_inner.root, "all");
+        assert_eq!(np_all_inner.policy, "skip");
+        assert!(np_all_inner.json);
+
         let p_rsplit_local = Cli::try_parse_from([
             "openboxsync",
             "restore-split",
@@ -5734,6 +5778,7 @@ mod tests {
                     scan_priority: openboxsync_core::db::RootScanPriority::Normal,
                     backup_delete_policy: None,
                     oversized_file_policy: None,
+                    incompatible_name_policy: None,
                     backup_progress: None,
                     excluded_rel_paths: excluded,
                     excluded_box_ids: Vec::new(),

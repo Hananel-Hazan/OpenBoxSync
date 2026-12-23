@@ -2,9 +2,11 @@ use super::backup_chunked::BackupScanCheckpoint;
 use super::executor::FolderMapScope;
 use super::scanner::{
     ignore_for_rel_prefix, probe_backup_top_level_units, scan_local_direct_children_checked,
-    should_fallback_for_scoped_deletes,
+    scan_local_subtree_checked_with_policy_and_lookup_and_progress,
+    should_fallback_for_scoped_deletes, LocalScanNameConfig,
 };
 use super::*;
+use crate::safe_namemap::is_reserved_namemap_filename;
 
 /// Computes a pure 3-way reconciliation plan between SQLite `baseline`, optional `local` disk snapshot,
 /// and `remote` Box snapshot. Enforces move detection, `<500 MB` vs `>=500 MB` conflict handling,
@@ -1085,6 +1087,27 @@ pub(super) fn remote_changed(b: &TrackedItem, r: &RemoteSnapshotEntry) -> bool {
 }
 
 impl SyncEngine {
+    /// Returns the local-scan filename compatibility policy for `root`.
+    /// Non-backup roots and clean default `Skip` backup roots return `is_zero_overhead_skip() == true`
+    /// in `O(1)` time without touching SQLite `tracked_items`.
+    pub(super) fn backup_scan_name_config(&self, root: &SyncRoot) -> LocalScanNameConfig {
+        if root.sync_mode != SyncMode::BackupUploadOnly {
+            return LocalScanNameConfig::skip_default();
+        }
+        let policy = self
+            .store
+            .get_root_incompatible_name_policy(root.id)
+            .unwrap_or_default();
+        let preserve_tracked_invalid_names = self
+            .store
+            .has_mapped_names_for_root(root.id)
+            .unwrap_or(false);
+        LocalScanNameConfig {
+            policy,
+            preserve_tracked_invalid_names,
+        }
+    }
+
     pub(super) async fn untrack_ignored_async(
         &self,
         root_id: i64,
@@ -1153,7 +1176,7 @@ impl SyncEngine {
                         .entry(l.rel_path.clone())
                         .or_insert_with(|| {
                             compute_sha1_hex_cancellable(
-                                &root_dir.join(&l.rel_path),
+                                &rel_path_to_local_path(&root_dir, &l.rel_path),
                                 || cancel_bg.as_ref().is_some_and(CancelSignal::is_cancelled),
                                 |_| {},
                             )
@@ -1245,7 +1268,7 @@ impl SyncEngine {
                         .entry(rel_path.to_string())
                         .or_insert_with(|| {
                             compute_sha1_hex_cancellable(
-                                &root_dir.join(rel_path),
+                                &rel_path_to_local_path(&root_dir, rel_path),
                                 || cancel_bg.as_ref().is_some_and(CancelSignal::is_cancelled),
                                 |_| {},
                             )
@@ -1522,7 +1545,8 @@ impl SyncEngine {
             {
                 let is_active = entry.item_status.as_deref().is_none_or(|s| s == "active");
                 if is_active {
-                    if entry.name != tracked.name {
+                    let expected_box_name = tracked.remote_name.as_deref().unwrap_or(&tracked.name);
+                    if entry.name != expected_box_name {
                         if allow_full_fallback {
                             return Ok(true);
                         }
@@ -1604,7 +1628,9 @@ impl SyncEngine {
                     Ok(entry) => {
                         let is_active = entry.item_status.as_deref().is_none_or(|s| s == "active");
                         if is_active {
-                            let same_name = entry.name == tracked.name;
+                            let expected_box_name =
+                                tracked.remote_name.as_deref().unwrap_or(&tracked.name);
+                            let same_name = entry.name == expected_box_name;
                             let same_parent = match (
                                 entry.parent.as_ref().map(|p| p.id.as_str()),
                                 tracked.parent_box_id.as_deref(),
@@ -1716,6 +1742,25 @@ impl SyncEngine {
 
         let mut baseline = self.store.list_tracked_items_for_root(root.id)?;
         let tracked_rels: HashSet<String> = baseline.iter().map(|b| b.rel_path.clone()).collect();
+        let name_cfg = self.backup_scan_name_config(root);
+        let tracked_remote_names: Option<HashMap<String, String>> =
+            if name_cfg.preserve_tracked_invalid_names {
+                Some(
+                    baseline
+                        .iter()
+                        .filter_map(|b| {
+                            b.remote_name
+                                .as_ref()
+                                .map(|rn| (b.rel_path.clone(), rn.clone()))
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        let recovery_namemap_rejections = self
+            .flush_pending_namemap_parents_if_any(root, &root_dir, cancel)
+            .await?;
 
         let (local, case_collisions_skipped, unreadable_prefixes) = if scan_local {
             emit_progress(
@@ -1730,11 +1775,19 @@ impl SyncEngine {
             let scan_progress = progress.cloned();
             let scan_root_name = root.name.clone();
             let scan_out = tokio::task::spawn_blocking(move || {
-                scan_local_subtree_checked_with_progress(
+                let is_tracked = |rel: &str| tracked_rels.contains(rel);
+                let existing_remote = |rel: &str| {
+                    tracked_remote_names
+                        .as_ref()
+                        .and_then(|m| m.get(rel).cloned())
+                };
+                scan_local_subtree_checked_with_policy_and_lookup_and_progress(
                     &scan_root_dir,
                     "",
                     &scan_ignore,
-                    Some(&tracked_rels),
+                    &is_tracked,
+                    &existing_remote,
+                    name_cfg,
                     trust_inodes,
                     scan_cancel.as_ref(),
                     |p| {
@@ -1777,6 +1830,29 @@ impl SyncEngine {
             (None, 0, Vec::new())
         };
         check_cancelled(cancel)?;
+
+        let remote =
+            if root.sync_mode == SyncMode::BackupUploadOnly && !name_cfg.is_zero_overhead_skip() {
+                let base_by_id: HashMap<&str, &TrackedItem> =
+                    baseline.iter().map(|b| (b.box_id.as_str(), b)).collect();
+                remote
+                    .into_iter()
+                    .filter(|r| {
+                        !(r.item_type == ItemType::File && is_reserved_namemap_filename(&r.name))
+                    })
+                    .map(|mut r| {
+                        if let Some(b) = base_by_id.get(r.box_id.as_str()) {
+                            if r.rel_path != b.rel_path {
+                                r.rel_path = b.rel_path.clone();
+                                r.name = b.name.clone();
+                            }
+                        }
+                        r
+                    })
+                    .collect()
+            } else {
+                remote
+            };
 
         let remote = if unreadable_prefixes.is_empty() {
             remote
@@ -1869,7 +1945,7 @@ impl SyncEngine {
                 drop(local);
                 drop(remote);
                 trim_allocator_heap();
-                let report = self
+                let mut report = self
                     .execute_plan_with_hooks(
                         root,
                         &root_dir,
@@ -1880,6 +1956,15 @@ impl SyncEngine {
                         progress,
                     )
                     .await?;
+                if recovery_namemap_rejections > 0 {
+                    if let SyncRunReport::Completed {
+                        ref mut uploads_rejected,
+                        ..
+                    } = report
+                    {
+                        *uploads_rejected += recovery_namemap_rejections;
+                    }
+                }
                 trim_allocator_heap();
                 if scan_local {
                     self.store
@@ -1932,6 +2017,7 @@ impl SyncEngine {
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
 
         let base_ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
+        let name_cfg = self.backup_scan_name_config(root);
 
         // Always use incremental top-level subtree scanning & checkpointing for large
         // `BackupUploadOnly` roots (both initial backups AND subsequent scheduled rescans) with
@@ -1962,6 +2048,7 @@ impl SyncEngine {
                     probe_backup_top_level_units(
                         &probe_root_dir,
                         &probe_ignore,
+                        name_cfg,
                         trust_inodes,
                         threshold,
                         false,
@@ -2017,9 +2104,28 @@ impl SyncEngine {
             .await?;
         let pre_untracked_actions = untrack_rep.untracked_files + untrack_rep.untracked_folders;
 
+        let recovery_namemap_rejections = self
+            .flush_pending_namemap_parents_if_any(root, &root_dir, cancel)
+            .await?;
+
         let all_baseline = self.store.list_tracked_items_for_root(root.id)?;
         let tracked_rels: HashSet<String> =
             all_baseline.iter().map(|b| b.rel_path.clone()).collect();
+        let tracked_remote_names: Option<HashMap<String, String>> =
+            if name_cfg.preserve_tracked_invalid_names {
+                Some(
+                    all_baseline
+                        .iter()
+                        .filter_map(|b| {
+                            b.remote_name
+                                .as_ref()
+                                .map(|rn| (b.rel_path.clone(), rn.clone()))
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
 
         emit_progress(
             progress,
@@ -2035,11 +2141,19 @@ impl SyncEngine {
         let scan_progress = progress.cloned();
         let scan_root_name = root.name.clone();
         let scan_out = tokio::task::spawn_blocking(move || {
-            scan_local_subtree_checked_with_progress(
+            let is_tracked = |rel: &str| tracked_rels.contains(rel);
+            let existing_remote = |rel: &str| {
+                tracked_remote_names
+                    .as_ref()
+                    .and_then(|m| m.get(rel).cloned())
+            };
+            scan_local_subtree_checked_with_policy_and_lookup_and_progress(
                 &scan_root_dir,
                 "",
                 &scan_ignore,
-                Some(&tracked_rels),
+                &is_tracked,
+                &existing_remote,
+                name_cfg,
                 trust_inodes,
                 scan_cancel.as_ref(),
                 |p| {
@@ -2192,7 +2306,7 @@ impl SyncEngine {
                 large_conflicts_flagged: 0,
                 read_only_preserved: 0,
                 read_only_restored: 0,
-                uploads_rejected: 0,
+                uploads_rejected: recovery_namemap_rejections,
                 case_collisions_skipped,
             });
         }
@@ -2282,7 +2396,11 @@ impl SyncEngine {
                                     .map(|p| p.id.clone())
                                     .or_else(|| tracked.parent_box_id.clone()),
                                 rel_path: rel.clone(),
-                                name: entry.name.clone(),
+                                name: if tracked.remote_name.is_some() {
+                                    tracked.name.clone()
+                                } else {
+                                    entry.name.clone()
+                                },
                                 item_type: ItemType::Folder,
                                 size: 0,
                                 sha1: None,
@@ -2300,7 +2418,30 @@ impl SyncEngine {
                             |_| {},
                         )
                         .await?;
-                        for sub in sub_entries {
+                        let remap_backup_entries = root.sync_mode == SyncMode::BackupUploadOnly
+                            && !name_cfg.is_zero_overhead_skip();
+                        let base_by_id: HashMap<&str, &TrackedItem> = if remap_backup_entries {
+                            scoped_baseline
+                                .iter()
+                                .map(|b| (b.box_id.as_str(), b))
+                                .collect()
+                        } else {
+                            HashMap::new()
+                        };
+                        for mut sub in sub_entries {
+                            if remap_backup_entries {
+                                if sub.item_type == ItemType::File
+                                    && is_reserved_namemap_filename(&sub.name)
+                                {
+                                    continue;
+                                }
+                                if let Some(b) = base_by_id.get(sub.box_id.as_str()) {
+                                    if sub.rel_path != b.rel_path {
+                                        sub.rel_path = b.rel_path.clone();
+                                        sub.name = b.name.clone();
+                                    }
+                                }
+                            }
                             remote_by_id.insert(sub.box_id.clone(), sub);
                         }
                     }
@@ -2604,7 +2745,7 @@ impl SyncEngine {
                 drop(scoped_local);
                 drop(rejected);
                 trim_allocator_heap();
-                let report = self
+                let mut report = self
                     .execute_plan_with_hooks_scoped_and_heavy_sink(
                         root,
                         &root_dir,
@@ -2618,6 +2759,15 @@ impl SyncEngine {
                         progress,
                     )
                     .await?;
+                if recovery_namemap_rejections > 0 {
+                    if let SyncRunReport::Completed {
+                        ref mut uploads_rejected,
+                        ..
+                    } = report
+                    {
+                        *uploads_rejected += recovery_namemap_rejections;
+                    }
+                }
                 trim_allocator_heap();
                 if !yield_probe.is_some_and(BackupYieldProbe::did_yield) {
                     let _ = self.store.delete_meta(&backup_checkpoint_meta_key(root.id));
@@ -2686,7 +2836,7 @@ impl SyncEngine {
 
         let mut unique_dirs: Vec<String> = boxignore_dirs
             .iter()
-            .map(|d| normalize_rel_path(d))
+            .map(|d| normalize_local_rel_path(d))
             .collect();
         unique_dirs.sort();
         unique_dirs.dedup();
@@ -2919,7 +3069,7 @@ impl SyncEngine {
         check_cancelled(cancel)?;
         if dirty_prefixes
             .iter()
-            .any(|raw| normalize_rel_path(raw).is_empty())
+            .any(|raw| normalize_local_rel_path(raw).is_empty())
         {
             return self
                 .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
@@ -2929,7 +3079,7 @@ impl SyncEngine {
         let mut do_shallow_root = shallow_root_scan;
         let mut norm_shallow_dirs: Vec<String> = Vec::new();
         for raw_dir in shallow_dirs {
-            let norm = normalize_rel_path(raw_dir);
+            let norm = normalize_local_rel_path(raw_dir);
             if norm.is_empty() {
                 do_shallow_root = true;
             } else {
@@ -3606,7 +3756,9 @@ impl SyncEngine {
                                 let is_active =
                                     entry.item_status.as_deref().is_none_or(|s| s == "active");
                                 if is_active {
-                                    let same_name = entry.name == tracked.name;
+                                    let expected_box_name =
+                                        tracked.remote_name.as_deref().unwrap_or(&tracked.name);
+                                    let same_name = entry.name == expected_box_name;
                                     let same_parent = match (
                                         entry.parent.as_ref().map(|p| p.id.as_str()),
                                         tracked.parent_box_id.as_deref(),
@@ -3830,7 +3982,7 @@ impl SyncEngine {
         if root.sync_mode == SyncMode::BackupUploadOnly {
             // Invariant: `BackupUploadOnly` roots are strictly one-way local->Box and NEVER
             // download from Box or write/delete on local disk.
-            let norm = normalize_rel_path(rel_path);
+            let norm = normalize_local_rel_path(rel_path);
             let pfxs = if norm.is_empty() {
                 Vec::new()
             } else {
@@ -3840,7 +3992,7 @@ impl SyncEngine {
                 .reconcile_backup_upload_only_scoped_with_hooks(root, &pfxs, &[], false, None, None)
                 .await;
         }
-        let trimmed = normalize_rel_path(rel_path);
+        let trimmed = normalize_local_rel_path(rel_path);
         if trimmed.is_empty() {
             return self.reconcile_and_sync_root(root, scan_local).await;
         }
@@ -4191,6 +4343,21 @@ pub(super) fn is_strict_descendant_of(rel_path: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Platform-aware relative-path normalizer for internal reconciler path-splitting helpers:
+/// on Unix/Linux preserves literal backslashes (`\`) inside filenames by splitting strictly on
+/// `'/'`; on Windows normalizes both `'/'` and `'\\'`.
+#[inline]
+pub(super) fn normalize_local_rel_path(raw: &str) -> String {
+    #[cfg(not(windows))]
+    {
+        crate::platform::normalize_posix_rel_path(raw)
+    }
+    #[cfg(windows)]
+    {
+        normalize_rel_path(raw)
+    }
+}
+
 pub(super) fn parent_rel_of(rel_path: &str) -> &str {
     let norm = rel_path.trim_matches('/');
     match norm.rsplit_once('/') {
@@ -4205,7 +4372,7 @@ pub(super) fn coalesce_rel_prefixes(prefixes: &[String]) -> Option<Vec<String>> 
     }
     let mut cleaned = Vec::with_capacity(prefixes.len());
     for raw in prefixes {
-        let norm = normalize_rel_path(raw);
+        let norm = normalize_local_rel_path(raw);
         if norm.is_empty() {
             return None;
         }

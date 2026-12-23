@@ -1944,6 +1944,7 @@ mod fast_root_priority_tests {
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now,
+                remote_name: None,
             })
             .unwrap();
         store

@@ -190,6 +190,26 @@ pub(super) fn migrate_v4_alert_incident_fingerprints_if_needed(
     Ok(())
 }
 
+/// Idempotently adds nullable `remote_name TEXT` to `tracked_items` (0 bytes overhead when `NULL`
+/// for the 99.999% of normal items) before `SCHEMA_SQL` creates the sparse partial index
+/// `idx_tracked_items_remote_name`.
+pub(super) fn migrate_v5_tracked_remote_name_if_needed(
+    conn: &mut Connection,
+) -> Result<(), DbError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(tracked_items);")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if cols.is_empty() {
+        return Ok(());
+    }
+    if !cols.iter().any(|c| c == "remote_name") {
+        conn.execute("ALTER TABLE tracked_items ADD COLUMN remote_name TEXT;", [])?;
+    }
+    Ok(())
+}
+
 pub(super) fn migrate_v1_sync_roots_if_needed(conn: &mut Connection) -> Result<(), DbError> {
     let existing_sql: Option<String> = conn
         .query_row(
@@ -320,6 +340,7 @@ CREATE TABLE IF NOT EXISTS tracked_items (
                        CHECK (sync_state IN ('synced', 'pending_upload', 'pending_download', 'conflict_pending_user', 'error')),
     last_synced_at     TEXT,
     updated_at         TEXT NOT NULL,
+    remote_name        TEXT,
     UNIQUE(sync_root_id, rel_path)
 );
 
@@ -333,6 +354,7 @@ CREATE INDEX IF NOT EXISTS idx_tracked_items_root_file_size ON tracked_items(syn
 CREATE INDEX IF NOT EXISTS idx_tracked_items_root_folders ON tracked_items(sync_root_id, rel_path)
     WHERE item_type = 'folder';
 CREATE INDEX IF NOT EXISTS idx_tracked_items_null_parent ON tracked_items(sync_root_id, rel_path) WHERE parent_box_id IS NULL;
+CREATE INDEX IF NOT EXISTS idx_tracked_items_remote_name ON tracked_items(sync_root_id, parent_box_id) WHERE remote_name IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS tracked_root_counts (
     sync_root_id INTEGER PRIMARY KEY REFERENCES sync_roots(id) ON DELETE CASCADE,

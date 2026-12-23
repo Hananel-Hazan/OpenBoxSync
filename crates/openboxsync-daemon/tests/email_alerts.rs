@@ -1260,6 +1260,7 @@ async fn test_weekly_backup_report_live_daemon_ipc_schedule_and_cli() {
             sync_state: SyncState::Synced,
             last_synced_at: Some(now_str.clone()),
             updated_at: now_str.clone(),
+            remote_name: None,
         }])
         .unwrap();
     store

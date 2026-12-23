@@ -544,6 +544,9 @@ pub struct LocalSnapshotEntry {
     pub dev: Option<i64>,
     pub ino: Option<i64>,
     pub sha1: Option<String>,
+    /// Optional Box-safe mapped filename for opt-in `BackupUploadOnly` `IncompatibleNamePolicy::SafeMap`
+    /// items (`None` for 99.999% of normal items).
+    pub remote_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -5,6 +5,7 @@ use super::{
 use crate::ignore::{validate_user_ignore_pattern, IgnorePresetId};
 use crate::ipc::NotificationMode;
 use crate::paths::AppPaths;
+use crate::safe_namemap::IncompatibleNamePolicy;
 use crate::sharing::SharedLinkAccess;
 use crate::split_backup::{OversizedFilePolicy, MIN_USER_SPLIT_PART_SIZE_BYTES};
 use crate::startup::{
@@ -52,6 +53,8 @@ pub struct RootConfigSnapshot {
     pub backup_delete_policy: BackupDeletePolicy,
     #[serde(default)]
     pub oversized_file_policy: OversizedFilePolicy,
+    #[serde(default)]
+    pub incompatible_name_policy: IncompatibleNamePolicy,
     pub exclusion_rules: Vec<RootExclusionRuleSnapshot>,
 }
 
@@ -280,6 +283,11 @@ impl StateStore {
             } else {
                 OversizedFilePolicy::Skip
             };
+            let incompatible_name_policy = if root.sync_mode == SyncMode::BackupUploadOnly {
+                self.get_root_incompatible_name_policy(root.id)?
+            } else {
+                IncompatibleNamePolicy::Skip
+            };
             let exclusion_rules = self
                 .list_exclusion_rules(root.id)?
                 .into_iter()
@@ -298,6 +306,7 @@ impl StateStore {
                 scan_priority,
                 backup_delete_policy,
                 oversized_file_policy,
+                incompatible_name_policy,
                 exclusion_rules,
             });
         }
@@ -603,6 +612,21 @@ impl StateStore {
                     });
                 }
 
+                if root.incompatible_name_policy.is_safe_map()
+                    && root.sync_mode != SyncMode::BackupUploadOnly
+                {
+                    root_has_error = true;
+                    issues.push(ConfigImportValidationIssue {
+                        severity: ConfigImportIssueSeverity::Error,
+                        code: "unsupported_incompatible_name_policy".to_string(),
+                        field: format!("{field_prefix}.incompatible_name_policy"),
+                        message: format!(
+                            "Folder `{name}` configures Box-incompatible filename safe mapping, which applies strictly to `backup-upload-only` roots (mode is `{}`).",
+                            root.sync_mode.as_str()
+                        ),
+                    });
+                }
+
                 if let Some(bytes) = root.oversized_file_policy.override_part_size_bytes() {
                     if bytes < MIN_USER_SPLIT_PART_SIZE_BYTES {
                         root_has_error = true;
@@ -827,6 +851,12 @@ impl StateStore {
                     OversizedFilePolicy::Skip
                 };
                 self.set_root_oversized_file_policy(target_root_id, effective_oversized)?;
+                let effective_name_policy = if root.sync_mode == SyncMode::BackupUploadOnly {
+                    root.incompatible_name_policy
+                } else {
+                    IncompatibleNamePolicy::Skip
+                };
+                self.set_root_incompatible_name_policy(target_root_id, effective_name_policy)?;
 
                 // Synchronize exclusion rules cleanly for this root.
                 let desired_rules: Vec<(ExclusionRuleType, String)> = root
@@ -1018,5 +1048,148 @@ mod tests {
             .roots
             .iter()
             .all(|r| r.oversized_file_policy == OversizedFilePolicy::Skip));
+    }
+
+    #[test]
+    fn test_config_snapshot_incompatible_name_policy_roundtrip_and_validation() {
+        let tmp = TempDir::new().unwrap();
+        let src_paths = AppPaths::from_root(tmp.path().join("src_state"));
+        src_paths.ensure_dirs().unwrap();
+        let src_store = StateStore::open_in_app_paths(&src_paths).unwrap();
+
+        let backup_dir = tmp.path().join("backup_data");
+        let two_way_dir = tmp.path().join("two_way_data");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::create_dir_all(&two_way_dir).unwrap();
+
+        let backup_root = src_store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "box-b1".to_string(),
+                name: "ServerBackup".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: backup_dir.display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-b1".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let two_way_root = src_store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "box-tw1".to_string(),
+                name: "Projects".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: two_way_dir.display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-tw1".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        src_store
+            .set_root_incompatible_name_policy(backup_root.id, IncompatibleNamePolicy::SafeMap)
+            .unwrap();
+        // Stale SafeMap meta key on a non-backup root must normalize to Skip on export.
+        src_store
+            .set_root_incompatible_name_policy(two_way_root.id, IncompatibleNamePolicy::SafeMap)
+            .unwrap();
+
+        let snap = src_store.export_config_snapshot(&src_paths).unwrap();
+        let snap_backup = snap
+            .roots
+            .iter()
+            .find(|r| r.box_folder_id == "box-b1")
+            .unwrap();
+        assert_eq!(
+            snap_backup.incompatible_name_policy,
+            IncompatibleNamePolicy::SafeMap
+        );
+        let snap_tw = snap
+            .roots
+            .iter()
+            .find(|r| r.box_folder_id == "box-tw1")
+            .unwrap();
+        assert_eq!(
+            snap_tw.incompatible_name_policy,
+            IncompatibleNamePolicy::Skip
+        );
+
+        // Import cleanly into a fresh destination store.
+        let dst_paths = AppPaths::from_root(tmp.path().join("dst_state"));
+        dst_paths.ensure_dirs().unwrap();
+        let dst_store = StateStore::open_in_app_paths(&dst_paths).unwrap();
+        let rep = dst_store
+            .validate_and_import_config_snapshot(&dst_paths, &snap, false, true)
+            .unwrap();
+        assert!(rep.valid, "issues: {:?}", rep.issues);
+        assert!(rep.applied);
+        let imported_b = dst_store
+            .get_sync_root_by_box_folder_id("box-b1")
+            .unwrap()
+            .unwrap();
+        let imported_tw = dst_store
+            .get_sync_root_by_box_folder_id("box-tw1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dst_store
+                .get_root_incompatible_name_policy(imported_b.id)
+                .unwrap(),
+            IncompatibleNamePolicy::SafeMap
+        );
+        assert_eq!(
+            dst_store
+                .get_root_incompatible_name_policy(imported_tw.id)
+                .unwrap(),
+            IncompatibleNamePolicy::Skip
+        );
+
+        // Validation rejects SafeMap on a non-backup root with zero DB mutations.
+        let mut bad_snap = snap.clone();
+        bad_snap
+            .roots
+            .iter_mut()
+            .find(|r| r.box_folder_id == "box-tw1")
+            .unwrap()
+            .incompatible_name_policy = IncompatibleNamePolicy::SafeMap;
+        bad_snap
+            .roots
+            .iter_mut()
+            .find(|r| r.box_folder_id == "box-b1")
+            .unwrap()
+            .incompatible_name_policy = IncompatibleNamePolicy::Skip;
+        let bad_rep = dst_store
+            .validate_and_import_config_snapshot(&dst_paths, &bad_snap, false, true)
+            .unwrap();
+        assert!(!bad_rep.valid);
+        assert!(!bad_rep.applied);
+        assert!(bad_rep
+            .issues
+            .iter()
+            .any(|i| i.code == "unsupported_incompatible_name_policy"
+                && i.severity == ConfigImportIssueSeverity::Error));
+        // Existing valid policy on backup root remains untouched after rejected import.
+        assert_eq!(
+            dst_store
+                .get_root_incompatible_name_policy(imported_b.id)
+                .unwrap(),
+            IncompatibleNamePolicy::SafeMap
+        );
+
+        // Legacy snapshot JSON without `incompatible_name_policy` deserializes cleanly as `Skip`.
+        let mut val = serde_json::to_value(&snap).unwrap();
+        for r in val["roots"].as_array_mut().unwrap() {
+            r.as_object_mut()
+                .unwrap()
+                .remove("incompatible_name_policy");
+        }
+        let legacy: AppConfigSnapshot = serde_json::from_value(val).unwrap();
+        assert!(legacy
+            .roots
+            .iter()
+            .all(|r| r.incompatible_name_policy == IncompatibleNamePolicy::Skip));
     }
 }

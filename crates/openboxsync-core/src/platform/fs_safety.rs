@@ -64,11 +64,31 @@ pub fn normalize_rel_path_slashes(raw: &str) -> String {
     parts.join("/")
 }
 
+/// Normalizes an already `/`-delimited POSIX relative path while preserving literal backslash (`\`)
+/// characters inside Linux/Unix filenames (splitting strictly on `'/'`).
+pub fn normalize_posix_rel_path(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
 /// Converts a `/`-normalized relative path into an OS-native path under `root`, applying
 /// Windows extended-length (`\\?\`) prefixing when needed on Windows.
+///
+/// On Unix, splits strictly on `'/'` so filenames containing literal backslashes (`\`) resolve
+/// to their exact on-disk path. On Windows, splits on both `'/'` and `'\\'`.
 pub fn rel_path_to_local_path(root: &Path, rel_path: &str) -> PathBuf {
     let mut out = root.to_path_buf();
-    for seg in rel_path.split(['/', '\\']) {
+    #[cfg(windows)]
+    let segments = rel_path.split(['/', '\\']);
+    #[cfg(not(windows))]
+    let segments = rel_path.split('/');
+    for seg in segments {
         if seg.is_empty() || seg == "." {
             continue;
         }
@@ -427,6 +447,58 @@ mod tests {
         assert_eq!(normalize_rel_path_slashes("/a//b/./c/"), "a/b/c");
         assert_eq!(normalize_rel_path_slashes(r"\foo\\bar\"), "foo/bar");
         assert_eq!(normalize_rel_path_slashes(""), "");
+    }
+
+    #[test]
+    fn test_normalize_posix_rel_path_preserves_literal_backslashes_and_spaces() {
+        assert_eq!(
+            normalize_posix_rel_path(r"etc/systemd/system/snap-canonical\x2dlivepatch-425.mount"),
+            r"etc/systemd/system/snap-canonical\x2dlivepatch-425.mount"
+        );
+        assert_eq!(
+            normalize_posix_rel_path(r"/a//./b\c/d\e.txt/"),
+            r"a/b\c/d\e.txt"
+        );
+        assert_eq!(
+            normalize_posix_rel_path("Image Series Stitched /frame 01.tif"),
+            "Image Series Stitched /frame 01.tif"
+        );
+        assert_eq!(normalize_posix_rel_path("///./"), "");
+        assert_eq!(normalize_posix_rel_path(""), "");
+    }
+
+    #[test]
+    fn test_rel_path_to_local_path_backslash_semantics() {
+        #[cfg(not(windows))]
+        {
+            let root = Path::new("/backup_root");
+            let local = rel_path_to_local_path(
+                root,
+                r"etc/systemd/system/snap-canonical\x2dlivepatch-425.mount",
+            );
+            assert_eq!(
+                local,
+                PathBuf::from(
+                    r"/backup_root/etc/systemd/system/snap-canonical\x2dlivepatch-425.mount"
+                )
+            );
+            assert_eq!(
+                local.file_name().and_then(|n| n.to_str()),
+                Some(r"snap-canonical\x2dlivepatch-425.mount")
+            );
+            let spaced = rel_path_to_local_path(root, "Image Series Stitched /frame.tif");
+            assert_eq!(
+                spaced,
+                PathBuf::from("/backup_root/Image Series Stitched /frame.tif")
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let root = Path::new(r"C:\Backup");
+            let local = rel_path_to_local_path(root, r"sub/nested\file.txt");
+            assert_eq!(local, PathBuf::from(r"C:\Backup\sub\nested\file.txt"));
+        }
     }
 
     #[test]

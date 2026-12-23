@@ -506,6 +506,7 @@ impl AdoptionLocalMeta {
             dev: self.dev,
             ino: self.ino,
             sha1: self.sha1.clone(),
+            remote_name: None,
         }
     }
 }
@@ -5584,6 +5585,7 @@ fn upsert_remote_only_baseline_for_rejected_update(
         sync_state: SyncState::Synced,
         last_synced_at: Some(format_utc(Utc::now())),
         updated_at: format_utc(Utc::now()),
+        remote_name: None,
     })?;
     Ok(())
 }
@@ -5823,6 +5825,7 @@ mod tests {
                     dev: Some(1),
                     ino: Some(1),
                     sha1: None,
+                    remote_name: None,
                 },
                 // 2. LocalOnly with unique size 9999 -> NEVER hashed!
                 LocalSnapshotEntry {
@@ -5834,6 +5837,7 @@ mod tests {
                     dev: Some(1),
                     ino: Some(2),
                     sha1: None,
+                    remote_name: None,
                 },
                 // 3. Unique (size=42, sha1="aaaa...") moved locally -> MovedMatch!
                 LocalSnapshotEntry {
@@ -5845,6 +5849,7 @@ mod tests {
                     dev: Some(1),
                     ino: Some(3),
                     sha1: None,
+                    remote_name: None,
                 },
                 // 4 & 5. Two duplicate 77-byte files with same SHA-1 -> ambiguous, must stay LocalOnly!
                 LocalSnapshotEntry {
@@ -5856,6 +5861,7 @@ mod tests {
                     dev: Some(1),
                     ino: Some(4),
                     sha1: None,
+                    remote_name: None,
                 },
                 LocalSnapshotEntry {
                     rel_path: "dup_b.dat".to_string(),
@@ -5866,6 +5872,7 @@ mod tests {
                     dev: Some(1),
                     ino: Some(5),
                     sha1: None,
+                    remote_name: None,
                 },
             ],
             case_collisions: Vec::new(),
@@ -5961,6 +5968,7 @@ mod tests {
                     dev: None,
                     ino: None,
                     sha1: Some("1".repeat(40)),
+                    remote_name: None,
                 },
                 LocalSnapshotEntry {
                     rel_path: "same2.txt".to_string(),
@@ -5971,6 +5979,7 @@ mod tests {
                     dev: None,
                     ino: None,
                     sha1: Some("2".repeat(40)),
+                    remote_name: None,
                 },
                 // Modified within ±2s tolerance -> KeepBoth!
                 LocalSnapshotEntry {
@@ -5982,6 +5991,7 @@ mod tests {
                     dev: None,
                     ino: None,
                     sha1: None,
+                    remote_name: None,
                 },
                 // Modified +10s newer locally -> UseLocal!
                 LocalSnapshotEntry {
@@ -5993,6 +6003,7 @@ mod tests {
                     dev: None,
                     ino: None,
                     sha1: None,
+                    remote_name: None,
                 },
                 // Modified 0-byte truncated locally (+100s newer!) vs 500 B on Box -> 0-byte guard -> UseCloud!
                 LocalSnapshotEntry {
@@ -6004,6 +6015,7 @@ mod tests {
                     dev: None,
                     ino: None,
                     sha1: None,
+                    remote_name: None,
                 },
                 // Modified non-empty locally vs 0-byte on Box (+100s newer on Box!) -> 0-byte guard -> UseLocal!
                 LocalSnapshotEntry {
@@ -6015,6 +6027,7 @@ mod tests {
                     dev: None,
                     ino: None,
                     sha1: None,
+                    remote_name: None,
                 },
             ],
             case_collisions: Vec::new(),

@@ -3780,6 +3780,7 @@ mod tests {
                 sync_state: SyncState::Synced,
                 last_synced_at: None,
                 updated_at: format_utc(Utc::now()),
+                remote_name: None,
             })
             .unwrap();
 

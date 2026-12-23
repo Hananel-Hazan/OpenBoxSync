@@ -139,6 +139,7 @@ fn tracked_from_local_file(
         sync_state: SyncState::Synced,
         last_synced_at: Some(format_utc(Utc::now())),
         updated_at: format_utc(Utc::now()),
+        remote_name: None,
     }
 }
 
@@ -583,6 +584,7 @@ async fn test_local_inode_move_and_remote_move_without_reupload() {
             sync_state: SyncState::Synced,
             last_synced_at: None,
             updated_at: format_utc(Utc::now()),
+            remote_name: None,
         })
         .unwrap();
     let base_file =
@@ -1064,6 +1066,7 @@ async fn test_low_freq_clone_live_events_and_strict_deselect_with_vacuum() {
             sync_state: SyncState::Synced,
             last_synced_at: None,
             updated_at: format_utc(Utc::now()),
+            remote_name: None,
         })
         .unwrap();
     store
@@ -1236,6 +1239,7 @@ async fn test_non_empty_folder_rename_local_and_remote_without_retransfer() {
             sync_state: SyncState::Synced,
             last_synced_at: None,
             updated_at: format_utc(Utc::now()),
+            remote_name: None,
         })
         .unwrap();
     let child_base = tracked_from_local_file(
@@ -1647,6 +1651,7 @@ async fn test_reconcile_local_subtrees_single_subfolder_edit_never_lists_or_touc
                 sync_state: SyncState::Synced,
                 last_synced_at: None,
                 updated_at: format_utc(Utc::now()),
+                remote_name: None,
             })
             .unwrap();
     }
@@ -1796,6 +1801,7 @@ async fn test_reconcile_local_subtrees_cross_subfolder_move_and_safety_guard() {
                 sync_state: SyncState::Synced,
                 last_synced_at: None,
                 updated_at: format_utc(Utc::now()),
+                remote_name: None,
             })
             .unwrap();
     }
@@ -2106,6 +2112,7 @@ async fn test_apply_remote_events_skips_unselected_folders_and_scopes_affected_f
                 sync_state: SyncState::Synced,
                 last_synced_at: None,
                 updated_at: format_utc(Utc::now()),
+                remote_name: None,
             })
             .unwrap();
     }
@@ -2382,6 +2389,7 @@ async fn test_legacy_boxsync_root_marker_allows_safe_sync_and_deletes_without_re
             sync_state: SyncState::Synced,
             last_synced_at: Some(format_utc(Utc::now())),
             updated_at: format_utc(Utc::now()),
+            remote_name: None,
         })
         .unwrap();
 
@@ -2969,6 +2977,7 @@ async fn test_remote_events_in_excluded_subfolders_skip_full_crawl_and_nested_ne
                 sync_state: SyncState::Synced,
                 last_synced_at: None,
                 updated_at: format_utc(Utc::now()),
+                remote_name: None,
             })
             .unwrap();
     }
@@ -3293,6 +3302,7 @@ async fn test_reconcile_subtree_from_box_hydrates_only_target_without_crawling_s
             sync_state: SyncState::Synced,
             last_synced_at: None,
             updated_at: format_utc(Utc::now()),
+            remote_name: None,
         })
         .unwrap();
 
@@ -3460,6 +3470,7 @@ async fn test_local_first_delete_and_move_on_non_posix_fuseblk_never_crawls_unto
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "file-ua-keep".to_string(),
@@ -3478,6 +3489,7 @@ async fn test_local_first_delete_and_move_on_non_posix_fuseblk_never_crawls_unto
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "fld-ub".to_string(),
@@ -3496,6 +3508,7 @@ async fn test_local_first_delete_and_move_on_non_posix_fuseblk_never_crawls_unto
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "fld-active".to_string(),
@@ -3514,6 +3527,7 @@ async fn test_local_first_delete_and_move_on_non_posix_fuseblk_never_crawls_unto
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "fld-dest".to_string(),
@@ -3532,6 +3546,7 @@ async fn test_local_first_delete_and_move_on_non_posix_fuseblk_never_crawls_unto
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "file-del".to_string(),
@@ -3550,6 +3565,7 @@ async fn test_local_first_delete_and_move_on_non_posix_fuseblk_never_crawls_unto
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "file-move".to_string(),
@@ -3568,6 +3584,7 @@ async fn test_local_first_delete_and_move_on_non_posix_fuseblk_never_crawls_unto
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now,
+                remote_name: None,
             },
         ])
         .unwrap();
@@ -3726,6 +3743,7 @@ async fn test_clean_folder_delete_collapses_to_single_recursive_box_delete_and_c
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         },
         TrackedItem {
             box_id: "fld-run".to_string(),
@@ -3744,6 +3762,7 @@ async fn test_clean_folder_delete_collapses_to_single_recursive_box_delete_and_c
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         },
     ];
 
@@ -3775,6 +3794,7 @@ async fn test_clean_folder_delete_collapses_to_single_recursive_box_delete_and_c
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         });
         run_entries.push(serde_json::json!({
             "id": format!("file-exp-{i}"),
@@ -4097,6 +4117,7 @@ async fn test_folder_rename_with_50_subfolders_and_200_files_on_non_posix_mount_
         sync_state: SyncState::Synced,
         last_synced_at: Some(now.clone()),
         updated_at: now.clone(),
+        remote_name: None,
     });
 
     for s in 0..50usize {
@@ -4121,6 +4142,7 @@ async fn test_folder_rename_with_50_subfolders_and_200_files_on_non_posix_mount_
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         });
 
         for f in 0..4usize {
@@ -4151,6 +4173,7 @@ async fn test_folder_rename_with_50_subfolders_and_200_files_on_non_posix_mount_
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             });
         }
     }
@@ -4332,6 +4355,7 @@ async fn test_zero_byte_files_never_paired_as_moves_on_non_posix_mount() {
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "fld-b".to_string(),
@@ -4350,6 +4374,7 @@ async fn test_zero_byte_files_never_paired_as_moves_on_non_posix_mount() {
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "empty-old-id".to_string(),
@@ -4368,6 +4393,7 @@ async fn test_zero_byte_files_never_paired_as_moves_on_non_posix_mount() {
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now,
+                remote_name: None,
             },
         ])
         .unwrap();
@@ -4520,6 +4546,7 @@ async fn test_scoped_sync_with_shallow_dirs_skips_untouched_nested_subfolders() 
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         },
         TrackedItem {
             box_id: "file-notes".to_string(),
@@ -4538,6 +4565,7 @@ async fn test_scoped_sync_with_shallow_dirs_skips_untouched_nested_subfolders() 
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         },
     ];
 
@@ -4576,6 +4604,7 @@ async fn test_scoped_sync_with_shallow_dirs_skips_untouched_nested_subfolders() 
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         });
         seeded.push(TrackedItem {
             box_id: format!("file-sub-{s:02}"),
@@ -4594,6 +4623,7 @@ async fn test_scoped_sync_with_shallow_dirs_skips_untouched_nested_subfolders() 
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now.clone(),
+            remote_name: None,
         });
     }
     store.bulk_upsert_tracked_items(&seeded).unwrap();
@@ -4975,6 +5005,7 @@ async fn test_backup_upload_only_resume_skips_parent_folder_get_items_and_uses_s
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now.clone(),
+                remote_name: None,
             },
             TrackedItem {
                 box_id: "box-dir-b".to_string(),
@@ -4993,6 +5024,7 @@ async fn test_backup_upload_only_resume_skips_parent_folder_get_items_and_uses_s
                 sync_state: SyncState::Synced,
                 last_synced_at: Some(now.clone()),
                 updated_at: now,
+                remote_name: None,
             },
         ])
         .unwrap();
@@ -5404,6 +5436,7 @@ async fn test_remote_deleted_and_locally_modified_file_untracks_old_box_id_befor
             sync_state: SyncState::Synced,
             last_synced_at: Some(now.clone()),
             updated_at: now,
+            remote_name: None,
         })
         .unwrap();
 

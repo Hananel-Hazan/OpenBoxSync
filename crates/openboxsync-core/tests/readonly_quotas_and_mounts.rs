@@ -125,6 +125,7 @@ fn tracked_file_from_disk(
         sync_state: SyncState::Synced,
         last_synced_at: Some(format_utc(Utc::now())),
         updated_at: format_utc(Utc::now()),
+        remote_name: None,
     }
 }
 
@@ -167,6 +168,7 @@ fn tracked_folder_from_disk(
         sync_state: SyncState::Synced,
         last_synced_at: Some(format_utc(Utc::now())),
         updated_at: format_utc(Utc::now()),
+        remote_name: None,
     }
 }
 

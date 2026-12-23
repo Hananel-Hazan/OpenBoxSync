@@ -1,5 +1,6 @@
-//! CLI handlers for opt-in `BackupUploadOnly` oversized-file splitting:
-//! `openboxsync roots set-oversized-policy` and `openboxsync restore-split`.
+//! CLI handlers for opt-in `BackupUploadOnly` policies and split recovery:
+//! `openboxsync roots set-oversized-policy`, `openboxsync roots set-name-policy`,
+//! and `openboxsync restore-split`.
 
 use anyhow::{bail, Result};
 use clap::Args;
@@ -11,6 +12,7 @@ use openboxsync_core::ipc::{
 };
 use openboxsync_core::paths::AppPaths;
 use openboxsync_core::reconciler::invalidate_backup_checkpoint_for_prefixes;
+use openboxsync_core::safe_namemap::IncompatibleNamePolicy;
 use openboxsync_core::split_backup::{
     parse_byte_size_spec, restore_split_backup, OversizedFilePolicy, SplitRestoreOptions,
     SplitRestoreSource, MIN_USER_SPLIT_PART_SIZE_BYTES,
@@ -31,6 +33,19 @@ pub struct SetOversizedPolicyArgs {
     /// Optional explicit part size when enabling `split` (e.g. `2GiB`, `512MiB`; minimum `1MiB`, auto-clamped to <= 80% of Box upload cap)
     #[arg(long)]
     pub part_size: Option<String>,
+
+    /// Emit raw JSON response
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SetNamePolicyArgs {
+    /// Sync root ID (e.g. `1`), local path, display name, or `all` (applies to every `backup-upload-only` root)
+    pub root: String,
+
+    /// Box-incompatible filename policy: `skip` (default) or `safe-map` (maps invalid Box names & losing case-collision siblings with `.openboxsync-namemap.json`)
+    pub policy: String,
 
     /// Emit raw JSON response
     #[arg(long)]
@@ -109,6 +124,14 @@ pub fn parse_oversized_policy_args(
     }
 
     Ok(policy)
+}
+
+pub fn parse_name_policy_arg(raw_policy: &str) -> Result<IncompatibleNamePolicy> {
+    IncompatibleNamePolicy::parse(raw_policy).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Invalid Box-incompatible filename policy '{raw_policy}'. Use `skip` (default) or `safe-map`."
+        )
+    })
 }
 
 fn resolve_root_by_id_path_or_name(
@@ -344,6 +367,211 @@ pub async fn run_set_oversized_policy(
         };
         println!(
             "Updated backup root #{} '{}' -> oversized-file policy {}{cleared_note}",
+            root.id,
+            root.name,
+            policy.short_label()
+        );
+    }
+    Ok(())
+}
+
+fn apply_offline_name_policy(
+    store: &StateStore,
+    root: &SyncRoot,
+    policy: IncompatibleNamePolicy,
+) -> Result<usize> {
+    store.set_root_incompatible_name_policy(root.id, policy)?;
+    if policy.is_safe_map() {
+        let mut cleared =
+            store.delete_rejected_uploads_by_reason(root.id, UploadRejectionReason::InvalidName)?;
+        let cleared_case = store
+            .delete_rejected_uploads_by_reason(root.id, UploadRejectionReason::CaseCollision)?;
+        cleared.extend(cleared_case);
+        if !cleared.is_empty() {
+            invalidate_backup_checkpoint_for_prefixes(store, root.id, &cleared);
+        }
+        return Ok(cleared.len());
+    }
+    Ok(0)
+}
+
+pub async fn run_set_name_policy(
+    paths: &AppPaths,
+    system_mode: bool,
+    args: SetNamePolicyArgs,
+) -> Result<()> {
+    let policy = parse_name_policy_arg(&args.policy)?;
+    let sock = paths.socket_path();
+
+    if args.root.trim().eq_ignore_ascii_case("all") {
+        if is_socket_alive(&sock).await {
+            let backup_roots: Vec<RootStatusSummary> =
+                match IpcClient::send(&sock, &IpcRequest::Status).await? {
+                    IpcResponse::Ok(IpcPayload::Status(st)) => st
+                        .roots
+                        .into_iter()
+                        .filter(|r| r.sync_mode == SyncMode::BackupUploadOnly)
+                        .collect(),
+                    IpcResponse::Error { code, message } => {
+                        bail!("IPC error [{code}]: {message}");
+                    }
+                    other => bail!("unexpected status response: {other:?}"),
+                };
+            if backup_roots.is_empty() {
+                bail!("No `backup-upload-only` roots are configured.");
+            }
+            let mut json_rows = Vec::with_capacity(backup_roots.len());
+            for root in backup_roots {
+                let resp = IpcClient::send(
+                    &sock,
+                    &IpcRequest::SetIncompatibleNamePolicy {
+                        root_id: root.id,
+                        policy,
+                    },
+                )
+                .await?;
+                match resp {
+                    IpcResponse::Ok(IpcPayload::Ack { message, .. }) => {
+                        if args.json {
+                            json_rows.push(serde_json::json!({
+                                "root_id": root.id,
+                                "name": root.name,
+                                "incompatible_name_policy": policy.as_meta_string(),
+                                "label": policy.short_label(),
+                                "message": message,
+                            }));
+                        } else {
+                            println!("{message}");
+                        }
+                    }
+                    IpcResponse::Error { code, message } => {
+                        bail!(
+                            "Failed updating root #{} '{}': [{code}] {message}",
+                            root.id,
+                            root.name
+                        );
+                    }
+                    other => bail!("unexpected IPC response: {other:?}"),
+                }
+            }
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&json_rows)?);
+            }
+            return Ok(());
+        }
+
+        let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
+        let backup_roots: Vec<SyncRoot> = store
+            .list_sync_roots()?
+            .into_iter()
+            .filter(|r| r.sync_mode == SyncMode::BackupUploadOnly)
+            .collect();
+        if backup_roots.is_empty() {
+            bail!("No `backup-upload-only` roots are configured.");
+        }
+        let mut results = Vec::with_capacity(backup_roots.len());
+        for root in &backup_roots {
+            let cleared = apply_offline_name_policy(&store, root, policy)?;
+            results.push((root, cleared));
+        }
+        if args.json {
+            let rows: Vec<_> = results
+                .iter()
+                .map(|(root, cleared)| {
+                    serde_json::json!({
+                        "root_id": root.id,
+                        "name": root.name,
+                        "incompatible_name_policy": policy.as_meta_string(),
+                        "label": policy.short_label(),
+                        "cleared_name_rejections": cleared,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        } else {
+            for (root, cleared) in results {
+                let cleared_note = if cleared > 0 {
+                    format!(
+                        " (cleared {cleared} previous filename/case-collision skip(s) for re-upload on next scan)"
+                    )
+                } else {
+                    String::new()
+                };
+                println!(
+                    "Updated backup root #{} '{}' -> Box-incompatible filename policy {}{cleared_note}",
+                    root.id,
+                    root.name,
+                    policy.short_label()
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let root = resolve_root_by_id_path_or_name(paths, system_mode, &args.root)?;
+    if root.sync_mode != SyncMode::BackupUploadOnly {
+        bail!(
+            "Root #{} '{}' is in {} mode; `roots set-name-policy` applies strictly to `backup-upload-only` roots.",
+            root.id,
+            root.name,
+            root.sync_mode.as_str()
+        );
+    }
+
+    if is_socket_alive(&sock).await {
+        let resp = IpcClient::send(
+            &sock,
+            &IpcRequest::SetIncompatibleNamePolicy {
+                root_id: root.id,
+                policy,
+            },
+        )
+        .await?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            if matches!(resp, IpcResponse::Error { .. }) {
+                bail!("daemon returned an error");
+            }
+            return Ok(());
+        }
+        return match resp {
+            IpcResponse::Ok(IpcPayload::Ack { message, .. }) => {
+                println!("{message}");
+                Ok(())
+            }
+            IpcResponse::Error { code, message } => {
+                bail!("daemon error [{code}]: {message}");
+            }
+            other => {
+                println!("{}", serde_json::to_string_pretty(&other)?);
+                Ok(())
+            }
+        };
+    }
+
+    let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
+    let cleared = apply_offline_name_policy(&store, &root, policy)?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "root_id": root.id,
+                "name": root.name,
+                "incompatible_name_policy": policy.as_meta_string(),
+                "label": policy.short_label(),
+                "cleared_name_rejections": cleared,
+            }))?
+        );
+    } else {
+        let cleared_note = if cleared > 0 {
+            format!(
+                " (cleared {cleared} previous filename/case-collision skip(s) for re-upload on next scan)"
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "Updated backup root #{} '{}' -> Box-incompatible filename policy {}{cleared_note}",
             root.id,
             root.name,
             policy.short_label()
@@ -681,6 +909,168 @@ mod tests {
         assert_eq!(
             store.get_root_oversized_file_policy(b1.id).unwrap(),
             OversizedFilePolicy::Skip
+        );
+    }
+
+    #[test]
+    fn test_parse_name_policy_arg_valid_and_invalid_cases() {
+        assert_eq!(
+            parse_name_policy_arg("skip").unwrap(),
+            IncompatibleNamePolicy::Skip
+        );
+        assert_eq!(
+            parse_name_policy_arg("safe-map").unwrap(),
+            IncompatibleNamePolicy::SafeMap
+        );
+        assert_eq!(
+            parse_name_policy_arg("safe_map").unwrap(),
+            IncompatibleNamePolicy::SafeMap
+        );
+        assert!(parse_name_policy_arg("bogus").is_err());
+        assert!(parse_name_policy_arg("").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_set_name_policy_offline_clears_invalid_and_case_rejections_and_invalidates_checkpoint(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("state"));
+        let store = StateStore::open_in_app_paths_for_mode(&paths, false).unwrap();
+
+        let b1 = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "box-b1".to_string(),
+                name: "data0".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: tmp.path().join("data0").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-np-1".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        let tw = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "box-tw".to_string(),
+                name: "Box".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: tmp.path().join("Box").display().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-np-2".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: b1.id,
+                rel_path: "BadNames/trail .txt".to_string(),
+                item_type: ItemType::File,
+                reason: UploadRejectionReason::InvalidName,
+                size: 128,
+                mtime_ns: 100,
+                message: "trailing space".to_string(),
+            })
+            .unwrap();
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: b1.id,
+                rel_path: "CaseDirs/Report.pdf".to_string(),
+                item_type: ItemType::File,
+                reason: UploadRejectionReason::CaseCollision,
+                size: 256,
+                mtime_ns: 150,
+                message: "case collision with report.pdf".to_string(),
+            })
+            .unwrap();
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: b1.id,
+                rel_path: "Other/blocked.bin".to_string(),
+                item_type: ItemType::File,
+                reason: UploadRejectionReason::Forbidden,
+                size: 100,
+                mtime_ns: 200,
+                message: "WAF blocked".to_string(),
+            })
+            .unwrap();
+        store
+            .set_meta(
+                &backup_checkpoint_meta_key(b1.id),
+                r#"{"completed_units":["BadNames","CaseDirs","AlreadyDone"],"started_at":"2026-12-23T00:00:00Z","total_units":3}"#,
+            )
+            .unwrap();
+        drop(store);
+
+        // Non-backup root is rejected explicitly.
+        assert!(run_set_name_policy(
+            &paths,
+            false,
+            SetNamePolicyArgs {
+                root: tw.id.to_string(),
+                policy: "safe-map".to_string(),
+                json: true,
+            },
+        )
+        .await
+        .is_err());
+
+        // `all` updates only BackupUploadOnly roots, clears BOTH InvalidName and CaseCollision,
+        // preserves unrelated Forbidden rejections, and selectively invalidates affected units.
+        run_set_name_policy(
+            &paths,
+            false,
+            SetNamePolicyArgs {
+                root: "all".to_string(),
+                policy: "safe-map".to_string(),
+                json: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let store = StateStore::open_in_app_paths_for_mode(&paths, false).unwrap();
+        assert_eq!(
+            store.get_root_incompatible_name_policy(b1.id).unwrap(),
+            IncompatibleNamePolicy::SafeMap
+        );
+        assert_eq!(
+            store.get_root_incompatible_name_policy(tw.id).unwrap(),
+            IncompatibleNamePolicy::Skip
+        );
+        let remaining_rej = store.list_rejected_uploads_for_root(b1.id).unwrap();
+        assert_eq!(remaining_rej.len(), 1);
+        assert_eq!(remaining_rej[0].rel_path, "Other/blocked.bin");
+
+        let ckpt_raw = store
+            .get_meta(&backup_checkpoint_meta_key(b1.id))
+            .unwrap()
+            .unwrap();
+        assert!(!ckpt_raw.contains("BadNames"));
+        assert!(!ckpt_raw.contains("CaseDirs"));
+        assert!(ckpt_raw.contains("AlreadyDone"));
+        drop(store);
+
+        // Lookup by display name resets back to `skip` cleanly.
+        run_set_name_policy(
+            &paths,
+            false,
+            SetNamePolicyArgs {
+                root: "data0".to_string(),
+                policy: "skip".to_string(),
+                json: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let store = StateStore::open_in_app_paths_for_mode(&paths, false).unwrap();
+        assert_eq!(
+            store.get_root_incompatible_name_policy(b1.id).unwrap(),
+            IncompatibleNamePolicy::Skip
         );
     }
 }

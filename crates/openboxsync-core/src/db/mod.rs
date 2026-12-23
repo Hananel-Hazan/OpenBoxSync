@@ -34,7 +34,7 @@ pub use self::tracked::{
 use self::schema::{
     migrate_v1_sync_roots_if_needed, migrate_v2_lean_indexes_if_needed,
     migrate_v3_rejected_uploads_if_needed, migrate_v4_alert_incident_fingerprints_if_needed,
-    reclaim_space_conn, SCHEMA_SQL,
+    migrate_v5_tracked_remote_name_if_needed, reclaim_space_conn, SCHEMA_SQL,
 };
 use crate::ignore::IgnoreFilter;
 use crate::paths::{ensure_dir_0700, AppPaths};
@@ -826,6 +826,7 @@ pub struct StateStore {
     pub(super) may_have_transfer_sessions: AtomicTableNonEmptyHint,
     pub(super) may_have_open_alert_incidents: AtomicTableNonEmptyHint,
     pub(super) may_have_split_backups: AtomicTableNonEmptyHint,
+    pub(super) may_have_mapped_names: AtomicTableNonEmptyHint,
 }
 
 impl StateStore {
@@ -867,6 +868,7 @@ impl StateStore {
             may_have_transfer_sessions: AtomicTableNonEmptyHint::new(false),
             may_have_open_alert_incidents: AtomicTableNonEmptyHint::new(false),
             may_have_split_backups: AtomicTableNonEmptyHint::new(false),
+            may_have_mapped_names: AtomicTableNonEmptyHint::new(false),
         };
         store.set_meta("schema_version", "3")?;
         Ok(store)
@@ -916,6 +918,7 @@ impl StateStore {
         )?;
 
         migrate_v1_sync_roots_if_needed(&mut conn)?;
+        migrate_v5_tracked_remote_name_if_needed(&mut conn)?;
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_v2_lean_indexes_if_needed(&mut conn)?;
         migrate_v3_rejected_uploads_if_needed(&mut conn)?;
@@ -957,6 +960,14 @@ impl StateStore {
             )
             .unwrap_or(true);
 
+        let has_mapped_names: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM tracked_items WHERE remote_name IS NOT NULL LIMIT 1);",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(true);
+
         let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut read_conns = Vec::with_capacity(SQLITE_READ_POOL_SIZE);
         for _ in 0..SQLITE_READ_POOL_SIZE {
@@ -981,6 +992,7 @@ impl StateStore {
             may_have_transfer_sessions: AtomicTableNonEmptyHint::new(has_transfer_sessions),
             may_have_open_alert_incidents: AtomicTableNonEmptyHint::new(has_pending_alerts),
             may_have_split_backups: AtomicTableNonEmptyHint::new(has_split_backups),
+            may_have_mapped_names: AtomicTableNonEmptyHint::new(has_mapped_names),
         };
         if store.get_meta("schema_version")?.as_deref() != Some("3") {
             store.set_meta("schema_version", "3")?;
@@ -1505,8 +1517,11 @@ impl StateStore {
         let check_splits = prev_mode == SyncMode::BackupUploadOnly
             && sync_mode != SyncMode::BackupUploadOnly
             && self.may_have_split_backups.may_have();
+        let check_mapped = prev_mode == SyncMode::BackupUploadOnly
+            && sync_mode != SyncMode::BackupUploadOnly
+            && self.may_have_mapped_names.may_have();
 
-        let split_removed = {
+        let (split_removed, mapped_removed) = {
             let tx = conn.transaction()?;
             let changed = tx.execute(
                 "UPDATE sync_roots SET sync_mode = ?1, updated_at = ?2 WHERE id = ?3;",
@@ -1516,10 +1531,15 @@ impl StateStore {
                 return Err(DbError::NotFound(format!("sync_root {id}")));
             }
             let mut removed_splits = 0usize;
+            let mut removed_mapped = 0usize;
             if prev_mode == SyncMode::BackupUploadOnly && sync_mode != SyncMode::BackupUploadOnly {
                 let _ = tx.execute(
-                    "DELETE FROM meta WHERE key = ?1;",
-                    [format!("oversized_file_policy:{id}")],
+                    "DELETE FROM meta WHERE key IN (?1, ?2, ?3);",
+                    params![
+                        format!("oversized_file_policy:{id}"),
+                        format!("incompatible_name_policy:{id}"),
+                        format!("pending_namemap_parents:{id}"),
+                    ],
                 )?;
                 if check_splits {
                     let split_folder_ids: Vec<String> = {
@@ -1550,12 +1570,57 @@ impl StateStore {
                         )?;
                     }
                 }
+                if check_mapped {
+                    let mapped_items: Vec<(String, String, String)> = {
+                        let mut stmt = tx.prepare_cached(
+                            "SELECT box_id, item_type, rel_path
+                             FROM tracked_items
+                             WHERE sync_root_id = ?1 AND remote_name IS NOT NULL;",
+                        )?;
+                        let rows = stmt.query_map([id], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        })?;
+                        rows.collect::<Result<Vec<_>, _>>()?
+                    };
+                    if !mapped_items.is_empty() {
+                        let mut del_exact = tx.prepare_cached(
+                            "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
+                        )?;
+                        let mut del_desc = tx.prepare_cached(
+                            "DELETE FROM tracked_items
+                             WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                        )?;
+                        let mut ins_excl = tx.prepare_cached(
+                            "INSERT OR IGNORE INTO exclusion_rules (sync_root_id, rule_type, pattern, created_at)
+                             VALUES (?1, 'box_item_id', ?2, ?3);",
+                        )?;
+                        for (box_id, item_type_s, rel_path) in &mapped_items {
+                            let _ = ins_excl.execute(params![id, box_id, now])?;
+                            removed_mapped += del_exact.execute(params![box_id, id])?;
+                            if item_type_s == "folder" {
+                                if let Some((_, lower, upper)) =
+                                    tracked::rel_path_prefix_bounds(rel_path)
+                                {
+                                    removed_mapped +=
+                                        del_desc.execute(params![id, lower, upper])?;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             tx.commit()?;
-            removed_splits
+            (removed_splits, removed_mapped)
         };
         if split_removed > 0 {
             self.refresh_split_backups_hint_under_writer_lock(&conn);
+        }
+        if mapped_removed > 0 || check_mapped {
+            self.refresh_mapped_names_hint_under_writer_lock(&conn);
         }
         get_sync_root_conn(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
     }
@@ -1898,6 +1963,34 @@ impl StateStore {
         match policy {
             crate::split_backup::OversizedFilePolicy::Skip => self.delete_meta(&key).map(|_| ()),
             other => self.set_meta(&key, &other.as_meta_string()),
+        }
+    }
+
+    /// Reads the configured [`crate::safe_namemap::IncompatibleNamePolicy`] for `root_id` from
+    /// `meta` (defaults to `IncompatibleNamePolicy::Skip`).
+    pub fn get_root_incompatible_name_policy(
+        &self,
+        root_id: i64,
+    ) -> Result<crate::safe_namemap::IncompatibleNamePolicy, DbError> {
+        let key = format!("incompatible_name_policy:{root_id}");
+        let raw = self.get_meta(&key)?;
+        Ok(raw
+            .as_deref()
+            .and_then(crate::safe_namemap::IncompatibleNamePolicy::parse)
+            .unwrap_or(crate::safe_namemap::IncompatibleNamePolicy::Skip))
+    }
+
+    /// Persists the configured [`crate::safe_namemap::IncompatibleNamePolicy`] for `root_id` in
+    /// `meta` (deleting the key when reset to `Skip` so `meta` stays compact).
+    pub fn set_root_incompatible_name_policy(
+        &self,
+        root_id: i64,
+        policy: crate::safe_namemap::IncompatibleNamePolicy,
+    ) -> Result<(), DbError> {
+        let key = format!("incompatible_name_policy:{root_id}");
+        match policy {
+            crate::safe_namemap::IncompatibleNamePolicy::Skip => self.delete_meta(&key).map(|_| ()),
+            other => self.set_meta(&key, other.as_meta_string()),
         }
     }
 
