@@ -975,7 +975,12 @@ impl DaemonController {
                 .map_err(|e| ("db_error", e.to_string()))?;
             cleared_count = cleared.len();
             if !cleared.is_empty() {
-                invalidate_backup_checkpoint_for_prefixes(&self.store, root.id, &cleared);
+                self.schedule_cleared_rejection_retries(
+                    vec![(root.id, cleared)],
+                    "oversized_split_enabled",
+                    true,
+                )
+                .await;
             }
             self.reconcile_alert_incidents().await;
         } else if prev.is_split() {
@@ -1063,7 +1068,12 @@ impl DaemonController {
             cleared.extend(cleared_waf);
             cleared_count = cleared.len();
             if !cleared.is_empty() {
-                invalidate_backup_checkpoint_for_prefixes(&self.store, root.id, &cleared);
+                self.schedule_cleared_rejection_retries(
+                    vec![(root.id, cleared)],
+                    "safe_map_enabled",
+                    true,
+                )
+                .await;
             }
             self.reconcile_alert_incidents().await;
         } else if prev.is_safe_map() {

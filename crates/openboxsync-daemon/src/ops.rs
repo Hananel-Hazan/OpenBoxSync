@@ -423,6 +423,31 @@ impl OperationCoordinator {
         )
     }
 
+    /// Enqueues (or coalesces) a durable targeted `LocalWatchSync` for `root_id` WITHOUT
+    /// interrupting an in-flight background transfer (used by periodic background sweepers so
+    /// active backup slices yield cleanly at their next checkpoint boundary instead of aborting
+    /// mid-transfer HTTP requests).
+    pub fn enqueue_local_watch_sync_deferred(
+        &self,
+        root_id: i64,
+        dirty_prefixes: Vec<String>,
+        full_root_scan: bool,
+        root_name: Option<&str>,
+    ) -> Result<PendingOperation, String> {
+        let row = enqueue_local_watch_sync_in_store(
+            &self.store,
+            root_id,
+            dirty_prefixes,
+            Vec::new(),
+            Vec::new(),
+            false,
+            full_root_scan,
+            root_name,
+        )?;
+        self.wake();
+        Ok(row)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_local_watch_sync_with_boxignore(
         &self,
@@ -434,33 +459,16 @@ impl OperationCoordinator {
         full_root_scan: bool,
         root_name: Option<&str>,
     ) -> Result<PendingOperation, String> {
-        let payload = DurableOpPayload::LocalWatchSync {
+        let row = enqueue_local_watch_sync_in_store(
+            &self.store,
             root_id,
             dirty_prefixes,
             shallow_dirs,
             boxignore_dirs,
             shallow_root_scan,
             full_root_scan,
-        };
-        let label = match root_name {
-            Some(name) => format!("Sync local changes in '{name}'"),
-            None => payload.default_label(),
-        };
-        let new_op = NewPendingOperation {
-            priority: OP_PRIORITY_INCREMENTAL_SYNC,
-            op_kind: payload.op_kind().to_string(),
-            dedup_key: format!("local_watch:root={root_id}"),
-            sync_root_id: Some(root_id),
-            label: label.clone(),
-            payload_json: payload.to_json(),
-        };
-        let row = self
-            .store
-            .enqueue_or_coalesce_pending_operation(&new_op, |existing_raw, incoming_raw| {
-                let merged = merge_local_watch_payloads(existing_raw, incoming_raw);
-                (merged.to_json(), label.clone())
-            })
-            .map_err(|e| e.to_string())?;
+            root_name,
+        )?;
         self.preempt_if_lower_priority_active(row.priority, PreemptReason::HigherPriority);
         self.wake();
         Ok(row)
@@ -954,6 +962,65 @@ impl OperationCoordinator {
         let secs = (5i64 * (1i64 << exp)).min(60);
         Utc::now() + ChronoDuration::seconds(secs)
     }
+}
+
+/// Persists (or coalesces) a durable `LocalWatchSync` operation directly in SQLite
+/// `pending_operations`, usable both from live [`OperationCoordinator`] calls and offline CLI
+/// commands (so cleared rejections retry immediately on the next daemon start).
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_local_watch_sync_in_store(
+    store: &StateStore,
+    root_id: i64,
+    dirty_prefixes: Vec<String>,
+    shallow_dirs: Vec<String>,
+    boxignore_dirs: Vec<String>,
+    shallow_root_scan: bool,
+    full_root_scan: bool,
+    root_name: Option<&str>,
+) -> Result<PendingOperation, String> {
+    let promote_full = full_root_scan || dirty_prefixes.len() > MAX_MERGED_WATCH_PREFIXES;
+    let payload = DurableOpPayload::LocalWatchSync {
+        root_id,
+        dirty_prefixes: if promote_full {
+            Vec::new()
+        } else {
+            dirty_prefixes
+        },
+        shallow_dirs: if promote_full {
+            Vec::new()
+        } else {
+            shallow_dirs
+        },
+        boxignore_dirs: if promote_full {
+            Vec::new()
+        } else {
+            boxignore_dirs
+        },
+        shallow_root_scan: if promote_full {
+            false
+        } else {
+            shallow_root_scan
+        },
+        full_root_scan: promote_full,
+    };
+    let label = match root_name {
+        Some(name) => format!("Sync local changes in '{name}'"),
+        None => payload.default_label(),
+    };
+    let new_op = NewPendingOperation {
+        priority: OP_PRIORITY_INCREMENTAL_SYNC,
+        op_kind: payload.op_kind().to_string(),
+        dedup_key: format!("local_watch:root={root_id}"),
+        sync_root_id: Some(root_id),
+        label: label.clone(),
+        payload_json: payload.to_json(),
+    };
+    store
+        .enqueue_or_coalesce_pending_operation(&new_op, |existing_raw, incoming_raw| {
+            let merged = merge_local_watch_payloads(existing_raw, incoming_raw);
+            (merged.to_json(), label.clone())
+        })
+        .map_err(|e| e.to_string())
 }
 
 fn accumulate_watch_summary_from_payload(

@@ -467,6 +467,10 @@ pub struct DaemonController {
     /// tracks repeated identical crashes even across partial-progress retries, and clears on clean
     /// root completion or checkpoint yield.
     pub(super) consecutive_root_failures: StdMutex<HashMap<i64, (u32, Option<String>)>>,
+    /// Sync roots that cleared rejected uploads for an immediate targeted retry; holds resolution
+    /// of any open `rejected_uploads:root:<id>` alert until the targeted retry verifies whether
+    /// those files actually uploaded cleanly (bounded by a safety TTL so holds never stick).
+    pub(super) pending_rejection_retry_roots: StdMutex<HashMap<i64, Instant>>,
     /// Last Unix epoch when periodic Box account limits refresh was checked (`ensure_user_limits_cached`
     /// itself makes 0 API calls while the 24h SQLite cache is fresh).
     pub(super) last_user_limits_check_epoch: AtomicI64,

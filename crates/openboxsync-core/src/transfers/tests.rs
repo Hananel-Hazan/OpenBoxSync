@@ -1627,3 +1627,142 @@ async fn test_post_refresh_commit_5xx_reconciles_already_committed_entry() {
     .expect("5xx commit error must reconcile an already-committed Box file");
     assert_eq!(reconciled.id, "committed-5xx-1");
 }
+
+#[test]
+fn test_adaptive_transfer_memory_budgets_and_linux_parsers() {
+    use super::pool::{parse_cgroup_memory_limit_bytes, parse_linux_meminfo_total_bytes};
+
+    // 1. Scale cleanly across SBCs/VMs (2–4 GiB), laptops (8–16 GiB), and servers (24–128 GiB),
+    //    always maintaining deadlock-free headroom (>= 64 MiB max Box part, >= 20 MiB fast threshold).
+    let b_2g = TransferMemoryBudgets::for_host_memory_bytes(Some(2 * 1024 * 1024 * 1024));
+    assert_eq!(b_2g.heavy_chunk_budget_mib, 128);
+    assert_eq!(b_2g.fast_medium_budget_mib, 32);
+    assert_eq!(b_2g.chunk_pool_max_bytes, 24 * 1024 * 1024);
+
+    let b_4g = TransferMemoryBudgets::for_host_memory_bytes(Some(4 * 1024 * 1024 * 1024));
+    assert_eq!(b_4g.heavy_chunk_budget_mib, 128);
+    assert_eq!(b_4g.fast_medium_budget_mib, 32);
+
+    let b_8g = TransferMemoryBudgets::for_host_memory_bytes(Some(8 * 1024 * 1024 * 1024));
+    assert_eq!(b_8g.heavy_chunk_budget_mib, 256);
+    assert_eq!(b_8g.fast_medium_budget_mib, 42);
+    assert_eq!(b_8g.chunk_pool_max_bytes, 42 * 1024 * 1024);
+
+    let b_16g = TransferMemoryBudgets::for_host_memory_bytes(Some(16 * 1024 * 1024 * 1024));
+    assert_eq!(b_16g.heavy_chunk_budget_mib, 512);
+    assert_eq!(b_16g.fast_medium_budget_mib, 85);
+
+    let b_128g = TransferMemoryBudgets::for_host_memory_bytes(Some(128 * 1024 * 1024 * 1024));
+    assert_eq!(
+        b_128g.heavy_chunk_budget_mib,
+        MAX_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB
+    );
+    assert_eq!(b_128g.fast_medium_budget_mib, 96);
+    assert_eq!(b_128g.chunk_pool_max_bytes, 96 * 1024 * 1024);
+
+    // Unknown RAM falls back conservatively to the 8 GiB tier.
+    assert_eq!(TransferMemoryBudgets::for_host_memory_bytes(None), b_8g);
+
+    // 2. `/proc/meminfo` and cgroup v1/v2 limit parsers.
+    let meminfo = "MemTotal:       16384000 kB\nMemFree:         4000000 kB\n";
+    assert_eq!(
+        parse_linux_meminfo_total_bytes(meminfo),
+        Some(16_384_000 * 1024)
+    );
+    assert_eq!(parse_linux_meminfo_total_bytes("MemFree: 100 kB\n"), None);
+    assert_eq!(parse_cgroup_memory_limit_bytes("max\n"), None);
+    assert_eq!(
+        parse_cgroup_memory_limit_bytes("9223372036854771712\n"),
+        None
+    );
+    assert_eq!(
+        parse_cgroup_memory_limit_bytes("2147483648\n"),
+        Some(2 * 1024 * 1024 * 1024)
+    );
+}
+
+#[tokio::test]
+async fn test_fast_medium_upload_acquires_and_releases_bounded_memory_budget() {
+    use super::pool::global_fast_medium_upload_mem_semaphore;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let store = StateStore::open_in_memory().unwrap();
+    let sync_dir = tmp.path().join("Box");
+    fs::create_dir_all(&sync_dir).unwrap();
+    let root = crate::startup::initialize_sync_root(
+        &store,
+        &crate::startup::MountTable::from_mount_points(["/"]),
+        "0",
+        "Box",
+        crate::db::SyncMode::ActiveTwoWay,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+
+    // 1.25 MiB file exercises `PreparedUploadSource::MediumPending` (>= 1 MiB && < 20 MiB).
+    let payload: Vec<u8> = (0..(1280 * 1024)).map(|i| ((i * 17) % 251) as u8).collect();
+    let expected_sha1 = hex::encode(FastSha1::digest(&payload).as_ref());
+    let file_path = sync_dir.join("medium.bin");
+    fs::write(&file_path, &payload).unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "med-file-1",
+                "type": "file",
+                "name": "medium.bin",
+                "size": payload.len(),
+                "sha1": expected_sha1,
+                "etag": "0",
+                "item_status": "active",
+                "parent": { "id": "0", "type": "folder" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = BoxApiClient::new(
+        Arc::new(StaticTransferAuth),
+        crate::box_api::BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 0,
+            base_retry_delay: Duration::from_millis(1),
+            request_timeout: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+
+    let sem = global_fast_medium_upload_mem_semaphore();
+    let permits_before = sem.available_permits();
+    let out = upload_file_smart(
+        &client,
+        &store,
+        &UploadRequest {
+            sync_root_id: root.id,
+            parent_folder_id: "0",
+            existing_file_id: None,
+            if_match_etag: None,
+            rel_path: "medium.bin",
+            local_path: &file_path,
+            content_modified_at: None,
+        },
+        &TransferConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.entry.id, "med-file-1");
+    assert!(!out.used_chunked);
+    assert_eq!(out.file_sha1_hex, expected_sha1);
+    assert_eq!(
+        sem.available_permits(),
+        permits_before,
+        "fast-medium memory semaphore permits must be released immediately after upload"
+    );
+}

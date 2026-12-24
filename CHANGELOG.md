@@ -7,6 +7,15 @@
 
 ---
 
+## [0.7.6] — Unreleased
+
+### Highlights
+- **Unified "Queue-First, Verify-Before-All-Clear" Rejection Recovery & Incremental Checkpoint Yield (`daemon/{mod,alerts,ops_tools,scheduler,ipc_handlers/roots,lifecycle/workers}.rs`, `ops.rs`, `cli_split.rs`):** Generalized rejection clearing across every code path (startup upgrade sweeps, live and offline `safe-map` / `split` policy opt-in, manual Retry Failed Items, and local file modifications detected by the 5-minute periodic stale-rejection sweeper) through one unified `schedule_cleared_rejection_retries` mechanism. Clearing retryable rejected uploads now immediately queues a priority-2 targeted `LocalWatchSync` for just the affected paths (persisted in SQLite even on offline CLI toggles, and run on startup before background scans claim their first job) and holds open `rejected_uploads:root:<id>` alerts via a bounded verify-before-all-clear guard until the targeted retry actually verifies the upload on Box — eliminating premature `[Resolved] All Clear` emails while still resolving immediately when rejected files are deleted locally. Also updated `BackupYieldProbe` so long-running bulk backup slices yield cleanly at their next checkpoint boundary whenever strictly higher-priority incremental work (`LocalWatchSync`, `RemoteEventsSync`, `FlushOnlineDirty`, or targeted retries) is waiting instead of blocking lightweight updates for up to 45 minutes.
+- **System-Wide Host/Cgroup RAM-Adaptive Transfer Memory Budgets & Per-Entry Pool Eviction (`transfers/{pool,small,mod,tests}.rs`, `Cargo.toml`):** Replaced hardcoded transfer memory ceilings with `TransferMemoryBudgets::for_host_memory_bytes`, automatically reading effective RAM from Linux `/proc/meminfo` + cgroup v2/v1 `memory.max` / `memory.limit_in_bytes` and Windows `GlobalMemoryStatusEx` (scaling smoothly from `128 MiB` heavy + `32 MiB` fast-medium + `24 MiB` pool on `<= 4 GiB` SBCs/VMs/containers up to full `576 MiB` heavy + `96 MiB` fast-medium + `96 MiB` pool on `>= 24 GiB` workstations/servers). Added zero-extra-syscall `MediumPending` permit gating for `1–20 MiB` fast-lane uploads (keeping `< 1 MiB` files completely lock-free while capping peak mixed-workload RSS) and upgraded `CHUNK_BUFFER_POOL` to per-entry timestamps so stale size-class buffers (`8 MiB` chunk buffers after a burst) evict individually after `30s` idle even while different-sized buffers stay hot.
+- **Signal-Rich Transfer Logging & Dual-Metric (`files_per_sec` + `mib_per_sec`) Heartbeats (`transfers/chunked.rs`, `reconciler/{executor/transfer_ops,backup_chunked/{context,streaming}}.rs`, `daemon/scheduler.rs`):** Aligned routine `< 256 MiB` chunked upload start/completion logs to `DEBUG` (preserving `INFO` for `>= 256 MiB`, resumed, delta-reused, or `>= 30s` transfers, plus `elapsed_ms` and `mib_per_sec`), added `mib_per_sec` alongside `files_per_sec` across all three periodic sync/backup progress heartbeats via lock-free `BoxApiClient::telemetry_snapshot()`, and fixed scheduled backup scan logs to report each root's actual `sync_mode`.
+
+---
+
 ## [0.7.5] — Unreleased
 
 ### Highlights

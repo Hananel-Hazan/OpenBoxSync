@@ -14,8 +14,9 @@ pub use download::{
     parse_rfc3339_to_system_time,
 };
 pub use pool::{
-    chunk_buffer_pool_stats, clear_chunk_buffer_pool, evict_idle_chunk_buffer_pool,
-    format_human_bytes, summarize_persisted_upload_parts, MAX_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB,
+    chunk_buffer_pool_stats, clear_chunk_buffer_pool, effective_transfer_memory_budgets,
+    evict_idle_chunk_buffer_pool, format_human_bytes, summarize_persisted_upload_parts,
+    TransferMemoryBudgets, FAST_MEDIUM_UPLOAD_GUARD_MIN_BYTES, MAX_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB,
     MAX_IN_FLIGHT_UPLOAD_PART_BYTES,
 };
 pub use range_stream::upload_file_range_smart;

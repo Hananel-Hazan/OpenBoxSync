@@ -622,6 +622,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         share_capabilities: Arc::new(StdMutex::new(sharing::ShareCapabilityCache::default())),
         fair_backup_scheduler: StdMutex::new(scheduler::FairBackupSchedulerState::default()),
         consecutive_root_failures: StdMutex::new(HashMap::new()),
+        pending_rejection_retry_roots: StdMutex::new(HashMap::new()),
         last_user_limits_check_epoch: AtomicI64::new(0),
     });
 

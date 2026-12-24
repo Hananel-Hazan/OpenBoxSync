@@ -12,8 +12,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::chunked::{upload_target_chunked_delta, ChunkedDeltaRequest};
 use super::pool::{
-    format_human_bytes, recycle_chunk_bytes_to_pool, take_chunk_buffer_from_pool,
-    MIN_POOLED_CHUNK_BUFFER_BYTES,
+    fast_medium_memory_permits_for_bytes, format_human_bytes,
+    global_fast_medium_upload_mem_semaphore, recycle_chunk_bytes_to_pool,
+    take_chunk_buffer_from_pool, FAST_MEDIUM_UPLOAD_GUARD_MIN_BYTES, MIN_POOLED_CHUNK_BUFFER_BYTES,
 };
 use super::{
     advise_std_file_dontneed, advise_std_file_sequential, advise_tokio_file_dontneed,
@@ -28,6 +29,12 @@ enum PreparedUploadSource {
         pre_snap: SourceFileSnapshot,
         bytes: Bytes,
         file_sha1_hex: String,
+    },
+    /// Medium (`1 MiB .. chunked_threshold_bytes`) single-shot file opened `O_NOFOLLOW` with zero
+    /// bytes allocated yet so async caller acquires a fast-lane memory-budget permit first.
+    MediumPending {
+        file: std::fs::File,
+        pre_snap: SourceFileSnapshot,
     },
     Large {
         file: std::fs::File,
@@ -76,7 +83,24 @@ fn prepare_upload_source_blocking(
     if total_size >= chunked_threshold_bytes {
         return Ok(PreparedUploadSource::Large { file, pre_snap });
     }
+    if total_size >= FAST_MEDIUM_UPLOAD_GUARD_MIN_BYTES {
+        return Ok(PreparedUploadSource::MediumPending { file, pre_snap });
+    }
 
+    let (bytes, file_sha1_hex) = read_and_hash_open_small_file(file, pre_snap, rel_path)?;
+    Ok(PreparedUploadSource::Small {
+        pre_snap,
+        bytes,
+        file_sha1_hex,
+    })
+}
+
+fn read_and_hash_open_small_file(
+    file: std::fs::File,
+    pre_snap: SourceFileSnapshot,
+    rel_path: &str,
+) -> Result<(Bytes, String), TransferError> {
+    let total_size = pre_snap.size;
     let mut file_guard = StdFileDontNeedGuard(file);
     let std_file = &mut file_guard.0;
     if total_size >= 256 * 1024 {
@@ -117,11 +141,7 @@ fn prepare_upload_source_blocking(
     drop(file_guard);
 
     let file_sha1_hex = hex::encode(FastSha1::digest(&raw).as_ref());
-    Ok(PreparedUploadSource::Small {
-        pre_snap,
-        bytes: Bytes::from(raw),
-        file_sha1_hex,
-    })
+    Ok((Bytes::from(raw), file_sha1_hex))
 }
 
 /// Computes whole-file SHA-256 (`lowercase hex`) and byte length using bounded streaming reads,
@@ -416,75 +436,41 @@ pub(crate) async fn upload_file_smart_with_box_name_and_activity_mode(
             bytes,
             file_sha1_hex,
         } => {
-            let actual_size = bytes.len() as u64;
-            let recycle_handle =
-                (bytes.len() >= MIN_POOLED_CHUNK_BUFFER_BYTES).then(|| bytes.clone());
-            let upload_res = match req.existing_file_id {
-                Some(file_id) => {
-                    client
-                        .upload_file_version(
-                            file_id,
-                            file_name,
-                            bytes,
-                            req.if_match_etag,
-                            req.content_modified_at,
-                        )
-                        .await
-                }
-                None => {
-                    client
-                        .upload_new_file(
-                            req.parent_folder_id,
-                            file_name,
-                            bytes,
-                            req.content_modified_at,
-                        )
-                        .await
-                }
-            };
-            if let Some(handle) = recycle_handle {
-                recycle_chunk_bytes_to_pool(handle);
-            }
-            let entry = upload_res?;
-            let activity = NewActivityEntry {
-                level: ActivityLevel::Info,
-                category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
-                sync_root_id: Some(req.sync_root_id),
-                box_id: Some(entry.id.clone()),
-                rel_path: Some(req.rel_path.to_string()),
-                message: format!(
-                    "Uploaded '{}' ({})",
-                    req.rel_path,
-                    format_human_bytes(actual_size)
-                ),
-                details_json: Some(
-                    serde_json::json!({
-                        "size": actual_size,
-                        "chunked": false,
-                        "version_update": req.existing_file_id.is_some()
-                    })
-                    .to_string(),
-                ),
-            };
-            if log_activity_inline {
-                let _ = store.log_activity(&activity);
-            }
-            return Ok((
-                UploadOutcome {
-                    entry,
-                    used_chunked: false,
-                    resumed_session: false,
-                    total_parts: 1,
-                    parts_reused: 0,
-                    parts_uploaded: 1,
-                    file_sha1_hex,
-                    source_size: pre_snap.size,
-                    source_mtime_ns: pre_snap.mtime_ns,
-                    source_dev: pre_snap.dev,
-                    source_ino: pre_snap.ino,
-                },
-                activity,
-            ));
+            return finish_small_or_medium_upload(
+                client,
+                store,
+                req,
+                file_name,
+                log_activity_inline,
+                pre_snap,
+                bytes,
+                file_sha1_hex,
+            )
+            .await;
+        }
+        PreparedUploadSource::MediumPending { file, pre_snap } => {
+            let permits = fast_medium_memory_permits_for_bytes(pre_snap.size);
+            let _medium_mem_permit = global_fast_medium_upload_mem_semaphore()
+                .acquire_many_owned(permits)
+                .await
+                .map_err(|_| TransferError::Api(BoxApiError::Cancelled))?;
+            let rel_for_read = req.rel_path.to_string();
+            let (bytes, file_sha1_hex) = tokio::task::spawn_blocking(move || {
+                read_and_hash_open_small_file(file, pre_snap, &rel_for_read)
+            })
+            .await
+            .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
+            return finish_small_or_medium_upload(
+                client,
+                store,
+                req,
+                file_name,
+                log_activity_inline,
+                pre_snap,
+                bytes,
+                file_sha1_hex,
+            )
+            .await;
         }
         PreparedUploadSource::Large { file, pre_snap } => {
             (tokio::fs::File::from_std(file), pre_snap)
@@ -549,6 +535,87 @@ pub(crate) async fn upload_file_smart_with_box_name_and_activity_mode(
             parts_reused: chunked.parts_reused,
             parts_uploaded: chunked.parts_uploaded,
             file_sha1_hex: chunked.range_sha1_hex,
+            source_size: pre_snap.size,
+            source_mtime_ns: pre_snap.mtime_ns,
+            source_dev: pre_snap.dev,
+            source_ino: pre_snap.ino,
+        },
+        activity,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_small_or_medium_upload(
+    client: &BoxApiClient,
+    store: &StateStore,
+    req: &UploadRequest<'_>,
+    file_name: &str,
+    log_activity_inline: bool,
+    pre_snap: SourceFileSnapshot,
+    bytes: Bytes,
+    file_sha1_hex: String,
+) -> Result<(UploadOutcome, NewActivityEntry), TransferError> {
+    let actual_size = bytes.len() as u64;
+    let recycle_handle = (bytes.len() >= MIN_POOLED_CHUNK_BUFFER_BYTES).then(|| bytes.clone());
+    let upload_res = match req.existing_file_id {
+        Some(file_id) => {
+            client
+                .upload_file_version(
+                    file_id,
+                    file_name,
+                    bytes,
+                    req.if_match_etag,
+                    req.content_modified_at,
+                )
+                .await
+        }
+        None => {
+            client
+                .upload_new_file(
+                    req.parent_folder_id,
+                    file_name,
+                    bytes,
+                    req.content_modified_at,
+                )
+                .await
+        }
+    };
+    if let Some(handle) = recycle_handle {
+        recycle_chunk_bytes_to_pool(handle);
+    }
+    let entry = upload_res?;
+    let activity = NewActivityEntry {
+        level: ActivityLevel::Info,
+        category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
+        sync_root_id: Some(req.sync_root_id),
+        box_id: Some(entry.id.clone()),
+        rel_path: Some(req.rel_path.to_string()),
+        message: format!(
+            "Uploaded '{}' ({})",
+            req.rel_path,
+            format_human_bytes(actual_size)
+        ),
+        details_json: Some(
+            serde_json::json!({
+                "size": actual_size,
+                "chunked": false,
+                "version_update": req.existing_file_id.is_some()
+            })
+            .to_string(),
+        ),
+    };
+    if log_activity_inline {
+        let _ = store.log_activity(&activity);
+    }
+    Ok((
+        UploadOutcome {
+            entry,
+            used_chunked: false,
+            resumed_session: false,
+            total_parts: 1,
+            parts_reused: 0,
+            parts_uploaded: 1,
+            file_sha1_hex,
             source_size: pre_snap.size,
             source_mtime_ns: pre_snap.mtime_ns,
             source_dev: pre_snap.dev,

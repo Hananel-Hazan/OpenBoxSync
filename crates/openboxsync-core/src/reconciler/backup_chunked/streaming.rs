@@ -790,6 +790,10 @@ impl SyncEngine {
                     pending_small: SmallSubtreeCoalesceBatch::default(),
                     last_unit_heartbeat: std::time::Instant::now(),
                     uploads_at_last_unit_hb: 0,
+                    upload_bytes_at_last_unit_hb: self
+                        .client
+                        .telemetry_snapshot()
+                        .upload_bytes_total,
                 },
                 pipeline: BackupHeavyTransferPipeline::new(self, pass, checkpoint.clone()),
                 remaining_delete_budget,
@@ -1132,15 +1136,21 @@ impl SyncEngine {
             if should_emit_upload_heartbeat(unit_uploads_since_hb, unit_hb_elapsed) {
                 let elapsed_secs = unit_hb_elapsed.as_secs_f64().max(0.001);
                 let rate = unit_uploads_since_hb as f64 / elapsed_secs;
+                let now_upload_bytes = self.client.telemetry_snapshot().upload_bytes_total;
+                let bytes_since_hb =
+                    now_upload_bytes.saturating_sub(ctx.stream_state.upload_bytes_at_last_unit_hb);
+                let mib_rate = (bytes_since_hb as f64 / (1024.0 * 1024.0)) / elapsed_secs;
                 tracing::info!(
                     root = %root.name,
                     unit = %ctx.top_dir,
                     unit_uploads = ctx.stream_state.cumulative_unit_uploads(),
                     files_per_sec = format_args!("{rate:.2}"),
+                    mib_per_sec = format_args!("{mib_rate:.2}"),
                     "streaming backup unit progress heartbeat"
                 );
                 ctx.stream_state.last_unit_heartbeat = std::time::Instant::now();
                 ctx.stream_state.uploads_at_last_unit_hb = ctx.stream_state.totals.uploads;
+                ctx.stream_state.upload_bytes_at_last_unit_hb = now_upload_bytes;
             }
 
             Ok(None)
@@ -1201,6 +1211,8 @@ impl SyncEngine {
             let mut first_window = true;
             let mut flat_last_hb = std::time::Instant::now();
             let mut flat_uploads_at_hb: usize = 0;
+            let mut flat_upload_bytes_at_hb: u64 =
+                self.client.telemetry_snapshot().upload_bytes_total;
             loop {
                 check_cancelled(pass.cancel)?;
                 let local_end = window_size.min(remaining_files.len());
@@ -1352,6 +1364,10 @@ impl SyncEngine {
                 if should_emit_upload_heartbeat(uploads_since_hb, hb_elapsed) {
                     let elapsed_secs = hb_elapsed.as_secs_f64().max(0.001);
                     let rate = uploads_since_hb as f64 / elapsed_secs;
+                    let now_upload_bytes = self.client.telemetry_snapshot().upload_bytes_total;
+                    let bytes_since_hb =
+                        now_upload_bytes.saturating_sub(flat_upload_bytes_at_hb);
+                    let mib_rate = (bytes_since_hb as f64 / (1024.0 * 1024.0)) / elapsed_secs;
                     tracing::info!(
                         root = %root.name,
                         flat_dir = if dir_rel.is_empty() { "<root>" } else { dir_rel },
@@ -1359,10 +1375,12 @@ impl SyncEngine {
                         remaining_local_files = remaining_files.len(),
                         unit_uploads = planned_ckpt.active_unit_uploads,
                         files_per_sec = format_args!("{rate:.2}"),
+                        mib_per_sec = format_args!("{mib_rate:.2}"),
                         "streaming flat-directory backup progress heartbeat"
                     );
                     flat_last_hb = std::time::Instant::now();
                     flat_uploads_at_hb = totals.uploads;
+                    flat_upload_bytes_at_hb = now_upload_bytes;
                 }
 
                 if pass

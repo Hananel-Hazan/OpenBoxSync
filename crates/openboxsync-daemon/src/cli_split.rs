@@ -184,6 +184,16 @@ fn apply_offline_oversized_policy(
         )?;
         if !cleared.is_empty() {
             invalidate_backup_checkpoint_for_prefixes(store, root.id, &cleared);
+            let _ = openboxsync_daemon::ops::enqueue_local_watch_sync_in_store(
+                store,
+                root.id,
+                cleared.clone(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+                Some(&root.name),
+            );
         }
         return Ok(cleared.len());
     }
@@ -391,6 +401,16 @@ fn apply_offline_name_policy(
         cleared.extend(cleared_waf);
         if !cleared.is_empty() {
             invalidate_backup_checkpoint_for_prefixes(store, root.id, &cleared);
+            let _ = openboxsync_daemon::ops::enqueue_local_watch_sync_in_store(
+                store,
+                root.id,
+                cleared.clone(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                false,
+                Some(&root.name),
+            );
         }
         return Ok(cleared.len());
     }
@@ -1054,6 +1074,20 @@ mod tests {
         assert!(!ckpt_raw.contains("BadNames"));
         assert!(!ckpt_raw.contains("CaseDirs"));
         assert!(ckpt_raw.contains("AlreadyDone"));
+
+        // Offline policy opt-in must ALSO persist a durable priority-2 targeted `LocalWatchSync`
+        // so the very next daemon boot immediately retries the cleared paths ahead of full scans.
+        let pending_ops = store.list_pending_operations(16).unwrap();
+        let targeted = pending_ops
+            .iter()
+            .find(|op| op.op_kind == "local_watch_sync" && op.sync_root_id == Some(b1.id))
+            .expect("expected durable targeted retry op queued for cleared rejections");
+        assert_eq!(
+            targeted.priority,
+            openboxsync_core::db::OP_PRIORITY_INCREMENTAL_SYNC
+        );
+        assert!(targeted.payload_json.contains("BadNames/trail .txt"));
+        assert!(targeted.payload_json.contains("CaseDirs/Report.pdf"));
         drop(store);
 
         // Lookup by display name resets back to `skip` cleanly.

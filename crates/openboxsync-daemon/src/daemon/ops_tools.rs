@@ -297,6 +297,7 @@ impl DaemonController {
                 .enqueue_local_watch_sync(rid, rel_paths, false, false, Some(&rname))
                 .is_ok()
             {
+                self.hold_pending_rejection_retry(rid);
                 roots_queued += 1;
             }
         }

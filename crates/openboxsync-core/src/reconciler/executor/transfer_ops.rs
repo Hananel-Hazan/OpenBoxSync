@@ -485,6 +485,8 @@ impl SyncEngine {
         let mut last_sync_meta_refresh: Option<std::time::Instant> = None;
         let mut last_heartbeat_log = batch_started_at;
         let mut uploads_at_last_heartbeat = 0usize;
+        let mut upload_bytes_at_last_heartbeat =
+            self.client.telemetry_snapshot().upload_bytes_total;
         let immediate_flush_mode = total_transfers <= 4;
 
         let (db_flush_tx, db_writer) = spawn_upload_db_writer(
@@ -717,15 +719,23 @@ impl SyncEngine {
                                         let elapsed_secs =
                                             last_heartbeat_log.elapsed().as_secs_f64().max(0.001);
                                         let rate = uploads_since_hb as f64 / elapsed_secs;
+                                        let now_upload_bytes =
+                                            self.client.telemetry_snapshot().upload_bytes_total;
+                                        let bytes_since_hb = now_upload_bytes
+                                            .saturating_sub(upload_bytes_at_last_heartbeat);
+                                        let mib_rate = (bytes_since_hb as f64 / (1024.0 * 1024.0))
+                                            / elapsed_secs;
                                         tracing::info!(
                                             root = %root_name,
                                             batch_uploads = ctx.uploads,
                                             batch_total = total_transfers,
                                             files_per_sec = format_args!("{rate:.2}"),
+                                            mib_per_sec = format_args!("{mib_rate:.2}"),
                                             "sync upload progress heartbeat"
                                         );
                                         last_heartbeat_log = std::time::Instant::now();
                                         uploads_at_last_heartbeat = ctx.uploads;
+                                        upload_bytes_at_last_heartbeat = now_upload_bytes;
                                     }
                                 }
                                 TransferOutcomeKind::Downloaded => {

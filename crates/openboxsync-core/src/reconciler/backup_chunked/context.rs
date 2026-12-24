@@ -62,6 +62,7 @@ pub(super) struct StreamingUnitProgressState {
     pub(super) pending_small: SmallSubtreeCoalesceBatch,
     pub(super) last_unit_heartbeat: std::time::Instant,
     pub(super) uploads_at_last_unit_hb: usize,
+    pub(super) upload_bytes_at_last_unit_hb: u64,
 }
 
 impl StreamingUnitProgressState {

@@ -39,6 +39,9 @@ use super::{
 /// Minimum file size (`256 MiB`) above which coarse 25% chunk-progress lines are emitted at `INFO`
 /// (smaller chunked files still log session start/completion at `INFO` and per-part progress at `DEBUG`).
 pub(super) const CHUNK_PROGRESS_INFO_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
+/// Minimum chunked upload wall time (`30s`) above which completion is always logged at `INFO`
+/// even for files under `256 MiB` (slower links, retries, or large delta uploads).
+const CHUNKED_SESSION_INFO_LOG_MIN_DURATION: Duration = Duration::from_secs(30);
 /// Persist chunked upload progress to SQLite lazily (only once a large session exceeds 16 parts /
 /// 128 MiB or runs for >= 12s, or unconditionally whenever an upload with >= 1 completed part is
 /// interrupted/errored) so short 5-second chunked files execute zero `transfer_sessions` SSD
@@ -238,19 +241,35 @@ pub(super) async fn upload_target_chunked_delta(
             // file did not mutate in-place between chunks, and starts uploading part 0 immediately.
             total_parts = total_size.div_ceil(part_size) as usize;
             parts_uploaded = total_parts;
-            tracing::info!(
-                rel_path = target.session_rel_path,
-                session_id = %session_id,
-                total_size,
-                part_size,
-                total_parts,
-                parts_reused = 0usize,
-                parts_to_upload = parts_uploaded,
-                concurrency = effective_concurrency,
-                resumed_session,
-                single_pass = true,
-                "starting chunked Box upload session"
-            );
+            if total_size >= CHUNK_PROGRESS_INFO_THRESHOLD_BYTES || resumed_session {
+                tracing::info!(
+                    rel_path = target.session_rel_path,
+                    session_id = %session_id,
+                    total_size,
+                    part_size,
+                    total_parts,
+                    parts_reused = 0usize,
+                    parts_to_upload = parts_uploaded,
+                    concurrency = effective_concurrency,
+                    resumed_session,
+                    single_pass = true,
+                    "starting chunked Box upload session"
+                );
+            } else {
+                tracing::debug!(
+                    rel_path = target.session_rel_path,
+                    session_id = %session_id,
+                    total_size,
+                    part_size,
+                    total_parts,
+                    parts_reused = 0usize,
+                    parts_to_upload = parts_uploaded,
+                    concurrency = effective_concurrency,
+                    resumed_session,
+                    single_pass = true,
+                    "starting chunked Box upload session"
+                );
+            }
             let session_ctx = ChunkedSessionContext {
                 client,
                 store,
@@ -396,19 +415,35 @@ pub(super) async fn upload_target_chunked_delta(
             // Upload only missed parts concurrently using seek+read per chunk, bounded by an in-flight
             // byte budget so large 32/64 MiB parts finish and checkpoint cleanly without uplink starvation.
             parts_uploaded = misses_to_upload.len();
-            tracing::info!(
-                rel_path = target.session_rel_path,
-                session_id = %session_id,
-                total_size,
-                part_size,
-                total_parts,
-                parts_reused,
-                parts_to_upload = parts_uploaded,
-                concurrency = effective_concurrency,
-                resumed_session,
-                single_pass = false,
-                "starting chunked Box upload session"
-            );
+            if total_size >= CHUNK_PROGRESS_INFO_THRESHOLD_BYTES || resumed_session {
+                tracing::info!(
+                    rel_path = target.session_rel_path,
+                    session_id = %session_id,
+                    total_size,
+                    part_size,
+                    total_parts,
+                    parts_reused,
+                    parts_to_upload = parts_uploaded,
+                    concurrency = effective_concurrency,
+                    resumed_session,
+                    single_pass = false,
+                    "starting chunked Box upload session"
+                );
+            } else {
+                tracing::debug!(
+                    rel_path = target.session_rel_path,
+                    session_id = %session_id,
+                    total_size,
+                    part_size,
+                    total_parts,
+                    parts_reused,
+                    parts_to_upload = parts_uploaded,
+                    concurrency = effective_concurrency,
+                    resumed_session,
+                    single_pass = false,
+                    "starting chunked Box upload session"
+                );
+            }
 
             if !misses_to_upload.is_empty() {
                 let session_ctx = ChunkedSessionContext {
@@ -518,15 +553,39 @@ pub(super) async fn upload_target_chunked_delta(
         };
 
         delete_transfer_session_maybe_async(store, store_arc, &session_id, persisted_in_db).await;
-        tracing::info!(
-            rel_path = target.session_rel_path,
-            box_id = %entry.id,
-            total_size,
-            total_parts,
-            parts_reused,
-            parts_uploaded,
-            "completed chunked Box upload"
-        );
+        let elapsed = session_started.elapsed();
+        let elapsed_ms = elapsed.as_millis() as u64;
+        let mib_per_sec =
+            (total_size as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64().max(0.001);
+        if total_size >= CHUNK_PROGRESS_INFO_THRESHOLD_BYTES
+            || resumed_session
+            || parts_reused > 0
+            || elapsed >= CHUNKED_SESSION_INFO_LOG_MIN_DURATION
+        {
+            tracing::info!(
+                rel_path = target.session_rel_path,
+                box_id = %entry.id,
+                total_size,
+                total_parts,
+                parts_reused,
+                parts_uploaded,
+                elapsed_ms,
+                mib_per_sec = format_args!("{mib_per_sec:.2}"),
+                "completed chunked Box upload"
+            );
+        } else {
+            tracing::debug!(
+                rel_path = target.session_rel_path,
+                box_id = %entry.id,
+                total_size,
+                total_parts,
+                parts_reused,
+                parts_uploaded,
+                elapsed_ms,
+                mib_per_sec = format_args!("{mib_per_sec:.2}"),
+                "completed chunked Box upload"
+            );
+        }
 
         return Ok(ChunkedDeltaResult {
             entry,

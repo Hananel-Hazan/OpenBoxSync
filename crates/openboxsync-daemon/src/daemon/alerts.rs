@@ -1,5 +1,6 @@
 use super::lifecycle::compute_active_phase;
 use super::*;
+use std::collections::HashSet;
 
 impl DaemonController {
     pub(super) async fn notify_new_move_rejections(&self) {
@@ -431,6 +432,124 @@ impl DaemonController {
         self.wake_alert_dispatcher();
     }
 
+    /// Records a bounded verify-before-all-clear hold for `root_id` while a targeted retry of
+    /// cleared `rejected_uploads` is queued or in flight.
+    pub(super) fn hold_pending_rejection_retry(&self, root_id: i64) {
+        const PENDING_REJECTION_RETRY_HOLD_MAX: Duration = Duration::from_secs(60 * 60);
+        let mut guard = self
+            .pending_rejection_retry_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(root_id, Instant::now() + PENDING_REJECTION_RETRY_HOLD_MAX);
+    }
+
+    /// Releases any pending verify-before-all-clear hold for `root_id` once its sync/retry pass
+    /// completes (or exhausts retries) so `reconcile_alert_incidents` settles truthfully.
+    pub(super) fn clear_pending_rejection_retry_hold(&self, root_id: i64) {
+        let mut guard = self
+            .pending_rejection_retry_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(&root_id);
+    }
+
+    /// Returns currently active (non-expired) roots holding `rejected_uploads` resolution until
+    /// their targeted retry finishes verifying on Box.
+    pub(super) fn active_pending_rejection_retry_roots(&self) -> HashSet<i64> {
+        let now = Instant::now();
+        let mut guard = self
+            .pending_rejection_retry_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, deadline| *deadline > now);
+        guard.keys().copied().collect()
+    }
+
+    /// Unified helper invoked whenever rejected uploads are cleared because the underlying error
+    /// may now be solvable (upgrade migration, `safe-map` / `split` opt-in, or local modification
+    /// detected by the stale-rejection sweeper): invalidates affected backup checkpoints, queues a
+    /// high-priority targeted `LocalWatchSync`, and holds any open `rejected_uploads` alert until
+    /// that targeted retry finishes verifying the upload on Box.
+    pub(super) async fn schedule_cleared_rejection_retries(
+        &self,
+        cleared_by_root: Vec<(i64, Vec<String>)>,
+        reason: &str,
+        preempt_active_background: bool,
+    ) -> usize {
+        if cleared_by_root.is_empty() {
+            return 0;
+        }
+        let auth_configured = self.state.lock().await.auth_configured;
+        let mut roots_queued = 0usize;
+        for (root_id, raw_paths) in cleared_by_root {
+            let mut seen = HashSet::with_capacity(raw_paths.len());
+            let rel_paths: Vec<String> = raw_paths
+                .into_iter()
+                .map(|p| p.trim_start_matches('/').to_string())
+                .filter(|p| !p.is_empty() && seen.insert(p.clone()))
+                .collect();
+            if rel_paths.is_empty() {
+                continue;
+            }
+            let Ok(Some(root)) = self.store.get_sync_root(root_id) else {
+                continue;
+            };
+            if !root.enabled || root.sync_mode == SyncMode::OnlineOnly {
+                continue;
+            }
+            if root.sync_mode == SyncMode::BackupUploadOnly {
+                openboxsync_core::reconciler::invalidate_backup_checkpoint_for_prefixes(
+                    &self.store,
+                    root_id,
+                    &rel_paths,
+                );
+            }
+            let path_count = rel_paths.len();
+            let enqueue_res = if preempt_active_background {
+                self.ops.enqueue_local_watch_sync(
+                    root_id,
+                    rel_paths,
+                    false,
+                    false,
+                    Some(&root.name),
+                )
+            } else {
+                self.ops.enqueue_local_watch_sync_deferred(
+                    root_id,
+                    rel_paths,
+                    false,
+                    Some(&root.name),
+                )
+            };
+            match enqueue_res {
+                Ok(_) => {
+                    if auth_configured {
+                        self.hold_pending_rejection_retry(root_id);
+                    }
+                    roots_queued += 1;
+                    tracing::info!(
+                        root_id,
+                        root = %root.name,
+                        paths = path_count,
+                        reason,
+                        preempt = preempt_active_background,
+                        "queued targeted retry for cleared rejected upload(s)"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        root_id,
+                        root = %root.name,
+                        reason,
+                        error = %err,
+                        "failed to enqueue targeted retry for cleared rejected upload(s)"
+                    );
+                }
+            }
+        }
+        roots_queued
+    }
+
     /// Reconciles daemon health, auth, recovery, drive, circuit breaker, large conflicts,
     /// rejected uploads, and Online-Only dirty staging failures into bounded SQLite `alert_incidents`.
     /// Runs off the Tokio worker pool via `spawn_blocking` and wakes the alert email dispatcher.
@@ -449,9 +568,10 @@ impl DaemonController {
         let low_freq_secs = (self.low_freq_scan_interval_ms.load(Ordering::Relaxed) / 1000).max(60);
         let active_op_label = self.ops.status_snapshot().0.map(|o| o.label);
         let system_mode = self.system_mode;
+        let held_rejection_retry_roots = self.active_pending_rejection_retry_roots();
 
         let had_changes = tokio::task::spawn_blocking(move || {
-            reconcile_alert_incidents_sync(
+            reconcile_alert_incidents_sync_with_holds(
                 &store,
                 phase,
                 &auth_health,
@@ -462,6 +582,7 @@ impl DaemonController {
                 active_op_label.as_deref(),
                 system_mode,
                 Utc::now(),
+                &held_rejection_retry_roots,
             )
         })
         .await
@@ -678,6 +799,7 @@ impl DaemonController {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn reconcile_alert_incidents_sync(
     store: &StateStore,
@@ -690,6 +812,35 @@ fn reconcile_alert_incidents_sync(
     active_op_label: Option<&str>,
     system_mode: bool,
     now: chrono::DateTime<Utc>,
+) -> bool {
+    reconcile_alert_incidents_sync_with_holds(
+        store,
+        phase,
+        auth_health,
+        recovery_issues,
+        last_error,
+        default_cb_limit,
+        low_freq_scan_interval_secs,
+        active_op_label,
+        system_mode,
+        now,
+        &HashSet::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_alert_incidents_sync_with_holds(
+    store: &StateStore,
+    phase: DaemonPhase,
+    auth_health: &AuthHealth,
+    recovery_issues: &[RecoveryIssue],
+    last_error: Option<&str>,
+    default_cb_limit: usize,
+    low_freq_scan_interval_secs: u64,
+    active_op_label: Option<&str>,
+    system_mode: bool,
+    now: chrono::DateTime<Utc>,
+    held_rejection_retry_roots: &HashSet<i64>,
 ) -> bool {
     let mut touched = false;
     let admin_cmd = if system_mode {
@@ -1076,6 +1227,12 @@ fn reconcile_alert_incidents_sync(
             }
         }
     }
+    // Verify-before-all-clear guard: keep any already-open `rejected_uploads:root:<id>` incident
+    // open (without creating a new incident if none existed) while a targeted retry for cleared
+    // rejections is still queued or running on that root.
+    for &held_root_id in held_rejection_retry_roots {
+        active_rej_keys.insert(AlertIncidentKind::RejectedUploads.root_key(held_root_id));
+    }
     if store
         .resolve_alert_incidents_by_prefix_except("rejected_uploads:", &active_rej_keys, now)
         .unwrap_or(0)
@@ -1292,6 +1449,28 @@ const STALE_REJECTED_MTIME_TOLERANCE_NS: u64 = 2_000_000_000;
 /// Probes persisted `rejected_uploads` entries against local disk and clears stale records whose
 /// local item was deleted, moved away, changed type, or modified (`size` / `mtime_ns` changed).
 ///
+/// Detailed outcome of a bounded stale `rejected_uploads` sweep distinguishing locally deleted
+/// files (which need no upload and can immediately clear alerts) from locally modified files
+/// (which should enqueue a targeted retry and verify before sending an All Clear alert).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StaleRejectedSweepReport {
+    pub cleared_deleted: usize,
+    pub cleared_modified_by_root: Vec<(i64, Vec<String>)>,
+}
+
+impl StaleRejectedSweepReport {
+    pub fn total_modified(&self) -> usize {
+        self.cleared_modified_by_root
+            .iter()
+            .map(|(_, paths)| paths.len())
+            .sum()
+    }
+
+    pub fn total_cleared(&self) -> usize {
+        self.cleared_deleted + self.total_modified()
+    }
+}
+
 /// Safety invariants:
 /// - `O(1)` fast-path (`0` filesystem syscalls) whenever `rejected_uploads` is empty.
 /// - Mandatory mount-marker verification before touching any root's records (unmounted drives or
@@ -1305,7 +1484,15 @@ pub fn sweep_stale_rejected_uploads_sync(
     state_root: &Path,
     max_stats: usize,
 ) -> usize {
-    sweep_stale_rejected_uploads_sync_with_cursor(
+    sweep_stale_rejected_uploads_detailed_sync(store, state_root, max_stats).total_cleared()
+}
+
+pub fn sweep_stale_rejected_uploads_detailed_sync(
+    store: &StateStore,
+    state_root: &Path,
+    max_stats: usize,
+) -> StaleRejectedSweepReport {
+    sweep_stale_rejected_uploads_detailed_sync_with_cursor(
         store,
         state_root,
         max_stats,
@@ -1319,11 +1506,21 @@ pub fn sweep_stale_rejected_uploads_sync_with_cursor(
     max_stats: usize,
     cursor: &std::sync::atomic::AtomicUsize,
 ) -> usize {
+    sweep_stale_rejected_uploads_detailed_sync_with_cursor(store, state_root, max_stats, cursor)
+        .total_cleared()
+}
+
+pub fn sweep_stale_rejected_uploads_detailed_sync_with_cursor(
+    store: &StateStore,
+    state_root: &Path,
+    max_stats: usize,
+    cursor: &std::sync::atomic::AtomicUsize,
+) -> StaleRejectedSweepReport {
     if max_stats == 0 || store.count_rejected_uploads().unwrap_or(0) == 0 {
-        return 0;
+        return StaleRejectedSweepReport::default();
     }
     let Ok(roots) = store.list_sync_roots() else {
-        return 0;
+        return StaleRejectedSweepReport::default();
     };
 
     // Collect eligible `(root_id, root_dir, rejected_row)` items across roots whose mount/marker
@@ -1372,12 +1569,21 @@ pub fn sweep_stale_rejected_uploads_sync_with_cursor(
 
     let total = eligible.len();
     if total == 0 {
-        return 0;
+        return StaleRejectedSweepReport::default();
     }
 
     let start = cursor.load(Ordering::Relaxed) % total;
     let to_visit = total.min(max_stats);
-    let mut cleared = 0usize;
+    let mut cleared_deleted = 0usize;
+    let mut modified_by_root: std::collections::BTreeMap<i64, Vec<String>> =
+        std::collections::BTreeMap::new();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StaleKind {
+        Unchanged,
+        DeletedLocally,
+        ModifiedLocally,
+    }
 
     for offset in 0..to_visit {
         let (root_id, ref root_dir, ref row) = eligible[(start + offset) % total];
@@ -1393,20 +1599,28 @@ pub fn sweep_stale_rejected_uploads_sync_with_cursor(
                 .rsplit('/')
                 .next()
                 .is_some_and(openboxsync_core::safe_namemap::is_reserved_namemap_filename);
-        let is_stale = match std::fs::symlink_metadata(&os_path) {
+        let stale_kind = match std::fs::symlink_metadata(&os_path) {
             Err(e)
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                 ) =>
             {
-                !is_remote_reserved_sidecar_conflict
+                if !is_remote_reserved_sidecar_conflict {
+                    StaleKind::DeletedLocally
+                } else {
+                    StaleKind::Unchanged
+                }
             }
-            Err(_) => false,
+            Err(_) => StaleKind::Unchanged,
             Ok(meta) => match row.item_type {
                 ItemType::File => {
                     if !meta.is_file() {
-                        true
+                        if meta.is_dir() {
+                            StaleKind::ModifiedLocally
+                        } else {
+                            StaleKind::DeletedLocally
+                        }
                     } else if row.size > 0 || row.mtime_ns != 0 {
                         let size_changed = (meta.len() as i64) != row.size;
                         let mtime_changed = row.mtime_ns != 0
@@ -1414,23 +1628,51 @@ pub fn sweep_stale_rejected_uploads_sync_with_cursor(
                                 m != 0
                                     && m.abs_diff(row.mtime_ns) > STALE_REJECTED_MTIME_TOLERANCE_NS
                             });
-                        size_changed || mtime_changed
+                        if size_changed || mtime_changed {
+                            StaleKind::ModifiedLocally
+                        } else {
+                            StaleKind::Unchanged
+                        }
                     } else {
-                        false
+                        StaleKind::Unchanged
                     }
                 }
-                ItemType::Folder => !meta.is_dir(),
+                ItemType::Folder => {
+                    if !meta.is_dir() {
+                        if meta.is_file() {
+                            StaleKind::ModifiedLocally
+                        } else {
+                            StaleKind::DeletedLocally
+                        }
+                    } else {
+                        StaleKind::Unchanged
+                    }
+                }
             },
         };
-        if is_stale
+        if stale_kind != StaleKind::Unchanged
             && store
                 .delete_rejected_upload(root_id, &row.rel_path)
                 .unwrap_or(false)
         {
-            cleared += 1;
+            match stale_kind {
+                StaleKind::DeletedLocally => cleared_deleted += 1,
+                StaleKind::ModifiedLocally => {
+                    modified_by_root
+                        .entry(root_id)
+                        .or_default()
+                        .push(row.rel_path.clone());
+                }
+                StaleKind::Unchanged => {}
+            }
         }
     }
 
+    let report = StaleRejectedSweepReport {
+        cleared_deleted,
+        cleared_modified_by_root: modified_by_root.into_iter().collect(),
+    };
+    let cleared = report.total_cleared();
     let remaining = total.saturating_sub(cleared);
     if remaining == 0 {
         cursor.store(0, Ordering::Relaxed);
@@ -1438,7 +1680,7 @@ pub fn sweep_stale_rejected_uploads_sync_with_cursor(
         cursor.store((start + to_visit) % remaining, Ordering::Relaxed);
     }
 
-    cleared
+    report
 }
 
 pub(super) fn pick_non_colliding_copy_rel_path(root_dir: &Path, desired_rel_path: &str) -> String {
@@ -2336,6 +2578,140 @@ mod tests {
                 .iter()
                 .any(|i| i.kind == AlertIncidentKind::DaemonError),
             "returning to Idle cleanly must resolve daemon_error"
+        );
+    }
+
+    #[test]
+    fn test_stale_rejected_sweep_distinguishes_deleted_vs_modified_and_holds_premature_all_clear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_root = tmp.path().join("state");
+        let root_a_dir = tmp.path().join("backup_a");
+        let root_clean_dir = tmp.path().join("backup_clean");
+        std::fs::create_dir_all(&state_root).unwrap();
+        std::fs::create_dir_all(&root_a_dir).unwrap();
+        std::fs::create_dir_all(&root_clean_dir).unwrap();
+
+        let store = StateStore::open(&state_root.join("state.sqlite")).unwrap();
+        let mounts = openboxsync_core::startup::MountTable::from_mount_points(["/"]);
+        let root_a = openboxsync_core::startup::initialize_sync_root(
+            &store,
+            &mounts,
+            "box-a",
+            "backup_a",
+            SyncMode::ActiveTwoWay,
+            &root_a_dir,
+            None,
+        )
+        .unwrap();
+        let root_clean = openboxsync_core::startup::initialize_sync_root(
+            &store,
+            &mounts,
+            "box-clean",
+            "backup_clean",
+            SyncMode::ActiveTwoWay,
+            &root_clean_dir,
+            None,
+        )
+        .unwrap();
+
+        let del_path = root_a_dir.join("deleted.bin");
+        let mod_path = root_a_dir.join("fixed.bin");
+        std::fs::write(&del_path, b"old-delete").unwrap();
+        std::fs::write(&mod_path, b"old-content-before-fix").unwrap();
+
+        for (rel, sz) in [
+            ("deleted.bin", b"old-delete".len() as u64),
+            ("fixed.bin", b"old-content-before-fix".len() as u64),
+        ] {
+            store
+                .upsert_rejected_upload(&openboxsync_core::db::NewRejectedUpload {
+                    sync_root_id: root_a.id,
+                    rel_path: rel.to_string(),
+                    item_type: ItemType::File,
+                    size: sz,
+                    mtime_ns: 1,
+                    reason: openboxsync_core::db::UploadRejectionReason::Forbidden,
+                    message: "Box upload security filter blocked file (HTTP 403)".to_string(),
+                })
+                .unwrap();
+        }
+
+        let t0 = Utc::now();
+        reconcile_alert_incidents_sync(
+            &store,
+            DaemonPhase::Idle,
+            &AuthHealth::Healthy,
+            &[],
+            None,
+            50,
+            86_400,
+            None,
+            true,
+            t0,
+        );
+        let rej_key = AlertIncidentKind::RejectedUploads.root_key(root_a.id);
+        assert!(store
+            .list_open_alert_incidents()
+            .unwrap()
+            .iter()
+            .any(|i| i.incident_key == rej_key));
+
+        // Delete one rejected file and modify/shrink the other on disk.
+        std::fs::remove_file(&del_path).unwrap();
+        std::fs::write(&mod_path, b"fixed-short").unwrap();
+
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        let sweep = sweep_stale_rejected_uploads_detailed_sync_with_cursor(
+            &store,
+            &state_root,
+            200,
+            &cursor,
+        );
+        assert_eq!(sweep.cleared_deleted, 1);
+        assert_eq!(
+            sweep.cleared_modified_by_root,
+            vec![(root_a.id, vec!["fixed.bin".to_string()])]
+        );
+        assert_eq!(store.count_rejected_uploads().unwrap(), 0);
+
+        // Verify-before-all-clear hold: while targeted retry is pending for `root_a`, its open
+        // incident MUST stay open (no premature All Clear), while `root_clean` (which had no open
+        // incident) must NOT open a spurious incident even if held.
+        let held = HashSet::from([root_a.id, root_clean.id]);
+        reconcile_alert_incidents_sync_with_holds(
+            &store,
+            DaemonPhase::Idle,
+            &AuthHealth::Healthy,
+            &[],
+            None,
+            50,
+            86_400,
+            None,
+            true,
+            t0 + chrono::Duration::seconds(5),
+            &held,
+        );
+        let open_while_held = store.list_open_alert_incidents().unwrap();
+        assert_eq!(open_while_held.len(), 1);
+        assert_eq!(open_while_held[0].incident_key, rej_key);
+
+        // Once the targeted retry completes cleanly and releases the hold, the incident resolves!
+        reconcile_alert_incidents_sync_with_holds(
+            &store,
+            DaemonPhase::Idle,
+            &AuthHealth::Healthy,
+            &[],
+            None,
+            50,
+            86_400,
+            None,
+            true,
+            t0 + chrono::Duration::seconds(10),
+            &HashSet::new(),
+        );
+        assert!(
+            store.list_open_alert_incidents().unwrap().is_empty(),
+            "releasing the verify-before-all-clear hold with 0 rejections must resolve the incident"
         );
     }
 }

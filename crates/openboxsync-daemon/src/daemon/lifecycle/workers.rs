@@ -98,63 +98,71 @@ fn spawn_update_checker_worker(
     })
 }
 
+async fn run_startup_alert_and_rejection_hygiene(controller: &Arc<DaemonController>) {
+    // Resolve any prior `daemon_unreachable` watchdog incident on clean boot and reconcile startup
+    // rejection state before the operation coordinator claims its first job.
+    let store_boot = Arc::clone(&controller.store);
+    let cleared_waf_roots = tokio::task::spawn_blocking(move || {
+        let now = Utc::now();
+        let _ = store_boot.resolve_alert_incident(
+            &AlertIncidentKind::DaemonUnreachable.global_key(),
+            now,
+        );
+        if let Ok(pruned) = store_boot.prune_ignored_rejected_uploads_all_roots() {
+            if pruned > 0 {
+                tracing::info!(
+                    pruned,
+                    "pruned stale rejected upload record(s) matched by active ignore rules on startup"
+                );
+            }
+        }
+        if let Ok(sanitized) = store_boot.sanitize_legacy_html_rejected_uploads() {
+            if sanitized > 0 {
+                tracing::info!(
+                    sanitized,
+                    "sanitized legacy raw-HTML 403 WAF message(s) in rejected_uploads on startup"
+                );
+            }
+        }
+        let cleared_waf = store_boot
+            .clear_legacy_waf_rejections_for_safemap_roots()
+            .unwrap_or_default();
+        if let Ok(cleared_quiet) = store_boot.clear_legacy_auto_quiet_incidents(now) {
+            if cleared_quiet > 0 {
+                tracing::info!(
+                    cleared_quiet,
+                    "cleared legacy auto-quiet flag on open alert incident(s) so daily reminders resume until resolved or acknowledged"
+                );
+            }
+        }
+        cleared_waf
+    })
+    .await
+    .unwrap_or_default();
+
+    if !cleared_waf_roots.is_empty() {
+        for (root_id, rel_paths) in &cleared_waf_roots {
+            tracing::info!(
+                root_id,
+                cleared = rel_paths.len(),
+                "cleared pre-existing unwrapped Box security-filter skip(s) on SafeMap backup root; queueing immediate targeted retry"
+            );
+        }
+        controller
+            .schedule_cleared_rejection_retries(
+                cleared_waf_roots,
+                "startup_waf_safemap_upgrade",
+                false,
+            )
+            .await;
+    }
+}
+
 async fn spawn_alert_dispatcher_worker(
     controller: &Arc<DaemonController>,
     config: &DaemonConfig,
     mut alerts_shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
-    // Resolve any prior `daemon_unreachable` watchdog incident on clean boot and reconcile startup health state.
-    {
-        let store_boot = Arc::clone(&controller.store);
-        let _ = tokio::task::spawn_blocking(move || {
-            let now = Utc::now();
-            let _ = store_boot.resolve_alert_incident(
-                &AlertIncidentKind::DaemonUnreachable.global_key(),
-                now,
-            );
-            if let Ok(pruned) = store_boot.prune_ignored_rejected_uploads_all_roots() {
-                if pruned > 0 {
-                    tracing::info!(
-                        pruned,
-                        "pruned stale rejected upload record(s) matched by active ignore rules on startup"
-                    );
-                }
-            }
-            if let Ok(sanitized) = store_boot.sanitize_legacy_html_rejected_uploads() {
-                if sanitized > 0 {
-                    tracing::info!(
-                        sanitized,
-                        "sanitized legacy raw-HTML 403 WAF message(s) in rejected_uploads on startup"
-                    );
-                }
-            }
-            if let Ok(cleared_waf_roots) =
-                store_boot.clear_legacy_waf_rejections_for_safemap_roots()
-            {
-                for (root_id, rel_paths) in cleared_waf_roots {
-                    openboxsync_core::reconciler::invalidate_backup_checkpoint_for_prefixes(
-                        &store_boot,
-                        root_id,
-                        &rel_paths,
-                    );
-                    tracing::info!(
-                        root_id,
-                        cleared = rel_paths.len(),
-                        "cleared pre-existing unwrapped Box security-filter skip(s) on SafeMap backup root so next scan wraps them in .gz"
-                    );
-                }
-            }
-            if let Ok(cleared_quiet) = store_boot.clear_legacy_auto_quiet_incidents(now) {
-                if cleared_quiet > 0 {
-                    tracing::info!(
-                        cleared_quiet,
-                        "cleared legacy auto-quiet flag on open alert incident(s) so daily reminders resume until resolved or acknowledged"
-                    );
-                }
-            }
-        })
-        .await;
-    }
     controller.reconcile_alert_incidents().await;
 
     let ctrl_for_alerts = Arc::clone(controller);
@@ -189,18 +197,29 @@ async fn spawn_alert_dispatcher_worker(
                         // fixed files auto-resolve stale alerts without waiting for a full scan.
                         let store_sweep = Arc::clone(&ctrl_for_alerts.store);
                         let state_root_sweep = ctrl_for_alerts.paths.root().to_path_buf();
-                        let swept_rejected = tokio::task::spawn_blocking(move || {
-                            crate::daemon::alerts::sweep_stale_rejected_uploads_sync(
+                        let sweep_report = tokio::task::spawn_blocking(move || {
+                            crate::daemon::alerts::sweep_stale_rejected_uploads_detailed_sync(
                                 &store_sweep,
                                 &state_root_sweep,
                                 crate::daemon::alerts::STALE_REJECTED_UPLOAD_SWEEP_MAX_STATS_PER_TICK,
                             )
                         })
                         .await
-                        .unwrap_or(0);
+                        .unwrap_or_default();
+                        let swept_rejected = sweep_report.total_cleared();
+                        if !sweep_report.cleared_modified_by_root.is_empty() {
+                            ctrl_for_alerts
+                                .schedule_cleared_rejection_retries(
+                                    sweep_report.cleared_modified_by_root,
+                                    "modified_rejected_file_detected",
+                                    false,
+                                )
+                                .await;
+                        }
                         if swept_rejected > 0 {
                             tracing::info!(
                                 swept_rejected,
+                                cleared_deleted = sweep_report.cleared_deleted,
                                 "cleared stale rejected upload record(s) on periodic sweep"
                             );
                         }
@@ -387,11 +406,12 @@ pub(super) async fn spawn_background_workers(
             .await;
     }));
 
-    // 8. Durable Operation Coordinator (recovers interrupted SQLite ops + dirty OnlineOnly uploads,
-    //    re-ranks any queued LowFreqClone/BackupUploadOnly scans so small/High roots overtake huge
-    //    multi-terabyte volumes across restarts, and coordinates Priority 1 interactive ops vs
-    //    Priority 2/3+ sync with cooperative preemption).
+    // 8. Startup rejection & alert hygiene (runs BEFORE the coordinator claims its first job so
+    //    priority-2 targeted retries for cleared rejections execute ahead of multi-hour background
+    //    scans and hold premature All Clear emails until verified), followed by the Durable
+    //    Operation Coordinator.
     controller.ops.recover_on_startup();
+    run_startup_alert_and_rejection_hygiene(controller).await;
     controller
         .reprioritize_queued_low_freq_scans_on_startup()
         .await;

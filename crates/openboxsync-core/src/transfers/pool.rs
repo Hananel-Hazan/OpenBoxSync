@@ -11,22 +11,148 @@ pub(super) const MAX_POOLED_CHUNK_BUFFERS: usize = 12;
 pub(super) const MAX_POOLED_CHUNK_POOL_BYTES: usize = 96 * 1024 * 1024;
 pub(super) const SINGLE_PASS_CHUNK_LOOKAHEAD: usize = 2;
 
+/// Minimum single-shot (`< 20 MiB`) upload size (`1 MiB`) gated by the process-wide fast-lane
+/// medium-file memory budget so concurrent 10–19 MiB fast-lane uploads cannot stack unboundedly on
+/// top of heavy chunked uploads, while `< 1 MiB` small files stay completely lock-free.
+pub const FAST_MEDIUM_UPLOAD_GUARD_MIN_BYTES: u64 = 1024 * 1024;
+
 /// Cap per-file in-flight chunk upload bytes (`128 MiB`) so `8 MiB` / `16 MiB` parts keep full
 /// `3`-stream concurrency while `64 MiB` parts on multi-GB (`20+ GiB`) files still drive `2`
 /// parallel HTTP upload streams instead of collapsing to a single-stream TCP bottleneck.
 pub const MAX_IN_FLIGHT_UPLOAD_PART_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Process-wide chunked upload RAM budget (`576 MiB` = `9 × 64 MiB`) shared across all concurrent
-/// heavy-lane workers. Permits `8` simultaneous `64 MiB` chunk PUT streams (`4` workers × `2`) plus
-/// `1` overlapped read+SHA-1 chunk without allowing 4 workers to accumulate `1+ GiB` of queued
-/// `64 MiB` lookahead buffers.
+/// Upper bound (`576 MiB` = `9 × 64 MiB`) for the process-wide chunked upload RAM budget on
+/// high-RAM (`>= 24 GiB`) machines. On smaller laptops, VMs, or cgroup-constrained containers,
+/// [`TransferMemoryBudgets::for_host_memory_bytes`] scales all transfer budgets down automatically.
 pub const MAX_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB: u32 = 576;
+const MIN_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB: u32 = 128;
+const MIN_FAST_MEDIUM_UPLOAD_BUFFER_MIB: u32 = 32;
+const MAX_FAST_MEDIUM_UPLOAD_BUFFER_MIB: u32 = 96;
+const MIN_POOLED_CHUNK_POOL_MIB: u32 = 24;
+const FALLBACK_HOST_MEMORY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Coordinated, host-RAM-adaptive transfer memory budgets shared across heavy chunked uploads,
+/// fast-lane medium (`1 MiB..20 MiB`) uploads, and the reusable chunk buffer pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferMemoryBudgets {
+    pub heavy_chunk_budget_mib: u32,
+    pub fast_medium_budget_mib: u32,
+    pub chunk_pool_max_bytes: usize,
+}
+
+impl TransferMemoryBudgets {
+    /// Computes deadlock-free transfer buffer budgets from effective host/cgroup memory:
+    /// - `<= 4 GiB` RAM (SBCs, small VMs, tight containers): `128 MiB` heavy + `32 MiB` fast-medium + `24 MiB` pool
+    /// - `8 GiB` desktop/laptop: `256 MiB` heavy + `42 MiB` fast-medium + `42 MiB` pool
+    /// - `16 GiB` workstation: `512 MiB` heavy + `85 MiB` fast-medium + `85 MiB` pool
+    /// - `>= 24 GiB` servers/workstations: full `576 MiB` heavy + `96 MiB` fast-medium + `96 MiB` pool
+    pub fn for_host_memory_bytes(total_ram_bytes: Option<u64>) -> Self {
+        let effective_bytes = total_ram_bytes
+            .filter(|&b| b > 0)
+            .unwrap_or(FALLBACK_HOST_MEMORY_BYTES);
+        let ram_mib = effective_bytes / (1024 * 1024);
+        let heavy_chunk_budget_mib = (ram_mib / 32).clamp(
+            u64::from(MIN_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB),
+            u64::from(MAX_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB),
+        ) as u32;
+        let fast_medium_budget_mib = (heavy_chunk_budget_mib / 6).clamp(
+            MIN_FAST_MEDIUM_UPLOAD_BUFFER_MIB,
+            MAX_FAST_MEDIUM_UPLOAD_BUFFER_MIB,
+        );
+        let pool_mib = (heavy_chunk_budget_mib / 6).clamp(
+            MIN_POOLED_CHUNK_POOL_MIB,
+            (MAX_POOLED_CHUNK_POOL_BYTES / (1024 * 1024)) as u32,
+        );
+        Self {
+            heavy_chunk_budget_mib,
+            fast_medium_budget_mib,
+            chunk_pool_max_bytes: (pool_mib as usize) * 1024 * 1024,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn parse_linux_meminfo_total_bytes(contents: &str) -> Option<u64> {
+    for line in contents.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        if kib > 0 {
+            return Some(kib.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn parse_cgroup_memory_limit_bytes(contents: &str) -> Option<u64> {
+    let trimmed = contents.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    let bytes = trimmed.parse::<u64>().ok()?;
+    // Ignore sentinel "unlimited" values (~8 EiB on cgroup v1) and implausibly tiny junk (< 16 MiB).
+    if !(16 * 1024 * 1024..(1u64 << 56)).contains(&bytes) {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn detect_effective_host_memory_bytes() -> Option<u64> {
+    let host_bytes = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|raw| parse_linux_meminfo_total_bytes(&raw));
+    let cgroup_bytes = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|raw| parse_cgroup_memory_limit_bytes(&raw))
+        .or_else(|| {
+            std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                .ok()
+                .and_then(|raw| parse_cgroup_memory_limit_bytes(&raw))
+        });
+    match (host_bytes, cgroup_bytes) {
+        (Some(h), Some(c)) => Some(h.min(c)),
+        (Some(h), None) => Some(h),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
+#[cfg(windows)]
+fn detect_effective_host_memory_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `status` is initialized with `dwLength` set to `size_of::<MEMORYSTATUSEX>()`.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0 && status.ullTotalPhys > 0).then_some(status.ullTotalPhys)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn detect_effective_host_memory_bytes() -> Option<u64> {
+    None
+}
+
+static EFFECTIVE_TRANSFER_BUDGETS: OnceLock<TransferMemoryBudgets> = OnceLock::new();
+
+/// Returns the cached host-RAM-adaptive transfer memory budgets for this process.
+pub fn effective_transfer_memory_budgets() -> TransferMemoryBudgets {
+    *EFFECTIVE_TRANSFER_BUDGETS.get_or_init(|| {
+        TransferMemoryBudgets::for_host_memory_bytes(detect_effective_host_memory_bytes())
+    })
+}
+
+struct PooledChunkBuffer {
+    buf: Vec<u8>,
+    recycled_at: std::time::Instant,
+}
 
 #[derive(Default)]
 struct ChunkBufferPool {
-    buffers: Vec<Vec<u8>>,
+    buffers: Vec<PooledChunkBuffer>,
     total_capacity_bytes: usize,
-    last_used_at: Option<std::time::Instant>,
 }
 
 static CHUNK_BUFFER_POOL: OnceLock<std::sync::Mutex<ChunkBufferPool>> = OnceLock::new();
@@ -36,7 +162,6 @@ fn chunk_buffer_pool() -> &'static std::sync::Mutex<ChunkBufferPool> {
         std::sync::Mutex::new(ChunkBufferPool {
             buffers: Vec::with_capacity(MAX_POOLED_CHUNK_BUFFERS),
             total_capacity_bytes: 0,
-            last_used_at: None,
         })
     })
 }
@@ -46,13 +171,12 @@ pub(super) fn take_chunk_buffer_from_pool(len: usize) -> Vec<u8> {
         let mut pool = chunk_buffer_pool()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        pool.last_used_at = Some(std::time::Instant::now());
         if let Some(idx) = pool
             .buffers
             .iter()
-            .rposition(|b| b.capacity() >= len && b.capacity() <= len.saturating_mul(2))
+            .rposition(|e| e.buf.capacity() >= len && e.buf.capacity() <= len.saturating_mul(2))
         {
-            let mut buf = pool.buffers.swap_remove(idx);
+            let mut buf = pool.buffers.swap_remove(idx).buf;
             pool.total_capacity_bytes = pool.total_capacity_bytes.saturating_sub(buf.capacity());
             buf.resize(len, 0);
             return buf;
@@ -75,15 +199,18 @@ pub(super) fn recycle_chunk_bytes_to_pool(bytes: Bytes) {
         return;
     }
     vec.clear();
+    let max_pool_bytes = effective_transfer_memory_budgets().chunk_pool_max_bytes;
     let mut pool = chunk_buffer_pool()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    pool.last_used_at = Some(std::time::Instant::now());
     if pool.buffers.len() < MAX_POOLED_CHUNK_BUFFERS
-        && pool.total_capacity_bytes.saturating_add(cap) <= MAX_POOLED_CHUNK_POOL_BYTES
+        && pool.total_capacity_bytes.saturating_add(cap) <= max_pool_bytes
     {
         pool.total_capacity_bytes = pool.total_capacity_bytes.saturating_add(cap);
-        pool.buffers.push(vec);
+        pool.buffers.push(PooledChunkBuffer {
+            buf: vec,
+            recycled_at: std::time::Instant::now(),
+        });
     }
 }
 
@@ -103,21 +230,32 @@ pub fn clear_chunk_buffer_pool() -> usize {
     0
 }
 
-/// Evicts pooled transfer buffers once the pool has sat unused for at least `max_idle`, returning
-/// `true` if any buffers were released so callers can force cross-thread allocator purging.
+impl ChunkBufferPool {
+    fn evict_idle(&mut self, max_idle: Duration) -> bool {
+        if self.buffers.is_empty() {
+            return false;
+        }
+        let before = self.buffers.len();
+        self.buffers.retain(|e| e.recycled_at.elapsed() < max_idle);
+        let evicted = before.saturating_sub(self.buffers.len());
+        if evicted > 0 {
+            self.total_capacity_bytes = self.buffers.iter().map(|e| e.buf.capacity()).sum();
+            if self.buffers.is_empty() {
+                self.buffers.shrink_to_fit();
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/// Evicts individual pooled transfer buffers that have sat unused for at least `max_idle` (so stale
+/// size classes such as 8 MiB chunk buffers drain cleanly even while different-sized fast-lane
+/// buffers remain hot), returning `true` if any buffers were released so callers can purge heaps.
 pub fn evict_idle_chunk_buffer_pool(max_idle: Duration) -> bool {
     if let Some(lock) = CHUNK_BUFFER_POOL.get() {
         let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !pool.buffers.is_empty()
-            && pool
-                .last_used_at
-                .is_none_or(|last| last.elapsed() >= max_idle)
-        {
-            pool.buffers.clear();
-            pool.buffers.shrink_to_fit();
-            pool.total_capacity_bytes = 0;
-            return true;
-        }
+        return pool.evict_idle(max_idle);
     }
     false
 }
@@ -212,17 +350,30 @@ pub fn summarize_persisted_upload_parts(raw: &str) -> (usize, u64) {
 }
 
 static GLOBAL_CHUNK_UPLOAD_MEM_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static GLOBAL_FAST_MEDIUM_UPLOAD_MEM_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 pub(super) fn global_chunk_upload_mem_semaphore() -> Arc<Semaphore> {
-    Arc::clone(
-        GLOBAL_CHUNK_UPLOAD_MEM_SEM
-            .get_or_init(|| Arc::new(Semaphore::new(MAX_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB as usize))),
-    )
+    Arc::clone(GLOBAL_CHUNK_UPLOAD_MEM_SEM.get_or_init(|| {
+        let budget_mib = effective_transfer_memory_budgets().heavy_chunk_budget_mib as usize;
+        Arc::new(Semaphore::new(budget_mib))
+    }))
 }
 
 pub(crate) fn chunk_memory_permits_for_bytes(len: u64) -> u32 {
-    len.div_ceil(1024 * 1024)
-        .clamp(1, u64::from(MAX_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB)) as u32
+    let budget_mib = effective_transfer_memory_budgets().heavy_chunk_budget_mib;
+    len.div_ceil(1024 * 1024).clamp(1, u64::from(budget_mib)) as u32
+}
+
+pub(super) fn global_fast_medium_upload_mem_semaphore() -> Arc<Semaphore> {
+    Arc::clone(GLOBAL_FAST_MEDIUM_UPLOAD_MEM_SEM.get_or_init(|| {
+        let budget_mib = effective_transfer_memory_budgets().fast_medium_budget_mib as usize;
+        Arc::new(Semaphore::new(budget_mib))
+    }))
+}
+
+pub(crate) fn fast_medium_memory_permits_for_bytes(len: u64) -> u32 {
+    let budget_mib = effective_transfer_memory_budgets().fast_medium_budget_mib;
+    len.div_ceil(1024 * 1024).clamp(1, u64::from(budget_mib)) as u32
 }
 
 pub(crate) fn effective_part_upload_concurrency(configured: usize, part_size: u64) -> usize {
@@ -242,5 +393,46 @@ pub(crate) fn effective_single_pass_lookahead(part_size: u64) -> usize {
         1
     } else {
         SINGLE_PASS_CHUNK_LOOKAHEAD
+    }
+}
+
+#[cfg(test)]
+mod pool_unit_tests {
+    use super::*;
+
+    #[test]
+    fn test_chunk_buffer_pool_per_entry_idle_eviction_drains_stale_size_class() {
+        let now = std::time::Instant::now();
+        let stale_at = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+        let mut stale_buf = Vec::with_capacity(8 * 1024 * 1024);
+        stale_buf.clear();
+        let mut hot_buf = Vec::with_capacity(12 * 1024 * 1024);
+        hot_buf.clear();
+        let stale_cap = stale_buf.capacity();
+        let hot_cap = hot_buf.capacity();
+
+        let mut pool = ChunkBufferPool {
+            buffers: vec![
+                PooledChunkBuffer {
+                    buf: stale_buf,
+                    recycled_at: stale_at,
+                },
+                PooledChunkBuffer {
+                    buf: hot_buf,
+                    recycled_at: now,
+                },
+            ],
+            total_capacity_bytes: stale_cap + hot_cap,
+        };
+
+        // Evict entries idle >= 30s: only the stale 8 MiB chunked buffer drains while the hot
+        // 12 MiB buffer remains pooled!
+        assert!(pool.evict_idle(Duration::from_secs(30)));
+        assert_eq!(pool.buffers.len(), 1);
+        assert_eq!(pool.total_capacity_bytes, hot_cap);
+        assert!(!pool.evict_idle(Duration::from_secs(30)));
+        assert!(pool.evict_idle(Duration::ZERO));
+        assert!(pool.buffers.is_empty());
+        assert_eq!(pool.total_capacity_bytes, 0);
     }
 }

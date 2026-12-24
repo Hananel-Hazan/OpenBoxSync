@@ -770,7 +770,12 @@ impl DaemonController {
             return CoordinatedOutcome::BackgroundCompleted;
         }
         self.set_syncing_phase(true).await;
-        tracing::info!(root_id = root.id, name = %root.name, "running scheduled LowFreqClone local scan");
+        tracing::info!(
+            root_id = root.id,
+            name = %root.name,
+            sync_mode = %root.sync_mode.as_str(),
+            "running scheduled local scan"
+        );
         let ckpt_key = openboxsync_core::reconciler::backup_checkpoint_meta_key(root.id);
         let before_tracked = self
             .store
@@ -794,42 +799,17 @@ impl DaemonController {
         let yielded_for_lower_tier = Arc::new(AtomicBool::new(false));
         let yielded_for_lower_tier_cb = Arc::clone(&yielded_for_lower_tier);
         let yield_probe = openboxsync_core::reconciler::BackupYieldProbe::new(move || {
-            let elapsed = started.elapsed();
-            if elapsed < time_slice {
-                return false;
-            }
-            let now = Utc::now();
-            // 1. Always yield after 1 time-slice when another equal- or higher-priority runnable
-            //    op (`priority <= op_priority`) is waiting (also cleanly ends a lower-tier fairness
-            //    turn after 1 slice when higher-priority work is waiting).
-            if store_for_yield
-                .has_other_runnable_pending_operation(op_id, op_priority, now)
-                .unwrap_or(false)
-            {
-                return true;
-            }
-            // 2. Weighted cross-tier fairness: when running a higher-priority backup root with no
-            //    equal/higher peer waiting, do NOT self-yield at 1 slice; run uninterrupted until
-            //    the tier's bounded streak (`BACKUP_FAIR_STREAK_LIMIT_SLICES` slices) is reached,
-            //    then yield 1 slice directly to any waiting strictly lower-priority backup root so
-            //    lower-priority drives never starve indefinitely.
-            if !is_fair_turn && op_priority < OP_PRIORITY_BACKGROUND_MAX {
-                let lower_yield_after = time_slice.saturating_mul(lower_tier_slices_needed);
-                if elapsed >= lower_yield_after
-                    && store_for_yield
-                        .has_other_runnable_pending_operation_in_range(
-                            op_id,
-                            op_priority + 1,
-                            OP_PRIORITY_BACKGROUND_MAX,
-                            now,
-                        )
-                        .unwrap_or(false)
-                {
-                    yielded_for_lower_tier_cb.store(true, Ordering::Release);
-                    return true;
-                }
-            }
-            false
+            should_yield_low_freq_scan_at_checkpoint(
+                &store_for_yield,
+                op_id,
+                op_priority,
+                started.elapsed(),
+                time_slice,
+                is_fair_turn,
+                lower_tier_slices_needed,
+                &yielded_for_lower_tier_cb,
+                Utc::now(),
+            )
         });
 
         match engine
@@ -1194,6 +1174,7 @@ impl DaemonController {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         guard.remove(&rid);
+                        self.clear_pending_rejection_retry_hold(rid);
                     }
                     {
                         let mut fs = self
@@ -1354,6 +1335,10 @@ impl DaemonController {
                             details_json: None,
                         });
                         let _ = self.store.complete_pending_operation(op.id);
+                        if let Some(rid) = op.sync_root_id {
+                            self.clear_pending_rejection_retry_hold(rid);
+                        }
+                        self.reconcile_alert_incidents().await;
                     }
                 }
                 CoordinatedOutcome::BackgroundTransientErrorWithProgress(err_msg) => {
@@ -2032,6 +2017,69 @@ pub(crate) fn order_due_low_freq_roots_for_enqueue_with_caps(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn should_yield_low_freq_scan_at_checkpoint(
+    store: &StateStore,
+    op_id: i64,
+    op_priority: i32,
+    elapsed: Duration,
+    time_slice: Duration,
+    is_fair_turn: bool,
+    lower_tier_slices_needed: u32,
+    yielded_for_lower_tier: &AtomicBool,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    // 0. Yield cleanly at the next checkpoint whenever strictly higher-priority incremental work
+    //    (watched-folder edits, remote Box events, FUSE dirty flushes, or targeted rejection
+    //    retries at `priority <= OP_PRIORITY_INCREMENTAL_SYNC`) is runnable, so lightweight
+    //    updates never wait behind a 45-minute bulk backup slice.
+    if op_priority > openboxsync_core::db::OP_PRIORITY_INCREMENTAL_SYNC
+        && store
+            .has_other_runnable_pending_operation(
+                op_id,
+                openboxsync_core::db::OP_PRIORITY_INCREMENTAL_SYNC,
+                now,
+            )
+            .unwrap_or(false)
+    {
+        return true;
+    }
+    if elapsed < time_slice {
+        return false;
+    }
+    // 1. Always yield after 1 time-slice when another equal- or higher-priority runnable op
+    //    (`priority <= op_priority`) is waiting (also cleanly ends a lower-tier fairness turn
+    //    after 1 slice when higher-priority work is waiting).
+    if store
+        .has_other_runnable_pending_operation(op_id, op_priority, now)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    // 2. Weighted cross-tier fairness: when running a higher-priority backup root with no
+    //    equal/higher peer waiting, do NOT self-yield at 1 slice; run uninterrupted until the
+    //    tier's bounded streak (`BACKUP_FAIR_STREAK_LIMIT_SLICES` slices) is reached, then yield
+    //    1 slice directly to any waiting strictly lower-priority backup root so lower-priority
+    //    drives never starve indefinitely.
+    if !is_fair_turn && op_priority < OP_PRIORITY_BACKGROUND_MAX {
+        let lower_yield_after = time_slice.saturating_mul(lower_tier_slices_needed);
+        if elapsed >= lower_yield_after
+            && store
+                .has_other_runnable_pending_operation_in_range(
+                    op_id,
+                    op_priority + 1,
+                    OP_PRIORITY_BACKGROUND_MAX,
+                    now,
+                )
+                .unwrap_or(false)
+        {
+            yielded_for_lower_tier.store(true, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod fast_root_priority_tests {
     use super::*;
@@ -2513,5 +2561,84 @@ mod fast_root_priority_tests {
             ranked[0].1, OP_PRIORITY_HEAVY_BACKGROUND,
             "small parent root with large nested OnlineOnly child must stay prioritized as small"
         );
+    }
+
+    #[test]
+    fn test_low_freq_scan_yields_early_at_checkpoint_for_incremental_op_only() {
+        let store = StateStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let make_root = |name: &str| {
+            store
+                .insert_sync_root(&NewSyncRoot {
+                    box_folder_id: format!("box-{name}"),
+                    name: name.to_string(),
+                    sync_mode: SyncMode::BackupUploadOnly,
+                    local_path: format!("/tmp/{name}"),
+                    local_override_path: None,
+                    root_marker_uuid: format!("uuid-{name}"),
+                    expected_mount_point: None,
+                    expected_device_id: None,
+                    enabled: true,
+                })
+                .unwrap()
+        };
+        let r_big = make_root("big_drive");
+        let r_sibling = make_root("sibling_drive");
+        let r_home = make_root("home");
+
+        let store_arc = Arc::new(store);
+        let ops = OperationCoordinator::new(Arc::clone(&store_arc));
+        let op_big = ops
+            .enqueue_low_freq_scan_with_priority(
+                r_big.id,
+                &r_big.name,
+                OP_PRIORITY_HEAVY_BACKGROUND_NORMAL,
+            )
+            .unwrap();
+        let _op_sib = ops
+            .enqueue_low_freq_scan_with_priority(
+                r_sibling.id,
+                &r_sibling.name,
+                OP_PRIORITY_HEAVY_BACKGROUND_NORMAL,
+            )
+            .unwrap();
+        let yielded_lower = AtomicBool::new(false);
+        let slice = Duration::from_secs(45 * 60);
+
+        // Before 45m slice elapses, another equal-tier `LowFreqScan` MUST NOT trigger an early yield.
+        assert!(!should_yield_low_freq_scan_at_checkpoint(
+            &store_arc,
+            op_big.id,
+            op_big.priority,
+            Duration::from_secs(60),
+            slice,
+            false,
+            3,
+            &yielded_lower,
+            now,
+        ));
+
+        // Enqueuing a priority-2 deferred targeted retry / incremental `LocalWatchSync` MUST cause
+        // the next clean checkpoint boundary to yield immediately even at elapsed=60s!
+        let _op_retry = ops
+            .enqueue_local_watch_sync_deferred(
+                r_home.id,
+                vec!["docs/fixed.go".to_string()],
+                false,
+                Some(&r_home.name),
+            )
+            .unwrap();
+        assert!(should_yield_low_freq_scan_at_checkpoint(
+            &store_arc,
+            op_big.id,
+            op_big.priority,
+            Duration::from_secs(60),
+            slice,
+            false,
+            3,
+            &yielded_lower,
+            now,
+        ));
+        assert!(!yielded_lower.load(Ordering::Acquire));
     }
 }
