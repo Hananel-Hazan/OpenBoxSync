@@ -167,6 +167,30 @@ pub struct BoxApiTelemetrySnapshot {
     pub retries_total: u64,
     #[serde(default)]
     pub upload_bytes_total: u64,
+    /// Active adaptive spacing (`ms`) applied to Box upload-creation `POST` endpoints (`0` = unthrottled).
+    #[serde(default)]
+    pub upload_pacing_interval_ms: u64,
+    /// `true` when learned pacing exceeds the single-host ~240/min ceiling (`> 320 ms`),
+    /// indicating another machine or process is sharing the same Box account's upload quota.
+    #[serde(default)]
+    pub upload_pacing_multi_host: bool,
+}
+
+/// Formats active Box adaptive upload pacing for CLI and UI status displays (`None` when unthrottled).
+pub fn format_box_upload_pacing_summary(interval_ms: u64, multi_host: bool) -> Option<String> {
+    if interval_ms == 0 {
+        return None;
+    }
+    let files_per_sec = 1000.0 / (interval_ms as f64);
+    let files_per_min = (60_000.0 / (interval_ms as f64)).round() as u64;
+    let mode = if multi_host {
+        "shared-account / multi-host pacing"
+    } else {
+        "Box upload quota pacing"
+    };
+    Some(format!(
+        "~{files_per_sec:.1} files/s (~{files_per_min}/min, {interval_ms} ms spacing; {mode})"
+    ))
 }
 
 #[derive(Debug, Default)]
@@ -184,6 +208,8 @@ impl BoxApiTelemetry {
             rate_limited_total: self.rate_limited_total.load(Ordering::Relaxed),
             retries_total: self.retries_total.load(Ordering::Relaxed),
             upload_bytes_total: self.upload_bytes_total.load(Ordering::Relaxed),
+            upload_pacing_interval_ms: 0,
+            upload_pacing_multi_host: false,
         }
     }
 }
@@ -1042,9 +1068,35 @@ impl BoxApiClient {
             .set_limits_kbps(max_upload_kbps, max_download_kbps);
     }
 
-    /// Returns a point-in-time snapshot of outgoing request, `429`, and retry counts.
+    /// Returns a lock-free reading of cumulative uploaded bytes observed by this client.
+    pub fn upload_bytes_total(&self) -> u64 {
+        self.telemetry.upload_bytes_total.load(Ordering::Relaxed)
+    }
+
+    /// Returns a point-in-time snapshot of outgoing request, `429`, retry, and active upload pacing state.
     pub fn telemetry_snapshot(&self) -> BoxApiTelemetrySnapshot {
-        self.telemetry.snapshot()
+        self.telemetry_snapshot_at(tokio::time::Instant::now())
+    }
+
+    fn telemetry_snapshot_at(&self, now: tokio::time::Instant) -> BoxApiTelemetrySnapshot {
+        let mut snap = self.telemetry.snapshot();
+        if let Ok(guard) = self.rate_limit_state.lock() {
+            let idle_expired = guard.last_upload_write_request_at.is_some_and(|prev| {
+                now.saturating_duration_since(prev) >= UPLOAD_WRITE_IDLE_RESET_AFTER
+            });
+            if !idle_expired {
+                let effective = guard
+                    .upload_write_min_interval
+                    .max(guard.upload_write_learned_floor)
+                    .min(MAX_UPLOAD_WRITE_MIN_INTERVAL);
+                if !effective.is_zero() {
+                    snap.upload_pacing_interval_ms = effective.as_millis() as u64;
+                    snap.upload_pacing_multi_host =
+                        guard.upload_write_learned_floor > UPLOAD_WRITE_SINGLE_HOST_FLOOR_CEILING;
+                }
+            }
+        }
+        snap
     }
 
     /// Returns the cached Box account single-file upload limit in bytes, if known (`> 0`).
@@ -5130,5 +5182,60 @@ mod tests {
             }) => assert_eq!(code, "item_name_too_long"),
             other => panic!("expected 400 item_name_too_long, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_telemetry_snapshot_reports_upload_pacing_and_formatter() {
+        assert!(format_box_upload_pacing_summary(0, false).is_none());
+        let single_txt = format_box_upload_pacing_summary(260, false).unwrap();
+        assert!(single_txt.contains("260 ms"));
+        assert!(single_txt.contains("Box upload quota pacing"));
+        let multi_txt = format_box_upload_pacing_summary(600, true).unwrap();
+        assert!(multi_txt.contains("600 ms"));
+        assert!(multi_txt.contains("shared-account / multi-host pacing"));
+
+        let client = BoxApiClient::new(
+            Arc::new(StaticTestAuth::new("tok", "tok")),
+            BoxApiConfig::default(),
+        )
+        .unwrap();
+        let initial = client.telemetry_snapshot();
+        assert_eq!(initial.upload_pacing_interval_ms, 0);
+        assert!(!initial.upload_pacing_multi_host);
+
+        let now_secs = chrono::Utc::now().timestamp();
+        assert!(client.restore_upload_write_pacing_snapshot(
+            &UploadWritePacingSnapshot {
+                learned_floor_ms: 280,
+                min_interval_ms: 280,
+                probe_backoff_mult: 1,
+                saved_at_unix_secs: now_secs,
+            },
+            now_secs,
+        ));
+        let single = client.telemetry_snapshot();
+        assert_eq!(single.upload_pacing_interval_ms, 280);
+        assert!(!single.upload_pacing_multi_host);
+
+        assert!(client.restore_upload_write_pacing_snapshot(
+            &UploadWritePacingSnapshot {
+                learned_floor_ms: 580,
+                min_interval_ms: 600,
+                probe_backoff_mult: 2,
+                saved_at_unix_secs: now_secs,
+            },
+            now_secs,
+        ));
+        let multi = client.telemetry_snapshot();
+        assert_eq!(multi.upload_pacing_interval_ms, 600);
+        assert!(multi.upload_pacing_multi_host);
+
+        // Once the clock advances past `UPLOAD_WRITE_IDLE_RESET_AFTER`, telemetry clears pacing
+        // cleanly on every OS regardless of host uptime (including freshly booted Windows CI VMs).
+        let future_now =
+            tokio::time::Instant::now() + UPLOAD_WRITE_IDLE_RESET_AFTER + Duration::from_secs(1);
+        let idle = client.telemetry_snapshot_at(future_now);
+        assert_eq!(idle.upload_pacing_interval_ms, 0);
+        assert!(!idle.upload_pacing_multi_host);
     }
 }

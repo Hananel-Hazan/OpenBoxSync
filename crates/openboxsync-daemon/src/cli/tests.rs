@@ -1103,6 +1103,8 @@ fn test_format_public_root_scan_status_distinguishes_active_partial_and_queued_r
         api_retries_total: None,
         upload_bytes_total: None,
         upload_bytes_per_sec: None,
+        upload_pacing_interval_ms: None,
+        upload_pacing_multi_host: None,
         pause_reason: None,
         alert_email_verified: Some(true),
         open_alert_incidents: 0,

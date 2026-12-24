@@ -386,6 +386,7 @@ fn test_boxpart_path_caps_long_filenames_within_filesystem_name_limit() {
 
 #[test]
 fn test_chunk_buffer_pool_recycles_enforces_byte_cap_and_evicts_when_idle() {
+    let _pool_guard = super::lock_chunk_pool_for_test();
     let _ = clear_chunk_buffer_pool();
     let part_len = 8 * 1024 * 1024;
     let mut buf = take_chunk_buffer_from_pool(part_len);

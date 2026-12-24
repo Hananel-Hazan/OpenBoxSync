@@ -491,10 +491,15 @@ async fn run_ignore_mutation(
     Ok(())
 }
 
-pub async fn run_analyze_root_command(paths: &AppPaths, args: AnalyzeRootArgs) -> Result<()> {
+pub async fn run_analyze_root_command(
+    paths: &AppPaths,
+    system_mode: bool,
+    args: AnalyzeRootArgs,
+) -> Result<()> {
     let sock = paths.socket_path();
     let daemon_live = is_socket_alive(&sock).await;
 
+    let mut offline_store: Option<StateStore> = None;
     let target_root_id: Option<i64> = match args.root.as_deref() {
         None => None,
         Some(raw) => {
@@ -502,8 +507,8 @@ pub async fn run_analyze_root_command(paths: &AppPaths, args: AnalyzeRootArgs) -
             if let Ok(id) = trimmed.parse::<i64>() {
                 Some(id)
             } else {
-                paths.ensure_dirs()?;
-                let store = StateStore::open(&paths.db_path())?;
+                paths.ensure_dirs_for_mode(system_mode)?;
+                let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
                 let target_norm = normalize_lexical_path(Path::new(trimmed));
                 let matched = store
                     .list_sync_roots()?
@@ -515,12 +520,15 @@ pub async fn run_analyze_root_command(paths: &AppPaths, args: AnalyzeRootArgs) -
                     .ok_or_else(|| {
                         anyhow::anyhow!("No configured sync root matches '{trimmed}'")
                     })?;
-                Some(matched.id)
+                let matched_id = matched.id;
+                offline_store = Some(store);
+                Some(matched_id)
             }
         }
     };
 
     let dto = if daemon_live {
+        drop(offline_store);
         match IpcClient::send_with_timeout(
             &sock,
             &IpcRequest::AnalyzeNoisyFolders {
@@ -536,8 +544,13 @@ pub async fn run_analyze_root_command(paths: &AppPaths, args: AnalyzeRootArgs) -
             other => bail!("unexpected IPC response: {other:?}"),
         }
     } else {
-        paths.ensure_dirs()?;
-        let store = StateStore::open(&paths.db_path())?;
+        let store = match offline_store {
+            Some(s) => s,
+            None => {
+                paths.ensure_dirs_for_mode(system_mode)?;
+                StateStore::open_in_app_paths_for_mode(paths, system_mode)?
+            }
+        };
         let candidates = store.analyze_noisy_folders(target_root_id, args.limit.clamp(1, 100))?;
         NoisyFolderAdvisorDto {
             target_root_id,
@@ -548,7 +561,7 @@ pub async fn run_analyze_root_command(paths: &AppPaths, args: AnalyzeRootArgs) -
     if args.json {
         println!("{}", serde_json::to_string_pretty(&dto)?);
     } else {
-        print_noisy_folder_advisor(&dto);
+        print_noisy_folder_advisor(&dto, system_mode);
     }
     Ok(())
 }
@@ -655,15 +668,47 @@ fn print_ignore_test_result(res: &IgnorePathTestResultDto) {
     }
 }
 
-fn print_noisy_folder_advisor(dto: &NoisyFolderAdvisorDto) {
+fn format_advisor_tiny_file_hint(file_count: usize, total_bytes: u64) -> Option<String> {
+    if file_count < 500 {
+        return None;
+    }
+    let avg_bytes = total_bytes / (file_count as u64);
+    if avg_bytes > 256 * 1024 {
+        return None;
+    }
+    // Box caps upload creation at ~240 files/min per account across all machines.
+    let min_mins = (file_count as u64).div_ceil(240);
+    let dur_str = if min_mins >= 60 {
+        format!("~{:.1} hr", min_mins as f64 / 60.0)
+    } else {
+        format!("~{min_mins} min")
+    };
+    Some(format!(
+        "Many small files (avg {}/file) are paced by Box's ~240 uploads/min quota ({dur_str}+ initial upload time at single-host pace).",
+        format_human_bytes(avg_bytes)
+    ))
+}
+
+fn print_noisy_folder_advisor(dto: &NoisyFolderAdvisorDto, system_mode: bool) {
+    let cli_prefix = if system_mode {
+        "openboxsync --system"
+    } else {
+        "openboxsync"
+    };
     println!("OpenBoxSync Heavy & Noisy Folder Advisor ({UNOFFICIAL_NOTICE})");
     if dto.candidates.is_empty() {
         println!("  No heavy or noisy tracked subfolders detected.");
         return;
     }
     for c in &dto.candidates {
+        let avg_suffix = if c.file_count >= 100 {
+            let avg_bytes = c.total_bytes / (c.file_count as u64);
+            format!(", avg {}/file", format_human_bytes(avg_bytes))
+        } else {
+            String::new()
+        };
         println!(
-            "  - [{}] {}: {} ({} files, {} subfolders, {})",
+            "  - [{}] {}: {} ({} files{avg_suffix}, {} subfolders, {})",
             c.root_name,
             c.rel_path,
             c.reason,
@@ -671,19 +716,37 @@ fn print_noisy_folder_advisor(dto: &NoisyFolderAdvisorDto) {
             c.folder_count,
             format_human_bytes(c.total_bytes)
         );
+        if let Some(hint) = format_advisor_tiny_file_hint(c.file_count, c.total_bytes) {
+            println!("      Note: {hint}");
+        }
         if let Some(ref gp) = c.suggested_global_pattern {
-            println!("      Suggested ignore rule: openboxsync ignore add '{gp}'");
+            println!("      Suggested ignore rule: {cli_prefix} ignore add '{gp}'");
         } else {
             println!(
-                "      Suggested folder ignore: openboxsync ignore add '{}' --root-id {}",
+                "      Suggested folder ignore: {cli_prefix} ignore add '{}' --root-id {}",
                 c.suggested_root_pattern, c.sync_root_id
             );
         }
         if c.can_make_online_only {
             println!(
-                "      Or free disk space (0 B): openboxsync make-online-only '{}'",
+                "      Or free disk space (0 B): {cli_prefix} make-online-only '{}'",
                 c.full_local_path
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod advisor_format_tests {
+    use super::format_advisor_tiny_file_hint;
+
+    #[test]
+    fn test_format_advisor_tiny_file_hint_thresholds() {
+        assert!(format_advisor_tiny_file_hint(100, 100 * 1024).is_none());
+        assert!(format_advisor_tiny_file_hint(1_000, 1_000 * 1024 * 1024).is_none());
+        let hint = format_advisor_tiny_file_hint(14_400, 14_400 * 4 * 1024)
+            .expect("expected tiny-file pacing hint for 14,400 x 4 KiB files");
+        assert!(hint.contains("240 uploads/min"));
+        assert!(hint.contains("~1.0 hr"));
     }
 }

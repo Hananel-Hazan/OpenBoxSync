@@ -455,6 +455,19 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                             render_active_transfer_row(ui, state, tr);
                         }
                     }
+                    if let Some(pacing) = status.api_telemetry.as_ref().and_then(|tel| {
+                        openboxsync_core::box_api::format_box_upload_pacing_summary(
+                            tel.upload_pacing_interval_ms,
+                            tel.upload_pacing_multi_host,
+                        )
+                    }) {
+                        ui.add_space(density.row_gap());
+                        ui.label(
+                            egui::RichText::new(format!("Upload pacing: {pacing}"))
+                                .color(palette.text_muted)
+                                .small(),
+                        );
+                    }
                 });
             }
 

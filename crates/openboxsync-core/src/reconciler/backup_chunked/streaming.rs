@@ -109,6 +109,7 @@ impl SyncEngine {
                         tasks: Vec::new(),
                         cursor_after: Some(ctx.planned_ckpt.clone()),
                         fast_actions_in_slice: 0,
+                        fast_uploads_in_slice: 0,
                         force_save: true,
                     },
                     ctx.pass.cancel,
@@ -419,6 +420,7 @@ impl SyncEngine {
                             tasks: Vec::new(),
                             cursor_after: Some(ctx.planned_ckpt.clone()),
                             fast_actions_in_slice: 0,
+                            fast_uploads_in_slice: 0,
                             force_save: true,
                         },
                         ctx.pass.cancel,
@@ -505,6 +507,7 @@ impl SyncEngine {
                             tasks: Vec::new(),
                             cursor_after: Some(ctx.planned_ckpt.clone()),
                             fast_actions_in_slice: 0,
+                            fast_uploads_in_slice: 0,
                             force_save: true,
                         },
                         ctx.pass.cancel,
@@ -790,10 +793,7 @@ impl SyncEngine {
                     pending_small: SmallSubtreeCoalesceBatch::default(),
                     last_unit_heartbeat: std::time::Instant::now(),
                     uploads_at_last_unit_hb: 0,
-                    upload_bytes_at_last_unit_hb: self
-                        .client
-                        .telemetry_snapshot()
-                        .upload_bytes_total,
+                    upload_bytes_at_last_unit_hb: self.client.upload_bytes_total(),
                 },
                 pipeline: BackupHeavyTransferPipeline::new(self, pass, checkpoint.clone()),
                 remaining_delete_budget,
@@ -845,6 +845,9 @@ impl SyncEngine {
                         }
                         Ok(None) => continue,
                         Err(err) => {
+                            ctx.pipeline
+                                .abort_and_flush_best_effort(self, ckpt_key, pass.cancel)
+                                .await;
                             *checkpoint = ctx.pipeline.durable_ckpt().clone();
                             return Err(err);
                         }
@@ -875,6 +878,9 @@ impl SyncEngine {
                             return Ok(report);
                         }
                         Err(err) => {
+                            ctx.pipeline
+                                .abort_and_flush_best_effort(self, ckpt_key, pass.cancel)
+                                .await;
                             *checkpoint = ctx.pipeline.durable_ckpt().clone();
                             return Err(err);
                         }
@@ -937,12 +943,23 @@ impl SyncEngine {
                 }
             }
 
-            if let Some(breaker) = self.flush_coalesced_small_subtrees(&mut ctx, true).await? {
-                ctx.pipeline
-                    .abort_and_flush_best_effort(self, ckpt_key, pass.cancel)
-                    .await;
-                *checkpoint = ctx.pipeline.durable_ckpt().clone();
-                return Ok(breaker);
+            let final_flush_res = self.flush_coalesced_small_subtrees(&mut ctx, true).await;
+            match final_flush_res {
+                Ok(Some(breaker)) => {
+                    ctx.pipeline
+                        .abort_and_flush_best_effort(self, ckpt_key, pass.cancel)
+                        .await;
+                    *checkpoint = ctx.pipeline.durable_ckpt().clone();
+                    return Ok(breaker);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    ctx.pipeline
+                        .abort_and_flush_best_effort(self, ckpt_key, pass.cancel)
+                        .await;
+                    *checkpoint = ctx.pipeline.durable_ckpt().clone();
+                    return Err(err);
+                }
             }
             if let Err(err) = ctx
                 .pipeline
@@ -1055,9 +1072,10 @@ impl SyncEngine {
                 }
             };
 
-            let batch_actions = match &rep {
+            let (batch_actions, batch_uploads) = match &rep {
                 SyncRunReport::Completed {
                     actions_executed,
+                    uploads,
                     uploads_rejected,
                     case_collisions_skipped,
                     ..
@@ -1065,9 +1083,9 @@ impl SyncEngine {
                     if *uploads_rejected > 0 || *case_collisions_skipped > 0 {
                         ctx.stream_state.root_may_have_rejected = true;
                     }
-                    *actions_executed + batch.pre_untracked
+                    (*actions_executed + batch.pre_untracked, *uploads)
                 }
-                SyncRunReport::CircuitBreakerTripped { .. } => 0,
+                SyncRunReport::CircuitBreakerTripped { .. } => (0, 0),
             };
             ctx.stream_state.totals.actions_executed += batch.pre_untracked;
             if let Some(breaker) = ctx.stream_state.totals.add_completed(rep) {
@@ -1106,6 +1124,7 @@ impl SyncEngine {
                         tasks: heavy_sink.tasks,
                         cursor_after: Some(ctx.planned_ckpt.clone()),
                         fast_actions_in_slice: batch_actions,
+                        fast_uploads_in_slice: batch_uploads,
                         force_save,
                     },
                     ctx.pass.cancel,
@@ -1211,8 +1230,7 @@ impl SyncEngine {
             let mut first_window = true;
             let mut flat_last_hb = std::time::Instant::now();
             let mut flat_uploads_at_hb: usize = 0;
-            let mut flat_upload_bytes_at_hb: u64 =
-                self.client.telemetry_snapshot().upload_bytes_total;
+            let mut flat_upload_bytes_at_hb: u64 = self.client.upload_bytes_total();
             loop {
                 check_cancelled(pass.cancel)?;
                 let local_end = window_size.min(remaining_files.len());
@@ -1266,6 +1284,7 @@ impl SyncEngine {
 
                 let mut heavy_sink = DeferredHeavySliceSink::default();
                 let mut fast_actions = 0usize;
+                let mut fast_uploads = 0usize;
                 if !window_local.is_empty()
                     || !window_baseline.is_empty()
                     || window_case_collisions > 0
@@ -1291,8 +1310,11 @@ impl SyncEngine {
                     } = &rep
                     {
                         fast_actions = *actions_executed;
-                        planned_ckpt.active_unit_uploads =
-                            planned_ckpt.active_unit_uploads.saturating_add(*uploads);
+                        fast_uploads = *uploads;
+                        if planned_ckpt.active_unit.is_some() {
+                            planned_ckpt.active_unit_uploads =
+                                planned_ckpt.active_unit_uploads.saturating_add(*uploads);
+                        }
                     }
                     if let Some(breaker) = totals.add_completed(rep) {
                         return Ok(breaker);
@@ -1323,6 +1345,7 @@ impl SyncEngine {
                                 tasks: heavy_sink.tasks,
                                 cursor_after: final_cursor_with_uploads,
                                 fast_actions_in_slice: fast_actions,
+                                fast_uploads_in_slice: fast_uploads,
                                 force_save: final_dir_cursor.is_some(),
                             },
                             pass.cancel,
@@ -1349,6 +1372,7 @@ impl SyncEngine {
                             tasks: heavy_sink.tasks,
                             cursor_after: Some(planned_ckpt.clone()),
                             fast_actions_in_slice: fast_actions,
+                            fast_uploads_in_slice: fast_uploads,
                             force_save: true,
                         },
                         pass.cancel,
@@ -1364,7 +1388,7 @@ impl SyncEngine {
                 if should_emit_upload_heartbeat(uploads_since_hb, hb_elapsed) {
                     let elapsed_secs = hb_elapsed.as_secs_f64().max(0.001);
                     let rate = uploads_since_hb as f64 / elapsed_secs;
-                    let now_upload_bytes = self.client.telemetry_snapshot().upload_bytes_total;
+                    let now_upload_bytes = self.client.upload_bytes_total();
                     let bytes_since_hb =
                         now_upload_bytes.saturating_sub(flat_upload_bytes_at_hb);
                     let mib_rate = (bytes_since_hb as f64 / (1024.0 * 1024.0)) / elapsed_secs;

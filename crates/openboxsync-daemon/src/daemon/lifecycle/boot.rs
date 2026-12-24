@@ -63,6 +63,8 @@ fn publish_system_boot_status(config: &DaemonConfig) {
         api_retries_total: Some(0),
         upload_bytes_total: Some(0),
         upload_bytes_per_sec: None,
+        upload_pacing_interval_ms: None,
+        upload_pacing_multi_host: None,
         warning_categories: None,
         open_alert_incidents_by_kind: prev_pub
             .as_ref()

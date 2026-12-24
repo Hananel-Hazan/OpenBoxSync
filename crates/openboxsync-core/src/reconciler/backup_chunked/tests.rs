@@ -238,11 +238,15 @@ async fn test_backup_heavy_pipeline_db_flush_failure_never_advances_or_saves_che
         started_at: "2026-12-01T00:00:00Z".to_string(),
         ..Default::default()
     };
-    pipeline.pending_slices.push_back(PendingCheckpointSlice {
-        slice_id: 1,
-        cursor_after: advanced_ckpt,
-        remaining_heavy: 1,
-    });
+    pipeline
+        .inline_state_mut()
+        .pending_slices
+        .push_back(PendingCheckpointSlice {
+            slice_id: 1,
+            cursor_after: advanced_ckpt,
+            remaining_heavy: 1,
+            fast_uploads: 0,
+        });
     let tracked = TrackedItem {
         box_id: "file-unflushed-1".to_string(),
         sync_root_id: root.id,
@@ -271,7 +275,7 @@ async fn test_backup_heavy_pipeline_db_flush_failure_never_advances_or_saves_che
         message: "Uploaded beta/big.bin".to_string(),
         details_json: None,
     };
-    pipeline.handle_joined_result(
+    pipeline.handle_joined_result_for_test(
         &engine,
         1,
         Ok(TransferOutcomeKind::UploadedBatched {
@@ -289,7 +293,7 @@ async fn test_backup_heavy_pipeline_db_flush_failure_never_advances_or_saves_che
         .expect_err("DB flush failure must return Err from drain_all");
     assert!(matches!(drain_err, ReconcileError::Db(_)));
     assert!(
-        !pipeline.pending_upload_items.is_empty(),
+        !pipeline.inline_state_mut().pending_upload_items.is_empty(),
         "pending_upload_items must NOT be cleared after a failed SQLite flush"
     );
     assert_eq!(
@@ -375,16 +379,20 @@ async fn test_heavy_pipeline_worker_panic_records_fatal_error_without_hanging() 
         progress: None,
     };
     let mut pipeline = BackupHeavyTransferPipeline::new(&engine, pass, initial_ckpt.clone());
-    pipeline.pending_slices.push_back(PendingCheckpointSlice {
-        slice_id: 1,
-        cursor_after: BackupScanCheckpoint {
-            completed_units: vec!["alpha".to_string(), "beta".to_string()],
-            started_at: "2026-12-01T00:00:00Z".to_string(),
-            ..Default::default()
-        },
-        remaining_heavy: 1,
-    });
-    pipeline.in_flight.spawn(async move {
+    pipeline
+        .inline_state_mut()
+        .pending_slices
+        .push_back(PendingCheckpointSlice {
+            slice_id: 1,
+            cursor_after: BackupScanCheckpoint {
+                completed_units: vec!["alpha".to_string(), "beta".to_string()],
+                started_at: "2026-12-01T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            remaining_heavy: 1,
+            fast_uploads: 0,
+        });
+    pipeline.inline_state_mut().in_flight.spawn(async move {
         panic!("simulated heavy upload worker panic");
     });
 
@@ -401,4 +409,378 @@ async fn test_heavy_pipeline_worker_panic_records_fatal_error_without_hanging() 
         vec!["alpha".to_string()],
         "durable_ckpt must NOT advance past a panicked heavy slice"
     );
+}
+
+#[tokio::test]
+async fn test_backup_heavy_pipeline_pumps_continuously_and_advances_checkpoint_in_background() {
+    use super::checkpoint::MAX_QUEUED_HEAVY_TRANSFERS;
+    use super::context::PipelineEnqueueSlice;
+    use crate::auth::{AuthError, AuthProvider};
+    use crate::box_api::BoxApiConfig;
+    use crate::db::NewSyncRoot;
+    use crate::queue::QueueConfig;
+    use crate::reconciler::executor::DeferredHeavyUploadTask;
+    use async_trait::async_trait;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    struct NoopAuth;
+    #[async_trait]
+    impl AuthProvider for NoopAuth {
+        fn provider_name(&self) -> &'static str {
+            "Noop"
+        }
+        async fn access_token(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+        async fn force_refresh(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    struct CountingUploadResponder {
+        next_id: Arc<AtomicUsize>,
+    }
+
+    impl Respond for CountingUploadResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let n = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = serde_json::json!({
+                "entries": [{
+                    "id": format!("heavy-file-{n}"),
+                    "type": "file",
+                    "name": format!("big_{n:02}.bin"),
+                    "size": 1024,
+                    "sha1": "a".repeat(40),
+                    "etag": "0",
+                    "modified_at": "2026-12-24T00:00:00Z",
+                    "parent": { "id": "0" }
+                }]
+            });
+            ResponseTemplate::new(201).set_body_json(body)
+        }
+    }
+
+    assert_eq!(
+        MAX_QUEUED_HEAVY_TRANSFERS, 32,
+        "heavy backlog queue must remain tightly bounded at 32 items"
+    );
+
+    let server = MockServer::start().await;
+    let uploaded_counter = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(CountingUploadResponder {
+            next_id: Arc::clone(&uploaded_counter),
+        })
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("state.sqlite");
+    let root_dir = tmp.path().join("backup_src");
+    let unit_dir = root_dir.join("unitA");
+    fs::create_dir_all(&unit_dir).unwrap();
+
+    // Create 6 heavy tasks while `heavy_lane_workers = 1` (`max_heavy_spawned = 2`), so 4 tasks
+    // start in `queued_heavy` and MUST be pumped continuously by the background driver without
+    // any further calls to `enqueue_slice` or `drain_all`.
+    let mut tasks = Vec::new();
+    let folder_map = Arc::new(HashMap::from([("unitA".to_string(), "0".to_string())]));
+    let rejected_file_rels = Arc::new(HashSet::new());
+    for i in 1..=6usize {
+        let name = format!("big_{i:02}.bin");
+        let rel_path = format!("unitA/{name}");
+        let full = unit_dir.join(&name);
+        fs::write(&full, vec![b'x'; 1024]).unwrap();
+        tasks.push(DeferredHeavyUploadTask {
+            action: SyncAction::UploadNewFile {
+                local: Box::new(LocalSnapshotEntry {
+                    rel_path,
+                    name,
+                    item_type: ItemType::File,
+                    size: 1024,
+                    mtime_ns: 1_700_000_000_000_000_000,
+                    dev: None,
+                    ino: None,
+                    sha1: None,
+                    remote_name: None,
+                }),
+            },
+            folder_map: Arc::clone(&folder_map),
+            rejected_file_rels: Arc::clone(&rejected_file_rels),
+        });
+    }
+
+    let store = Arc::new(StateStore::open(&db_path).unwrap());
+    let root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "0".to_string(),
+            name: "Backup".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            local_path: root_dir.to_string_lossy().into_owned(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-bg-pump".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+
+    let client = BoxApiClient::new(
+        Arc::new(NoopAuth),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            ..BoxApiConfig::default()
+        },
+    )
+    .unwrap();
+    let qcfg = QueueConfig {
+        heavy_lane_workers: 1,
+        ..QueueConfig::default()
+    };
+    let engine = SyncEngine::new(
+        client,
+        Arc::clone(&store),
+        TwoLaneExecutor::new(qcfg),
+        TransferConfig::default(),
+        ReconcilePolicy::default(),
+    );
+
+    let initial_ckpt = BackupScanCheckpoint {
+        active_unit: Some("unitA".to_string()),
+        active_unit_uploads: 100,
+        started_at: "2026-12-24T00:00:00Z".to_string(),
+        ..Default::default()
+    };
+    let ckpt_key = backup_checkpoint_meta_key(root.id);
+    engine
+        .save_backup_checkpoint(Some(&ckpt_key), &initial_ckpt)
+        .unwrap();
+
+    let base_ignore = IgnoreFilter::default();
+    let pass = BackupPassContext {
+        root: &root,
+        root_dir: &root_dir,
+        trust_inodes: true,
+        base_ignore: &base_ignore,
+        yield_probe: None,
+        cancel: None,
+        progress: None,
+    };
+    let mut pipeline = BackupHeavyTransferPipeline::new(&engine, pass, initial_ckpt);
+    assert!(
+        !pipeline.is_background_active(),
+        "pipeline should stay in zero-overhead inline mode before any heavy slice is queued"
+    );
+
+    let slice1_cursor = BackupScanCheckpoint {
+        active_unit: Some("unitA".to_string()),
+        active_unit_dir_cursor: Some("unitA/sub1".to_string()),
+        active_unit_uploads: 105, // 100 initial + 5 fast uploads
+        started_at: "2026-12-24T00:00:00Z".to_string(),
+        ..Default::default()
+    };
+    pipeline
+        .enqueue_slice(
+            &engine,
+            Some(&ckpt_key),
+            PipelineEnqueueSlice {
+                tasks,
+                cursor_after: Some(slice1_cursor),
+                fast_actions_in_slice: 5,
+                fast_uploads_in_slice: 5,
+                force_save: false,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        pipeline.is_background_active(),
+        "enqueuing heavy work must spawn the continuous background driver"
+    );
+
+    // Do NOT call `enqueue_slice` or `drain_all` (simulating a multi-minute small-file fast-lane
+    // window on the caller task). The background driver must pump all 6 heavy uploads to
+    // completion AND flush `tracked_items` to SQLite autonomously.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let count = store.count_tracked_items_for_root(root.id).unwrap();
+        if count == 6 && uploaded_counter.load(Ordering::SeqCst) == 6 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background heavy pipeline failed to pump all 6 tasks and flush SQLite autonomously (uploaded={}, tracked={})",
+            uploaded_counter.load(Ordering::SeqCst),
+            count
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Drain should cleanly return the pipeline back to inline mode with exact monotonic uploads:
+    // 100 initial + 5 fast + 6 heavy = 111.
+    pipeline
+        .drain_all(&engine, Some(&ckpt_key), None, None)
+        .await
+        .unwrap();
+    assert!(
+        !pipeline.is_background_active(),
+        "drain_all must cleanly reclaim the background driver back to inline mode"
+    );
+    assert_eq!(
+        pipeline.durable_ckpt().active_unit_dir_cursor.as_deref(),
+        Some("unitA/sub1")
+    );
+    assert_eq!(pipeline.durable_ckpt().active_unit_uploads, 111);
+
+    let persisted_raw = store.get_meta(&ckpt_key).unwrap().unwrap();
+    let persisted: BackupScanCheckpoint = serde_json::from_str(&persisted_raw).unwrap();
+    assert_eq!(persisted.active_unit_uploads, 111);
+    assert_eq!(
+        persisted.active_unit_dir_cursor.as_deref(),
+        Some("unitA/sub1")
+    );
+
+    let mut totals = SyncRunTotals::default();
+    let mut saw_rej = false;
+    pipeline.take_totals_into(&mut totals, &mut saw_rej);
+    assert_eq!(totals.uploads, 6);
+    assert!(!saw_rej);
+}
+
+#[tokio::test]
+async fn test_backup_heavy_pipeline_background_drop_cancels_cleanly() {
+    use super::context::PipelineEnqueueSlice;
+    use crate::auth::{AuthError, AuthProvider};
+    use crate::box_api::BoxApiConfig;
+    use crate::db::NewSyncRoot;
+    use crate::queue::QueueConfig;
+    use crate::reconciler::executor::DeferredHeavyUploadTask;
+    use async_trait::async_trait;
+    use std::collections::{HashMap, HashSet};
+    use tempfile::TempDir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct NoopAuth;
+    #[async_trait]
+    impl AuthProvider for NoopAuth {
+        fn provider_name(&self) -> &'static str {
+            "Noop"
+        }
+        async fn access_token(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+        async fn force_refresh(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_delay(Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let root_dir = tmp.path().join("backup_src");
+    fs::create_dir_all(&root_dir).unwrap();
+    let full = root_dir.join("slow.bin");
+    fs::write(&full, vec![b'z'; 512]).unwrap();
+
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "0".to_string(),
+            name: "Backup".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            local_path: root_dir.to_string_lossy().into_owned(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-bg-drop".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+
+    let client = BoxApiClient::new(
+        Arc::new(NoopAuth),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            ..BoxApiConfig::default()
+        },
+    )
+    .unwrap();
+    let engine = SyncEngine::new(
+        client,
+        Arc::clone(&store),
+        TwoLaneExecutor::new(QueueConfig::default()),
+        TransferConfig::default(),
+        ReconcilePolicy::default(),
+    );
+
+    let base_ignore = IgnoreFilter::default();
+    let pass = BackupPassContext {
+        root: &root,
+        root_dir: &root_dir,
+        trust_inodes: true,
+        base_ignore: &base_ignore,
+        yield_probe: None,
+        cancel: None,
+        progress: None,
+    };
+    let mut pipeline =
+        BackupHeavyTransferPipeline::new(&engine, pass, BackupScanCheckpoint::default());
+    let task = DeferredHeavyUploadTask {
+        action: SyncAction::UploadNewFile {
+            local: Box::new(LocalSnapshotEntry {
+                rel_path: "slow.bin".to_string(),
+                name: "slow.bin".to_string(),
+                item_type: ItemType::File,
+                size: 512,
+                mtime_ns: 1_700_000_000_000_000_000,
+                dev: None,
+                ino: None,
+                sha1: None,
+                remote_name: None,
+            }),
+        },
+        folder_map: Arc::new(HashMap::new()),
+        rejected_file_rels: Arc::new(HashSet::new()),
+    };
+    pipeline
+        .enqueue_slice(
+            &engine,
+            None,
+            PipelineEnqueueSlice {
+                tasks: vec![task],
+                cursor_after: None,
+                fast_actions_in_slice: 0,
+                fast_uploads_in_slice: 0,
+                force_save: false,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(pipeline.is_background_active());
+    // Dropping the pipeline mid-flight must cancel and abort cleanly without blocking.
+    drop(pipeline);
+    tokio::time::sleep(Duration::from_millis(20)).await;
 }

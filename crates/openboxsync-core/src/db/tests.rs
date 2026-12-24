@@ -2687,3 +2687,204 @@ fn test_wrapped_backups_cascade_hint_and_legacy_waf_safemap_sweep() {
         .unwrap()
         .is_some());
 }
+
+#[test]
+fn test_analyze_noisy_folders_deep_dominance_drilldown_and_deep_flat_dirs() {
+    let tmp = TempDir::new().unwrap();
+    let store = StateStore::open_in_memory().unwrap();
+    let root_dir = tmp.path().join("backup_disk");
+    fs::create_dir_all(&root_dir).unwrap();
+    let root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "0".to_string(),
+            name: "data0".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            local_path: root_dir.display().to_string(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-deep-adv".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+
+    let now_s = format_utc(Utc::now());
+    let mk_item = |id: String, it: ItemType, rel: String, size: i64| TrackedItem {
+        box_id: id,
+        sync_root_id: root.id,
+        parent_box_id: Some("0".to_string()),
+        item_type: it,
+        name: rel.rsplit('/').next().unwrap_or(&rel).to_string(),
+        rel_path: rel,
+        size,
+        sha1: None,
+        etag: Some("1".to_string()),
+        remote_modified_at: None,
+        local_mtime_ns: Some(1),
+        local_dev: None,
+        local_ino: None,
+        sync_state: SyncState::Synced,
+        last_synced_at: Some(now_s.clone()),
+        updated_at: now_s.clone(),
+        remote_name: None,
+    };
+
+    let mut items = Vec::new();
+    // 1. Deep single-child dominance chain: `git_repo/proj/2025/oi/targets` holds 99% of files & bytes.
+    for (idx, rel) in [
+        "git_repo",
+        "git_repo/proj",
+        "git_repo/proj/2025",
+        "git_repo/proj/2025/oi",
+        "git_repo/proj/2025/oi/targets",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        items.push(mk_item(
+            format!("d-git-{idx}"),
+            ItemType::Folder,
+            rel.to_string(),
+            0,
+        ));
+    }
+    items.push(mk_item(
+        "f-git-readme".to_string(),
+        ItemType::File,
+        "git_repo/proj/README.md".to_string(),
+        200,
+    ));
+    for i in 0..220usize {
+        items.push(mk_item(
+            format!("f-tgt-{i}"),
+            ItemType::File,
+            format!("git_repo/proj/2025/oi/targets/tgt_{i:04}.dat"),
+            4096,
+        ));
+    }
+
+    // 2. Deep custom cache folder (`alice/exp4/seg_cache`) with nested shard subfolders sitting
+    //    alongside a heavy video file so dominance drill-down does NOT collapse `alice/exp4`, yet
+    //    `seg_cache` still surfaces directly with full subtree counts and `suggested_global_pattern: None`.
+    for (idx, rel) in [
+        "alice",
+        "alice/exp4",
+        "alice/exp4/seg_cache",
+        "alice/exp4/seg_cache/shard_01",
+        "alice/exp4/seg_cache/shard_02",
+        "alice/exp4/videos",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        items.push(mk_item(
+            format!("d-alice-{idx}"),
+            ItemType::Folder,
+            rel.to_string(),
+            0,
+        ));
+    }
+    items.push(mk_item(
+        "f-alice-vid".to_string(),
+        ItemType::File,
+        "alice/exp4/videos/session.mp4".to_string(),
+        120 * 1024 * 1024,
+    ));
+    for i in 0..100usize {
+        items.push(mk_item(
+            format!("f-seg-a-{i}"),
+            ItemType::File,
+            format!("alice/exp4/seg_cache/shard_01/mask_{i:04}.png"),
+            2048,
+        ));
+        items.push(mk_item(
+            format!("f-seg-b-{i}"),
+            ItemType::File,
+            format!("alice/exp4/seg_cache/shard_02/mask_{i:04}.png"),
+            2048,
+        ));
+    }
+
+    // 3. Deep flat non-cache folder (`bob/lab/frame_tiles`) with 550 direct files + nested child
+    //    subdir (`25` extra files) beside a heavy archive (`bob/lab/raw.tar`) surfaces directly
+    //    with full subtree counts (`575` files, `1` subfolder).
+    for (idx, rel) in [
+        "bob",
+        "bob/lab",
+        "bob/lab/frame_tiles",
+        "bob/lab/frame_tiles/extra",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        items.push(mk_item(
+            format!("d-bob-{idx}"),
+            ItemType::Folder,
+            rel.to_string(),
+            0,
+        ));
+    }
+    items.push(mk_item(
+        "f-bob-raw".to_string(),
+        ItemType::File,
+        "bob/lab/raw.tar".to_string(),
+        90 * 1024 * 1024,
+    ));
+    for i in 0..550usize {
+        items.push(mk_item(
+            format!("f-tile-{i}"),
+            ItemType::File,
+            format!("bob/lab/frame_tiles/t_{i:04}.bin"),
+            1024,
+        ));
+    }
+    for i in 0..25usize {
+        items.push(mk_item(
+            format!("f-tile-sub-{i}"),
+            ItemType::File,
+            format!("bob/lab/frame_tiles/extra/e_{i:04}.bin"),
+            1024,
+        ));
+    }
+
+    store.bulk_upsert_tracked_items(&items).unwrap();
+
+    let cands = store.analyze_noisy_folders(Some(root.id), 20).unwrap();
+
+    // Deep dominance drilled down all the way to `git_repo/proj/2025/oi/targets` and suppressed
+    // redundant parents `git_repo` and `git_repo/proj`.
+    assert!(
+        cands
+            .iter()
+            .any(|c| c.rel_path == "git_repo/proj/2025/oi/targets" && c.file_count == 220),
+        "expected deep single-child dominance drill-down to git_repo/proj/2025/oi/targets, got: {cands:?}"
+    );
+    assert!(
+        !cands
+            .iter()
+            .any(|c| c.rel_path == "git_repo" || c.rel_path == "git_repo/proj"),
+        "redundant single-child parent buckets should be suppressed once drilled down"
+    );
+
+    // Sharded custom cache folder `alice/exp4/seg_cache` surfaced as BuildOrCacheClutter with
+    // full nested shard counts (`200` files, `2` subfolders) and NO global wildcard!
+    let seg = cands
+        .iter()
+        .find(|c| c.rel_path == "alice/exp4/seg_cache")
+        .expect("expected deep custom cache folder alice/exp4/seg_cache");
+    assert_eq!(seg.kind, NoisyFolderKind::BuildOrCacheClutter);
+    assert_eq!(seg.file_count, 200);
+    assert_eq!(seg.folder_count, 2);
+    assert_eq!(seg.suggested_global_pattern, None);
+    assert_eq!(seg.suggested_root_pattern, "/alice/exp4/seg_cache/");
+
+    // Deep flat non-cache high-file-count folder `bob/lab/frame_tiles` surfaced with full subtree totals!
+    let tiles = cands
+        .iter()
+        .find(|c| c.rel_path == "bob/lab/frame_tiles")
+        .expect("expected deep flat high-file-count folder bob/lab/frame_tiles");
+    assert_eq!(tiles.kind, NoisyFolderKind::HighFileCount);
+    assert_eq!(tiles.file_count, 575);
+    assert_eq!(tiles.folder_count, 1);
+    assert!(tiles.reason.contains("Box upload quota"));
+}

@@ -719,6 +719,10 @@ pub struct SystemBackupPublicStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upload_bytes_per_sec: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_pacing_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_pacing_multi_host: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning_categories: Option<BTreeMap<String, usize>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_alert_incidents_by_kind: Option<BTreeMap<String, usize>>,
@@ -819,16 +823,24 @@ impl SystemBackupPublicStatus {
                 }
                 None => (None, None, None, None),
             };
-        let (api_requests_total, api_rate_limited_total, api_retries_total, upload_bytes_total) =
-            match status.api_telemetry.as_ref() {
-                Some(t) => (
-                    Some(t.requests_total),
-                    Some(t.rate_limited_total),
-                    Some(t.retries_total),
-                    Some(t.upload_bytes_total),
-                ),
-                None => (None, None, None, None),
-            };
+        let (
+            api_requests_total,
+            api_rate_limited_total,
+            api_retries_total,
+            upload_bytes_total,
+            upload_pacing_interval_ms,
+            upload_pacing_multi_host,
+        ) = match status.api_telemetry.as_ref() {
+            Some(t) => (
+                Some(t.requests_total),
+                Some(t.rate_limited_total),
+                Some(t.retries_total),
+                Some(t.upload_bytes_total),
+                (t.upload_pacing_interval_ms > 0).then_some(t.upload_pacing_interval_ms),
+                (t.upload_pacing_interval_ms > 0).then_some(t.upload_pacing_multi_host),
+            ),
+            None => (None, None, None, None, None, None),
+        };
         let mut warning_cat_counts: BTreeMap<String, usize> = BTreeMap::new();
         for w in status
             .warnings
@@ -949,6 +961,8 @@ impl SystemBackupPublicStatus {
             api_retries_total,
             upload_bytes_total,
             upload_bytes_per_sec: None,
+            upload_pacing_interval_ms,
+            upload_pacing_multi_host,
             warning_categories,
             open_alert_incidents_by_kind: None,
             circuit_breaker_root,
@@ -1344,6 +1358,8 @@ mod tests {
                 rate_limited_total: 2,
                 retries_total: 4,
                 upload_bytes_total: 512 * 1024 * 1024,
+                upload_pacing_interval_ms: 580,
+                upload_pacing_multi_host: true,
             }),
             alert_email: None,
             max_upload_size_bytes: Some(50 * 1024 * 1024 * 1024),
@@ -1396,6 +1412,8 @@ mod tests {
         assert_eq!(pub_status.api_requests_total, Some(12_345));
         assert_eq!(pub_status.api_rate_limited_total, Some(2));
         assert_eq!(pub_status.api_retries_total, Some(4));
+        assert_eq!(pub_status.upload_pacing_interval_ms, Some(580));
+        assert_eq!(pub_status.upload_pacing_multi_host, Some(true));
         assert_eq!(
             pub_status.max_upload_size_bytes,
             Some(50 * 1024 * 1024 * 1024)
@@ -1474,6 +1492,8 @@ mod tests {
             api_retries_total: Some(0),
             upload_bytes_total: None,
             upload_bytes_per_sec: None,
+            upload_pacing_interval_ms: None,
+            upload_pacing_multi_host: None,
             warning_categories: None,
             open_alert_incidents_by_kind: None,
             circuit_breaker_root: None,

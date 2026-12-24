@@ -262,7 +262,7 @@ OpenBoxSync evaluates ignore rules identically across local disk sync (`ActiveTw
 # (dry-run by default; never proposes `.env` or secret/credential folders)
 ./OpenBoxSync-x86_64.AppImage ignore audit <ROOT_ID_OR_NAME> --min-files 1000 --apply-gitignored
 
-# Scan local SQLite in < 50 ms to spot heavy, high-file-count, or cache/build subfolders
+# Scan local SQLite in < 50 ms (with deep dominance drill-down & tiny-file pacing hints) to spot heavy, high-file-count, or cache/build subfolders
 ./OpenBoxSync-x86_64.AppImage analyze-root [<ROOT_ID_OR_PATH>] [--limit 20] [--json]
 ```
 

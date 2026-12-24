@@ -66,6 +66,14 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
             pub_status.api_retries_total.unwrap_or(0)
         );
     }
+    if let Some(pacing) = pub_status.upload_pacing_interval_ms.and_then(|ms| {
+        openboxsync_core::box_api::format_box_upload_pacing_summary(
+            ms,
+            pub_status.upload_pacing_multi_host.unwrap_or(false),
+        )
+    }) {
+        println!("  Upload Pacing:    {pacing}");
+    }
     if let Some(max_bytes) = pub_status.max_upload_size_bytes.filter(|&b| b > 0) {
         println!(
             "  Box Upload Cap:   {}",
@@ -581,6 +589,12 @@ pub fn print_status(status: &DaemonStatus) {
                 "  Box API Calls:    requests={}, 429s={}, retries={}",
                 tel.requests_total, tel.rate_limited_total, tel.retries_total
             );
+        }
+        if let Some(pacing) = openboxsync_core::box_api::format_box_upload_pacing_summary(
+            tel.upload_pacing_interval_ms,
+            tel.upload_pacing_multi_host,
+        ) {
+            println!("  Upload Pacing:    {pacing}");
         }
     }
     if let Some(max_bytes) = status.max_upload_size_bytes.filter(|&b| b > 0) {

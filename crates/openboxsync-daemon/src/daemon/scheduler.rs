@@ -796,6 +796,12 @@ impl DaemonController {
                 fs.remaining_slices_before_lower_tier_yield(),
             )
         };
+        let is_auto_promoted_normal = op_priority == OP_PRIORITY_HEAVY_BACKGROUND
+            && self
+                .store
+                .get_root_scan_priority(root.id)
+                .unwrap_or(RootScanPriority::Normal)
+                == RootScanPriority::Normal;
         let yielded_for_lower_tier = Arc::new(AtomicBool::new(false));
         let yielded_for_lower_tier_cb = Arc::clone(&yielded_for_lower_tier);
         let yield_probe = openboxsync_core::reconciler::BackupYieldProbe::new(move || {
@@ -803,6 +809,7 @@ impl DaemonController {
                 &store_for_yield,
                 op_id,
                 op_priority,
+                is_auto_promoted_normal,
                 started.elapsed(),
                 time_slice,
                 is_fair_turn,
@@ -1187,7 +1194,19 @@ impl DaemonController {
                     self.reconcile_alert_incidents().await;
                 }
                 CoordinatedOutcome::BackgroundYieldedAtCheckpoint => {
-                    let _ = self.store.rotate_pending_operation_to_tail(op.id);
+                    let demoted_prio = demoted_yield_priority_for_op(&self.store, &op);
+                    if let Some(new_prio) = demoted_prio {
+                        tracing::info!(
+                            op_id = op.id,
+                            root_id = ?op.sync_root_id,
+                            from_priority = op.priority,
+                            to_priority = new_prio,
+                            "demoting yielded backup root back to configured bulk priority tier"
+                        );
+                    }
+                    let _ = self
+                        .store
+                        .rotate_pending_operation_to_tail_with_priority(op.id, demoted_prio);
                     let _ = self.ops.finish_active(op.id);
                     if let Some(rid) = op.sync_root_id {
                         {
@@ -1199,6 +1218,8 @@ impl DaemonController {
                         }
                         self.clear_persistent_sync_failure(Some(rid)).await;
                     }
+                    // Always account fairness streaks against `op.priority` (the tier at which
+                    // this slice actually executed), never the post-yield demoted priority.
                     let has_waiting_lower = op.op_kind == "low_freq_scan"
                         && op.priority < OP_PRIORITY_BACKGROUND_MAX
                         && self
@@ -1220,7 +1241,10 @@ impl DaemonController {
                     self.reconcile_alert_incidents().await;
                 }
                 CoordinatedOutcome::BackgroundYieldedForLowerTier { min_priority } => {
-                    let _ = self.store.rotate_pending_operation_to_tail(op.id);
+                    let demoted_prio = demoted_yield_priority_for_op(&self.store, &op);
+                    let _ = self
+                        .store
+                        .rotate_pending_operation_to_tail_with_priority(op.id, demoted_prio);
                     let _ = self.ops.finish_active(op.id);
                     if let Some(rid) = op.sync_root_id {
                         {
@@ -1940,6 +1964,34 @@ pub(crate) fn order_due_low_freq_roots_for_enqueue(
     )
 }
 
+pub(crate) fn demoted_yield_priority_for_op(
+    store: &StateStore,
+    op: &openboxsync_core::db::PendingOperation,
+) -> Option<i32> {
+    if op.op_kind != "low_freq_scan" || op.priority >= OP_PRIORITY_HEAVY_BACKGROUND_LOW {
+        return None;
+    }
+    let root_id = op.sync_root_id?;
+    let user_prio = store
+        .get_root_scan_priority(root_id)
+        .unwrap_or(RootScanPriority::Normal);
+    match user_prio {
+        RootScanPriority::High => None,
+        RootScanPriority::Low => Some(OP_PRIORITY_HEAVY_BACKGROUND_LOW),
+        RootScanPriority::Normal => {
+            if op.priority != OP_PRIORITY_HEAVY_BACKGROUND {
+                return None;
+            }
+            let ckpt_key = openboxsync_core::reconciler::backup_checkpoint_meta_key(root_id);
+            if store.get_meta(&ckpt_key).ok().flatten().is_some() {
+                Some(OP_PRIORITY_HEAVY_BACKGROUND_NORMAL)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 pub(crate) fn order_due_low_freq_roots_for_enqueue_with_caps(
     store: &StateStore,
     roots: Vec<SyncRoot>,
@@ -1950,6 +2002,7 @@ pub(crate) fn order_due_low_freq_roots_for_enqueue_with_caps(
         root: SyncRoot,
         op_priority: i32,
         is_small_uncompleted: bool,
+        is_caught_up_daily_refresh: bool,
         estimated_entries: usize,
         tracked_items: i64,
         last_scan_sort: String,
@@ -1965,7 +2018,13 @@ pub(crate) fn order_due_low_freq_roots_for_enqueue_with_caps(
             .unwrap_or(RootScanPriority::Normal);
         let tracked_items = store.count_tracked_items_for_root(root.id).unwrap_or(0);
         let uncompleted = root.last_full_scan_at.is_none();
-        let (hit_cap, estimated_entries) = if uncompleted {
+        let has_active_checkpoint = if user_prio == RootScanPriority::Normal {
+            let ckpt_key = openboxsync_core::reconciler::backup_checkpoint_meta_key(root.id);
+            store.get_meta(&ckpt_key).ok().flatten().is_some()
+        } else {
+            false
+        };
+        let (hit_cap, estimated_entries) = if uncompleted && !has_active_checkpoint {
             let eff_path = effective_sync_root_path(&root);
             let skip_paths = compute_nested_root_skip_paths(&root, &all_roots);
             quick_estimate_root_entries(
@@ -1978,12 +2037,23 @@ pub(crate) fn order_due_low_freq_roots_for_enqueue_with_caps(
         } else {
             (true, usize::MAX)
         };
-        let is_small_uncompleted = uncompleted && !hit_cap;
+        let is_small_uncompleted = uncompleted && !has_active_checkpoint && !hit_cap;
+        let sort_estimated_entries = if is_small_uncompleted {
+            estimated_entries
+        } else {
+            usize::MAX
+        };
+        // Only auto-promote caught-up `BackupUploadOnly` roots (which support mid-scan checkpoint
+        // yields and automatic self-demotion if a large new delta arrives).
+        let is_caught_up_daily_refresh = user_prio == RootScanPriority::Normal
+            && root.sync_mode == SyncMode::BackupUploadOnly
+            && !uncompleted
+            && !has_active_checkpoint;
         let op_priority = match user_prio {
             RootScanPriority::High => OP_PRIORITY_HEAVY_BACKGROUND,
             RootScanPriority::Low => OP_PRIORITY_HEAVY_BACKGROUND_LOW,
             RootScanPriority::Normal => {
-                if is_small_uncompleted {
+                if is_small_uncompleted || is_caught_up_daily_refresh {
                     OP_PRIORITY_HEAVY_BACKGROUND
                 } else {
                     OP_PRIORITY_HEAVY_BACKGROUND_NORMAL
@@ -1995,7 +2065,8 @@ pub(crate) fn order_due_low_freq_roots_for_enqueue_with_caps(
             root,
             op_priority,
             is_small_uncompleted,
-            estimated_entries,
+            is_caught_up_daily_refresh,
+            estimated_entries: sort_estimated_entries,
             tracked_items,
             last_scan_sort,
         });
@@ -2005,8 +2076,22 @@ pub(crate) fn order_due_low_freq_roots_for_enqueue_with_caps(
         a.op_priority
             .cmp(&b.op_priority)
             .then_with(|| b.is_small_uncompleted.cmp(&a.is_small_uncompleted))
+            .then_with(|| {
+                a.is_caught_up_daily_refresh
+                    .cmp(&b.is_caught_up_daily_refresh)
+            })
             .then_with(|| a.estimated_entries.cmp(&b.estimated_entries))
-            .then_with(|| b.tracked_items.cmp(&a.tracked_items))
+            .then_with(|| {
+                if a.is_caught_up_daily_refresh && b.is_caught_up_daily_refresh {
+                    // For caught-up daily refreshes, finish smaller roots (e.g. `/etc`) before
+                    // larger roots (e.g. `/home` or archive drives).
+                    a.tracked_items.cmp(&b.tracked_items)
+                } else {
+                    // For unfinished bulk drives, prefer resuming a partially-synced root before
+                    // starting an untouched root.
+                    b.tracked_items.cmp(&a.tracked_items)
+                }
+            })
             .then_with(|| a.last_scan_sort.cmp(&b.last_scan_sort))
             .then_with(|| a.root.id.cmp(&b.root.id))
     });
@@ -2022,6 +2107,7 @@ fn should_yield_low_freq_scan_at_checkpoint(
     store: &StateStore,
     op_id: i64,
     op_priority: i32,
+    is_auto_promoted_normal: bool,
     elapsed: Duration,
     time_slice: Duration,
     is_fair_turn: bool,
@@ -2049,9 +2135,17 @@ fn should_yield_low_freq_scan_at_checkpoint(
     }
     // 1. Always yield after 1 time-slice when another equal- or higher-priority runnable op
     //    (`priority <= op_priority`) is waiting (also cleanly ends a lower-tier fairness turn
-    //    after 1 slice when higher-priority work is waiting).
+    //    after 1 slice when higher-priority work is waiting). For auto-promoted `Normal` roots
+    //    running in tier 3, also yield after 1 slice whenever another `Normal` (`priority <= 4`)
+    //    root is waiting so a huge unexpected delta self-demotes into fair round-robin at 45m
+    //    instead of holding 3 slices (`2h15m`).
+    let peer_yield_max_priority = if is_auto_promoted_normal {
+        op_priority.max(OP_PRIORITY_HEAVY_BACKGROUND_NORMAL)
+    } else {
+        op_priority
+    };
     if store
-        .has_other_runnable_pending_operation(op_id, op_priority, now)
+        .has_other_runnable_pending_operation(op_id, peer_yield_max_priority, now)
         .unwrap_or(false)
     {
         return true;
@@ -2610,6 +2704,7 @@ mod fast_root_priority_tests {
             &store_arc,
             op_big.id,
             op_big.priority,
+            false,
             Duration::from_secs(60),
             slice,
             false,
@@ -2632,6 +2727,7 @@ mod fast_root_priority_tests {
             &store_arc,
             op_big.id,
             op_big.priority,
+            false,
             Duration::from_secs(60),
             slice,
             false,
@@ -2640,5 +2736,310 @@ mod fast_root_priority_tests {
             now,
         ));
         assert!(!yielded_lower.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_caught_up_normal_roots_auto_prioritize_and_self_demote_on_checkpoint_yield() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+
+        let mk_root = |name: &str, file_count: usize| -> SyncRoot {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 0..file_count {
+                std::fs::write(dir.join(format!("f_{i}.dat")), b"x").unwrap();
+            }
+            store
+                .insert_sync_root(&NewSyncRoot {
+                    box_folder_id: format!("box-{name}"),
+                    name: name.to_string(),
+                    sync_mode: SyncMode::BackupUploadOnly,
+                    local_path: dir.to_string_lossy().into_owned(),
+                    local_override_path: None,
+                    root_marker_uuid: format!("uuid-{name}"),
+                    expected_mount_point: None,
+                    expected_device_id: None,
+                    enabled: true,
+                })
+                .unwrap()
+        };
+
+        let r_high = mk_root("pinned_high", 20);
+        let r_etc_caught_up = mk_root("etc", 20);
+        let r_home_caught_up = mk_root("home", 20);
+        let r_home_with_ckpt = mk_root("home_huge_delta", 20);
+        let r_big_initial = mk_root("data1", 20);
+        let r_low_caught_up = mk_root("archive_low", 20);
+
+        store
+            .set_root_scan_priority(r_high.id, RootScanPriority::High)
+            .unwrap();
+        store
+            .set_root_scan_priority(r_low_caught_up.id, RootScanPriority::Low)
+            .unwrap();
+
+        let past = Utc::now() - chrono::Duration::days(1);
+        for rid in [
+            r_high.id,
+            r_etc_caught_up.id,
+            r_home_caught_up.id,
+            r_home_with_ckpt.id,
+            r_low_caught_up.id,
+        ] {
+            store.update_sync_root_last_full_scan(rid, past).unwrap();
+        }
+        // Seed tracked_items so `etc` (1 tracked) < `home` (3 tracked).
+        let now = format_utc(Utc::now());
+        let seed_tracked = |root_id: i64, n: usize| {
+            for i in 0..n {
+                store
+                    .upsert_tracked_item(&TrackedItem {
+                        box_id: format!("f-{root_id}-{i}"),
+                        sync_root_id: root_id,
+                        parent_box_id: Some("0".to_string()),
+                        item_type: ItemType::File,
+                        rel_path: format!("f_{i}.dat"),
+                        name: format!("f_{i}.dat"),
+                        size: 1,
+                        sha1: None,
+                        etag: Some("1".to_string()),
+                        remote_modified_at: Some(now.clone()),
+                        local_mtime_ns: None,
+                        local_dev: None,
+                        local_ino: None,
+                        sync_state: SyncState::Synced,
+                        last_synced_at: Some(now.clone()),
+                        updated_at: now.clone(),
+                        remote_name: None,
+                    })
+                    .unwrap();
+            }
+        };
+        seed_tracked(r_etc_caught_up.id, 1);
+        seed_tracked(r_home_caught_up.id, 3);
+        seed_tracked(r_home_with_ckpt.id, 2);
+        // Active backup checkpoint on `home_huge_delta` keeps it in the normal bulk tier (4).
+        store
+            .set_meta(
+                &openboxsync_core::reconciler::backup_checkpoint_meta_key(r_home_with_ckpt.id),
+                r#"{"completed_units":["a"]}"#,
+            )
+            .unwrap();
+
+        let refreshed: Vec<SyncRoot> = [
+            r_low_caught_up.id,
+            r_big_initial.id,
+            r_home_with_ckpt.id,
+            r_home_caught_up.id,
+            r_etc_caught_up.id,
+            r_high.id,
+        ]
+        .into_iter()
+        .map(|id| store.get_sync_root(id).unwrap().unwrap())
+        .collect();
+
+        // Use entry_cap=5 so `data1` (20 files) is treated as a large unfinished initial drive.
+        let ordered = order_due_low_freq_roots_for_enqueue_with_caps(
+            &store,
+            refreshed,
+            5,
+            Duration::from_secs(5),
+        );
+        let summary: Vec<(String, i32)> = ordered
+            .iter()
+            .map(|(r, prio)| (r.name.clone(), *prio))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("pinned_high".to_string(), OP_PRIORITY_HEAVY_BACKGROUND),
+                ("etc".to_string(), OP_PRIORITY_HEAVY_BACKGROUND),
+                ("home".to_string(), OP_PRIORITY_HEAVY_BACKGROUND),
+                (
+                    "home_huge_delta".to_string(),
+                    OP_PRIORITY_HEAVY_BACKGROUND_NORMAL
+                ),
+                ("data1".to_string(), OP_PRIORITY_HEAVY_BACKGROUND_NORMAL),
+                ("archive_low".to_string(), OP_PRIORITY_HEAVY_BACKGROUND_LOW),
+            ]
+        );
+
+        // Self-demotion check: if a promoted `Normal` root (`home`) hits a checkpoint yield and
+        // now has an active backup checkpoint, `demoted_yield_priority_for_op` demotes it to
+        // `OP_PRIORITY_HEAVY_BACKGROUND_NORMAL` (4) and `rotate_pending_operation_to_tail_with_priority`
+        // persists the demotion atomically, while explicit `High` stays at `3`.
+        let store_arc = Arc::new(store);
+        let ops = OperationCoordinator::new(Arc::clone(&store_arc));
+        let op_home = ops
+            .enqueue_low_freq_scan_with_priority(
+                r_home_caught_up.id,
+                "home",
+                OP_PRIORITY_HEAVY_BACKGROUND,
+            )
+            .unwrap();
+        let op_high = ops
+            .enqueue_low_freq_scan_with_priority(
+                r_high.id,
+                "pinned_high",
+                OP_PRIORITY_HEAVY_BACKGROUND,
+            )
+            .unwrap();
+
+        // Without checkpoint, neither demotes.
+        assert_eq!(demoted_yield_priority_for_op(&store_arc, &op_home), None);
+        assert_eq!(demoted_yield_priority_for_op(&store_arc, &op_high), None);
+
+        // Save checkpoints on both -> only the Normal root self-demotes!
+        store_arc
+            .set_meta(
+                &openboxsync_core::reconciler::backup_checkpoint_meta_key(r_home_caught_up.id),
+                r#"{"completed_units":["u1"]}"#,
+            )
+            .unwrap();
+        store_arc
+            .set_meta(
+                &openboxsync_core::reconciler::backup_checkpoint_meta_key(r_high.id),
+                r#"{"completed_units":["u1"]}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            demoted_yield_priority_for_op(&store_arc, &op_home),
+            Some(OP_PRIORITY_HEAVY_BACKGROUND_NORMAL)
+        );
+        assert_eq!(demoted_yield_priority_for_op(&store_arc, &op_high), None);
+
+        // Atomically rotate `op_home` with demoted priority and verify claimed priority is 4.
+        let claimed_home = store_arc
+            .claim_next_pending_operation(OP_PRIORITY_BACKGROUND_MAX, Utc::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed_home.sync_root_id, Some(r_home_caught_up.id));
+        assert!(store_arc
+            .rotate_pending_operation_to_tail_with_priority(
+                claimed_home.id,
+                Some(OP_PRIORITY_HEAVY_BACKGROUND_NORMAL),
+            )
+            .unwrap());
+
+        // `pinned_high` (priority 3) must now be claimed ahead of demoted `home` (priority 4).
+        let next_1 = store_arc
+            .claim_next_pending_operation(OP_PRIORITY_BACKGROUND_MAX, Utc::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_1.sync_root_id, Some(r_high.id));
+        assert_eq!(next_1.priority, OP_PRIORITY_HEAVY_BACKGROUND);
+        let next_2 = store_arc
+            .claim_next_pending_operation(OP_PRIORITY_BACKGROUND_MAX, Utc::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(next_2.sync_root_id, Some(r_home_caught_up.id));
+        assert_eq!(next_2.priority, OP_PRIORITY_HEAVY_BACKGROUND_NORMAL);
+
+        // Uncompleted small-entry-count drive with an active checkpoint must NOT ping-pong back to
+        // priority 3; caught-up `LowFreqClone` stays at priority 4; and an auto-promoted Normal
+        // root yields at 1 time-slice (45m) when a priority-4 drive is waiting.
+        let small_videos_dir = tmp.path().join("small_videos");
+        std::fs::create_dir_all(&small_videos_dir).unwrap();
+        std::fs::write(small_videos_dir.join("big.mkv"), b"v").unwrap();
+        let r_small_ckpt = store_arc
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "box-small-ckpt".to_string(),
+                name: "small_videos".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: small_videos_dir.to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-small-ckpt".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        store_arc
+            .set_meta(
+                &openboxsync_core::reconciler::backup_checkpoint_meta_key(r_small_ckpt.id),
+                r#"{"completed_units":[]}"#,
+            )
+            .unwrap();
+        let lfc_dir = tmp.path().join("lfc_caught_up");
+        std::fs::create_dir_all(&lfc_dir).unwrap();
+        let r_lfc = store_arc
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "box-lfc".to_string(),
+                name: "lfc_caught_up".to_string(),
+                sync_mode: SyncMode::LowFreqClone,
+                local_path: lfc_dir.to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-lfc".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        store_arc
+            .update_sync_root_last_full_scan(r_lfc.id, past)
+            .unwrap();
+        let r_lfc_ref = store_arc.get_sync_root(r_lfc.id).unwrap().unwrap();
+        let extra_ranked = order_due_low_freq_roots_for_enqueue_with_caps(
+            &store_arc,
+            vec![r_small_ckpt.clone(), r_lfc_ref],
+            100,
+            Duration::from_secs(5),
+        );
+        for (_, prio) in &extra_ranked {
+            assert_eq!(*prio, OP_PRIORITY_HEAVY_BACKGROUND_NORMAL);
+        }
+
+        // Mid-run user downgrade to `Low` demotes cleanly on yield.
+        let op_downgraded = ops
+            .enqueue_low_freq_scan_with_priority(
+                r_small_ckpt.id,
+                "small_videos",
+                OP_PRIORITY_HEAVY_BACKGROUND,
+            )
+            .unwrap();
+        store_arc
+            .set_root_scan_priority(r_small_ckpt.id, RootScanPriority::Low)
+            .unwrap();
+        assert_eq!(
+            demoted_yield_priority_for_op(&store_arc, &op_downgraded),
+            Some(OP_PRIORITY_HEAVY_BACKGROUND_LOW)
+        );
+
+        // Auto-promoted Normal root in tier 3 yields after 1 time-slice when a priority-4 op waits,
+        // whereas explicit High does not yield until the lower-tier streak fires.
+        let op_waiting_norm = ops
+            .enqueue_low_freq_scan_with_priority(
+                r_big_initial.id,
+                "data1",
+                OP_PRIORITY_HEAVY_BACKGROUND_NORMAL,
+            )
+            .unwrap();
+        let _ = op_waiting_norm;
+        let yielded_lower = AtomicBool::new(false);
+        let slice = Duration::from_secs(45 * 60);
+        assert!(should_yield_low_freq_scan_at_checkpoint(
+            &store_arc,
+            op_downgraded.id,
+            OP_PRIORITY_HEAVY_BACKGROUND,
+            true,
+            slice,
+            slice,
+            false,
+            3,
+            &yielded_lower,
+            Utc::now(),
+        ));
+        assert!(!should_yield_low_freq_scan_at_checkpoint(
+            &store_arc,
+            op_downgraded.id,
+            OP_PRIORITY_HEAVY_BACKGROUND,
+            false,
+            slice,
+            slice,
+            false,
+            3,
+            &yielded_lower,
+            Utc::now(),
+        ));
     }
 }

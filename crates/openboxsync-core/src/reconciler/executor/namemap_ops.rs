@@ -304,11 +304,179 @@ impl DirtyNameMapTracker {
     }
 }
 
+/// Persists `dirty_parents` to SQLite crash-recovery metadata first, synchronizes each Box
+/// folder's `.openboxsync-namemap.json` sidecar against current SQLite `tracked_items`, and
+/// clears flushed parents. Returns the number of `NameConflict` rejections recorded when a
+/// colliding local file or non-sidecar remote Box item prevents sidecar update.
+pub(in crate::reconciler) async fn flush_dirty_namemap_parents_with_handles(
+    store: &StateStore,
+    client: &BoxApiClient,
+    root_id: i64,
+    root_dir: &Path,
+    dirty_parents: BTreeMap<String, String>,
+    cancel: Option<&CancelSignal>,
+) -> Result<usize, ReconcileError> {
+    Box::pin(async move {
+        if dirty_parents.is_empty() {
+            return Ok(0);
+        }
+        let pairs: Vec<(String, String)> = dirty_parents
+            .iter()
+            .map(|(pid, rel)| (pid.clone(), rel.clone()))
+            .collect();
+        record_pending_namemap_parents(store, root_id, &pairs)?;
+
+        let mut sidecar_rejections = 0usize;
+        for (parent_box_id, fallback_parent_rel) in dirty_parents {
+            check_cancelled(cancel)?;
+            let parent_rel_path = if fallback_parent_rel.is_empty() {
+                fallback_parent_rel
+            } else {
+                store
+                    .get_tracked_item_by_box_id(&parent_box_id)?
+                    .map(|t| t.rel_path)
+                    .unwrap_or(fallback_parent_rel)
+            };
+            let sidecar_rel = if parent_rel_path.is_empty() {
+                BACKUP_NAMEMAP_FILENAME.to_string()
+            } else {
+                format!("{parent_rel_path}/{BACKUP_NAMEMAP_FILENAME}")
+            };
+            let expected = build_expected_namemap_entries(store, root_id, &parent_box_id)?;
+            let parent_local_dir = if parent_rel_path.is_empty() {
+                root_dir.to_path_buf()
+            } else {
+                rel_path_to_local_path(root_dir, &parent_rel_path)
+            };
+            match sync_box_folder_namemap(
+                client,
+                &parent_box_id,
+                Some(&parent_local_dir),
+                &parent_rel_path,
+                &expected,
+                cancel,
+            )
+            .await
+            {
+                Ok(_) => {
+                    clear_pending_namemap_parents(
+                        store,
+                        root_id,
+                        std::slice::from_ref(&parent_box_id),
+                    )?;
+                    let _ = store.delete_rejected_upload(root_id, &sidecar_rel);
+                }
+                Err(SafeNameMapError::Cancelled) => return Err(ReconcileError::Cancelled),
+                Err(SafeNameMapError::Api(BoxApiError::NotFound(_))) => {
+                    // Parent Box folder was deleted concurrently; clear pending entry cleanly.
+                    clear_pending_namemap_parents(
+                        store,
+                        root_id,
+                        std::slice::from_ref(&parent_box_id),
+                    )?;
+                    let _ = store.delete_rejected_upload(root_id, &sidecar_rel);
+                }
+                Err(SafeNameMapError::LocalSidecarCollision {
+                    dir_rel,
+                    colliding_name,
+                }) => {
+                    let collision_rel = if dir_rel.is_empty() {
+                        colliding_name
+                    } else {
+                        format!("{dir_rel}/{colliding_name}")
+                    };
+                    let local_sidecar = rel_path_to_local_path(root_dir, &collision_rel);
+                    let (item_type, size, mtime_ns) =
+                        fs::symlink_metadata(to_os_fs_path(&local_sidecar))
+                            .ok()
+                            .map(|m| {
+                                let is_dir = m.is_dir();
+                                (
+                                    if is_dir {
+                                        ItemType::Folder
+                                    } else {
+                                        ItemType::File
+                                    },
+                                    if is_dir { 0 } else { m.len() },
+                                    metadata_mtime_ns(&m).unwrap_or(0),
+                                )
+                            })
+                            .unwrap_or((ItemType::File, 0, 0));
+                    let warn_msg = reserved_namemap_conflict_message(&collision_rel);
+                    record_upload_rejection(
+                        store,
+                        root_id,
+                        &collision_rel,
+                        item_type,
+                        size,
+                        mtime_ns,
+                        UploadRejectionReason::NameConflict,
+                        "name_conflict",
+                        &warn_msg,
+                    )?;
+                    sidecar_rejections += 1;
+                }
+                Err(SafeNameMapError::RemoteNonSidecarCollision { folder_id, detail }) => {
+                    if expected.is_empty() {
+                        // OpenBoxSync no longer needs a sidecar in this folder; stop retrying
+                        // while leaving the user's pre-existing Box file completely untouched.
+                        clear_pending_namemap_parents(
+                            store,
+                            root_id,
+                            std::slice::from_ref(&parent_box_id),
+                        )?;
+                        let _ = store.delete_rejected_upload(root_id, &sidecar_rel);
+                    } else {
+                        let warn_msg = format!(
+                            "Cannot write OpenBoxSync name-map sidecar '{sidecar_rel}' in Box folder '{folder_id}': existing Box item is not a valid OpenBoxSync name map ({detail}); refusing to overwrite."
+                        );
+                        record_upload_rejection(
+                            store,
+                            root_id,
+                            &sidecar_rel,
+                            ItemType::File,
+                            0,
+                            0,
+                            UploadRejectionReason::NameConflict,
+                            "name_conflict",
+                            &warn_msg,
+                        )?;
+                        sidecar_rejections += 1;
+                    }
+                }
+                Err(SafeNameMapError::Api(BoxApiError::Forbidden { message, .. })) => {
+                    let warn_msg = format!(
+                        "Cannot update OpenBoxSync name-map sidecar '{sidecar_rel}': Box folder is read-only (HTTP 403: {message})."
+                    );
+                    let _ = store.log_activity(&NewActivityEntry {
+                        level: ActivityLevel::Warn,
+                        category: "upload_rejected".to_string(),
+                        sync_root_id: Some(root_id),
+                        box_id: Some(parent_box_id.clone()),
+                        rel_path: Some(sidecar_rel),
+                        message: warn_msg,
+                        details_json: None,
+                    });
+                    clear_pending_namemap_parents(
+                        store,
+                        root_id,
+                        std::slice::from_ref(&parent_box_id),
+                    )?;
+                }
+                Err(SafeNameMapError::Api(err)) => return Err(ReconcileError::Api(err)),
+                Err(SafeNameMapError::Db(err)) => return Err(ReconcileError::Db(err)),
+                Err(SafeNameMapError::Io(err)) => return Err(ReconcileError::Io(err)),
+                Err(SafeNameMapError::InvalidManifest(msg)) => {
+                    return Err(ReconcileError::Io(io::Error::other(msg)));
+                }
+            }
+        }
+        Ok(sidecar_rejections)
+    })
+    .await
+}
+
 impl SyncEngine {
-    /// Persists `dirty_parents` to SQLite crash-recovery metadata first, synchronizes each Box
-    /// folder's `.openboxsync-namemap.json` sidecar against current SQLite `tracked_items`, and
-    /// clears flushed parents. Returns the number of `NameConflict` rejections recorded when a
-    /// colliding local file or non-sidecar remote Box item prevents sidecar update.
     pub(in crate::reconciler) async fn flush_dirty_namemap_parents(
         &self,
         root_id: i64,
@@ -316,163 +484,14 @@ impl SyncEngine {
         dirty_parents: BTreeMap<String, String>,
         cancel: Option<&CancelSignal>,
     ) -> Result<usize, ReconcileError> {
-        Box::pin(async move {
-            if dirty_parents.is_empty() {
-                return Ok(0);
-            }
-            let pairs: Vec<(String, String)> = dirty_parents
-                .iter()
-                .map(|(pid, rel)| (pid.clone(), rel.clone()))
-                .collect();
-            record_pending_namemap_parents(&self.store, root_id, &pairs)?;
-
-            let mut sidecar_rejections = 0usize;
-            for (parent_box_id, fallback_parent_rel) in dirty_parents {
-                check_cancelled(cancel)?;
-                let parent_rel_path = if fallback_parent_rel.is_empty() {
-                    fallback_parent_rel
-                } else {
-                    self.store
-                        .get_tracked_item_by_box_id(&parent_box_id)?
-                        .map(|t| t.rel_path)
-                        .unwrap_or(fallback_parent_rel)
-                };
-                let sidecar_rel = if parent_rel_path.is_empty() {
-                    BACKUP_NAMEMAP_FILENAME.to_string()
-                } else {
-                    format!("{parent_rel_path}/{BACKUP_NAMEMAP_FILENAME}")
-                };
-                let expected = build_expected_namemap_entries(&self.store, root_id, &parent_box_id)?;
-                let parent_local_dir = if parent_rel_path.is_empty() {
-                    root_dir.to_path_buf()
-                } else {
-                    rel_path_to_local_path(root_dir, &parent_rel_path)
-                };
-                match sync_box_folder_namemap(
-                    &self.client,
-                    &parent_box_id,
-                    Some(&parent_local_dir),
-                    &parent_rel_path,
-                    &expected,
-                    cancel,
-                )
-                .await
-                {
-                    Ok(_) => {
-                        clear_pending_namemap_parents(
-                            &self.store,
-                            root_id,
-                            std::slice::from_ref(&parent_box_id),
-                        )?;
-                        let _ = self.store.delete_rejected_upload(root_id, &sidecar_rel);
-                    }
-                    Err(SafeNameMapError::Cancelled) => return Err(ReconcileError::Cancelled),
-                    Err(SafeNameMapError::Api(BoxApiError::NotFound(_))) => {
-                        // Parent Box folder was deleted concurrently; clear pending entry cleanly.
-                        clear_pending_namemap_parents(
-                            &self.store,
-                            root_id,
-                            std::slice::from_ref(&parent_box_id),
-                        )?;
-                        let _ = self.store.delete_rejected_upload(root_id, &sidecar_rel);
-                    }
-                    Err(SafeNameMapError::LocalSidecarCollision {
-                        dir_rel,
-                        colliding_name,
-                    }) => {
-                        let collision_rel = if dir_rel.is_empty() {
-                            colliding_name
-                        } else {
-                            format!("{dir_rel}/{colliding_name}")
-                        };
-                        let local_sidecar = rel_path_to_local_path(root_dir, &collision_rel);
-                        let (item_type, size, mtime_ns) =
-                            fs::symlink_metadata(to_os_fs_path(&local_sidecar))
-                                .ok()
-                                .map(|m| {
-                                    let is_dir = m.is_dir();
-                                    (
-                                        if is_dir {
-                                            ItemType::Folder
-                                        } else {
-                                            ItemType::File
-                                        },
-                                        if is_dir { 0 } else { m.len() },
-                                        metadata_mtime_ns(&m).unwrap_or(0),
-                                    )
-                                })
-                                .unwrap_or((ItemType::File, 0, 0));
-                        let warn_msg = reserved_namemap_conflict_message(&collision_rel);
-                        record_upload_rejection(
-                            &self.store,
-                            root_id,
-                            &collision_rel,
-                            item_type,
-                            size,
-                            mtime_ns,
-                            UploadRejectionReason::NameConflict,
-                            "name_conflict",
-                            &warn_msg,
-                        )?;
-                        sidecar_rejections += 1;
-                    }
-                    Err(SafeNameMapError::RemoteNonSidecarCollision { folder_id, detail }) => {
-                        if expected.is_empty() {
-                            // OpenBoxSync no longer needs a sidecar in this folder; stop retrying
-                            // while leaving the user's pre-existing Box file completely untouched.
-                            clear_pending_namemap_parents(
-                                &self.store,
-                                root_id,
-                                std::slice::from_ref(&parent_box_id),
-                            )?;
-                            let _ = self.store.delete_rejected_upload(root_id, &sidecar_rel);
-                        } else {
-                            let warn_msg = format!(
-                                "Cannot write OpenBoxSync name-map sidecar '{sidecar_rel}' in Box folder '{folder_id}': existing Box item is not a valid OpenBoxSync name map ({detail}); refusing to overwrite."
-                            );
-                            record_upload_rejection(
-                                &self.store,
-                                root_id,
-                                &sidecar_rel,
-                                ItemType::File,
-                                0,
-                                0,
-                                UploadRejectionReason::NameConflict,
-                                "name_conflict",
-                                &warn_msg,
-                            )?;
-                            sidecar_rejections += 1;
-                        }
-                    }
-                    Err(SafeNameMapError::Api(BoxApiError::Forbidden { message, .. })) => {
-                        let warn_msg = format!(
-                            "Cannot update OpenBoxSync name-map sidecar '{sidecar_rel}': Box folder is read-only (HTTP 403: {message})."
-                        );
-                        let _ = self.store.log_activity(&NewActivityEntry {
-                            level: ActivityLevel::Warn,
-                            category: "upload_rejected".to_string(),
-                            sync_root_id: Some(root_id),
-                            box_id: Some(parent_box_id.clone()),
-                            rel_path: Some(sidecar_rel),
-                            message: warn_msg,
-                            details_json: None,
-                        });
-                        clear_pending_namemap_parents(
-                            &self.store,
-                            root_id,
-                            std::slice::from_ref(&parent_box_id),
-                        )?;
-                    }
-                    Err(SafeNameMapError::Api(err)) => return Err(ReconcileError::Api(err)),
-                    Err(SafeNameMapError::Db(err)) => return Err(ReconcileError::Db(err)),
-                    Err(SafeNameMapError::Io(err)) => return Err(ReconcileError::Io(err)),
-                    Err(SafeNameMapError::InvalidManifest(msg)) => {
-                        return Err(ReconcileError::Io(io::Error::other(msg)));
-                    }
-                }
-            }
-            Ok(sidecar_rejections)
-        })
+        flush_dirty_namemap_parents_with_handles(
+            &self.store,
+            &self.client,
+            root_id,
+            root_dir,
+            dirty_parents,
+            cancel,
+        )
         .await
     }
 

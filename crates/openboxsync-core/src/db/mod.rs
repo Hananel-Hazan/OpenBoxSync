@@ -2495,6 +2495,18 @@ impl StateStore {
     /// waiting sibling roots get fair execution time before this operation resumes from its
     /// saved checkpoint.
     pub fn rotate_pending_operation_to_tail(&self, id: i64) -> Result<bool, DbError> {
+        self.rotate_pending_operation_to_tail_with_priority(id, None)
+    }
+
+    /// Like [`Self::rotate_pending_operation_to_tail`], optionally adjusting the re-queued
+    /// operation's priority atomically inside the same SQLite transaction (e.g., demoting an
+    /// auto-promoted `Normal` daily-refresh root back to normal bulk priority once it hits a
+    /// multi-slice checkpoint yield).
+    pub fn rotate_pending_operation_to_tail_with_priority(
+        &self,
+        id: i64,
+        new_priority: Option<i32>,
+    ) -> Result<bool, DbError> {
         let mut conn = self.lock_conn();
         let _hint = self.may_have_pending_operations.begin_write_guard();
         let tx = conn.transaction()?;
@@ -2512,6 +2524,7 @@ impl StateStore {
             tx.commit()?;
             return Ok(false);
         };
+        let eff_priority = new_priority.unwrap_or(op.priority);
         let now = format_utc(Utc::now());
         tx.execute("DELETE FROM pending_operations WHERE id = ?1;", [id])?;
         if !op.dedup_key.is_empty() {
@@ -2528,7 +2541,7 @@ impl StateStore {
                 status, attempts, not_before, last_error, created_at, updated_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 0, NULL, NULL, ?7, ?8);",
             params![
-                op.priority,
+                eff_priority,
                 op.op_kind,
                 op.dedup_key,
                 op.sync_root_id,

@@ -1679,6 +1679,31 @@ pub fn classify_known_noisy_folder_name(folder_name: &str) -> Option<(&'static s
     }
 }
 
+/// Conservative classifier for user-defined cache or staging scratch folder names (`*_cache`,
+/// `*-cache`, `singularity_tmp`, `_to_delete`, `to_delete`, `build_tmp`, `scratch_tmp`,
+/// `render_tmp`). Intentionally excludes generic `*_tmp` suffixes (such as `body_tmp` /
+/// `ambient_tmp` scientific sensor folders) and is never paired with a global wildcard pattern;
+/// callers must only surface these as per-root review suggestions once size/file thresholds are met.
+pub fn classify_custom_cache_folder_name(folder_name: &str) -> Option<&'static str> {
+    let lower = folder_name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "singularity_tmp"
+            | "_to_delete"
+            | "to_delete"
+            | "build_tmp"
+            | "scratch_tmp"
+            | "render_tmp"
+            | "tmp_cache"
+    ) {
+        return Some("Temporary or staging scratch folder");
+    }
+    if (lower.ends_with("_cache") || lower.ends_with("-cache")) && lower.len() > 6 {
+        return Some("Custom cache folder");
+    }
+    None
+}
+
 pub fn normalize_rel_path(rel: &str) -> String {
     crate::platform::normalize_rel_path_slashes(rel)
 }

@@ -254,7 +254,11 @@ pub(super) const MAX_COALESCED_SMALL_PREFIXES: usize = 128;
 pub(super) const MAX_COALESCED_SMALL_BATCH_ENTRIES: usize = 1_024;
 pub(super) const MAX_COALESCED_SMALL_BATCH_BYTES: u64 = 512 * 1024 * 1024;
 pub(super) const MAX_BACKUP_FLAT_DIR_WINDOW_ENTRIES: usize = 1_024;
-pub(super) const MAX_QUEUED_HEAVY_TRANSFERS: usize = 512;
+/// Maximum deferred heavy (`>= 20 MiB`) upload tasks buffered ahead of the durable backup
+/// checkpoint (`8x` the default 4 heavy-lane workers). Keeps heavy workers continuously saturated
+/// across mixed large/small workloads without pinning hundreds of queued tasks in RAM or letting
+/// durable checkpoints lag hours behind fast-lane progress.
+pub(super) const MAX_QUEUED_HEAVY_TRANSFERS: usize = 32;
 pub(super) const BACKUP_CHECKPOINT_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) const BACKUP_CHECKPOINT_SAVE_ACTION_THRESHOLD: usize = 64;
 pub(super) const BACKUP_UNCHANGED_TOP_UNIT_CHECKPOINT_BATCH: usize = 64;
@@ -302,17 +306,25 @@ pub(super) fn maybe_shrink_remaining_dir_files(remaining: &mut VecDeque<LocalSna
     }
 }
 
+pub(super) fn save_backup_checkpoint_with_store(
+    store: &StateStore,
+    ckpt_key: Option<&str>,
+    checkpoint: &BackupScanCheckpoint,
+) -> Result<(), ReconcileError> {
+    if let Some(key) = ckpt_key {
+        if let Ok(json) = serde_json::to_string(checkpoint) {
+            store.set_meta(key, &json)?;
+        }
+    }
+    Ok(())
+}
+
 impl SyncEngine {
     pub(super) fn save_backup_checkpoint(
         &self,
         ckpt_key: Option<&str>,
         checkpoint: &BackupScanCheckpoint,
     ) -> Result<(), ReconcileError> {
-        if let Some(key) = ckpt_key {
-            if let Ok(json) = serde_json::to_string(checkpoint) {
-                self.store.set_meta(key, &json)?;
-            }
-        }
-        Ok(())
+        save_backup_checkpoint_with_store(&self.store, ckpt_key, checkpoint)
     }
 }

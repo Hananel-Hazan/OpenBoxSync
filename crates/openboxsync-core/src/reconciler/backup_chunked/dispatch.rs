@@ -168,6 +168,9 @@ impl SyncEngine {
             checkpoint.active_flat_dir = None;
             checkpoint.active_flat_file_cursor = None;
         }
+        if checkpoint.active_unit.is_none() {
+            checkpoint.active_unit_uploads = 0;
+        }
         self.save_backup_checkpoint(Some(ckpt_key), checkpoint)?;
         if totals.actions_executed > *actions_at_last_unit_sync_refresh {
             let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);

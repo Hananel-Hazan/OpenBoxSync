@@ -88,6 +88,7 @@ pub(super) struct PipelineEnqueueSlice {
     pub(super) tasks: Vec<DeferredHeavyUploadTask>,
     pub(super) cursor_after: Option<BackupScanCheckpoint>,
     pub(super) fast_actions_in_slice: usize,
+    pub(super) fast_uploads_in_slice: usize,
     pub(super) force_save: bool,
 }
 

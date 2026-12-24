@@ -1279,11 +1279,17 @@ fn render_ignore_rules_and_advisor_card(
                             callout_frame(palette, density, Tone::Neutral).show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.strong(bidi_cached(&cand.rel_path).as_ref());
+                                    let avg_suffix = if cand.file_count >= 100 {
+                                        let avg_b = cand.total_bytes / (cand.file_count as u64);
+                                        format!(" • avg {}/file", format_bytes(avg_b as i64))
+                                    } else {
+                                        String::new()
+                                    };
                                     muted_text(
                                         ui,
                                         palette,
                                         format!(
-                                            "in {} • {} files • {}",
+                                            "in {} • {} files • {}{avg_suffix}",
                                             bidi_cached(&cand.root_name),
                                             cand.file_count,
                                             format_bytes(cand.total_bytes as i64)
@@ -1590,6 +1596,14 @@ fn render_system_backup_status_card_if_present(
                 palette,
                 format!("Active: {root_prefix}{stage_label}{count_suffix}{unit_suffix}"),
             );
+        }
+        if let Some(pacing) = sys_status.upload_pacing_interval_ms.and_then(|ms| {
+            openboxsync_core::box_api::format_box_upload_pacing_summary(
+                ms,
+                sys_status.upload_pacing_multi_host.unwrap_or(false),
+            )
+        }) {
+            muted_text(ui, palette, format!("Upload pacing: {pacing}"));
         }
         if let Some(ref reasons) = sys_status.rejected_uploads_by_reason {
             let mut parts: Vec<String> = reasons

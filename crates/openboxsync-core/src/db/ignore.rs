@@ -2,8 +2,8 @@ use super::schema::reclaim_space_conn;
 use super::tracked::rel_path_prefix_bounds;
 use super::{format_utc, DbError, ExclusionRuleType, ItemType, StateStore, SyncMode, SyncRoot};
 use crate::ignore::{
-    classify_known_noisy_folder_name, GlobalIgnoreConfig, GlobalIgnoreRule, IgnoreFilter,
-    IgnorePresetId, BOXIGNORE_FILENAME,
+    classify_custom_cache_folder_name, classify_known_noisy_folder_name, GlobalIgnoreConfig,
+    GlobalIgnoreRule, IgnoreFilter, IgnorePresetId, BOXIGNORE_FILENAME,
 };
 use chrono::Utc;
 use rusqlite::{params, Connection};
@@ -982,26 +982,6 @@ impl StateStore {
             .collect();
 
         let mut candidates: Vec<(u64, NoisyFolderCandidate)> = Vec::new();
-        let conn = self.lock_read_conn();
-        let mut folder_stmt = conn.prepare_cached(
-            "SELECT rel_path
-             FROM tracked_items
-             WHERE sync_root_id = ?1 AND item_type = 'folder';",
-        )?;
-        let mut file_groups_stmt = conn.prepare_cached(
-            "SELECT
-                 CASE
-                     WHEN length(rel_path) > length(name)
-                          AND substr(rel_path, length(rel_path) - length(name), 1) = '/'
-                     THEN substr(rel_path, 1, length(rel_path) - length(name) - 1)
-                     ELSE rtrim(rtrim(rel_path, replace(rel_path, '/', '')), '/')
-                 END AS parent_rel,
-                 COUNT(*),
-                 SUM(CASE WHEN size > 0 THEN size ELSE 0 END)
-             FROM tracked_items
-             WHERE sync_root_id = ?1 AND item_type = 'file' AND instr(rel_path, '/') > 0
-             GROUP BY parent_rel;",
-        )?;
 
         for root in &roots {
             let eff_root = root
@@ -1009,127 +989,188 @@ impl StateStore {
                 .as_deref()
                 .unwrap_or(&root.local_path);
             let mut buckets: HashMap<String, FolderAgg> = HashMap::new();
-            let mut tracked_folders: HashSet<String> = HashSet::new();
+            let mut custom_cache_buckets: HashMap<String, (usize, u64)> = HashMap::new();
+            let mut tracked_folders: Vec<String> = Vec::new();
+            let mut deep_file_groups: Vec<(String, usize, u64)> = Vec::new();
 
-            // Pass 1: Tracked folders (uses covering partial index `idx_tracked_items_root_folders`).
-            let mut folder_rows = folder_stmt.query([root.id])?;
-            while let Some(r) = folder_rows.next()? {
-                let rel_path: String = r.get(0)?;
-                tracked_folders.insert(rel_path.clone());
+            // Hold SQLite read lock strictly for the two indexed queries, then release before
+            // sorting, prefix drill-down, and candidate scoring.
+            {
+                let conn = self.lock_read_conn();
+                let mut folder_stmt = conn.prepare_cached(
+                    "SELECT rel_path
+                     FROM tracked_items
+                     WHERE sync_root_id = ?1 AND item_type = 'folder';",
+                )?;
+                let mut file_groups_stmt = conn.prepare_cached(
+                    "SELECT
+                         CASE
+                             WHEN length(rel_path) > length(name)
+                                  AND substr(rel_path, length(rel_path) - length(name), 1) = '/'
+                             THEN substr(rel_path, 1, length(rel_path) - length(name) - 1)
+                             ELSE rtrim(rtrim(rel_path, replace(rel_path, '/', '')), '/')
+                         END AS parent_rel,
+                         COUNT(*),
+                         SUM(CASE WHEN size > 0 THEN size ELSE 0 END)
+                     FROM tracked_items
+                     WHERE sync_root_id = ?1 AND item_type = 'file' AND instr(rel_path, '/') > 0
+                     GROUP BY parent_rel;",
+                )?;
 
-                let mut topmost_noisy: Option<(String, (&'static str, &'static str))> = None;
-                let mut cur_end = 0usize;
-                for (seg_idx, seg) in rel_path.split('/').enumerate() {
-                    if seg_idx > 0 {
-                        cur_end += 1;
-                    }
-                    cur_end += seg.len();
-                    if let Some(info) = classify_known_noisy_folder_name(seg) {
-                        topmost_noisy = Some((rel_path[..cur_end].to_string(), info));
-                        break;
-                    }
-                }
+                // Pass 1: Tracked folders (uses covering partial index `idx_tracked_items_root_folders`).
+                let mut folder_rows = folder_stmt.query([root.id])?;
+                while let Some(r) = folder_rows.next()? {
+                    let rel_path: String = r.get(0)?;
+                    tracked_folders.push(rel_path.clone());
 
-                if let Some((noisy_rel, info)) = topmost_noisy {
-                    let entry = buckets.entry(noisy_rel.clone()).or_default();
-                    entry.known_noisy = Some(info);
-                    if rel_path != noisy_rel {
-                        entry.folders += 1;
-                    }
-                    continue;
-                }
-
-                let mut slash_positions = [0usize; 2];
-                let mut slash_count = 0usize;
-                for (idx, b) in rel_path.bytes().enumerate() {
-                    if b == b'/' {
-                        if slash_count < 2 {
-                            slash_positions[slash_count] = idx;
+                    let mut topmost_noisy: Option<(String, (&'static str, &'static str))> = None;
+                    let mut cur_end = 0usize;
+                    for (seg_idx, seg) in rel_path.split('/').enumerate() {
+                        if seg_idx > 0 {
+                            cur_end += 1;
                         }
-                        slash_count += 1;
-                    }
-                }
-                if slash_count == 0 {
-                    buckets.entry(rel_path).or_default();
-                    continue;
-                }
-                let depth1 = &rel_path[..slash_positions[0]];
-                buckets.entry(depth1.to_string()).or_default().folders += 1;
-                if slash_count >= 2 {
-                    let depth2 = &rel_path[..slash_positions[1]];
-                    buckets.entry(depth2.to_string()).or_default().folders += 1;
-                } else {
-                    buckets.entry(rel_path).or_default();
-                }
-            }
-
-            // Pass 2: Tracked files pre-grouped by parent directory inside SQLite C (`~100x` fewer rows).
-            let mut file_rows = file_groups_stmt.query([root.id])?;
-            while let Some(r) = file_rows.next()? {
-                let parent_rel: String = r.get(0)?;
-                if parent_rel.is_empty() {
-                    continue;
-                }
-                let file_count = r.get::<_, i64>(1)?.max(0) as usize;
-                let byte_sum = r.get::<_, i64>(2)?.max(0) as u64;
-
-                let mut topmost_noisy: Option<(String, (&'static str, &'static str))> = None;
-                let mut cur_end = 0usize;
-                for (seg_idx, seg) in parent_rel.split('/').enumerate() {
-                    if seg_idx > 0 {
-                        cur_end += 1;
-                    }
-                    cur_end += seg.len();
-                    if let Some(info) = classify_known_noisy_folder_name(seg) {
-                        topmost_noisy = Some((parent_rel[..cur_end].to_string(), info));
-                        break;
-                    }
-                }
-
-                if let Some((noisy_rel, info)) = topmost_noisy {
-                    let entry = buckets.entry(noisy_rel).or_default();
-                    entry.known_noisy = Some(info);
-                    entry.files += file_count;
-                    entry.bytes = entry.bytes.saturating_add(byte_sum);
-                    continue;
-                }
-
-                let mut first_slash: Option<usize> = None;
-                let mut second_slash: Option<usize> = None;
-                for (idx, b) in parent_rel.bytes().enumerate() {
-                    if b == b'/' {
-                        if first_slash.is_none() {
-                            first_slash = Some(idx);
-                        } else if second_slash.is_none() {
-                            second_slash = Some(idx);
+                        cur_end += seg.len();
+                        if let Some(info) = classify_known_noisy_folder_name(seg) {
+                            topmost_noisy = Some((rel_path[..cur_end].to_string(), info));
                             break;
                         }
                     }
+
+                    if let Some((noisy_rel, info)) = topmost_noisy {
+                        let entry = buckets.entry(noisy_rel.clone()).or_default();
+                        entry.known_noisy = Some(info);
+                        if rel_path != noisy_rel {
+                            entry.folders += 1;
+                        }
+                        continue;
+                    }
+
+                    let mut slash_positions = [0usize; 2];
+                    let mut slash_count = 0usize;
+                    for (idx, b) in rel_path.bytes().enumerate() {
+                        if b == b'/' {
+                            if slash_count < 2 {
+                                slash_positions[slash_count] = idx;
+                            }
+                            slash_count += 1;
+                        }
+                    }
+                    if slash_count == 0 {
+                        buckets.entry(rel_path).or_default();
+                        continue;
+                    }
+                    let depth1 = &rel_path[..slash_positions[0]];
+                    buckets.entry(depth1.to_string()).or_default().folders += 1;
+                    if slash_count >= 2 {
+                        let depth2 = &rel_path[..slash_positions[1]];
+                        buckets.entry(depth2.to_string()).or_default().folders += 1;
+                    } else {
+                        buckets.entry(rel_path).or_default();
+                    }
                 }
 
-                // Every file inside `parent_rel` has path `{parent_rel}/{name}`, so:
-                // - `depth1` is `parent_rel[..first_slash]` (or `parent_rel` if `first_slash` is None).
-                // - `depth2` exists whenever `first_slash.is_some()` (`parent_rel` is at depth >= 2),
-                //   and equals `parent_rel[..second_slash]` (or `parent_rel` if `second_slash` is None).
-                let depth1 = match first_slash {
-                    Some(idx) => &parent_rel[..idx],
-                    None => parent_rel.as_str(),
-                };
-                {
-                    let e1 = buckets.entry(depth1.to_string()).or_default();
-                    e1.files += file_count;
-                    e1.bytes = e1.bytes.saturating_add(byte_sum);
-                }
-                if first_slash.is_some() {
-                    let depth2 = match second_slash {
+                // Pass 2: Tracked files pre-grouped by parent directory inside SQLite C (`~100x` fewer rows).
+                let mut file_rows = file_groups_stmt.query([root.id])?;
+                while let Some(r) = file_rows.next()? {
+                    let parent_rel: String = r.get(0)?;
+                    if parent_rel.is_empty() {
+                        continue;
+                    }
+                    let file_count = r.get::<_, i64>(1)?.max(0) as usize;
+                    let byte_sum = r.get::<_, i64>(2)?.max(0) as u64;
+
+                    let mut topmost_noisy: Option<(String, (&'static str, &'static str))> = None;
+                    let mut topmost_custom_cache: Option<String> = None;
+                    let mut cur_end = 0usize;
+                    for (seg_idx, seg) in parent_rel.split('/').enumerate() {
+                        if seg_idx > 0 {
+                            cur_end += 1;
+                        }
+                        cur_end += seg.len();
+                        if let Some(info) = classify_known_noisy_folder_name(seg) {
+                            topmost_noisy = Some((parent_rel[..cur_end].to_string(), info));
+                            break;
+                        }
+                        if topmost_custom_cache.is_none()
+                            && seg_idx >= 2
+                            && classify_custom_cache_folder_name(seg).is_some()
+                        {
+                            topmost_custom_cache = Some(parent_rel[..cur_end].to_string());
+                        }
+                    }
+
+                    if let Some((noisy_rel, info)) = topmost_noisy {
+                        let entry = buckets.entry(noisy_rel).or_default();
+                        entry.known_noisy = Some(info);
+                        entry.files += file_count;
+                        entry.bytes = entry.bytes.saturating_add(byte_sum);
+                        continue;
+                    }
+
+                    if let Some(cache_rel) = topmost_custom_cache {
+                        let entry = custom_cache_buckets.entry(cache_rel).or_insert((0, 0));
+                        entry.0 = entry.0.saturating_add(file_count);
+                        entry.1 = entry.1.saturating_add(byte_sum);
+                    }
+
+                    let mut first_slash: Option<usize> = None;
+                    let mut second_slash: Option<usize> = None;
+                    for (idx, b) in parent_rel.bytes().enumerate() {
+                        if b == b'/' {
+                            if first_slash.is_none() {
+                                first_slash = Some(idx);
+                            } else if second_slash.is_none() {
+                                second_slash = Some(idx);
+                                break;
+                            }
+                        }
+                    }
+
+                    // Every file inside `parent_rel` has path `{parent_rel}/{name}`, so:
+                    // - `depth1` is `parent_rel[..first_slash]` (or `parent_rel` if `first_slash` is None).
+                    // - `depth2` exists whenever `first_slash.is_some()` (`parent_rel` is at depth >= 2),
+                    //   and equals `parent_rel[..second_slash]` (or `parent_rel` if `second_slash` is None).
+                    let depth1 = match first_slash {
                         Some(idx) => &parent_rel[..idx],
                         None => parent_rel.as_str(),
                     };
-                    let e2 = buckets.entry(depth2.to_string()).or_default();
-                    e2.files += file_count;
-                    e2.bytes = e2.bytes.saturating_add(byte_sum);
+                    {
+                        let e1 = buckets.entry(depth1.to_string()).or_default();
+                        e1.files += file_count;
+                        e1.bytes = e1.bytes.saturating_add(byte_sum);
+                    }
+                    if first_slash.is_some() {
+                        let depth2 = match second_slash {
+                            Some(idx) => &parent_rel[..idx],
+                            None => parent_rel.as_str(),
+                        };
+                        let e2 = buckets.entry(depth2.to_string()).or_default();
+                        e2.files += file_count;
+                        e2.bytes = e2.bytes.saturating_add(byte_sum);
+                    }
+                    if second_slash.is_some() {
+                        deep_file_groups.push((parent_rel, file_count, byte_sum));
+                    }
                 }
             }
+
+            // Sort once so `tracked_folders` lookups and descendant folder counts run in `O(log F)`
+            // instead of quadratic `O(K * F)` scans.
+            tracked_folders.sort_unstable();
+            tracked_folders.dedup();
+            let count_descendant_folders = |rel: &str| -> usize {
+                let mut prefix = String::with_capacity(rel.len() + 1);
+                prefix.push_str(rel);
+                prefix.push('/');
+                let start = tracked_folders.partition_point(|s| s.as_str() < prefix.as_str());
+                // `'0'` is ASCII `0x30`, the immediate byte successor of `'/'` (`0x2F`).
+                let mut upper = String::with_capacity(rel.len() + 1);
+                upper.push_str(rel);
+                upper.push('0');
+                let end = tracked_folders.partition_point(|s| s.as_str() < upper.as_str());
+                end.saturating_sub(start)
+            };
+
             // Suppress redundant depth-1 parent when a single depth-2 child accounts for >= 85%
             // of both its files and bytes (surfacing the specific heavy subfolder instead).
             let mut suppressed_parents: HashSet<String> = HashSet::new();
@@ -1143,17 +1184,181 @@ impl StateStore {
                             || agg.bytes >= thresholds.min_heavy_bytes;
                         if qualifies {
                             if let Some(p_agg) = buckets.get(parent) {
-                                let files_dominated =
-                                    p_agg.files == 0 || agg.files * 100 >= p_agg.files * 85;
+                                let files_dominated = p_agg.files == 0
+                                    || u128::from(agg.files as u64) * 100
+                                        >= u128::from(p_agg.files as u64) * 85;
                                 let bytes_dominated = p_agg.bytes == 0
-                                    || agg.bytes.saturating_mul(100)
-                                        >= p_agg.bytes.saturating_mul(85);
+                                    || u128::from(agg.bytes) * 100 >= u128::from(p_agg.bytes) * 85;
                                 if files_dominated && bytes_dominated {
                                     suppressed_parents.insert(parent.to_string());
                                 }
                             }
                         }
                     }
+                }
+            }
+
+            // Deep single-child dominance drill-down + deep custom-cache & flat high-file-count
+            // surfacing (depth >= 3) using the already-grouped SQLite `parent_rel` pass.
+            if !deep_file_groups.is_empty() {
+                deep_file_groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+                let mut by_depth2: HashMap<&str, Vec<usize>> = HashMap::new();
+                for (idx, (parent_rel, _, _)) in deep_file_groups.iter().enumerate() {
+                    let mut slash_seen = 0usize;
+                    let mut d2_end = parent_rel.len();
+                    for (pos, b) in parent_rel.bytes().enumerate() {
+                        if b == b'/' {
+                            slash_seen += 1;
+                            if slash_seen == 2 {
+                                d2_end = pos;
+                                break;
+                            }
+                        }
+                    }
+                    by_depth2
+                        .entry(&parent_rel[..d2_end])
+                        .or_default()
+                        .push(idx);
+                }
+
+                let mut drilled_inserts: Vec<(String, FolderAgg)> = Vec::new();
+                for (d2_rel, group_indices) in &by_depth2 {
+                    let Some(d2_agg) = buckets.get(*d2_rel) else {
+                        continue;
+                    };
+                    if d2_agg.known_noisy.is_some() || suppressed_parents.contains(*d2_rel) {
+                        continue;
+                    }
+                    let qualifies = d2_agg.files >= thresholds.min_high_file_count
+                        || d2_agg.bytes >= thresholds.min_heavy_bytes;
+                    if !qualifies {
+                        continue;
+                    }
+
+                    let mut cur_rel = (*d2_rel).to_string();
+                    let mut cur_files = d2_agg.files;
+                    let mut cur_bytes = d2_agg.bytes;
+                    // Walk down single-child dominance chain (depth 3..=8) when one immediate child
+                    // accounts for >= 85% of both files and bytes.
+                    for _ in 0..6 {
+                        let prefix_len = cur_rel.len() + 1;
+                        let mut child_totals: HashMap<&str, (usize, u64)> = HashMap::new();
+                        for &gi in group_indices {
+                            let (ref prel, fc, bs) = deep_file_groups[gi];
+                            if prel.len() > cur_rel.len()
+                                && prel.as_bytes()[cur_rel.len()] == b'/'
+                                && prel.starts_with(&cur_rel)
+                            {
+                                let rest = &prel[prefix_len..];
+                                let seg = rest.split('/').next().unwrap_or(rest);
+                                let entry = child_totals.entry(seg).or_insert((0, 0));
+                                entry.0 = entry.0.saturating_add(fc);
+                                entry.1 = entry.1.saturating_add(bs);
+                            }
+                        }
+                        let best = child_totals.into_iter().max_by(|a, b| {
+                            a.1 .0
+                                .cmp(&b.1 .0)
+                                .then_with(|| a.1 .1.cmp(&b.1 .1))
+                                .then_with(|| b.0.cmp(a.0))
+                        });
+                        let Some((seg, (cf, cb))) = best else {
+                            break;
+                        };
+                        let child_qualifies = cf >= thresholds.min_high_file_count
+                            || cb >= thresholds.min_heavy_bytes;
+                        let files_dom = cur_files == 0
+                            || u128::from(cf as u64) * 100 >= u128::from(cur_files as u64) * 85;
+                        let bytes_dom =
+                            cur_bytes == 0 || u128::from(cb) * 100 >= u128::from(cur_bytes) * 85;
+                        if child_qualifies && files_dom && bytes_dom {
+                            cur_rel.push('/');
+                            cur_rel.push_str(seg);
+                            cur_files = cf;
+                            cur_bytes = cb;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    if cur_rel != *d2_rel {
+                        let sub_folders = count_descendant_folders(&cur_rel);
+                        suppressed_parents.insert((*d2_rel).to_string());
+                        drilled_inserts.push((
+                            cur_rel,
+                            FolderAgg {
+                                files: cur_files,
+                                folders: sub_folders,
+                                bytes: cur_bytes,
+                                known_noisy: None,
+                            },
+                        ));
+                    }
+                }
+                for (rel, agg) in drilled_inserts {
+                    buckets.entry(rel).or_insert(agg);
+                }
+
+                // Surface qualifying custom cache/scratch subtrees at depth >= 3 (including nested
+                // shards like `alice/exp4/model_cache/shard_00..99`) with full subtree totals.
+                for (cache_rel, (files, bytes)) in custom_cache_buckets {
+                    if buckets.contains_key(&cache_rel) {
+                        continue;
+                    }
+                    if files >= thresholds.min_high_file_count
+                        || bytes >= thresholds.min_heavy_bytes
+                    {
+                        let sub_folders = count_descendant_folders(&cache_rel);
+                        buckets.insert(
+                            cache_rel,
+                            FolderAgg {
+                                files,
+                                folders: sub_folders,
+                                bytes,
+                                known_noisy: None,
+                            },
+                        );
+                    }
+                }
+
+                // Surface deep flat high-file-count directories (e.g. `user/proj/frame_tiles` with
+                // thousands of tiny files sitting beside heavy data folders so dominance drill-down
+                // did not collapse them), aggregating full subtree totals via sorted prefix search.
+                let deep_flat_file_threshold = thresholds.min_high_file_count.max(500);
+                let deep_flat_candidates: Vec<(String, usize, u64)> = deep_file_groups
+                    .iter()
+                    .filter(|(parent_rel, file_count, _)| {
+                        *file_count >= deep_flat_file_threshold && !buckets.contains_key(parent_rel)
+                    })
+                    .cloned()
+                    .collect();
+                for (parent_rel, direct_files, direct_bytes) in deep_flat_candidates {
+                    let mut prefix = String::with_capacity(parent_rel.len() + 1);
+                    prefix.push_str(&parent_rel);
+                    prefix.push('/');
+                    let mut upper = String::with_capacity(parent_rel.len() + 1);
+                    upper.push_str(&parent_rel);
+                    upper.push('0');
+                    let start =
+                        deep_file_groups.partition_point(|g| g.0.as_str() < prefix.as_str());
+                    let end = deep_file_groups.partition_point(|g| g.0.as_str() < upper.as_str());
+                    let mut tot_files = direct_files;
+                    let mut tot_bytes = direct_bytes;
+                    for (_, fc, bs) in &deep_file_groups[start..end] {
+                        tot_files = tot_files.saturating_add(*fc);
+                        tot_bytes = tot_bytes.saturating_add(*bs);
+                    }
+                    let sub_folders = count_descendant_folders(&parent_rel);
+                    buckets.insert(
+                        parent_rel,
+                        FolderAgg {
+                            files: tot_files,
+                            folders: sub_folders,
+                            bytes: tot_bytes,
+                            known_noisy: None,
+                        },
+                    );
                 }
             }
 
@@ -1175,23 +1380,44 @@ impl StateStore {
                         if !high_files && !heavy_bytes {
                             continue;
                         }
-                        let (k, r) = match (high_files, heavy_bytes) {
-                            (true, true) => (
-                                NoisyFolderKind::LargeAndHighFileCount,
-                                "Large local folder with many files".to_string(),
-                            ),
-                            (true, false) => (
-                                NoisyFolderKind::HighFileCount,
-                                "Many small files (adds watcher & scan overhead)".to_string(),
-                            ),
-                            (false, true) => (
-                                NoisyFolderKind::LargeDiskFootprint,
-                                "Large local disk footprint (good Online-Only candidate)"
-                                    .to_string(),
-                            ),
-                            (false, false) => unreachable!(),
-                        };
-                        (k, r, None, 0u64)
+                        let basename = rel.rsplit('/').next().unwrap_or(&rel);
+                        if let Some(custom_label) = classify_custom_cache_folder_name(basename) {
+                            (
+                                NoisyFolderKind::BuildOrCacheClutter,
+                                format!("{custom_label} (review before ignoring locally)"),
+                                None,
+                                25_000u64,
+                            )
+                        } else {
+                            let avg_bytes = if agg.files > 0 {
+                                agg.bytes / (agg.files as u64)
+                            } else {
+                                0
+                            };
+                            let (k, r) = match (high_files, heavy_bytes) {
+                                (true, true) => (
+                                    NoisyFolderKind::LargeAndHighFileCount,
+                                    "Large local folder with many files".to_string(),
+                                ),
+                                (true, false) => (
+                                    NoisyFolderKind::HighFileCount,
+                                    if agg.files >= 500 && avg_bytes <= 256 * 1024 {
+                                        "Many small files (slows Box upload quota & local scans)"
+                                            .to_string()
+                                    } else {
+                                        "Many small files (adds watcher & scan overhead)"
+                                            .to_string()
+                                    },
+                                ),
+                                (false, true) => (
+                                    NoisyFolderKind::LargeDiskFootprint,
+                                    "Large local disk footprint (good Online-Only candidate)"
+                                        .to_string(),
+                                ),
+                                (false, false) => unreachable!(),
+                            };
+                            (k, r, None, 0u64)
+                        }
                     };
 
                 let cand_path = Path::new(eff_root).join(&rel);
@@ -1201,10 +1427,10 @@ impl StateStore {
                         && (other_p == &cand_path || other_p.starts_with(&cand_path))
                 });
                 let can_make_online_only = root.sync_mode != SyncMode::BackupUploadOnly
-                    && tracked_folders.contains(&rel)
+                    && tracked_folders.binary_search(&rel).is_ok()
                     && !encloses_other_root;
                 let score = priority_boost
-                    .saturating_add(agg.files as u64 * 10)
+                    .saturating_add((agg.files as u64).saturating_mul(10))
                     .saturating_add(agg.bytes / (1024 * 1024));
 
                 candidates.push((

@@ -157,6 +157,50 @@ struct ChunkBufferPool {
 
 static CHUNK_BUFFER_POOL: OnceLock<std::sync::Mutex<ChunkBufferPool>> = OnceLock::new();
 
+#[cfg(test)]
+static CHUNK_BUFFER_POOL_TEST_LOCK: OnceLock<std::sync::RwLock<()>> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OWNS_CHUNK_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct ChunkPoolTestGuard {
+    _guard: std::sync::RwLockWriteGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for ChunkPoolTestGuard {
+    fn drop(&mut self) {
+        TEST_OWNS_CHUNK_POOL.with(|c| c.set(false));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn lock_chunk_pool_for_test() -> ChunkPoolTestGuard {
+    let guard = CHUNK_BUFFER_POOL_TEST_LOCK
+        .get_or_init(|| std::sync::RwLock::new(()))
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    TEST_OWNS_CHUNK_POOL.with(|c| c.set(true));
+    ChunkPoolTestGuard { _guard: guard }
+}
+
+#[cfg(test)]
+fn acquire_chunk_pool_shared_test_lock() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+    if TEST_OWNS_CHUNK_POOL.with(std::cell::Cell::get) {
+        None
+    } else {
+        Some(
+            CHUNK_BUFFER_POOL_TEST_LOCK
+                .get_or_init(|| std::sync::RwLock::new(()))
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+}
+
 fn chunk_buffer_pool() -> &'static std::sync::Mutex<ChunkBufferPool> {
     CHUNK_BUFFER_POOL.get_or_init(|| {
         std::sync::Mutex::new(ChunkBufferPool {
@@ -178,6 +222,7 @@ pub(super) fn take_chunk_buffer_from_pool(len: usize) -> Vec<u8> {
         {
             let mut buf = pool.buffers.swap_remove(idx).buf;
             pool.total_capacity_bytes = pool.total_capacity_bytes.saturating_sub(buf.capacity());
+            drop(pool);
             buf.resize(len, 0);
             return buf;
         }
@@ -185,7 +230,7 @@ pub(super) fn take_chunk_buffer_from_pool(len: usize) -> Vec<u8> {
     vec![0u8; len]
 }
 
-pub(super) fn recycle_chunk_bytes_to_pool(bytes: Bytes) {
+pub(crate) fn recycle_chunk_bytes_to_pool(bytes: Bytes) {
     let len = bytes.len();
     if !(MIN_POOLED_CHUNK_BUFFER_BYTES..=MAX_POOLED_CHUNK_BUFFER_BYTES).contains(&len) {
         return;
@@ -217,6 +262,8 @@ pub(super) fn recycle_chunk_bytes_to_pool(bytes: Bytes) {
 /// Releases all pooled large transfer buffers back to the global allocator (called when heavy
 /// upload bursts drain idle or streaming backup units yield/finish so daemon RSS stays low).
 pub fn clear_chunk_buffer_pool() -> usize {
+    #[cfg(test)]
+    let _shared_guard = acquire_chunk_pool_shared_test_lock();
     if let Some(lock) = CHUNK_BUFFER_POOL.get() {
         let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
         let count = pool.buffers.len();
@@ -253,6 +300,8 @@ impl ChunkBufferPool {
 /// size classes such as 8 MiB chunk buffers drain cleanly even while different-sized fast-lane
 /// buffers remain hot), returning `true` if any buffers were released so callers can purge heaps.
 pub fn evict_idle_chunk_buffer_pool(max_idle: Duration) -> bool {
+    #[cfg(test)]
+    let _shared_guard = acquire_chunk_pool_shared_test_lock();
     if let Some(lock) = CHUNK_BUFFER_POOL.get() {
         let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
         return pool.evict_idle(max_idle);

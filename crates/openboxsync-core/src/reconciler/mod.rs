@@ -312,17 +312,31 @@ pub(super) fn trim_allocator_heap() {
     let _ = trim_allocator_heap_with_store(None);
 }
 
-/// Performs a steady timed cross-thread allocator (`mi_collect(true)`) and SQLite page-cache
+/// Performs a steady timed cross-thread allocator (`mi_collect(true)`), idle chunk buffer
+/// eviction (`>= 30s` idle pooled transfer buffers), and SQLite page-cache
 /// (`PRAGMA shrink_memory`) purge during long-running active backups without evicting hot
-/// in-use transfer buffers. Returns `true` when the periodic interval fired.
+/// in-use transfer buffers. Returns `true` when either idle transfer buffers were reclaimed or
+/// the periodic forced-trim interval fired.
 pub fn maybe_periodic_active_memory_trim(store: &StateStore) -> bool {
+    maybe_periodic_active_memory_trim_with_idle_window(store, IDLE_CHUNK_POOL_EVICT_AFTER)
+}
+
+fn maybe_periodic_active_memory_trim_with_idle_window(
+    store: &StateStore,
+    idle_evict_after: Duration,
+) -> bool {
     let now_secs = monotonic_trim_clock_secs();
-    if !claim_periodic_forced_trim_slot(
+    let evicted_idle_pool = crate::transfers::evict_idle_chunk_buffer_pool(idle_evict_after);
+    let periodic_due = claim_periodic_forced_trim_slot(
         now_secs,
         PERIODIC_ACTIVE_HEAP_TRIM_INTERVAL.as_secs(),
         &LAST_FORCED_HEAP_TRIM_SECS,
-    ) {
+    );
+    if !evicted_idle_pool && !periodic_due {
         return false;
+    }
+    if evicted_idle_pool && !periodic_due {
+        LAST_FORCED_HEAP_TRIM_SECS.store(now_secs, Ordering::Release);
     }
     store.shrink_memory();
     if let Some(hook) = EXTRA_ALLOCATOR_TRIM_HOOK.get() {
@@ -1272,6 +1286,25 @@ mod memory_trim_tests {
         // Smoke-check `maybe_periodic_active_memory_trim` against a live SQLite store.
         let store = StateStore::open_in_memory().unwrap();
         let _ = maybe_periodic_active_memory_trim(&store);
+    }
+
+    #[test]
+    fn test_maybe_periodic_active_memory_trim_evicts_idle_chunk_buffers_immediately() {
+        let _pool_guard = crate::transfers::lock_chunk_pool_for_test();
+        let _ = crate::transfers::clear_chunk_buffer_pool();
+        let store = StateStore::open_in_memory().unwrap();
+        // Prime the forced-trim clock so `periodic_due` is false during this assertion.
+        let _ =
+            maybe_periodic_active_memory_trim_with_idle_window(&store, Duration::from_secs(3600));
+        // Recycle a pooled chunk buffer (`>= MIN_POOLED_CHUNK_BUFFER_BYTES`) and verify periodic
+        // active memory trim reclaims it once idle without waiting for the 10-minute forced-trim interval.
+        crate::transfers::recycle_chunk_bytes_to_pool(bytes::Bytes::from(vec![0u8; 512 * 1024]));
+        assert!(crate::transfers::chunk_buffer_pool_stats().0 >= 1);
+        assert!(
+            maybe_periodic_active_memory_trim_with_idle_window(&store, Duration::ZERO),
+            "periodic active memory trim must reclaim idle pooled chunk buffers and run trim"
+        );
+        assert_eq!(crate::transfers::chunk_buffer_pool_stats(), (0, 0));
     }
 }
 

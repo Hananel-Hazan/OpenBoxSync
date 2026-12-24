@@ -19,6 +19,8 @@ pub use pool::{
     TransferMemoryBudgets, FAST_MEDIUM_UPLOAD_GUARD_MIN_BYTES, MAX_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB,
     MAX_IN_FLIGHT_UPLOAD_PART_BYTES,
 };
+#[cfg(test)]
+pub(crate) use pool::{lock_chunk_pool_for_test, recycle_chunk_bytes_to_pool};
 pub use range_stream::upload_file_range_smart;
 pub(crate) use range_stream::upload_file_range_smart_with_hashers;
 pub use small::{

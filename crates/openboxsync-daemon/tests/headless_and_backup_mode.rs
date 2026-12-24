@@ -1797,6 +1797,8 @@ async fn test_system_status_cli_falls_back_to_public_status_on_socket_permission
         api_retries_total: Some(4),
         upload_bytes_total: Some(1024 * 1024 * 1024),
         upload_bytes_per_sec: Some(25 * 1024 * 1024),
+        upload_pacing_interval_ms: None,
+        upload_pacing_multi_host: None,
         warning_categories: Some(warn_cats),
         open_alert_incidents_by_kind: Some(inc_kinds),
         circuit_breaker_root: None,

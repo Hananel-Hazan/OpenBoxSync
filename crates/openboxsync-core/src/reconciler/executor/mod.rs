@@ -34,7 +34,9 @@ pub(in crate::reconciler) use self::error_policy::{
     is_folder_not_empty_error, transform_actions_for_backup_upload_only,
 };
 pub(crate) use self::folder_ops::{ensure_remote_parents_exist, path_depth, resolve_parent_box_id};
-pub(in crate::reconciler) use self::namemap_ops::DirtyNameMapTracker;
+pub(in crate::reconciler) use self::namemap_ops::{
+    flush_dirty_namemap_parents_with_handles, DirtyNameMapTracker,
+};
 pub(in crate::reconciler) use self::transfer_ops::execute_single_transfer_action;
 
 use self::context::{partition_plan_actions, PartitionedPlanActions, ReconcileExecCtx};
