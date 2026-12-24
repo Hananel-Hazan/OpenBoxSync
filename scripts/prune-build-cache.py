@@ -333,7 +333,9 @@ def main() -> int:
     repo_default = Path(__file__).resolve().parents[1] / "target"
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("target", nargs="?", default=str(repo_default), help="Cargo target directory to prune")
-    ap.add_argument("--keep-generations", type=int, default=8, help="Hash generations to retain per crate stem")
+    # One current build (clippy, tests, debug and release) already holds up to 5 live variants of a crate.
+    # Lower values delete live artifacts, so every later build recompiles them.
+    ap.add_argument("--keep-generations", type=int, default=5, help="Hash generations to retain per crate stem")
     ap.add_argument("--keep-test-bins", type=int, default=2, help="Linked test/bin executables to retain per stem")
     ap.add_argument("--dry-run", action="store_true", help="Report what would be pruned without deleting")
     ap.add_argument("--quiet", action="store_true", help="Suppress output unless an error occurs")
