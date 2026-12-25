@@ -7,6 +7,13 @@
 
 ---
 
+## [0.7.9] — Unreleased
+
+### Fixes
+- **Source Files Named `core.*` Are No Longer Skipped (`ignore.rs`):** The optional *Logs, Backups & Temp Files* ignore preset (also part of the `developer` profile) used `core.*` to skip crash dumps, which silently hid ordinary files such as `core.py`, `core.c` and `core.js` from sync and from online-only folders. It now matches only `core.<PID>` with a 4 to 7 digit process ID, plus `systemd/coredump/` folders. Online-only folders show such files right away, local files skipped earlier are uploaded by the next full local scan, and files that exist only on Box appear in two-way folders after a refresh of their folder.
+
+---
+
 ## [0.7.8] — Unreleased
 
 ### Fixes

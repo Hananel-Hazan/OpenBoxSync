@@ -170,7 +170,7 @@ impl IgnorePresetId {
                 "Skips local IDE workspace state (.idea/, .vscode/, .vs/, .eclipse/, *.iml)."
             }
             Self::LogsAndTemp => {
-                "Skips transient log, backup, and scratch files (*.log, *.tmp, *.temp, *.bak, *.orig, core.*)."
+                "Skips transient log, backup, and scratch files (*.log, *.tmp, *.temp, *.bak, *.orig) and crash dumps (core.<PID>)."
             }
             Self::GitRepositories => {
                 "Skips internal .git/ repository metadata folders (kept synced by default unless enabled here)."
@@ -229,7 +229,20 @@ impl IgnorePresetId {
                 ".settings/",
                 "*.iml",
             ],
-            Self::LogsAndTemp => &["*.tmp", "*.temp", "*.bak", "*.orig", "*.log", "core.*"],
+            // Crash dumps are matched by a 4 to 7 digit process ID (`core.12345`), never by `core.*`,
+            // which would silently skip source files such as `core.py`, `core.c` or `core.js`.
+            Self::LogsAndTemp => &[
+                "*.tmp",
+                "*.temp",
+                "*.bak",
+                "*.orig",
+                "*.log",
+                "core.[0-9][0-9][0-9][0-9]",
+                "core.[0-9][0-9][0-9][0-9][0-9]",
+                "core.[0-9][0-9][0-9][0-9][0-9][0-9]",
+                "core.[0-9][0-9][0-9][0-9][0-9][0-9][0-9]",
+                "**/systemd/coredump/",
+            ],
             Self::GitRepositories => &[".git/"],
             Self::EnvAndSystemCaches => &[
                 "miniconda3/",
@@ -1856,6 +1869,49 @@ build/
         assert!(filter.should_ignore_remote("55", "file", "build/sub/out.o", "out.o"));
         assert!(filter.should_ignore_local(".git", true));
         assert!(filter.should_ignore_local(".git/HEAD", false));
+    }
+
+    #[test]
+    fn test_logs_and_temp_preset_skips_crash_dumps_but_never_source_files_named_core() {
+        let global = GlobalIgnoreConfig {
+            enabled_presets: vec![IgnorePresetId::LogsAndTemp],
+            custom_rules: Vec::new(),
+        };
+        let filter = IgnoreFilter::from_global_and_exclusion_rules(&global, &[]);
+        let ignored_both_ways = |rel: &str| {
+            let name = rel.rsplit('/').next().unwrap();
+            let local = filter.should_ignore_local(rel, false);
+            assert_eq!(
+                local,
+                filter.should_ignore_remote("1", "file", rel, name),
+                "local and remote decisions differ for {rel}"
+            );
+            local
+        };
+
+        for dump in [
+            "core.1234",
+            "src/core.12345",
+            "core.4194304",
+            "lib/systemd/coredump/core.python3.1000.0f3a.1234.1700000000000000.zst",
+        ] {
+            assert!(ignored_both_ways(dump), "{dump} is a crash dump");
+        }
+        for kept in [
+            "core.py",
+            "pkg/core.py",
+            "src/core.c",
+            "core.h",
+            "core.js",
+            "core.min.js",
+            "core.2.js",
+            "core.2024.csv",
+            "core.tar.gz",
+            "man/man5/core.5",
+            "etc/systemd/coredump.conf",
+        ] {
+            assert!(!ignored_both_ways(kept), "{kept} must be synced");
+        }
     }
 
     #[test]
