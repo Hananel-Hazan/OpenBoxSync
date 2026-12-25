@@ -5,7 +5,7 @@ use super::super::protocol::{
     VIRTUAL_ROOT_MARKER_INO,
 };
 use super::{
-    OnlineOnlyFs, OpenFileHandle, HYDRATION_NOTIFY_PER_FILE_COOLDOWN,
+    OnlineOnlyFs, OpenFileHandle, EVICTED_NODE_ERRNO, HYDRATION_NOTIFY_PER_FILE_COOLDOWN,
     HYDRATION_TRANSIENT_TIMEOUT_MS,
 };
 use crate::notifications::{NotificationSpec, NotificationUrgency};
@@ -65,9 +65,10 @@ impl OnlineOnlyFs {
             });
         }
 
+        let _pin = self.pins.pin_node(ino);
         let rec = {
             let mut meta = self.meta.lock().await;
-            let r = meta.get_mut(ino).cloned().ok_or(libc::ENOENT)?;
+            let r = meta.get_mut(ino).cloned().ok_or(EVICTED_NODE_ERRNO)?;
             if r.is_dir() {
                 return Err(libc::EISDIR);
             }

@@ -5,7 +5,7 @@ use super::super::protocol::{
     FUSE_ROOT_ID, VIRTUAL_NOINDEX_INO, VIRTUAL_ROOT_MARKER_INO,
 };
 use super::super::XDG_ROBOTS_INDEX_XATTR;
-use super::{OnlineOnlyFs, HYDRATION_ACTIVE_BADGE_IDLE_GRACE};
+use super::{OnlineOnlyFs, EVICTED_NODE_ERRNO, HYDRATION_ACTIVE_BADGE_IDLE_GRACE};
 use openboxsync_core::db::{DirtyStagingState, HydrationSettings};
 use openboxsync_core::ipc::{PathBadgeStatus, XATTR_OPENBOXSYNC_PIN, XATTR_OPENBOXSYNC_STATUS};
 use openboxsync_core::virtual_fs::{eval_dir_rollup_in_meta, is_rel_at_or_under, NodeBacking};
@@ -21,7 +21,7 @@ impl OnlineOnlyFs {
             0o600u32
         } else {
             let meta = self.meta.lock().await;
-            let rec = meta.get(ino).ok_or(libc::ENOENT)?;
+            let rec = meta.get(ino).ok_or(EVICTED_NODE_ERRNO)?;
             if rec.is_dir() {
                 0o755u32
             } else {
@@ -93,8 +93,15 @@ impl OnlineOnlyFs {
             .hydration_progress
             .active_badge_box_ids(HYDRATION_ACTIVE_BADGE_IDLE_GRACE);
 
+        let _pin = self.pins.pin_node(ino);
         let meta = self.meta.lock().await;
-        let rec = meta.get(ino).filter(|r| !r.unlinked).ok_or(libc::ENOENT)?;
+        let rec = meta.get(ino).ok_or(EVICTED_NODE_ERRNO).and_then(|r| {
+            if r.unlinked {
+                Err(libc::ENOENT)
+            } else {
+                Ok(r)
+            }
+        })?;
 
         match &rec.backing {
             NodeBacking::LocalScratchFile { .. } => {
@@ -272,9 +279,11 @@ impl OnlineOnlyFs {
         if ino == VIRTUAL_NOINDEX_INO || ino == VIRTUAL_ROOT_MARKER_INO {
             return Err(libc::EOPNOTSUPP);
         }
+        // Keeping a large folder offline lists its whole subtree; the folder itself must survive that.
+        let _pin = self.pins.pin_node(ino);
         let rec = {
             let meta = self.meta.lock().await;
-            meta.get(ino).cloned().ok_or(libc::ENOENT)?
+            meta.get(ino).cloned().ok_or(EVICTED_NODE_ERRNO)?
         };
 
         match &rec.backing {
@@ -304,17 +313,21 @@ impl OnlineOnlyFs {
             }
             NodeBacking::RemoteFolder { .. } => {
                 if pinned {
-                    let mut folder_stack = vec![ino];
-                    while let Some(cur_dir_ino) = folder_stack.pop() {
-                        let (dir_box_id, dir_rel) = {
-                            let meta = self.meta.lock().await;
-                            let Some(drec) = meta.get(cur_dir_ino) else {
-                                continue;
+                    // Pending subfolders are kept by path: a node ID noted earlier may be evicted
+                    // while its siblings are being downloaded.
+                    let mut folder_stack = vec![rec.rel_path.clone()];
+                    while let Some(dir_rel) = folder_stack.pop() {
+                        let (cur_dir_ino, _dir_pin) =
+                            match self.resolve_ino_for_rel_path(&dir_rel).await {
+                                Ok(found) => found,
+                                Err(libc::ENOENT) => continue, // Removed from Box meanwhile.
+                                Err(errno) => return Err(errno),
                             };
-                            match &drec.backing {
-                                NodeBacking::RemoteFolder { box_id, .. } => {
-                                    (box_id.clone(), drec.rel_path.clone())
-                                }
+                        let _listing_pin = self.pins.pin_listing(cur_dir_ino);
+                        let dir_box_id = {
+                            let meta = self.meta.lock().await;
+                            match meta.get(cur_dir_ino).map(|r| &r.backing) {
+                                Some(NodeBacking::RemoteFolder { box_id, .. }) => box_id.clone(),
                                 _ => continue,
                             }
                         };
@@ -332,7 +345,7 @@ impl OnlineOnlyFs {
                                 };
                                 match &crec.backing {
                                     NodeBacking::RemoteFolder { .. } => {
-                                        folder_stack.push(c_ino);
+                                        folder_stack.push(crec.rel_path.clone());
                                     }
                                     NodeBacking::RemoteFile { .. } => {
                                         if let Some(spec) = crec.remote_file_spec(self.root.id) {
@@ -399,7 +412,7 @@ impl OnlineOnlyFs {
                 true
             } else {
                 let meta = self.meta.lock().await;
-                meta.get(ino).ok_or(libc::ENOENT)?.is_dir()
+                meta.get(ino).ok_or(EVICTED_NODE_ERRNO)?.is_dir()
             };
             if is_dir {
                 return encode_xattr_reply(b"false", max_size);
@@ -427,7 +440,7 @@ impl OnlineOnlyFs {
             && ino != FUSE_ROOT_ID
             && !self.meta.lock().await.inodes.contains_key(&ino)
         {
-            return Err(libc::ENOENT);
+            return Err(EVICTED_NODE_ERRNO);
         }
         // Do not advertise virtual read-only `user.openboxsync.*` / `user.xdg.robots.index` xattrs
         // in `listxattr` so `cp -a`, cross-mount `mv`, and `rsync -X` succeed cleanly without

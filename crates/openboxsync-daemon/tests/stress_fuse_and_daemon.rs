@@ -27,7 +27,11 @@ use openboxsync_core::db::HydrationSettings;
 #[cfg(target_os = "linux")]
 use openboxsync_core::hydration::HydrationConfig;
 #[cfg(target_os = "linux")]
+use openboxsync_core::ipc::XATTR_OPENBOXSYNC_PIN;
+#[cfg(target_os = "linux")]
 use openboxsync_core::startup::{require_or_probe_fuse_for_tests, unmount_fuse_mountpoint};
+#[cfg(target_os = "linux")]
+use openboxsync_daemon::fuse_mount::OnlineOnlyMountConfig;
 #[cfg(target_os = "linux")]
 use std::io::Write as _;
 #[cfg(target_os = "linux")]
@@ -1695,4 +1699,275 @@ async fn test_standing_multi_mount_idle_rss_fd_wal_and_api_budgets() {
     for d in &mount_dirs {
         let _ = unmount_fuse_mountpoint(d);
     }
+}
+
+/// Lists `dir` recursively through ordinary path-based reads, returning every file path relative to
+/// `base` plus every error met on the way (a partial listing must never look like a success).
+#[cfg(target_os = "linux")]
+fn walk_files_and_errors(
+    base: &Path,
+    dir: &Path,
+) -> (std::collections::BTreeSet<String>, Vec<String>) {
+    let mut files = std::collections::BTreeSet::new();
+    let mut errors = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let entries = match fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(err) => {
+                errors.push(format!("read_dir {}: {err}", cur.display()));
+                continue;
+            }
+        };
+        for entry in entries {
+            let path = match entry {
+                Ok(e) => e.path(),
+                Err(err) => {
+                    errors.push(format!("entry in {}: {err}", cur.display()));
+                    continue;
+                }
+            };
+            match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_dir() => stack.push(path),
+                Ok(_) => {
+                    let rel = path.strip_prefix(base).unwrap().to_string_lossy();
+                    if rel != ".noindex" {
+                        files.insert(rel.into_owned());
+                    }
+                }
+                Err(err) => errors.push(format!("stat {}: {err}", path.display())),
+            }
+        }
+    }
+    (files, errors)
+}
+
+#[cfg(target_os = "linux")]
+fn assert_complete_walk(
+    label: &str,
+    expected: &std::collections::BTreeSet<String>,
+    got: (std::collections::BTreeSet<String>, Vec<String>),
+) {
+    let (files, errors) = got;
+    let missing: Vec<&String> = expected.difference(&files).take(5).collect();
+    let extra: Vec<&String> = files.difference(expected).take(5).collect();
+    assert!(
+        errors.is_empty() && missing.is_empty() && extra.is_empty(),
+        "{label}: saw {} of {} files, {} errors; first missing {missing:?}, extra {extra:?}, errors {:?}",
+        files.len(),
+        expected.len(),
+        errors.len(),
+        errors.iter().take(5).collect::<Vec<_>>()
+    );
+}
+
+/// An online-only folder tree far larger than the in-memory metadata cap must still list completely:
+/// 1) a sequential walk, a repeated walk, an fd-relative `find` walk and four concurrent walks each
+///    see every remote file without errors, including one folder that alone exceeds the cap;
+/// 2) a name that exists on Box is still found (and refuses exclusive creation) after its folder
+///    was evicted; and
+/// 3) keeping a folder offline covers every file below it, not just the entries still in memory.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_stress_online_only_tree_larger_than_metadata_cap_lists_completely() {
+    const METADATA_CAP: usize = 256;
+    const WIDE_FILES: usize = 300;
+    const PROJECTS: usize = 20;
+    const SUBFOLDERS: usize = 8;
+    const FILES_PER_SUBFOLDER: usize = 10;
+
+    if !require_or_probe_fuse_for_tests() {
+        eprintln!("skipping large online-only tree test: /dev/fuse unavailable");
+        return;
+    }
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(MockBoxState::new(server.uri())));
+    let mut expected = std::collections::BTreeSet::new();
+    let mut folder_count = 1usize;
+    {
+        let mut st = state.lock().unwrap();
+        st.add_folder("root_online", "OnlineBox", None);
+        st.add_folder("wide", "Wide", Some("root_online"));
+        folder_count += 1;
+        for i in 0..WIDE_FILES {
+            let name = format!("wide_{i:04}.txt");
+            st.add_file("wide", &name, format!("wide-{i}").into_bytes());
+            expected.insert(format!("Wide/{name}"));
+        }
+        for p in 0..PROJECTS {
+            let pid = format!("proj_{p}");
+            let pname = format!("Project{p:02}");
+            st.add_folder(&pid, &pname, Some("root_online"));
+            folder_count += 1;
+            for s in 0..SUBFOLDERS {
+                let sid = format!("proj_{p}_{s}");
+                let sname = format!("run{s}");
+                st.add_folder(&sid, &sname, Some(&pid));
+                folder_count += 1;
+                for f in 0..FILES_PER_SUBFOLDER {
+                    let name = format!("result_{f}.csv");
+                    st.add_file(&sid, &name, format!("{p}-{s}-{f}").into_bytes());
+                    expected.insert(format!("{pname}/{sname}/{name}"));
+                }
+            }
+        }
+    }
+    let expected = Arc::new(expected);
+    assert!(expected.len() > METADATA_CAP * 5);
+
+    Mock::given(any())
+        .respond_with(DaemonBoxResponder {
+            state: Arc::clone(&state),
+            upload_delay_ms: Arc::new(AtomicU64::new(0)),
+        })
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    paths.ensure_dirs().unwrap();
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    let fuse_dir = tmp.path().join("LargeTreeMount");
+    let _mount_guard = MountCleanupGuard(fuse_dir.clone());
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("fuse-large-tree-machine").unwrap();
+    let mounts =
+        MountTable::from_proc_mountinfo().unwrap_or_else(|_| MountTable::from_mount_points(["/"]));
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "root_online",
+        "OnlineBox",
+        SyncMode::OnlineOnly,
+        &fuse_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let mut env = make_test_env(paths.clone(), real_home, "fuse-large-tree-machine");
+    env.mount_table = mounts.clone();
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.headless_mode = true;
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.reconcile_policy = make_test_policy();
+    cfg.use_live_mount_table = true;
+    cfg.mount_config = OnlineOnlyMountConfig {
+        max_metadata_entries: METADATA_CAP,
+        dir_cache_ttl: Duration::from_secs(600),
+        ..OnlineOnlyMountConfig::default()
+    };
+    let daemon = start_daemon(cfg).await.unwrap();
+
+    let walk = |label: &'static str| {
+        let (dir, expected) = (fuse_dir.clone(), Arc::clone(&expected));
+        tokio::task::spawn_blocking(move || {
+            assert_complete_walk(label, &expected, walk_files_and_errors(&dir, &dir));
+        })
+    };
+
+    // 1a. Sequential and repeated walks.
+    walk("first walk").await.unwrap();
+    let listing_calls = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/items"))
+        .count();
+    eprintln!("first walk: {listing_calls} folder listings for {folder_count} folders");
+    assert!(
+        listing_calls <= folder_count * 2,
+        "a walk larger than the cap must not re-list folders in a storm: {listing_calls} listings for {folder_count} folders"
+    );
+    walk("second walk").await.unwrap();
+
+    // 1b. `find` walks through directory descriptors rather than full paths.
+    let find_dir = fuse_dir.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new("find")
+            .arg(&find_dir)
+            .args(["-type", "f", "-size", "+0", "-printf", "%P\\n"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let find_files = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let find_errors = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_complete_walk("find", &expected, (find_files, find_errors));
+
+    // 1c. Concurrent walks compete for the same small cache.
+    let walks: Vec<_> = (0..4).map(|_| walk("concurrent walk")).collect();
+    for w in walks {
+        w.await.unwrap();
+    }
+
+    // 2. Existing names stay visible, readable and protected from exclusive creation.
+    let (dir, names) = (fuse_dir.clone(), Arc::clone(&expected));
+    tokio::task::spawn_blocking(move || {
+        for rel in names.iter().step_by(37) {
+            let path = dir.join(rel);
+            assert!(
+                path.is_file(),
+                "{rel} exists on Box but was reported missing"
+            );
+            let err = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .expect_err("exclusive create must fail for a name that exists on Box");
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{rel}");
+        }
+    })
+    .await
+    .unwrap();
+
+    // 3. Keeping folders offline covers every file below them.
+    let resp = IpcClient::send(&daemon.socket_path, &IpcRequest::SyncNow { root_id: None }).await;
+    assert!(resp.is_ok());
+    for (folder, count) in [
+        ("Project03", SUBFOLDERS * FILES_PER_SUBFOLDER),
+        ("Wide", WIDE_FILES),
+    ] {
+        let dir = fuse_dir.join(folder);
+        tokio::task::spawn_blocking(move || {
+            let c_path = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+            let c_name = std::ffi::CString::new(XATTR_OPENBOXSYNC_PIN).unwrap();
+            let rc = unsafe {
+                libc::lsetxattr(c_path.as_ptr(), c_name.as_ptr(), b"1".as_ptr().cast(), 1, 0)
+            };
+            assert_eq!(rc, 0, "pin failed: {}", std::io::Error::last_os_error());
+        })
+        .await
+        .unwrap();
+        let prefix = format!("{folder}/");
+        let pinned = StateStore::open_in_app_paths(&paths)
+            .unwrap()
+            .list_pinned_items_for_root(root.id)
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.rel_path.starts_with(&prefix) && p.rel_path.contains('.'))
+            .count();
+        assert_eq!(pinned, count, "files kept offline under {folder}");
+    }
+
+    daemon.shutdown();
+    tokio::time::timeout(Duration::from_secs(10), daemon.wait())
+        .await
+        .expect("daemon shutdown after large online-only tree test timed out");
 }

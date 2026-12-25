@@ -296,7 +296,7 @@ impl OnlineOnlyMountHandle {
         &self,
         rel_path: &str,
     ) -> Result<(PathBadgeStatus, bool, bool, Option<String>), i32> {
-        let ino = self.fs.resolve_ino_for_rel_path(rel_path).await?;
+        let (ino, _pin) = self.fs.resolve_ino_for_rel_path(rel_path).await?;
         self.fs.compute_inode_badge_info(ino).await
     }
 
@@ -305,7 +305,7 @@ impl OnlineOnlyMountHandle {
         rel_path: &str,
         pinned: bool,
     ) -> Result<(PathBadgeStatus, bool, bool), i32> {
-        let ino = self.fs.resolve_ino_for_rel_path(rel_path).await?;
+        let (ino, _pin) = self.fs.resolve_ino_for_rel_path(rel_path).await?;
         self.fs.set_inode_pinned(ino, pinned).await
     }
 
@@ -722,7 +722,7 @@ impl OnlineOnlyMountManager {
             guard.get(&root_id).map(|h| Arc::clone(&h.fs))
         }?;
         let res = match fs.resolve_ino_for_rel_path(rel_path).await {
-            Ok(ino) => fs.compute_inode_badge_info(ino).await,
+            Ok((ino, _pin)) => fs.compute_inode_badge_info(ino).await,
             Err(errno) => Err(errno),
         };
         Some(res)
@@ -739,7 +739,7 @@ impl OnlineOnlyMountManager {
             guard.get(&root_id).map(|h| Arc::clone(&h.fs))
         }?;
         let res = match fs.resolve_ino_for_rel_path(rel_path).await {
-            Ok(ino) => fs.set_inode_pinned(ino, pinned).await,
+            Ok((ino, _pin)) => fs.set_inode_pinned(ino, pinned).await,
             Err(errno) => Err(errno),
         };
         Some(res)

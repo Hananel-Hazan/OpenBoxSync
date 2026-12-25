@@ -29,7 +29,9 @@ use openboxsync_core::db::{StateStore, SyncRoot};
 use openboxsync_core::hydration::{HydrationCacheManager, RemoteFileSpec, WritableStagingHandle};
 use openboxsync_core::ignore::IgnoreFilter;
 use openboxsync_core::transfers::metadata_mtime_ns;
-use openboxsync_core::virtual_fs::{HydrationProgressTracker, MetadataTable, OnlineOverlayIndex};
+use openboxsync_core::virtual_fs::{
+    HydrationProgressTracker, MetadataTable, NodePinGuard, NodePins, OnlineOverlayIndex,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -129,6 +131,18 @@ pub(crate) struct DirEntrySnapshot {
     pub dt_type: u32,
 }
 
+/// An open directory: its entry snapshot plus a pin that keeps the folder resolvable for lookups
+/// made relative to the open descriptor (`openat`, `find`, `rm -r`).
+pub(crate) struct OpenDirHandle {
+    pub entries: Arc<Vec<DirEntrySnapshot>>,
+    pub _pin: NodePinGuard,
+}
+
+/// Returned for a node ID the kernel still remembers but the bounded metadata table has evicted.
+/// `ESTALE` makes the VFS walk the path again and pick up the item's current node, whereas `ENOENT`
+/// would report an item that exists on Box as missing.
+pub(super) const EVICTED_NODE_ERRNO: i32 = libc::ESTALE;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirFetchOutcome {
     Ready,
@@ -196,11 +210,13 @@ pub(crate) struct OnlineOnlyFs {
     pub(crate) cached_ignore: StdRwLock<Arc<IgnoreFilter>>,
     pub(crate) overlay: OnlineOverlayIndex,
     pub(crate) meta: Mutex<MetadataTable>,
+    /// Shares the pin registry of `meta` so operations can protect nodes without holding its lock.
+    pub(crate) pins: NodePins,
     pub(crate) dir_fetch_inflight:
         StdMutex<HashMap<String, Arc<watch::Sender<Option<DirFetchOutcome>>>>>,
     pub(crate) next_fh: AtomicU64,
     pub(crate) file_handles: Mutex<HashMap<u64, OpenFileHandle>>,
-    pub(crate) dir_handles: Mutex<HashMap<u64, Arc<Vec<DirEntrySnapshot>>>>,
+    pub(crate) dir_handles: Mutex<HashMap<u64, OpenDirHandle>>,
     pub(crate) in_flight_requests: StdMutex<HashMap<u64, watch::Sender<bool>>>,
     pub(crate) hydration_progress: HydrationProgressTracker,
     pub(crate) pending_new_flushes: StdMutex<HashMap<String, u64>>,
@@ -248,6 +264,7 @@ impl OnlineOnlyFs {
             initial_root_boxignore,
             cached_ignore: StdRwLock::new(initial_ignore),
             overlay,
+            pins: meta.pins.clone(),
             meta: Mutex::new(meta),
             dir_fetch_inflight: StdMutex::new(HashMap::new()),
             next_fh: AtomicU64::new(1),

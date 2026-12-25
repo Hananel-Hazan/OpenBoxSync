@@ -12,6 +12,7 @@
 
 pub mod cfapi_protocol;
 pub mod meta_cache;
+pub mod node_pins;
 pub mod overlay_index;
 pub mod policy;
 pub mod progress;
@@ -31,6 +32,7 @@ pub use self::meta_cache::{
     NegativeCacheEntry, NodeBacking, FIRST_DYNAMIC_NODE_ID, VIRTUAL_NOINDEX_NODE_ID,
     VIRTUAL_ROOT_MARKER_NODE_ID, VIRTUAL_ROOT_NODE_ID,
 };
+pub use self::node_pins::{NodePinGuard, NodePins};
 pub use self::overlay_index::OnlineOverlayIndex;
 pub use self::policy::{
     classify_proc_caller_identity, is_background_hydration_blocked_caller,

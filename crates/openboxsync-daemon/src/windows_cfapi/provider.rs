@@ -556,9 +556,12 @@ impl CfApiSyncRootProvider {
                 (backing, ident)
             };
 
-            let (ino, _) =
-                meta.upsert_node_with_invals(parent_ino, entry.name.clone(), child_rel, backing);
-            child_inos.push(ino);
+            child_inos.push(meta.upsert_node_deferring_eviction(
+                parent_ino,
+                entry.name.clone(),
+                child_rel,
+                backing,
+            ));
             specs.push(CfPlaceholderEntrySpec {
                 relative_name: entry.name,
                 is_dir,
@@ -568,14 +571,7 @@ impl CfApiSyncRootProvider {
             });
         }
 
-        meta.dir_cache.insert(
-            parent_ino,
-            openboxsync_core::virtual_fs::CachedDirListing {
-                child_inos,
-                fetched_at: std::time::Instant::now(),
-            },
-        );
-        let _ = meta.evict_excess_if_needed();
+        let _ = meta.commit_folder_listing(parent_ino, child_inos);
         Ok(specs)
     }
 

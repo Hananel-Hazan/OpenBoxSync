@@ -5,7 +5,7 @@ use super::super::protocol::{
     RENAME_NOREPLACE,
 };
 use super::super::VIRTUAL_NOINDEX_FILENAME;
-use super::{OnlineOnlyFs, OpenFileHandle, FAST_INLINE_FLUSH_BUDGET};
+use super::{OnlineOnlyFs, OpenFileHandle, EVICTED_NODE_ERRNO, FAST_INLINE_FLUSH_BUDGET};
 use openboxsync_core::hydration::RemoteFileSpec;
 use openboxsync_core::startup::{LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME};
 use openboxsync_core::transfers::parse_rfc3339_to_system_time;
@@ -64,6 +64,8 @@ impl OnlineOnlyFs {
             return Ok(());
         }
 
+        let _old_pin = self.pins.pin_listing(old_parent_ino);
+        let _new_pin = self.pins.pin_listing(new_parent_ino);
         let _ = self.ensure_folder_loaded(old_parent_ino).await?;
         if new_parent_ino != old_parent_ino {
             let _ = self.ensure_folder_loaded(new_parent_ino).await?;
@@ -71,8 +73,8 @@ impl OnlineOnlyFs {
 
         let (src_rec, dst_parent_rel, dst_parent_box_id, dst_rec_opt) = {
             let meta = self.meta.lock().await;
-            let old_p = meta.get(old_parent_ino).ok_or(libc::ENOENT)?;
-            let new_p = meta.get(new_parent_ino).ok_or(libc::ENOENT)?;
+            let old_p = meta.get(old_parent_ino).ok_or(EVICTED_NODE_ERRNO)?;
+            let new_p = meta.get(new_parent_ino).ok_or(EVICTED_NODE_ERRNO)?;
             if !old_p.is_dir() || !new_p.is_dir() {
                 return Err(libc::ENOTDIR);
             }

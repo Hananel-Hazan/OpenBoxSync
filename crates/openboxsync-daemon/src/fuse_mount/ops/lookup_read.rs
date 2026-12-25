@@ -7,21 +7,22 @@ use super::super::protocol::{
 };
 use super::super::VIRTUAL_NOINDEX_FILENAME;
 use super::{
-    DirEntrySnapshot, DirFetchGuard, DirFetchOutcome, OnlineOnlyFs, NEGATIVE_GENERAL_LOOKUP_TTL,
-    NEGATIVE_TRASH_LOOKUP_TTL, POSITIVE_DIR_ATTR_TTL, POSITIVE_ENTRY_CACHE_TTL,
-    POSITIVE_UNHYDRATED_FILE_ATTR_TTL, STALE_WHILE_REVALIDATE_MIN_TTL,
+    DirEntrySnapshot, DirFetchGuard, DirFetchOutcome, OnlineOnlyFs, OpenDirHandle,
+    EVICTED_NODE_ERRNO, NEGATIVE_GENERAL_LOOKUP_TTL, NEGATIVE_TRASH_LOOKUP_TTL,
+    POSITIVE_DIR_ATTR_TTL, POSITIVE_ENTRY_CACHE_TTL, POSITIVE_UNHYDRATED_FILE_ATTR_TTL,
+    STALE_WHILE_REVALIDATE_MIN_TTL,
 };
 use openboxsync_core::startup::{LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME};
 use openboxsync_core::transfers::parse_rfc3339_to_system_time;
 use openboxsync_core::virtual_fs::{
     current_unix_ns, is_freedesktop_trash_probe_name, join_rel, normalize_rel, split_ns,
-    split_parent_and_name, CachedDirListing, InodeRecord, MetadataTable, NodeBacking,
+    split_parent_and_name, InodeRecord, MetadataTable, NodeBacking, NodePinGuard,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 type DiskStatCache = HashMap<PathBuf, Option<(u64, Option<i64>)>>;
@@ -328,7 +329,7 @@ impl OnlineOnlyFs {
         let rel_opt = {
             let mut meta = self.meta.lock().await;
             let Some(rec) = meta.get_mut(folder_ino).cloned() else {
-                return Err(libc::ENOENT);
+                return Err(EVICTED_NODE_ERRNO);
             };
             if !rec.is_dir() {
                 return Err(libc::ENOTDIR);
@@ -376,11 +377,13 @@ impl OnlineOnlyFs {
         &self,
         folder_ino: u64,
     ) -> Result<(String, bool), i32> {
+        // Keep the folder resolvable while its listing is on the wire.
+        let _pin = self.pins.pin_listing(folder_ino);
         loop {
             let (folder_box_id, folder_rel_path) = {
                 let mut meta = self.meta.lock().await;
                 let Some(rec) = meta.get_mut(folder_ino).cloned() else {
-                    return Err(libc::ENOENT);
+                    return Err(EVICTED_NODE_ERRNO);
                 };
                 if !rec.is_dir() {
                     return Err(libc::ENOTDIR);
@@ -452,6 +455,11 @@ impl OnlineOnlyFs {
                     let mut stale_kernel_invals = Vec::new();
                     {
                         let mut meta = self.meta.lock().await;
+                        if meta.get(folder_ino).is_none() {
+                            // Deleted while its listing was on the wire.
+                            dir_guard.finish(DirFetchOutcome::Failed(EVICTED_NODE_ERRNO));
+                            return Err(EVICTED_NODE_ERRNO);
+                        }
                         let mut remote_child_inos = Vec::new();
                         let mut seen_remote_ids = HashSet::new();
 
@@ -503,11 +511,9 @@ impl OnlineOnlyFs {
                                 stale_kernel_invals.push((folder_ino, entry.name.clone()));
                             }
                             seen_remote_ids.insert(entry.id);
-                            let (child_ino, ev_invals) = meta.upsert_node_with_invals(
+                            remote_child_inos.push(meta.upsert_node_deferring_eviction(
                                 folder_ino, entry.name, child_rel, backing,
-                            );
-                            stale_kernel_invals.extend(ev_invals);
-                            remote_child_inos.push(child_ino);
+                            ));
                         }
 
                         let stale_inos: Vec<u64> = meta
@@ -535,13 +541,8 @@ impl OnlineOnlyFs {
                             meta.remove_inode_if_safe(s_ino);
                         }
 
-                        meta.dir_cache.insert(
-                            folder_ino,
-                            CachedDirListing {
-                                child_inos: remote_child_inos,
-                                fetched_at: Instant::now(),
-                            },
-                        );
+                        stale_kernel_invals
+                            .extend(meta.commit_folder_listing(folder_ino, remote_child_inos));
                         stale_kernel_invals.extend(meta.take_pending_eviction_invals());
                     }
 
@@ -556,10 +557,13 @@ impl OnlineOnlyFs {
         }
     }
 
+    /// Loads `folder_ino` and returns all of its visible children. Callers that read those children
+    /// from `meta` afterwards hold [`NodePins::pin_listing`] so none can be evicted in between.
     pub(super) async fn ensure_folder_loaded(
         self: &Arc<Self>,
         folder_ino: u64,
     ) -> Result<Vec<u64>, i32> {
+        let _pin = self.pins.pin_listing(folder_ino);
         let (folder_rel_path, is_scratch) = self.ensure_folder_cached(folder_ino).await?;
         let (children, ev_invals) = {
             let mut meta = self.meta.lock().await;
@@ -674,7 +678,7 @@ impl OnlineOnlyFs {
         if is_freedesktop_trash_probe_name(name) {
             let mut meta = self.meta.lock().await;
             let Some(parent_rec) = meta.get(parent_ino) else {
-                return Err(libc::ENOENT);
+                return Err(EVICTED_NODE_ERRNO);
             };
             if !parent_rec.is_dir() {
                 return Err(libc::ENOTDIR);
@@ -690,7 +694,7 @@ impl OnlineOnlyFs {
         {
             let mut meta = self.meta.lock().await;
             let Some(parent_rec) = meta.get(parent_ino) else {
-                return Err(libc::ENOENT);
+                return Err(EVICTED_NODE_ERRNO);
             };
             if !parent_rec.is_dir() {
                 return Err(libc::ENOTDIR);
@@ -739,6 +743,8 @@ impl OnlineOnlyFs {
             }
         }
 
+        // A name absent from the pinned, complete listing really is absent on Box.
+        let _pin = self.pins.pin_listing(parent_ino);
         let (parent_rel, is_scratch) = self.ensure_folder_cached(parent_ino).await?;
         let child_rel = join_rel(&parent_rel, name);
         let (snap, subdir_cnt, ev_invals) = {
@@ -828,7 +834,7 @@ impl OnlineOnlyFs {
         let (rec, sub_cnt) = {
             let mut meta = self.meta.lock().await;
             let sub = meta.count_direct_subdirs(ino);
-            let r = meta.get_mut(ino).cloned().ok_or(libc::ENOENT)?;
+            let r = meta.get_mut(ino).cloned().ok_or(EVICTED_NODE_ERRNO)?;
             (r, sub)
         };
         let mut attr = self.build_attr_for_record(&rec, sub_cnt);
@@ -868,13 +874,14 @@ impl OnlineOnlyFs {
     }
 
     pub(super) async fn op_opendir(self: &Arc<Self>, ino: u64) -> Result<FuseOpenOut, i32> {
+        let _pin = self.pins.pin_listing(ino);
         let child_inos = self.ensure_folder_loaded(ino).await?;
         let mut entries = Vec::with_capacity(child_inos.len() + 3);
         let mut child_dir_inos = Vec::new();
 
         let dir_rel = {
             let meta = self.meta.lock().await;
-            let rec = meta.get(ino).ok_or(libc::ENOENT)?;
+            let rec = meta.get(ino).ok_or(EVICTED_NODE_ERRNO)?;
             if !rec.is_dir() {
                 return Err(libc::ENOTDIR);
             }
@@ -936,7 +943,13 @@ impl OnlineOnlyFs {
         };
 
         let fh = self.alloc_fh();
-        self.dir_handles.lock().await.insert(fh, Arc::new(entries));
+        self.dir_handles.lock().await.insert(
+            fh,
+            OpenDirHandle {
+                entries: Arc::new(entries),
+                _pin: self.pins.pin_node(ino),
+            },
+        );
         Ok(FuseOpenOut {
             fh,
             open_flags,
@@ -952,7 +965,8 @@ impl OnlineOnlyFs {
     ) -> Result<Vec<u8>, i32> {
         let snapshot = {
             let guard = self.dir_handles.lock().await;
-            guard.get(&fh).cloned().ok_or(libc::EBADF)?
+            let handle = guard.get(&fh).ok_or(libc::EBADF)?;
+            Arc::clone(&handle.entries)
         };
 
         let cap = max_bytes as usize;
@@ -989,7 +1003,8 @@ impl OnlineOnlyFs {
     ) -> Result<Vec<u8>, i32> {
         let snapshot = {
             let guard = self.dir_handles.lock().await;
-            guard.get(&fh).cloned().ok_or(libc::EBADF)?
+            let handle = guard.get(&fh).ok_or(libc::EBADF)?;
+            Arc::clone(&handle.entries)
         };
 
         let cap = max_bytes as usize;
@@ -1119,35 +1134,44 @@ impl OnlineOnlyFs {
         Ok(())
     }
 
+    /// Resolves `rel_path` to its node, loading ancestor listings as needed. The node stays in memory
+    /// while the returned guard is alive.
     pub(crate) async fn resolve_ino_for_rel_path(
         self: &Arc<Self>,
         rel_path: &str,
-    ) -> Result<u64, i32> {
+    ) -> Result<(u64, NodePinGuard), i32> {
         let norm = normalize_rel(rel_path);
-        if norm.is_empty() {
-            return Ok(FUSE_ROOT_ID);
-        }
-
-        if let Some(&ino) = self.meta.lock().await.by_rel_path.get(&norm) {
-            return Ok(ino);
-        }
-
         let mut cur_ino = FUSE_ROOT_ID;
+        let mut cur_pin = self.pins.pin_node(cur_ino);
+        if norm.is_empty() {
+            return Ok((cur_ino, cur_pin));
+        }
+
+        {
+            // Pinning under the metadata lock leaves no gap for an eviction pass.
+            let meta = self.meta.lock().await;
+            if let Some(&ino) = meta.by_rel_path.get(&norm) {
+                return Ok((ino, self.pins.pin_node(ino)));
+            }
+        }
+
         for part in norm.split('/') {
             if part.is_empty() {
                 continue;
             }
+            let _listing_pin = self.pins.pin_listing(cur_ino);
             let child_inos = self.ensure_folder_loaded(cur_ino).await?;
-            let next_opt = {
-                let meta = self.meta.lock().await;
-                child_inos.into_iter().find(|&c_ino| {
+            let meta = self.meta.lock().await;
+            cur_ino = child_inos
+                .into_iter()
+                .find(|&c_ino| {
                     meta.get(c_ino)
                         .is_some_and(|r| !r.unlinked && r.name == part)
                 })
-            };
-            cur_ino = next_opt.ok_or(libc::ENOENT)?;
+                .ok_or(libc::ENOENT)?;
+            cur_pin = self.pins.pin_node(cur_ino);
         }
-        Ok(cur_ino)
+        Ok((cur_ino, cur_pin))
     }
 
     /// Resolves a relative path inside this mounted `OnlineOnly` root to its remote Box item ID
@@ -1157,7 +1181,7 @@ impl OnlineOnlyFs {
         self: &Arc<Self>,
         rel_path: &str,
     ) -> Result<openboxsync_core::virtual_fs::ResolvedVirtualBoxItem, i32> {
-        let ino = self.resolve_ino_for_rel_path(rel_path).await?;
+        let (ino, _pin) = self.resolve_ino_for_rel_path(rel_path).await?;
         if ino == VIRTUAL_NOINDEX_INO || ino == VIRTUAL_ROOT_MARKER_INO {
             return Err(libc::ENOENT);
         }

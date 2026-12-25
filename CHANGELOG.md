@@ -7,6 +7,15 @@
 
 ---
 
+## [0.7.8] — Unreleased
+
+### Fixes
+- **Partial or Empty Folders in Large Online-Only Mounts (`virtual_fs/{meta_cache,node_pins}.rs`, `fuse_mount/ops/{lookup_read,write_io,write_rename,file_read,xattr_stat,mod}.rs`, `fuse_mount/manager.rs`):** When a mount's folder tree outgrew its in-memory metadata budget, loading a folder evicted that folder's own new entries one by one while still marking the listing complete, so folders appeared partly or completely empty and existing items returned "No such file or directory". Data on Box was never affected. Listings are now committed as one unit (`MetadataTable::commit_folder_listing`) and trimmed once afterwards from older entries, folders and nodes in active use are protected by reference-counted `NodePins`, and evicted node IDs answer `ESTALE` so the kernel resolves the path again instead of reporting an existing item as missing.
+- **Complete "Keep Offline" on Large Folders (`fuse_mount/ops/xattr_stat.rs`):** Keeping a large folder offline now walks subfolders by path and reloads any that were evicted meanwhile, instead of silently skipping them.
+- **Regression Coverage:** Added a real-mount stress test that walks, looks up, creates and pins inside a tree several times larger than the metadata budget, plus unit tests for whole-listing commits, over-budget folders, pin lifetimes and eviction order.
+
+---
+
 ## [0.7.7] — Unreleased
 
 ### Highlights

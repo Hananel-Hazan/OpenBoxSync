@@ -6,7 +6,10 @@ use super::super::protocol::{
     FATTR_SIZE, FUSE_ROOT_ID, VIRTUAL_NOINDEX_INO, VIRTUAL_ROOT_MARKER_INO,
 };
 use super::super::VIRTUAL_NOINDEX_FILENAME;
-use super::{OnlineOnlyFs, OpenFileHandle, FAST_INLINE_FLUSH_BUDGET, NEGATIVE_GENERAL_LOOKUP_TTL};
+use super::{
+    OnlineOnlyFs, OpenFileHandle, EVICTED_NODE_ERRNO, FAST_INLINE_FLUSH_BUDGET,
+    NEGATIVE_GENERAL_LOOKUP_TTL,
+};
 use openboxsync_core::box_api::BoxApiError;
 use openboxsync_core::hydration::WritableStagingHandle;
 use openboxsync_core::startup::{LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME};
@@ -39,10 +42,11 @@ impl OnlineOnlyFs {
             return Err(libc::EACCES);
         }
 
+        let _pin = self.pins.pin_listing(parent_ino);
         let _ = self.ensure_folder_loaded(parent_ino).await?;
         let (parent_rel, parent_box_id, existing_rec) = {
             let meta = self.meta.lock().await;
-            let parent = meta.get(parent_ino).ok_or(libc::ENOENT)?;
+            let parent = meta.get(parent_ino).ok_or(EVICTED_NODE_ERRNO)?;
             if !parent.is_dir() {
                 return Err(libc::ENOTDIR);
             }
@@ -331,6 +335,8 @@ impl OnlineOnlyFs {
         if ino == VIRTUAL_NOINDEX_INO || ino == VIRTUAL_ROOT_MARKER_INO {
             return Err(libc::EACCES);
         }
+        // Resizing may download or upload the file before its attributes are read back.
+        let _pin = self.pins.pin_node(ino);
 
         if (setattr.valid & FATTR_SIZE) != 0 {
             let new_size = setattr.size;
@@ -393,7 +399,7 @@ impl OnlineOnlyFs {
             if !handled_via_fh {
                 let rec = {
                     let meta = self.meta.lock().await;
-                    meta.get(ino).cloned().ok_or(libc::ENOENT)?
+                    meta.get(ino).cloned().ok_or(EVICTED_NODE_ERRNO)?
                 };
                 match &rec.backing {
                     NodeBacking::LocalScratchFile { scratch_path, .. } => {
@@ -462,7 +468,7 @@ impl OnlineOnlyFs {
                         *modified_ns = target_ns;
                     }
                 }
-                meta.get(ino).cloned().ok_or(libc::ENOENT)?
+                meta.get(ino).cloned().ok_or(EVICTED_NODE_ERRNO)?
             };
             if let NodeBacking::LocalScratchFile {
                 ref scratch_path, ..
@@ -805,10 +811,11 @@ impl OnlineOnlyFs {
             return Err(libc::EACCES);
         }
 
+        let _pin = self.pins.pin_listing(parent_ino);
         let _ = self.ensure_folder_loaded(parent_ino).await?;
         let (parent_rel, parent_box_id) = {
             let meta = self.meta.lock().await;
-            let parent = meta.get(parent_ino).ok_or(libc::ENOENT)?;
+            let parent = meta.get(parent_ino).ok_or(EVICTED_NODE_ERRNO)?;
             if !parent.is_dir() {
                 return Err(libc::ENOTDIR);
             }
@@ -898,10 +905,11 @@ impl OnlineOnlyFs {
             return Err(libc::EACCES);
         }
 
+        let _pin = self.pins.pin_listing(parent_ino);
         let _ = self.ensure_folder_loaded(parent_ino).await?;
         let target_rec = {
             let meta = self.meta.lock().await;
-            let parent = meta.get(parent_ino).ok_or(libc::ENOENT)?;
+            let parent = meta.get(parent_ino).ok_or(EVICTED_NODE_ERRNO)?;
             let child_rel = join_rel(&parent.rel_path, name);
             let Some(&ino) = meta.by_rel_path.get(&child_rel) else {
                 return Err(libc::ENOENT);
@@ -982,10 +990,11 @@ impl OnlineOnlyFs {
     }
 
     pub(super) async fn op_rmdir(self: &Arc<Self>, parent_ino: u64, name: &str) -> Result<(), i32> {
+        let _pin = self.pins.pin_listing(parent_ino);
         let _ = self.ensure_folder_loaded(parent_ino).await?;
         let target_rec = {
             let meta = self.meta.lock().await;
-            let parent = meta.get(parent_ino).ok_or(libc::ENOENT)?;
+            let parent = meta.get(parent_ino).ok_or(EVICTED_NODE_ERRNO)?;
             let child_rel = join_rel(&parent.rel_path, name);
             let Some(&ino) = meta.by_rel_path.get(&child_rel) else {
                 return Err(libc::ENOENT);

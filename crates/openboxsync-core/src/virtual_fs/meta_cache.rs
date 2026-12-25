@@ -1,11 +1,18 @@
-//! Cross-platform bounded (`<= 50,000` entries) in-memory virtual node metadata table,
+//! Cross-platform bounded (`<= 50,000` entries by default) in-memory virtual node metadata table,
 //! directory listing cache, negative lookup cache slots, and recursive folder badge roll-up
 //! shared across Linux `/dev/fuse` and Windows `CfApi`.
+//!
+//! A `dir_cache` entry promises that **every** child of that folder is present in the table, so a
+//! cached listing is always complete. Eviction drops the parent's `dir_cache` entry together with
+//! any victim, and a freshly loaded listing is committed as one unit
+//! ([`MetadataTable::commit_folder_listing`]) that is never trimmed by its own insertion. A single
+//! folder with more children than `max_entries` therefore exceeds the cap until the next eviction.
 
 use crate::db::{ItemType, PinnedItem};
 use crate::hydration::RemoteFileSpec;
 use crate::ignore::IgnoreFilter;
 use crate::ipc::PathBadgeStatus;
+use crate::virtual_fs::node_pins::NodePins;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -122,6 +129,8 @@ pub struct MetadataTable {
     /// Queued `(parent_ino, name)` kernel dcache invalidations emitted by LRU eviction during
     /// `upsert_node` calls so callers can drain and push them off-lock.
     pub pending_eviction_invals: Vec<(u64, String)>,
+    /// Nodes and folder listings in active use, which eviction must leave in place.
+    pub pins: NodePins,
 }
 
 impl MetadataTable {
@@ -164,6 +173,7 @@ impl MetadataTable {
             negative_cache: HashMap::new(),
             unlinked_inos_by_rel: HashMap::new(),
             pending_eviction_invals: Vec::new(),
+            pins: NodePins::default(),
         }
     }
 
@@ -235,6 +245,25 @@ impl MetadataTable {
         rel_path: String,
         backing: NodeBacking,
     ) -> (u64, Vec<(u64, String)>) {
+        let len_before = self.inodes.len();
+        let ino = self.upsert_node_deferring_eviction(parent_ino, name, rel_path, backing);
+        let invals = if self.inodes.len() > len_before {
+            self.evict_excess_except(|r| r.ino == ino)
+        } else {
+            Vec::new()
+        };
+        (ino, invals)
+    }
+
+    /// Inserts or updates a node without enforcing `max_entries`. Used while loading a whole folder,
+    /// which must finish with [`Self::commit_folder_listing`].
+    pub fn upsert_node_deferring_eviction(
+        &mut self,
+        parent_ino: u64,
+        name: String,
+        rel_path: String,
+        backing: NodeBacking,
+    ) -> u64 {
         self.negative_cache.remove(&(parent_ino, name.clone()));
         let norm_rel = normalize_rel(&rel_path);
         let new_box_id = match &backing {
@@ -298,7 +327,7 @@ impl MetadataTable {
                 rec.backing = backing;
                 rec.last_used_seq = seq;
             }
-            return (ino, Vec::new());
+            return ino;
         }
 
         let ino = self.next_ino;
@@ -327,8 +356,25 @@ impl MetadataTable {
             },
         );
 
-        let invals = self.evict_excess_if_needed_excluding(Some(ino));
-        (ino, invals)
+        ino
+    }
+
+    /// Marks `folder_ino` as completely listed and only then trims the table back to `max_entries`,
+    /// never dropping the folder or the children that were just loaded. Returns kernel dcache
+    /// invalidations for evicted entries.
+    pub fn commit_folder_listing(
+        &mut self,
+        folder_ino: u64,
+        child_inos: Vec<u64>,
+    ) -> Vec<(u64, String)> {
+        self.dir_cache.insert(
+            folder_ino,
+            CachedDirListing {
+                child_inos,
+                fetched_at: Instant::now(),
+            },
+        );
+        self.evict_excess_except(|r| r.ino == folder_ino || r.parent_ino == folder_ino)
     }
 
     /// Rebinds `src_ino` in-place to `(new_parent_ino, new_name, dst_rel, new_backing)` so
@@ -633,12 +679,14 @@ impl MetadataTable {
     }
 
     pub fn evict_excess_if_needed(&mut self) -> Vec<(u64, String)> {
-        self.evict_excess_if_needed_excluding(None)
+        self.evict_excess_except(|_| false)
     }
 
-    pub fn evict_excess_if_needed_excluding(
+    /// Evicts least-recently-used clean leaves until the table fits `max_entries`: first entries the
+    /// kernel does not reference, then files, and folders last (a process may be working inside one).
+    fn evict_excess_except(
         &mut self,
-        protect_ino: Option<u64>,
+        is_protected: impl Fn(&InodeRecord) -> bool,
     ) -> Vec<(u64, String)> {
         if self.inodes.len() <= self.max_entries {
             return Vec::new();
@@ -646,12 +694,14 @@ impl MetadataTable {
 
         let parent_inos_in_use: HashSet<u64> = self.inodes.values().map(|r| r.parent_ino).collect();
 
-        let mut candidates: Vec<(u64, u64, u64)> = self
+        let pins = self.pins.lock();
+        let mut candidates: Vec<(u8, u64, u64)> = self
             .inodes
             .values()
             .filter(|r| {
                 r.ino != VIRTUAL_ROOT_NODE_ID
-                    && protect_ino != Some(r.ino)
+                    && !is_protected(r)
+                    && !pins.protects(r.ino, r.parent_ino)
                     && r.open_handles == 0
                     && !parent_inos_in_use.contains(&r.ino)
                     && matches!(
@@ -659,8 +709,16 @@ impl MetadataTable {
                         NodeBacking::RemoteFile { .. } | NodeBacking::RemoteFolder { .. }
                     )
             })
-            .map(|r| (if r.nlookup == 0 { 0 } else { 1 }, r.last_used_seq, r.ino))
+            .map(|r| {
+                let tier = match (r.nlookup, r.is_dir()) {
+                    (0, _) => 0,
+                    (_, false) => 1,
+                    (_, true) => 2,
+                };
+                (tier, r.last_used_seq, r.ino)
+            })
             .collect();
+        drop(pins);
 
         candidates.sort_unstable();
 
@@ -1140,6 +1198,116 @@ mod tests {
             pending,
             vec![(VIRTUAL_ROOT_NODE_ID, "old_0.txt".to_string())]
         );
+    }
+
+    /// Fills `table` up to `max_entries` with files the kernel already references.
+    fn fill_with_looked_up_files(table: &mut MetadataTable) {
+        while table.inodes.len() < table.max_entries {
+            let name = format!("old_{}.txt", table.inodes.len());
+            let backing = make_remote_file(&name);
+            let ino = table.upsert_node(VIRTUAL_ROOT_NODE_ID, name.clone(), name, backing);
+            table.get_mut(ino).unwrap().nlookup = 1;
+        }
+    }
+
+    fn add_folder(table: &mut MetadataTable, name: &str) -> u64 {
+        table.upsert_node(
+            VIRTUAL_ROOT_NODE_ID,
+            name.to_string(),
+            name.to_string(),
+            NodeBacking::RemoteFolder {
+                box_id: format!("id_{name}"),
+                etag: None,
+                modified_ns: 0,
+            },
+        )
+    }
+
+    fn load_listing(
+        table: &mut MetadataTable,
+        folder_ino: u64,
+        folder: &str,
+        n: usize,
+    ) -> Vec<u64> {
+        let children: Vec<u64> = (0..n)
+            .map(|i| {
+                table.upsert_node_deferring_eviction(
+                    folder_ino,
+                    format!("f{i}.txt"),
+                    format!("{folder}/f{i}.txt"),
+                    make_remote_file(&format!("{folder}_f{i}")),
+                )
+            })
+            .collect();
+        let _ = table.commit_folder_listing(folder_ino, children.clone());
+        children
+    }
+
+    #[test]
+    fn test_commit_folder_listing_keeps_every_child_when_table_is_full_of_looked_up_entries() {
+        let mut table = MetadataTable::new("0", 16);
+        let folder = add_folder(&mut table, "docs");
+        fill_with_looked_up_files(&mut table);
+
+        let children = load_listing(&mut table, folder, "docs", 8);
+
+        assert!(children.iter().all(|&c| table.get(c).is_some()));
+        assert_eq!(table.dir_cache[&folder].child_inos, children);
+        assert_eq!(table.inodes.len(), 16, "older entries make room instead");
+    }
+
+    #[test]
+    fn test_folder_larger_than_the_table_stays_complete_until_the_next_listing() {
+        let mut table = MetadataTable::new("0", 16);
+        let wide = add_folder(&mut table, "wide");
+        let small = add_folder(&mut table, "small");
+
+        let wide_children = load_listing(&mut table, wide, "wide", 40);
+        assert!(wide_children.iter().all(|&c| table.get(c).is_some()));
+        assert!(table.dir_cache.contains_key(&wide));
+
+        let small_children = load_listing(&mut table, small, "small", 4);
+        assert!(small_children.iter().all(|&c| table.get(c).is_some()));
+        assert_eq!(table.inodes.len(), 16, "the table shrinks back to its cap");
+        assert!(
+            !table.dir_cache.contains_key(&wide),
+            "a listing that lost children must not be reported as complete"
+        );
+    }
+
+    #[test]
+    fn test_pins_block_eviction_until_the_last_guard_is_dropped() {
+        let mut table = MetadataTable::new("0", 64);
+        let listed = add_folder(&mut table, "listed");
+        let open_dir = add_folder(&mut table, "open_dir");
+        let children = load_listing(&mut table, listed, "listed", 40);
+
+        let first = table.pins.pin_listing(listed);
+        let second = table.pins.pin_listing(listed);
+        let node = table.pins.pin_node(open_dir);
+        drop(first);
+        let _ = table.set_max_entries(16);
+        assert!(children.iter().all(|&c| table.get(c).is_some()));
+        assert!(table.get(open_dir).is_some());
+        assert!(table.dir_cache.contains_key(&listed));
+
+        drop(second);
+        drop(node);
+        let _ = table.evict_excess_if_needed();
+        assert_eq!(table.inodes.len(), 16);
+        assert!(table.get(open_dir).is_none(), "the oldest entry goes first");
+        assert!(!table.dir_cache.contains_key(&listed));
+    }
+
+    #[test]
+    fn test_looked_up_folders_are_evicted_after_looked_up_files() {
+        let mut table = MetadataTable::new("0", 32);
+        let folder = add_folder(&mut table, "cwd"); // Oldest entry in the table.
+        table.get_mut(folder).unwrap().nlookup = 1;
+        fill_with_looked_up_files(&mut table);
+        let _ = table.set_max_entries(16);
+        assert_eq!(table.inodes.len(), 16);
+        assert!(table.get(folder).is_some());
     }
 
     #[test]

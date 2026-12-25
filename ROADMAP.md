@@ -7,7 +7,7 @@
 
 ---
 
-## Released / Current Baseline — `v0.7.7` (Continuous Heavy-Lane Pipelining, Smart Daily-Backup Priority, Upload Pacing & Deep Folder Visibility, WAF Wrapping & RAM-Adaptive Budgets)
+## Released / Current Baseline — `v0.7.8` (Complete Listings in Large Online-Only Mounts, Continuous Heavy-Lane Pipelining, Smart Daily-Backup Priority, Upload Pacing & Deep Folder Visibility, WAF Wrapping & RAM-Adaptive Budgets)
 
 - [x] **Continuous Heavy-Lane Pipelining, Smart Daily Priority & Operational Observability (`v0.7.5`–`v0.7.7`):** Upgraded `BackupHeavyTransferPipeline` to a lazily spawned continuous background Tokio driver (`MAX_QUEUED_HEAVY_TRANSFERS = 32`, 5s periodic SQLite flush, real-time `active_unit_uploads` checkpointing, and `maybe_periodic_active_memory_trim` idle chunk-buffer eviction) so large-file uploads never starve during multi-minute small-file windows; added automatic smart priority for caught-up `Normal` `BackupUploadOnly` roots with atomic checkpoint-yield self-demotion; surfaced active single-host and multi-host Box upload pacing in path-free `public-status.json`, CLI `status`, and UI alongside `O(log F)` deep single-child dominance drill-down, deep flat-directory detection, and tiny-file pacing hints in `analyze-root`; added host/cgroup RAM-adaptive heavy + fast-medium (`1–20 MiB`) transfer budgets, unified queue-first verify-before-all-clear rejection recovery with incremental checkpoint yielding, dual-metric (`files_per_sec` + `mib_per_sec`) heartbeats, and opt-in `BackupUploadOnly` reactive Box edge-WAF `403` gzip wrapping with SQLite-free restore decompression.
 
