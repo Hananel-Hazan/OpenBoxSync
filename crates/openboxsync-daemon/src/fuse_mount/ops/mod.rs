@@ -405,6 +405,16 @@ impl OnlineOnlyFs {
         }
     }
 
+    pub(super) async fn read_std_file_slice_async(
+        file: Arc<StdMutex<fs::File>>,
+        offset: u64,
+        want: usize,
+    ) -> Result<Vec<u8>, i32> {
+        tokio::task::spawn_blocking(move || Self::read_std_file_slice(&file, offset, want))
+            .await
+            .map_err(|_| libc::EIO)?
+    }
+
     pub(super) fn read_std_file_slice(
         file: &Arc<StdMutex<fs::File>>,
         offset: u64,
@@ -443,21 +453,32 @@ impl OnlineOnlyFs {
                 OpenFileHandle::ReadOnlyLocalDirty {
                     staging_file: Some(f),
                     ..
-                } => {
+                } => tokio::task::spawn_blocking(move || {
                     let guard = f.lock().unwrap_or_else(|e| e.into_inner());
                     guard.metadata().ok()
-                }
+                })
+                .await
+                .ok()
+                .flatten(),
                 OpenFileHandle::WritableStaging { writer, .. } => {
                     let guard = writer.lock().await;
-                    guard.as_ref().and_then(|w| w.metadata().ok())
+                    match guard.as_ref() {
+                        Some(w) => w.metadata_async().await.ok(),
+                        None => None,
+                    }
                 }
                 OpenFileHandle::LazyReadWriteCloud {
                     promoted_writer, ..
                 } => {
                     // Before its first change the whole file is fetched, which can take minutes.
                     let guard = tokio::time::timeout(WRITER_WAIT, promoted_writer.lock()).await;
-                    let writer = guard.ok();
-                    writer.and_then(|w| w.as_ref().and_then(|w| w.metadata().ok()))
+                    match guard.ok() {
+                        Some(w_guard) => match w_guard.as_ref() {
+                            Some(w) => w.metadata_async().await.ok(),
+                            None => None,
+                        },
+                        None => None,
+                    }
                 }
                 _ => None,
             };
@@ -540,8 +561,7 @@ impl OnlineOnlyFs {
             }
             FUSE_BATCH_FORGET => {
                 if let Some(batch) = try_read_pod::<FuseBatchForgetIn>(body) {
-                    let mut invals = Vec::new();
-                    {
+                    let invals = {
                         let mut meta = self.meta.lock().await;
                         let mut off = size_of::<FuseBatchForgetIn>();
                         for _ in 0..batch.count {
@@ -549,11 +569,14 @@ impl OnlineOnlyFs {
                                 break;
                             }
                             let one: FuseForgetOne = unsafe { read_pod_unaligned(body, off) };
-                            invals.extend(meta.forget(one.nodeid, one.nlookup));
+                            meta.forget_no_evict(one.nodeid, one.nlookup);
                             off += size_of::<FuseForgetOne>();
                         }
+                        meta.evict_excess_if_needed()
+                    };
+                    if !invals.is_empty() {
+                        self.push_kernel_entry_invalidations(invals);
                     }
-                    self.push_kernel_entry_invalidations(invals);
                 }
                 return;
             }

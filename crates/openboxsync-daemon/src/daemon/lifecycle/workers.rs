@@ -283,8 +283,11 @@ pub(super) async fn spawn_background_workers(
     } = inputs;
     let mut tasks = Vec::new();
 
-    // 2. StatusNotifierItem system tray (never pass SQLite `store` into live D-Bus `AboutToShow`)
-    tasks.push(spawn_tray_worker(controller, config.enable_tray, shutdown_rx.clone()).await);
+    // 2. StatusNotifierItem system tray (never pass SQLite `store` into live D-Bus `AboutToShow`;
+    //    skip spawning the 3s progress ticker task completely when `!enable_tray` / headless).
+    if config.enable_tray {
+        tasks.push(spawn_tray_worker(controller, true, shutdown_rx.clone()).await);
+    }
 
     // 3. Debounced inotify watcher consumer (persists & coalesces durable LocalWatchSync ops)
     let ctrl_for_watch = Arc::clone(controller);
@@ -346,28 +349,38 @@ pub(super) async fn spawn_background_workers(
 
     // 6. Hydration cache idle eviction sweeper (returns clean unpinned blocks to 0 bytes) &
     //    background retry of deferred dirty OnlineOnly uploads + clean FUSE unmount on shutdown.
+    //    Parks on `hydration_wake` with 0 timer wakeups whenever no OnlineOnly roots, cached
+    //    adoption previews/jobs, or unpersisted upload pacing are active.
     let ctrl_for_hydration = Arc::clone(controller);
     let mut hyd_shutdown = shutdown_rx.clone();
     let hyd_tick = config
         .hydration_sweep_interval
         .max(Duration::from_millis(25));
     tasks.push(tokio::spawn(async move {
-        let mut interval = tokio::time::interval(hyd_tick);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        interval.tick().await;
         loop {
-            tokio::select! {
-                _ = hyd_shutdown.changed() => {
-                    if *hyd_shutdown.borrow() {
-                        break;
-                    }
-                }
-                _ = interval.tick() => {
-                    ctrl_for_hydration.run_hydration_maintenance_tick().await;
-                    #[cfg(target_os = "linux")]
-                    ctrl_for_hydration.refresh_kept_offline().await;
+            if *hyd_shutdown.borrow() {
+                break;
+            }
+            if !ctrl_for_hydration
+                .has_active_hydration_maintenance_work()
+                .await
+            {
+                tokio::select! {
+                    _ = hyd_shutdown.wait_for(|v| *v) => break,
+                    _ = ctrl_for_hydration.hydration_wake.notified() => continue,
                 }
             }
+            tokio::select! {
+                _ = hyd_shutdown.wait_for(|v| *v) => break,
+                _ = ctrl_for_hydration.hydration_wake.notified() => {}
+                _ = tokio::time::sleep(hyd_tick) => {}
+            }
+            if *hyd_shutdown.borrow() {
+                break;
+            }
+            ctrl_for_hydration.run_hydration_maintenance_tick().await;
+            #[cfg(target_os = "linux")]
+            ctrl_for_hydration.refresh_kept_offline().await;
         }
     }));
 
@@ -620,7 +633,9 @@ impl DaemonController {
             if !to_send.is_empty() {
                 wait.hours = (wait.hours * 2 + 1).min(LONGEST_WAIT_HOURS);
                 wait.hours_left = wait.hours;
-                let _ = self.ops.enqueue_flush_online_dirty();
+                if self.store.may_have_dirty_staging() {
+                    let _ = self.ops.enqueue_flush_online_dirty();
+                }
                 self.schedule_cleared_rejection_retries(to_send, "account_has_room", false)
                     .await;
             }
@@ -674,9 +689,43 @@ impl DaemonController {
             (Some(eng), Some(hyd)) => Some((Arc::new(eng.client.clone()), hyd)),
             _ => None,
         };
-        self.mount_manager
+        let res = self
+            .mount_manager
             .sync_mounts(&roots, allow_mounts, deps)
-            .await
+            .await;
+        self.events_wake.notify_one();
+        self.hydration_wake.notify_one();
+        res
+    }
+
+    async fn has_active_hydration_maintenance_work(&self) -> bool {
+        if self.current_hydration().await.is_some() {
+            return true;
+        }
+        if self.store.list_sync_roots().ok().is_some_and(|roots| {
+            roots
+                .iter()
+                .any(|r| r.enabled && r.sync_mode == SyncMode::OnlineOnly)
+        }) {
+            return true;
+        }
+        if self.last_adoption_preview.lock().await.is_some()
+            || self.adoption_job.lock().await.is_some()
+        {
+            return true;
+        }
+        if let Some(eng) = self.current_engine().await {
+            let current_floor = eng
+                .client
+                .export_upload_write_pacing_snapshot(Utc::now().timestamp())
+                .map(|s| s.learned_floor_ms)
+                .unwrap_or(0);
+            let last_floor = self.last_persisted_upload_floor_ms.load(Ordering::Relaxed);
+            if current_floor != last_floor {
+                return true;
+            }
+        }
+        false
     }
 
     pub(in crate::daemon) async fn run_hydration_maintenance_tick(&self) {
@@ -798,6 +847,12 @@ impl DaemonController {
     /// until now (program start, drive reconnected, folder enabled again) is then compared with
     /// disk once: nobody reported what changed in it meanwhile.
     pub(in crate::daemon) async fn sync_watcher_from_store_async(&self) {
+        self.events_wake.notify_one();
+        self.hydration_wake.notify_one();
+        *self
+            .last_disks_below_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let mut excluded_recovery_roots = {
             let st = self.state.lock().await;
             openboxsync_core::startup::recovery_issue_root_ids(&st.recovery_issues)
@@ -1198,8 +1253,37 @@ impl DaemonController {
         } else {
             observed_mt.clone()
         };
-        if let Err(err) = self.store.note_mounted_disks(&initial_mt) {
-            tracing::warn!(error = %err, "could not record which disks are mounted");
+        // Diff `mounts.disks_below` in memory first so unrelated host mount events (AppImages,
+        // Flatpaks, USB drives outside sync roots) skip `note_mounted_disks` SQLite work cleanly.
+        let disks_changed = self
+            .store
+            .list_sync_roots()
+            .ok()
+            .map(|roots| {
+                let mut cur = std::collections::BTreeMap::new();
+                for root in &roots {
+                    if root.sync_mode != SyncMode::OnlineOnly {
+                        cur.insert(
+                            root.id,
+                            initial_mt.disks_below(effective_sync_root_path(root)),
+                        );
+                    }
+                }
+                let mut guard = self
+                    .last_disks_below_snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let changed = guard.as_ref() != Some(&cur);
+                if changed {
+                    *guard = Some(cur);
+                }
+                changed
+            })
+            .unwrap_or(true);
+        if disks_changed {
+            if let Err(err) = self.store.note_mounted_disks(&initial_mt) {
+                tracing::warn!(error = %err, "could not record which disks are mounted");
+            }
         }
 
         let (initial_phase, initial_folders_only) = {

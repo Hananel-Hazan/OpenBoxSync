@@ -1,7 +1,7 @@
 use super::executor::{leave_out_unreadable, ExecutePlanRequest, FolderMapScope};
 use super::planner::{parent_rel_of, CircuitBreakerTripInput, ThreeWayBlockingRequest};
 use super::scanner::{
-    ignore_for_rel_prefix, scan_local_direct_children_checked,
+    ignore_for_rel_prefix, scan_local_direct_children_checked_with_context,
     should_fallback_for_scoped_deletes_async,
 };
 use super::*;
@@ -694,12 +694,13 @@ impl SyncEngine {
                 let root_dir_scan = root_dir.clone();
                 let norm_folder_rel_scan = norm_folder_rel.clone();
                 let base_ignore_scan = base_ignore.clone();
+                let missing_disks_scan = self.store.missing_disks(root.id)?;
                 let direct_tracked_rels_scan = direct_tracked_rels.clone();
                 let direct_scan = tokio::task::spawn_blocking(move || {
-                    scan_local_direct_children_checked(
+                    scan_local_direct_children_checked_with_context(
                         &root_dir_scan,
                         &norm_folder_rel_scan,
-                        &base_ignore_scan,
+                        ScanContext::new(&base_ignore_scan, &missing_disks_scan),
                         Some(&direct_tracked_rels_scan),
                         trust_inodes,
                     )

@@ -1005,6 +1005,9 @@ pub struct BoxApiClient {
     /// Short-lived cache of pre-signed `dl.boxcloud.com` redirect URLs keyed by `(file_id, etag)`
     /// so sequential `4 MiB` hydration chunks stream directly from Box CDN (`256` fewer API calls/GB).
     download_redirect_cache: Arc<Mutex<HashMap<(String, String), CachedDownloadRedirect>>>,
+    /// Bounded cache of `.openboxsync-namemap.json` sidecar Box file IDs keyed by `parent_box_id`
+    /// so repeated backup sidecar updates avoid re-paginating large folders.
+    namemap_sidecar_ids: Arc<Mutex<HashMap<String, String>>>,
     /// Shared atomic API call, `429`, and retry telemetry counters.
     telemetry: Arc<BoxApiTelemetry>,
     /// Shared optional upload/download bandwidth limiter (`0` = unlimited).
@@ -1048,6 +1051,7 @@ impl BoxApiClient {
             config,
             rate_limit_state: Arc::new(Mutex::new(RateLimitThrottleState::default())),
             download_redirect_cache: Arc::new(Mutex::new(HashMap::new())),
+            namemap_sidecar_ids: Arc::new(Mutex::new(HashMap::new())),
             telemetry: Arc::new(BoxApiTelemetry::default()),
             bandwidth: Arc::new(BandwidthLimiter::default()),
             cached_max_upload_size_bytes: Arc::new(AtomicU64::new(0)),
@@ -1065,6 +1069,33 @@ impl BoxApiClient {
     pub fn with_shutdown_cancel(mut self, cancel: CancelSignal) -> Self {
         self.shutdown_cancel = cancel;
         self
+    }
+
+    pub fn cached_namemap_sidecar_id(&self, parent_box_id: &str) -> Option<String> {
+        self.namemap_sidecar_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(parent_box_id)
+            .cloned()
+    }
+
+    pub fn cache_namemap_sidecar_id(&self, parent_box_id: &str, sidecar_file_id: String) {
+        const MAX_CACHED_SIDECARS: usize = 4_096;
+        let mut cache = self
+            .namemap_sidecar_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_CACHED_SIDECARS && !cache.contains_key(parent_box_id) {
+            cache.clear();
+        }
+        cache.insert(parent_box_id.to_string(), sidecar_file_id);
+    }
+
+    pub fn evict_namemap_sidecar_id(&self, parent_box_id: &str) {
+        self.namemap_sidecar_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(parent_box_id);
     }
 
     /// Triggers this client's shutdown cancellation signal immediately.

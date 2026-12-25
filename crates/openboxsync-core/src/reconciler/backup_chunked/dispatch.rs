@@ -214,11 +214,16 @@ impl SyncEngine {
                 cancel,
                 progress,
             } = req;
+            let preloaded_mapped_rel_names =
+                Arc::new(self.store.list_mapped_rel_paths_for_root(root.id)?);
+            let missing_disks = self.store.missing_disks(root.id)?;
             let pass = BackupPassContext {
                 root,
                 root_dir,
                 trust_inodes,
                 base_ignore,
+                missing_disks: &missing_disks,
+                mapped_rel_names: Some(&preloaded_mapped_rel_names),
                 yield_probe,
                 cancel,
                 progress,
@@ -241,14 +246,7 @@ impl SyncEngine {
             // roots with 1M+ loose files at root level never preload all root files into RAM.
             let direct_tracked_folders = self.store.list_direct_tracked_subfolders(root.id, "")?;
             let (_, direct_scan) = self
-                .scan_backup_direct_children_async(
-                    root.id,
-                    root_dir,
-                    "",
-                    base_ignore,
-                    name_cfg,
-                    trust_inodes,
-                )
+                .scan_backup_direct_children_async(pass, "", name_cfg)
                 .await?;
             if !direct_scan.unreadable_prefixes.is_empty() {
                 log_unreadable_scan_prefixes(
@@ -580,14 +578,7 @@ impl SyncEngine {
                 check_cancelled(cancel)?;
                 let refresh_name_cfg = self.backup_scan_name_config(root);
                 let (_, refreshed) = self
-                    .scan_backup_direct_children_async(
-                        root.id,
-                        root_dir,
-                        "",
-                        base_ignore,
-                        refresh_name_cfg,
-                        trust_inodes,
-                    )
+                    .scan_backup_direct_children_async(pass, "", refresh_name_cfg)
                     .await?;
                 let mut newly_appeared: Vec<String> = Vec::new();
                 for entry in refreshed.entries {
@@ -676,6 +667,7 @@ impl SyncEngine {
             let scan_progress = pass.progress.cloned();
             let scan_root_name = root.name.clone();
             let trust_inodes = pass.trust_inodes;
+            let scan_missing_disks: Vec<String> = pass.missing_disks.to_vec();
             let scan_res = tokio::task::spawn_blocking(move || {
                 let is_in_unit = |rel: &str| {
                     rel == scan_dir
@@ -714,6 +706,7 @@ impl SyncEngine {
                         existing_remote_name: &existing_remote_name,
                         name_cfg,
                         trust_posix_inodes: trust_inodes,
+                        missing_disks: &scan_missing_disks,
                     },
                     scan_cancel.as_ref(),
                     |p| {
@@ -1012,14 +1005,7 @@ impl SyncEngine {
             }
         } else {
             let (_, parent_scan) = self
-                .scan_backup_direct_children_async(
-                    root.id,
-                    root_dir,
-                    parent_rel,
-                    pass.base_ignore,
-                    name_cfg,
-                    pass.trust_inodes,
-                )
+                .scan_backup_direct_children_async(pass, parent_rel, name_cfg)
                 .await?;
             if let Some(found) = parent_scan
                 .entries
@@ -1147,11 +1133,16 @@ impl SyncEngine {
                 uploads_rejected: recovery_namemap_rejections,
                 ..Default::default()
             };
+            let preloaded_mapped_rel_names =
+                Arc::new(self.store.list_mapped_rel_paths_for_root(root.id)?);
+            let missing_disks = self.store.missing_disks(root.id)?;
             let pass = BackupPassContext {
                 root,
                 root_dir: &root_dir,
                 trust_inodes,
                 base_ignore: &base_ignore,
+                missing_disks: &missing_disks,
+                mapped_rel_names: Some(&preloaded_mapped_rel_names),
                 yield_probe: None,
                 cancel,
                 progress,

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::reconciler::executor::{leave_out_unreadable, ExecutePlanRequest, FolderMapScope};
 use crate::reconciler::scanner::{
-    ignore_for_rel_prefix, scan_local_direct_children_checked,
+    ignore_for_rel_prefix, scan_local_direct_children_checked_with_context,
     should_fallback_for_scoped_deletes_async,
 };
 use crate::reconciler::*;
@@ -203,6 +203,7 @@ impl SyncEngine {
         );
         let shallow_root_dir = root_dir.to_path_buf();
         let shallow_base_ignore = base_ignore.clone();
+        let shallow_missing_disks = self.store.missing_disks(root.id)?;
         let (shallow_discovered_prefixes, shallow_cols, shallow_invs) =
             tokio::task::spawn_blocking(move || -> Result<ShallowScanOutcome, ReconcileError> {
                 let mut out_prefixes = Vec::new();
@@ -226,10 +227,10 @@ impl SyncEngine {
                     }
                     let direct_tracked_rels: HashSet<String> =
                         direct_baseline.iter().map(|b| b.rel_path.clone()).collect();
-                    let direct_scan = scan_local_direct_children_checked(
+                    let direct_scan = scan_local_direct_children_checked_with_context(
                         &shallow_root_dir,
                         &dir_rel,
-                        &dir_ignore,
+                        ScanContext::new(&dir_ignore, &shallow_missing_disks),
                         Some(&direct_tracked_rels),
                         trust_inodes,
                     )?;
@@ -931,6 +932,7 @@ impl SyncEngine {
         // 2. Scan ONLY dirty local prefixes off Tokio async workers.
         let scan_root_dir = root_dir.clone();
         let scan_ignore = base_ignore.clone();
+        let scan_missing_disks = self.store.missing_disks(root.id)?;
         let scan_prefixes = prefixes.clone();
         let scan_cancel = cancel.cloned();
         let scan_out =
@@ -941,10 +943,10 @@ impl SyncEngine {
                 let mut unread: Vec<String> = Vec::new();
                 for pfx in &scan_prefixes {
                     check_cancelled(scan_cancel.as_ref())?;
-                    let scan_out = scan_local_subtree_checked_with_progress(
+                    let scan_out = scan_local_subtree_checked_with_context_and_progress(
                         &scan_root_dir,
                         pfx,
-                        &scan_ignore,
+                        ScanContext::new(&scan_ignore, &scan_missing_disks),
                         Some(&known_tracked_rels),
                         trust_inodes,
                         scan_cancel.as_ref(),
@@ -1378,12 +1380,13 @@ impl SyncEngine {
             let root_dir_scan = root_dir.clone();
             let trimmed_scan = trimmed.clone();
             let base_ignore_scan = base_ignore.clone();
+            let missing_disks_scan = self.store.missing_disks(root.id)?;
             let known_tracked_scan = known_tracked_rels.clone();
             let scan_out = tokio::task::spawn_blocking(move || {
-                scan_local_subtree_checked(
+                scan_local_subtree_checked_with_context(
                     &root_dir_scan,
                     &trimmed_scan,
-                    &base_ignore_scan,
+                    ScanContext::new(&base_ignore_scan, &missing_disks_scan),
                     Some(&known_tracked_scan),
                     trust_inodes,
                 )

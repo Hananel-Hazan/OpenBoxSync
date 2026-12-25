@@ -1540,7 +1540,7 @@ impl DaemonController {
         };
 
         if let DurableOpPayload::RemoteEventsSync = payload {
-            return match self.execute_remote_events_sync(cancel, progress).await {
+            let outcome = match self.execute_remote_events_sync(cancel, progress).await {
                 RemoteEventsExecResult::BackgroundNoOp => {
                     CoordinatorDispatchOutcome::BackgroundNoOp
                 }
@@ -1560,6 +1560,8 @@ impl DaemonController {
                     ))
                 }
             };
+            self.events_wake.notify_one();
+            return outcome;
         }
 
         let changes_a_folder = matches!(

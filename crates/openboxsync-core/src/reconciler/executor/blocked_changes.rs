@@ -197,12 +197,42 @@ pub(in crate::reconciler) fn leave_out_unreadable(
     if changes.is_empty() {
         return Ok(());
     }
-    let root_box_folder_id = store.get_sync_root(root_id)?.map(|root| root.box_folder_id);
-    for mut change in changes {
+    let root_box_folder_id = store
+        .get_sync_root(root_id)?
+        .map(|root| root.box_folder_id)
+        .unwrap_or_default();
+    for change in &mut changes {
         if change.parent_box_id.is_empty() {
-            change.parent_box_id = root_box_folder_id.clone().unwrap_or_default();
+            change.parent_box_id = root_box_folder_id.clone();
         }
-        set_change_aside(store, &change)?;
+    }
+    let is_new_flags = store.note_blocked_changes_batch(&changes)?;
+    for (change, is_new) in changes.iter().zip(is_new_flags) {
+        tracing::warn!(
+            root_id = change.sync_root_id,
+            rel_path = %change.rel_path,
+            reason = %change.reason,
+            "change on Box set aside"
+        );
+        if is_new {
+            let what = if change.is_deletion {
+                "was deleted on Box, but could not be deleted here"
+            } else {
+                "is on Box, but could not be brought here"
+            };
+            let _ = store.log_activity(&NewActivityEntry {
+                level: ActivityLevel::Warn,
+                category: "box_change_blocked".to_string(),
+                sync_root_id: Some(change.sync_root_id),
+                box_id: Some(change.box_id.clone()),
+                rel_path: Some(change.rel_path.clone()),
+                message: format!(
+                    "'{}' {what}: {}. It is tried again every hour",
+                    change.rel_path, change.reason
+                ),
+                details_json: None,
+            });
+        }
     }
     store.update_blocked_changes_alert(root_id)?;
     Ok(())

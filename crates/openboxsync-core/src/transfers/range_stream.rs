@@ -21,16 +21,17 @@ use super::chunked::{
     CHUNK_SESSION_PERSIST_TIME_INTERVAL,
 };
 use super::pool::{
-    chunk_memory_permits_for_bytes, effective_single_pass_lookahead, format_human_bytes,
-    global_chunk_upload_mem_semaphore, recycle_chunk_bytes_to_pool, take_chunk_buffer_from_pool,
-    MIN_POOLED_CHUNK_BUFFER_BYTES,
+    chunk_memory_permits_for_bytes, effective_single_pass_lookahead,
+    fast_medium_memory_permits_for_bytes, format_human_bytes, global_chunk_upload_mem_semaphore,
+    global_fast_medium_upload_mem_semaphore, recycle_chunk_bytes_to_pool,
+    take_chunk_buffer_from_pool, FAST_MEDIUM_UPLOAD_GUARD_MIN_BYTES, MIN_POOLED_CHUNK_BUFFER_BYTES,
 };
 use super::recovery::recover_upload_part_conflict;
 use super::{
     advise_std_file_dontneed, advise_std_file_sequential, check_std_file_unchanged,
-    open_regular_std_file_nofollow, verify_source_snapshot_matches, ChunkedUploadTarget, FastSha1,
-    FileHashManifest, PartHash, RangeDontNeedGuard, RangeUploadOutcome, RangeUploadRequest,
-    SourceFileSnapshot, TransferConfig, TransferError,
+    open_regular_std_file_nofollow, verify_source_snapshot_matches, ChunkedUploadTarget,
+    DurabilityMode, FastSha1, FileHashManifest, PartHash, RangeDontNeedGuard, RangeUploadOutcome,
+    RangeUploadRequest, SourceFileSnapshot, TransferConfig, TransferError,
 };
 
 pub(super) struct SinglePassCompleted {
@@ -159,6 +160,19 @@ pub(crate) async fn upload_file_range_smart_with_hashers(
                 "single-shot range exceeds addressable memory",
             ))
         })?;
+        // Meter medium `< chunked_threshold_bytes` split ranges under the fast-medium RAM budget
+        // so concurrent `< 20 MiB` range uploads cannot bypass global memory caps.
+        let _medium_mem_permit = if range_len >= FAST_MEDIUM_UPLOAD_GUARD_MIN_BYTES {
+            let permits = fast_medium_memory_permits_for_bytes(range_len);
+            Some(
+                global_fast_medium_upload_mem_semaphore()
+                    .acquire_many_owned(permits)
+                    .await
+                    .map_err(|_| TransferError::Api(BoxApiError::Cancelled))?,
+            )
+        } else {
+            None
+        };
         let (bytes, part_sha1_hex, part_sha256_hex, next_w256, next_w1) =
             tokio::task::spawn_blocking(move || -> Result<_, TransferError> {
                 let (file, opened_snap) = open_regular_std_file_nofollow(&local_os_path)?;
@@ -287,6 +301,7 @@ pub(crate) async fn upload_file_range_smart_with_hashers(
         range_len,
         content_modified_at: req.content_modified_at,
         compute_sha256: true,
+        durability: DurabilityMode::None,
     };
     let chunked = upload_target_chunked_delta(ChunkedDeltaRequest {
         client,

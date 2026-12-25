@@ -2,6 +2,7 @@ use super::schema::normalize_db_path;
 use super::tracked::rel_path_prefix_bounds;
 use super::unconfirmed_transfers::confirm_transfers_conn;
 use super::withdrawn_uploads::{forget_withdrawn_upload_conn, leaf_name, withdraw_upload_conn};
+use super::TableHint;
 use super::{
     format_utc, DbError, ItemType, StateStore, UploadRejectionReason,
     DEFAULT_HYDRATION_IDLE_EVICT_SECS, DEFAULT_HYDRATION_MAX_CACHE_BYTES,
@@ -209,7 +210,7 @@ impl StateStore {
 
     pub fn upsert_pinned_item(&self, entry: &NewPinnedItem) -> Result<PinnedItem, DbError> {
         let conn = self.lock_conn();
-        let _hint = self.may_have_pinned_items.begin_write_guard();
+        let _hint = self.hint(TableHint::PinnedItems).begin_write_guard();
         let now = format_utc(Utc::now());
         let norm_rel = entry.rel_path.trim_matches('/');
         conn.execute(
@@ -254,7 +255,7 @@ impl StateStore {
         sync_root_id: i64,
         box_id: &str,
     ) -> Result<Option<PinnedItem>, DbError> {
-        if !self.may_have_pinned_items.may_have() {
+        if !self.may_have(TableHint::PinnedItems) {
             return Ok(None);
         }
         let conn = self.lock_read_conn();
@@ -277,7 +278,7 @@ impl StateStore {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<Option<PinnedItem>, DbError> {
-        if !self.may_have_pinned_items.may_have() {
+        if !self.may_have(TableHint::PinnedItems) {
             return Ok(None);
         }
         let norm_rel = rel_path.trim_matches('/');
@@ -302,7 +303,7 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<Vec<PinnedItem>, DbError> {
-        if !self.may_have_pinned_items.may_have() {
+        if !self.may_have(TableHint::PinnedItems) {
             return Ok(Vec::new());
         }
         let conn = self.lock_read_conn();
@@ -322,10 +323,10 @@ impl StateStore {
     }
 
     pub fn list_all_pinned_items(&self) -> Result<Vec<PinnedItem>, DbError> {
-        if !self.may_have_pinned_items.may_have() {
+        if !self.may_have(TableHint::PinnedItems) {
             return Ok(Vec::new());
         }
-        let token = self.may_have_pinned_items.begin_read();
+        let token = self.hint(TableHint::PinnedItems).begin_read();
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
@@ -339,20 +340,20 @@ impl StateStore {
             out.push(row_to_pinned_item(row)?);
         }
         if out.is_empty() {
-            self.may_have_pinned_items.clear_if_unchanged(token);
+            self.hint(TableHint::PinnedItems).clear_if_unchanged(token);
         }
         Ok(out)
     }
 
     pub fn count_pinned_items(&self) -> Result<i64, DbError> {
-        if !self.may_have_pinned_items.may_have() {
+        if !self.may_have(TableHint::PinnedItems) {
             return Ok(0);
         }
-        let token = self.may_have_pinned_items.begin_read();
+        let token = self.hint(TableHint::PinnedItems).begin_read();
         let conn = self.lock_read_conn();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM pinned_items;", [], |r| r.get(0))?;
         if n == 0 {
-            self.may_have_pinned_items.clear_if_unchanged(token);
+            self.hint(TableHint::PinnedItems).clear_if_unchanged(token);
         }
         Ok(n)
     }
@@ -365,7 +366,7 @@ impl StateStore {
         box_id: Option<&str>,
         rel_path: &str,
     ) -> Result<bool, DbError> {
-        if !self.may_have_pinned_items.may_have() {
+        if !self.may_have(TableHint::PinnedItems) {
             return Ok(false);
         }
         let norm_rel = rel_path.trim_matches('/');
@@ -474,21 +475,28 @@ impl StateStore {
 
     /// Notes that Box may have news for the folders kept offline with these ids (`None`: all).
     pub fn mark_kept_folders_outdated(&self, box_ids: Option<&[&str]>) -> Result<(), DbError> {
-        if !self.may_have_pinned_items.may_have() {
+        if !self.may_have(TableHint::PinnedItems) {
             return Ok(());
         }
         const MARK: &str = "UPDATE pinned_items SET hydrated = 0, updated_at = ?1
                             WHERE item_type = 'folder'";
         let now = format_utc(Utc::now());
-        let conn = self.lock_conn();
+        let mut conn = self.lock_conn();
         let Some(box_ids) = box_ids else {
             conn.execute(MARK, [now])?;
             return Ok(());
         };
-        let mut stmt = conn.prepare_cached(&format!("{MARK} AND box_id = ?2"))?;
-        for box_id in box_ids {
-            stmt.execute([now.as_str(), box_id])?;
+        if box_ids.is_empty() {
+            return Ok(());
         }
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(&format!("{MARK} AND box_id = ?2"))?;
+            for box_id in box_ids {
+                stmt.execute([now.as_str(), box_id])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -523,7 +531,7 @@ impl StateStore {
         sync_root_id: i64,
         box_id: &str,
     ) -> Result<bool, DbError> {
-        if !self.may_have_pinned_items.may_have() {
+        if !self.may_have(TableHint::PinnedItems) {
             return Ok(false);
         }
         let conn = self.lock_conn();
@@ -542,7 +550,7 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<usize, DbError> {
-        if !self.may_have_pinned_items.may_have() {
+        if !self.may_have(TableHint::PinnedItems) {
             return Ok(0);
         }
         let conn = self.lock_conn();
@@ -575,7 +583,7 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<Vec<PinnedItem>, DbError> {
-        if !self.may_have_pinned_items.may_have() {
+        if !self.may_have(TableHint::PinnedItems) {
             return Ok(Vec::new());
         }
         let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
@@ -622,7 +630,7 @@ impl StateStore {
         rel_path: &str,
     ) -> Result<usize, DbError> {
         let norm_rel = rel_path.trim_matches('/');
-        if norm_rel.is_empty() || !self.may_have_pinned_items.may_have() {
+        if norm_rel.is_empty() || !self.may_have(TableHint::PinnedItems) {
             return Ok(0);
         }
         let conn = self.lock_conn();
@@ -651,7 +659,7 @@ impl StateStore {
     }
 
     pub(super) fn refresh_pinned_items_hint_under_writer_lock(&self, conn: &rusqlite::Connection) {
-        let token = self.may_have_pinned_items.begin_read();
+        let token = self.hint(TableHint::PinnedItems).begin_read();
         let any_left: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pinned_items LIMIT 1);",
@@ -660,7 +668,7 @@ impl StateStore {
             )
             .unwrap_or(true);
         if !any_left {
-            self.may_have_pinned_items.clear_if_unchanged(token);
+            self.hint(TableHint::PinnedItems).clear_if_unchanged(token);
         }
     }
 
@@ -671,12 +679,12 @@ impl StateStore {
         entry: &NewDirtyStagingFile,
     ) -> Result<DirtyStagingFile, DbError> {
         let conn = self.lock_conn_durable()?;
-        let _any_hint = self.may_have_any_dirty_staging.begin_write_guard();
+        let _any_hint = self.hint(TableHint::AnyDirtyStaging).begin_write_guard();
         let _act_hint = matches!(
             entry.dirty_state,
             DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
         )
-        .then(|| self.may_have_dirty_staging.begin_write_guard());
+        .then(|| self.hint(TableHint::DirtyStaging).begin_write_guard());
         let now = format_utc(Utc::now());
         let norm_rel = entry.rel_path.trim_matches('/');
         conn.execute(
@@ -735,8 +743,8 @@ impl StateStore {
         box_file_id: &str,
         rel_path: &str,
     ) -> Result<(Option<DirtyStagingFile>, Option<PinnedItem>), DbError> {
-        let check_dirty = self.may_have_any_dirty_staging.may_have();
-        let check_pinned = self.may_have_pinned_items.may_have();
+        let check_dirty = self.may_have(TableHint::AnyDirtyStaging);
+        let check_pinned = self.may_have(TableHint::PinnedItems);
         if !check_dirty && !check_pinned {
             return Ok((None, None));
         }
@@ -798,7 +806,7 @@ impl StateStore {
     }
 
     pub fn get_dirty_staging_by_id(&self, id: i64) -> Result<Option<DirtyStagingFile>, DbError> {
-        if !self.may_have_any_dirty_staging.may_have() {
+        if !self.may_have(TableHint::AnyDirtyStaging) {
             return Ok(None);
         }
         let conn = self.lock_read_conn();
@@ -822,7 +830,7 @@ impl StateStore {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<Option<DirtyStagingFile>, DbError> {
-        if !self.may_have_any_dirty_staging.may_have() {
+        if !self.may_have(TableHint::AnyDirtyStaging) {
             return Ok(None);
         }
         let norm_rel = rel_path.trim_matches('/');
@@ -847,7 +855,7 @@ impl StateStore {
         sync_root_id: i64,
         box_file_id: &str,
     ) -> Result<Option<DirtyStagingFile>, DbError> {
-        if !self.may_have_any_dirty_staging.may_have() {
+        if !self.may_have(TableHint::AnyDirtyStaging) {
             return Ok(None);
         }
         let conn = self.lock_read_conn();
@@ -872,7 +880,7 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<Vec<DirtyStagingFile>, DbError> {
-        if !self.may_have_any_dirty_staging.may_have() {
+        if !self.may_have(TableHint::AnyDirtyStaging) {
             return Ok(Vec::new());
         }
         let conn = self.lock_read_conn();
@@ -893,15 +901,16 @@ impl StateStore {
     }
 
     pub fn list_all_dirty_staging_files(&self) -> Result<Vec<DirtyStagingFile>, DbError> {
-        if !self.may_have_any_dirty_staging.may_have() {
-            let tok_act = self.may_have_dirty_staging.begin_read();
-            if !self.may_have_any_dirty_staging.may_have() {
-                self.may_have_dirty_staging.clear_if_unchanged(tok_act);
+        if !self.may_have(TableHint::AnyDirtyStaging) {
+            let tok_act = self.hint(TableHint::DirtyStaging).begin_read();
+            if !self.may_have(TableHint::AnyDirtyStaging) {
+                self.hint(TableHint::DirtyStaging)
+                    .clear_if_unchanged(tok_act);
             }
             return Ok(Vec::new());
         }
-        let token_any = self.may_have_any_dirty_staging.begin_read();
-        let token_act = self.may_have_dirty_staging.begin_read();
+        let token_any = self.hint(TableHint::AnyDirtyStaging).begin_read();
+        let token_act = self.hint(TableHint::DirtyStaging).begin_read();
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
@@ -916,9 +925,10 @@ impl StateStore {
             out.push(row_to_dirty_staging_file(row)?);
         }
         if out.is_empty() {
-            self.may_have_any_dirty_staging
+            self.hint(TableHint::AnyDirtyStaging)
                 .clear_if_unchanged(token_any);
-            self.may_have_dirty_staging.clear_if_unchanged(token_act);
+            self.hint(TableHint::DirtyStaging)
+                .clear_if_unchanged(token_act);
         } else {
             let has_actionable = out.iter().any(|r| {
                 matches!(
@@ -927,33 +937,35 @@ impl StateStore {
                 )
             });
             if !has_actionable {
-                self.may_have_dirty_staging.clear_if_unchanged(token_act);
+                self.hint(TableHint::DirtyStaging)
+                    .clear_if_unchanged(token_act);
             }
         }
         Ok(out)
     }
 
     pub fn count_dirty_staging_files(&self) -> Result<i64, DbError> {
-        if !self.may_have_any_dirty_staging.may_have() {
+        if !self.may_have(TableHint::AnyDirtyStaging) {
             return Ok(0);
         }
-        let token_any = self.may_have_any_dirty_staging.begin_read();
-        let token_act = self.may_have_dirty_staging.begin_read();
+        let token_any = self.hint(TableHint::AnyDirtyStaging).begin_read();
+        let token_act = self.hint(TableHint::DirtyStaging).begin_read();
         let conn = self.lock_read_conn();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM dirty_staging_files;", [], |r| {
             r.get(0)
         })?;
         if n == 0 {
-            self.may_have_any_dirty_staging
+            self.hint(TableHint::AnyDirtyStaging)
                 .clear_if_unchanged(token_any);
-            self.may_have_dirty_staging.clear_if_unchanged(token_act);
+            self.hint(TableHint::DirtyStaging)
+                .clear_if_unchanged(token_act);
         }
         Ok(n)
     }
 
     /// Resets any rows left in `uploading` (e.g. after a crash or power loss) back to `pending_upload`.
     pub fn reset_interrupted_dirty_uploads(&self) -> Result<usize, DbError> {
-        if !self.may_have_dirty_staging.may_have() {
+        if !self.may_have(TableHint::DirtyStaging) {
             return Ok(0);
         }
         let conn = self.lock_conn();
@@ -965,7 +977,7 @@ impl StateStore {
             [now],
         )?;
         if changed > 0 {
-            self.may_have_dirty_staging.mark_non_empty();
+            self.hint(TableHint::DirtyStaging).mark_non_empty();
         }
         Ok(changed)
     }
@@ -982,7 +994,7 @@ impl StateStore {
             dirty_state,
             DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
         )
-        .then(|| self.may_have_dirty_staging.begin_write_guard());
+        .then(|| self.hint(TableHint::DirtyStaging).begin_write_guard());
         let now = format_utc(Utc::now());
         let changed = conn.execute(
             "UPDATE dirty_staging_files
@@ -1026,7 +1038,7 @@ impl StateStore {
             dirty_state,
             DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
         )
-        .then(|| self.may_have_dirty_staging.begin_write_guard());
+        .then(|| self.hint(TableHint::DirtyStaging).begin_write_guard());
         let now = format_utc(Utc::now());
         let changed = conn.execute(
             "UPDATE dirty_staging_files
@@ -1105,7 +1117,7 @@ impl StateStore {
             dirty_state,
             DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
         )
-        .then(|| self.may_have_dirty_staging.begin_write_guard());
+        .then(|| self.hint(TableHint::DirtyStaging).begin_write_guard());
         let now = format_utc(Utc::now());
         let changed = conn.execute(
             "UPDATE dirty_staging_files
@@ -1153,13 +1165,17 @@ impl StateStore {
     }
 
     fn remove_dirty_staging_row(&self, id: i64, is_unwanted: bool) -> Result<bool, DbError> {
-        if !self.may_have_any_dirty_staging.may_have() {
+        if !self.may_have(TableHint::AnyDirtyStaging) {
             return Ok(false);
         }
         let conn = self.lock_conn_durable()?;
-        let changed = {
+        let may_unconfirmed = self.may_have(TableHint::UnconfirmedTransfers);
+        let may_withdrawn = self.may_have(TableHint::WithdrawnUploads);
+        let (changed, withdrawn_added, confirmed_deleted, withdrawn_deleted) = {
             let tx = conn.unchecked_transaction()?;
             let is_withdrawn = is_unwanted && withdraw_upload_conn(&tx, id)?;
+            let _w_guard =
+                is_withdrawn.then(|| self.hint(TableHint::WithdrawnUploads).begin_write_guard());
             let removed: Option<(i64, String, String)> = tx
                 .query_row(
                     "DELETE FROM dirty_staging_files WHERE id = ?1
@@ -1168,20 +1184,28 @@ impl StateStore {
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
+            let mut del_u = 0usize;
+            let mut del_w = 0usize;
             if let Some((sync_root_id, rel_path, parent_box_id)) = &removed {
                 if !is_withdrawn {
-                    confirm_transfers_conn(&tx, *sync_root_id, rel_path)?;
+                    del_u += confirm_transfers_conn(&tx, *sync_root_id, rel_path, may_unconfirmed)?;
                 }
-                if !is_unwanted {
+                if !is_unwanted && may_withdrawn {
                     let name = leaf_name(rel_path);
-                    forget_withdrawn_upload_conn(&tx, *sync_root_id, parent_box_id, name)?;
+                    del_w += forget_withdrawn_upload_conn(&tx, *sync_root_id, parent_box_id, name)?;
                 }
             }
             tx.commit()?;
-            usize::from(removed.is_some())
+            (usize::from(removed.is_some()), is_withdrawn, del_u, del_w)
         };
         if changed > 0 {
             self.refresh_dirty_staging_hints_under_writer_lock(&conn);
+        }
+        if confirmed_deleted > 0 {
+            self.refresh_hint_under_writer_lock(&conn, TableHint::UnconfirmedTransfers);
+        }
+        if withdrawn_deleted > 0 && !withdrawn_added {
+            self.refresh_hint_under_writer_lock(&conn, TableHint::WithdrawnUploads);
         }
         Ok(changed > 0)
     }
@@ -1191,22 +1215,28 @@ impl StateStore {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<bool, DbError> {
-        if !self.may_have_any_dirty_staging.may_have() {
+        if !self.may_have(TableHint::AnyDirtyStaging) {
             return Ok(false);
         }
         let norm_rel = rel_path.trim_matches('/');
+        let may_unconfirmed = self.may_have(TableHint::UnconfirmedTransfers);
         let mut conn = self.lock_conn_durable()?;
         let tx = conn.transaction()?;
         let changed = tx.execute(
             "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1 AND rel_path = ?2;",
             params![sync_root_id, norm_rel],
         )?;
-        if changed > 0 {
-            confirm_transfers_conn(&tx, sync_root_id, norm_rel)?;
-        }
+        let confirmed_deleted = if changed > 0 {
+            confirm_transfers_conn(&tx, sync_root_id, norm_rel, may_unconfirmed)?
+        } else {
+            0
+        };
         tx.commit()?;
         if changed > 0 {
             self.refresh_dirty_staging_hints_under_writer_lock(&conn);
+        }
+        if confirmed_deleted > 0 {
+            self.refresh_hint_under_writer_lock(&conn, TableHint::UnconfirmedTransfers);
         }
         Ok(changed > 0)
     }
@@ -1215,8 +1245,8 @@ impl StateStore {
         &self,
         conn: &rusqlite::Connection,
     ) {
-        let tok_any = self.may_have_any_dirty_staging.begin_read();
-        let tok_act = self.may_have_dirty_staging.begin_read();
+        let tok_any = self.hint(TableHint::AnyDirtyStaging).begin_read();
+        let tok_act = self.hint(TableHint::DirtyStaging).begin_read();
         let any_left: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM dirty_staging_files LIMIT 1);",
@@ -1225,9 +1255,11 @@ impl StateStore {
             )
             .unwrap_or(true);
         if !any_left {
-            self.may_have_any_dirty_staging.clear_if_unchanged(tok_any);
-            self.may_have_dirty_staging.clear_if_unchanged(tok_act);
-        } else if self.may_have_dirty_staging.may_have() {
+            self.hint(TableHint::AnyDirtyStaging)
+                .clear_if_unchanged(tok_any);
+            self.hint(TableHint::DirtyStaging)
+                .clear_if_unchanged(tok_act);
+        } else if self.may_have(TableHint::DirtyStaging) {
             let act_left: bool = conn
                 .query_row(
                     "SELECT EXISTS(
@@ -1240,7 +1272,8 @@ impl StateStore {
                 )
                 .unwrap_or(true);
             if !act_left {
-                self.may_have_dirty_staging.clear_if_unchanged(tok_act);
+                self.hint(TableHint::DirtyStaging)
+                    .clear_if_unchanged(tok_act);
             }
         }
     }
@@ -1250,7 +1283,7 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<Vec<DirtyStagingFile>, DbError> {
-        if !self.may_have_any_dirty_staging.may_have() {
+        if !self.may_have(TableHint::AnyDirtyStaging) {
             return Ok(Vec::new());
         }
         let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
@@ -1354,7 +1387,7 @@ impl StateStore {
             dirty_state,
             DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
         )
-        .then(|| self.may_have_dirty_staging.begin_write_guard());
+        .then(|| self.hint(TableHint::DirtyStaging).begin_write_guard());
         let tx = conn.transaction()?;
         let now = format_utc(Utc::now());
 
@@ -1376,7 +1409,7 @@ impl StateStore {
             )
             .optional()?;
 
-        withdraw_upload_conn(&tx, id)?;
+        let src_withdrawn = withdraw_upload_conn(&tx, id)?;
 
         let mut superseded_staging_path = None;
         let mut other_withdrawn = false;
@@ -1388,10 +1421,15 @@ impl StateStore {
                 superseded_staging_path = Some(other_stg);
             }
         }
-        if !other_withdrawn {
+        let withdrawn_added = src_withdrawn || other_withdrawn;
+        let _w_guard =
+            withdrawn_added.then(|| self.hint(TableHint::WithdrawnUploads).begin_write_guard());
+        let withdrawn_deleted = if !other_withdrawn && self.may_have(TableHint::WithdrawnUploads) {
             let new_name = leaf_name(norm_rel);
-            forget_withdrawn_upload_conn(&tx, sync_root_id, new_parent_box_id, new_name)?;
-        }
+            forget_withdrawn_upload_conn(&tx, sync_root_id, new_parent_box_id, new_name)?
+        } else {
+            0
+        };
 
         tx.execute(
             "UPDATE dirty_staging_files
@@ -1429,12 +1467,16 @@ impl StateStore {
         )??;
 
         tx.commit()?;
+        drop(_w_guard);
+        if withdrawn_deleted > 0 && !withdrawn_added {
+            self.refresh_hint_under_writer_lock(&conn, TableHint::WithdrawnUploads);
+        }
         Ok((updated, superseded_staging_path))
     }
 
     /// Returns `true` if any live `dirty_staging_files` row still references `staging_path`.
     pub fn has_dirty_staging_with_path(&self, staging_path: &str) -> Result<bool, DbError> {
-        if !self.may_have_any_dirty_staging.may_have() {
+        if !self.may_have(TableHint::AnyDirtyStaging) {
             return Ok(false);
         }
         let conn = self.lock_read_conn();
@@ -1460,7 +1502,7 @@ impl StateStore {
         content_modified_at: Option<&str>,
     ) -> Result<bool, DbError> {
         let conn = self.lock_conn();
-        let _act_hint = self.may_have_dirty_staging.begin_write_guard();
+        let _act_hint = self.hint(TableHint::DirtyStaging).begin_write_guard();
         let now = format_utc(Utc::now());
         let changed = conn.execute(
             "UPDATE dirty_staging_files
@@ -1505,8 +1547,8 @@ impl StateStore {
         if old_norm == new_norm {
             return Ok(Vec::new());
         }
-        let check_dirty = self.may_have_any_dirty_staging.may_have();
-        let check_rejected = self.may_have_rejected_uploads.may_have();
+        let check_dirty = self.may_have(TableHint::AnyDirtyStaging);
+        let check_rejected = self.may_have(TableHint::RejectedUploads);
         let check_unconfirmed = {
             let rconn = self.lock_read_conn();
             let exists: i64 = rconn
@@ -1525,8 +1567,8 @@ impl StateStore {
         }
 
         let mut conn = self.lock_conn_durable()?;
-        let check_dirty = self.may_have_any_dirty_staging.may_have();
-        let check_rejected = self.may_have_rejected_uploads.may_have();
+        let check_dirty = self.may_have(TableHint::AnyDirtyStaging);
+        let check_rejected = self.may_have(TableHint::RejectedUploads);
         let tx = conn.transaction()?;
         let now = format_utc(Utc::now());
 
@@ -1701,7 +1743,7 @@ impl StateStore {
         old_prefix: &str,
         new_prefix: &str,
     ) -> Result<usize, DbError> {
-        if !self.may_have_pinned_items.may_have() {
+        if !self.may_have(TableHint::PinnedItems) {
             return Ok(0);
         }
         let Some((old_norm, lower, upper)) = rel_path_prefix_bounds(old_prefix) else {
@@ -1713,7 +1755,7 @@ impl StateStore {
         }
 
         let mut conn = self.lock_conn();
-        if !self.may_have_pinned_items.may_have() {
+        if !self.may_have(TableHint::PinnedItems) {
             return Ok(0);
         }
         let tx = conn.transaction()?;

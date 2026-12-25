@@ -20,9 +20,9 @@ use super::pool::{
 use super::{
     advise_std_file_dontneed, advise_std_file_sequential, advise_tokio_file_dontneed,
     advise_tokio_file_sequential, check_open_file_unchanged, check_std_file_unchanged,
-    open_regular_std_file_nofollow, snapshot_open_file, ChunkedUploadTarget, FastSha1, FastSha512,
-    FileHashManifest, PartHash, SourceFileSnapshot, StdFileDontNeedGuard, TransferConfig,
-    TransferError, UploadOutcome, UploadRequest, ACTIVITY_CATEGORY_FILE_UPLOADED,
+    open_regular_std_file_nofollow, snapshot_open_file, ChunkedUploadTarget, DurabilityMode,
+    FastSha1, FastSha512, FileHashManifest, PartHash, SourceFileSnapshot, StdFileDontNeedGuard,
+    TransferConfig, TransferError, UploadOutcome, UploadRequest, ACTIVITY_CATEGORY_FILE_UPLOADED,
 };
 
 enum PreparedUploadSource {
@@ -360,8 +360,16 @@ pub async fn upload_file_smart(
     req: &UploadRequest<'_>,
     config: &TransferConfig,
 ) -> Result<UploadOutcome, TransferError> {
-    let (outcome, _) =
-        upload_file_smart_with_activity_mode(client, store, None, req, config, true).await?;
+    let (outcome, _) = upload_file_smart_with_activity_mode(
+        client,
+        store,
+        None,
+        req,
+        config,
+        true,
+        DurabilityMode::Full,
+    )
+    .await?;
     Ok(outcome)
 }
 
@@ -376,6 +384,7 @@ pub(crate) async fn upload_file_smart_with_activity_mode(
     req: &UploadRequest<'_>,
     config: &TransferConfig,
     log_activity_inline: bool,
+    durability: DurabilityMode,
 ) -> Result<(UploadOutcome, NewActivityEntry), TransferError> {
     upload_file_smart_with_box_name_and_activity_mode(
         client,
@@ -385,6 +394,7 @@ pub(crate) async fn upload_file_smart_with_activity_mode(
         None,
         config,
         log_activity_inline,
+        durability,
     )
     .await
 }
@@ -392,6 +402,7 @@ pub(crate) async fn upload_file_smart_with_activity_mode(
 /// Variant of [`upload_file_smart_with_activity_mode`] accepting an optional Box-safe filename
 /// override (used by opt-in `BackupUploadOnly` safe filename mapping so Box receives the safe
 /// mapped name while `req.rel_path` stays the exact local Linux path in SQLite and activity logs).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn upload_file_smart_with_box_name_and_activity_mode(
     client: &BoxApiClient,
     store: &StateStore,
@@ -400,6 +411,7 @@ pub(crate) async fn upload_file_smart_with_box_name_and_activity_mode(
     box_file_name_override: Option<&str>,
     config: &TransferConfig,
     log_activity_inline: bool,
+    durability: DurabilityMode,
 ) -> Result<(UploadOutcome, NewActivityEntry), TransferError> {
     let file_name = match box_file_name_override {
         Some(name) if !name.is_empty() => name,
@@ -444,6 +456,7 @@ pub(crate) async fn upload_file_smart_with_box_name_and_activity_mode(
                 req,
                 file_name,
                 log_activity_inline,
+                durability,
                 pre_snap,
                 bytes,
                 file_sha1_hex,
@@ -469,6 +482,7 @@ pub(crate) async fn upload_file_smart_with_box_name_and_activity_mode(
                 req,
                 file_name,
                 log_activity_inline,
+                durability,
                 pre_snap,
                 bytes,
                 file_sha1_hex,
@@ -492,6 +506,7 @@ pub(crate) async fn upload_file_smart_with_box_name_and_activity_mode(
         range_len: pre_snap.size,
         content_modified_at: req.content_modified_at,
         compute_sha256: false,
+        durability,
     };
     let chunked = upload_target_chunked_delta(ChunkedDeltaRequest {
         client,
@@ -555,6 +570,7 @@ async fn finish_small_or_medium_upload(
     req: &UploadRequest<'_>,
     file_name: &str,
     log_activity_inline: bool,
+    durability: DurabilityMode,
     pre_snap: SourceFileSnapshot,
     bytes: Bytes,
     file_sha1_hex: String,
@@ -572,6 +588,7 @@ async fn finish_small_or_medium_upload(
             local_path: req.local_path,
             source: pre_snap,
             sha1_hex: &file_sha1_hex,
+            durability,
         },
     )
     .await?;

@@ -2227,7 +2227,7 @@ async fn test_live_churn_vanished_parents_blocked_replacements_and_lazy_ancestor
 /// 5. Ignore Preset `v13` (`.claude/remote/run/`) vs Preserved Claude Config/Skills/Memory.
 #[test]
 fn test_ignore_preset_v13_claude_remote_run_and_preserved_claude_files() {
-    assert_eq!(CURRENT_IGNORE_PRESET_GENERATION, "v13");
+    assert_eq!(CURRENT_IGNORE_PRESET_GENERATION, "v14");
 
     let ignored_paths = [
         ("alice/.claude/remote/run", true),

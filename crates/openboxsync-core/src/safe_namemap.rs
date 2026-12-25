@@ -581,34 +581,43 @@ pub fn build_expected_namemap_entries(
     parent_box_id: &str,
 ) -> Result<BTreeMap<String, BackupNameMapEntry>, DbError> {
     let mapped_items = store.list_mapped_tracked_items_in_parent(sync_root_id, parent_box_id)?;
-    let check_splits = !mapped_items.is_empty()
-        && store
-            .has_split_backups_for_root(sync_root_id)
-            .unwrap_or(false);
-    let check_wrapped = !mapped_items.is_empty()
-        && store
-            .has_wrapped_backups_for_root(sync_root_id)
-            .unwrap_or(false);
+    if mapped_items.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let wrapped_by_box_id = if store
+        .has_wrapped_backups_for_root(sync_root_id)
+        .unwrap_or(false)
+    {
+        store.list_wrapped_backups_in_parent(sync_root_id, parent_box_id)?
+    } else {
+        std::collections::HashMap::new()
+    };
+    let split_names_by_folder_id = if store
+        .has_split_backups_for_root(sync_root_id)
+        .unwrap_or(false)
+    {
+        store.list_split_folder_names_in_parent(sync_root_id, parent_box_id)?
+    } else {
+        std::collections::HashMap::new()
+    };
     let mut entries = BTreeMap::new();
     for item in mapped_items {
         let Some(mapped_base) = item.remote_name.as_deref() else {
             continue;
         };
-        let wrapped_opt = if check_wrapped && item.item_type == ItemType::File {
-            store.get_wrapped_backup_by_box_id(&item.box_id)?
+        let wrapped_opt = if item.item_type == ItemType::File {
+            wrapped_by_box_id.get(&item.box_id).cloned()
         } else {
             None
         };
-        let box_child_name =
-            if check_splits && item.item_type == ItemType::File && wrapped_opt.is_none() {
-                if let Some(split_rec) = store.get_split_backup_by_folder_id(&item.box_id)? {
-                    split_rec.split_folder_name
-                } else {
-                    mapped_base.to_string()
-                }
-            } else {
-                mapped_base.to_string()
-            };
+        let box_child_name = if item.item_type == ItemType::File && wrapped_opt.is_none() {
+            split_names_by_folder_id
+                .get(&item.box_id)
+                .cloned()
+                .unwrap_or_else(|| mapped_base.to_string())
+        } else {
+            mapped_base.to_string()
+        };
         if let Some(wrapped) = wrapped_opt {
             let encoding = BackupContentEncoding::parse(&wrapped.content_encoding)
                 .unwrap_or(BackupContentEncoding::Gzip);
@@ -898,6 +907,102 @@ pub async fn sync_box_folder_namemap(
     }
 
     for attempt in 0..=MAX_NAMEMAP_PRECONDITION_RETRIES {
+        // Fast path: if we already know this folder's `.openboxsync-namemap.json` file ID, fetch
+        // its metadata directly (`O(1)` GET) instead of paginating the entire parent folder.
+        // Fall back to `list_all_folder_items` if the cached file vanished/moved OR if the remote
+        // manifest contains extra entries not in `expected_entries` (requiring active-child checks).
+        if let Some(cached_id) = client.cached_namemap_sidecar_id(parent_box_id) {
+            match run_cancellable_namemap_api(cancel, client.get_file_info(&cached_id)).await {
+                Ok(sidecar)
+                    if sidecar.item_type == "file"
+                        && sidecar.item_status.as_deref().is_none_or(|s| s == "active")
+                        && sidecar.parent.as_ref().map(|p| p.id.as_str())
+                            == Some(parent_box_id)
+                        && is_reserved_namemap_filename(&sidecar.name) =>
+                {
+                    let existing_manifest =
+                        match download_and_parse_box_namemap(client, &sidecar, cancel).await {
+                            Ok(m) => m,
+                            Err(SafeNameMapError::Cancelled) => {
+                                return Err(SafeNameMapError::Cancelled);
+                            }
+                            Err(SafeNameMapError::Api(api_err)) => {
+                                return Err(SafeNameMapError::Api(api_err));
+                            }
+                            Err(err) => {
+                                return Err(SafeNameMapError::RemoteNonSidecarCollision {
+                                    folder_id: parent_box_id.to_string(),
+                                    detail: err.to_string(),
+                                });
+                            }
+                        };
+                    let no_external_entries = existing_manifest
+                        .entries
+                        .keys()
+                        .all(|k| expected_entries.contains_key(k));
+                    if no_external_entries {
+                        if expected_entries.is_empty() {
+                            match trash_validated_namemap_sidecar(client, &sidecar, cancel).await {
+                                Ok(outcome) => {
+                                    client.evict_namemap_sidecar_id(parent_box_id);
+                                    return Ok(outcome);
+                                }
+                                Err(SafeNameMapError::Api(BoxApiError::PreconditionFailed {
+                                    ..
+                                })) if attempt < MAX_NAMEMAP_PRECONDITION_RETRIES => {
+                                    continue;
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        if existing_manifest.entries == *expected_entries {
+                            return Ok(SidecarSyncOutcome::Unchanged);
+                        }
+                        let manifest = BackupNameMapManifest::new(expected_entries.clone());
+                        manifest.validate_strict()?;
+                        let payload_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| {
+                            SafeNameMapError::InvalidManifest(format!(
+                                "failed to serialize name map: {e}"
+                            ))
+                        })?;
+                        match run_cancellable_namemap_api(
+                            cancel,
+                            client.upload_file_version(
+                                &sidecar.id,
+                                BACKUP_NAMEMAP_FILENAME,
+                                bytes::Bytes::from(payload_bytes),
+                                sidecar.etag.as_deref(),
+                                None,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(uploaded) => {
+                                client.cache_namemap_sidecar_id(parent_box_id, uploaded.id.clone());
+                                return Ok(SidecarSyncOutcome::Uploaded {
+                                    box_file_id: uploaded.id,
+                                    entries: expected_entries.len(),
+                                });
+                            }
+                            Err(SafeNameMapError::Api(BoxApiError::PreconditionFailed {
+                                ..
+                            })) if attempt < MAX_NAMEMAP_PRECONDITION_RETRIES => {
+                                continue;
+                            }
+                            Err(SafeNameMapError::Api(BoxApiError::NotFound(_))) => {
+                                client.evict_namemap_sidecar_id(parent_box_id);
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+                Ok(_) | Err(SafeNameMapError::Api(BoxApiError::NotFound(_))) => {
+                    client.evict_namemap_sidecar_id(parent_box_id);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
         let entries =
             run_cancellable_namemap_api(cancel, client.list_all_folder_items(parent_box_id))
                 .await?;
@@ -918,6 +1023,9 @@ pub async fn sync_box_folder_namemap(
         }
 
         if let Some(sidecar) = existing_sidecar {
+            if sidecar.item_type == "file" {
+                client.cache_namemap_sidecar_id(parent_box_id, sidecar.id.clone());
+            }
             match upload_updated_namemap_version(
                 client,
                 &sidecar,
@@ -928,7 +1036,18 @@ pub async fn sync_box_folder_namemap(
             )
             .await
             {
-                Ok(outcome) => return Ok(outcome),
+                Ok(outcome) => {
+                    match &outcome {
+                        SidecarSyncOutcome::Uploaded { box_file_id, .. } => {
+                            client.cache_namemap_sidecar_id(parent_box_id, box_file_id.clone());
+                        }
+                        SidecarSyncOutcome::TrashedEmpty => {
+                            client.evict_namemap_sidecar_id(parent_box_id);
+                        }
+                        SidecarSyncOutcome::Unchanged => {}
+                    }
+                    return Ok(outcome);
+                }
                 Err(SafeNameMapError::Api(BoxApiError::PreconditionFailed { .. }))
                     if attempt < MAX_NAMEMAP_PRECONDITION_RETRIES =>
                 {
@@ -938,6 +1057,7 @@ pub async fn sync_box_folder_namemap(
             }
         }
 
+        client.evict_namemap_sidecar_id(parent_box_id);
         if expected_entries.is_empty() {
             return Ok(SidecarSyncOutcome::Unchanged);
         }
@@ -960,6 +1080,7 @@ pub async fn sync_box_folder_namemap(
         .await
         {
             Ok(uploaded) => {
+                client.cache_namemap_sidecar_id(parent_box_id, uploaded.id.clone());
                 return Ok(SidecarSyncOutcome::Uploaded {
                     box_file_id: uploaded.id,
                     entries: expected_entries.len(),

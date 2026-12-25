@@ -223,7 +223,14 @@ pub(super) fn take_chunk_buffer_from_pool(len: usize) -> Vec<u8> {
             let mut buf = pool.buffers.swap_remove(idx).buf;
             pool.total_capacity_bytes = pool.total_capacity_bytes.saturating_sub(buf.capacity());
             drop(pool);
-            buf.resize(len, 0);
+            // Recycled buffers retain initialized bytes from prior transfers; avoid zero-filling
+            // up to 32 MiB when `buf.len() >= len` since every caller overwrites `[0..len]` from
+            // disk before exposing the slice.
+            if buf.len() >= len {
+                buf.truncate(len);
+            } else {
+                buf.resize(len, 0);
+            }
             return buf;
         }
     }
@@ -238,12 +245,11 @@ pub(crate) fn recycle_chunk_bytes_to_pool(bytes: Bytes) {
     let Ok(bm) = bytes.try_into_mut() else {
         return;
     };
-    let mut vec = Vec::<u8>::from(bm);
+    let vec = Vec::<u8>::from(bm);
     let cap = vec.capacity();
     if !(MIN_POOLED_CHUNK_BUFFER_BYTES..=MAX_POOLED_CHUNK_BUFFER_BYTES).contains(&cap) {
         return;
     }
-    vec.clear();
     let max_pool_bytes = effective_transfer_memory_budgets().chunk_pool_max_bytes;
     let mut pool = chunk_buffer_pool()
         .lock()
@@ -483,5 +489,28 @@ mod pool_unit_tests {
         assert!(pool.evict_idle(Duration::ZERO));
         assert!(pool.buffers.is_empty());
         assert_eq!(pool.total_capacity_bytes, 0);
+    }
+
+    #[test]
+    fn test_chunk_buffer_pool_recycles_without_zero_fill_and_resizes_safely() {
+        let _lock = lock_chunk_pool_for_test();
+        clear_chunk_buffer_pool();
+        let mut a = take_chunk_buffer_from_pool(1024 * 1024);
+        assert_eq!(a.len(), 1024 * 1024);
+        a.fill(0x5A);
+        let ptr_before = a.as_ptr();
+        recycle_chunk_bytes_to_pool(Bytes::from(a));
+
+        // Smaller request reuses the exact same allocation via truncate without reallocating.
+        let b = take_chunk_buffer_from_pool(512 * 1024);
+        assert_eq!(b.len(), 512 * 1024);
+        assert_eq!(b.as_ptr(), ptr_before);
+        recycle_chunk_bytes_to_pool(Bytes::from(b));
+
+        // Requesting the original size back grows cleanly back to 1 MiB.
+        let c = take_chunk_buffer_from_pool(1024 * 1024);
+        assert_eq!(c.len(), 1024 * 1024);
+        assert_eq!(c.as_ptr(), ptr_before);
+        clear_chunk_buffer_pool();
     }
 }

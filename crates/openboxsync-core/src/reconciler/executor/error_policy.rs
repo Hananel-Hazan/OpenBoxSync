@@ -110,7 +110,7 @@ pub(in crate::reconciler) fn log_skipped_transient_upload_error(
         None => None,
     };
     if let Some((problem, reason)) = problem {
-        let _ = store.note_skipped_path(root_id, rel_path, problem, &reason, Utc::now());
+        let _ = store.note_skipped_path_deferred(root_id, rel_path, problem, &reason, Utc::now());
     }
     let msg = format!("Skipped uploading '{rel_path}': {reason_desc} ({err})");
     if level == ActivityLevel::Warn {

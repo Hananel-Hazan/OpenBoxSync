@@ -155,6 +155,7 @@ impl SyncEngine {
             let probe_cancel = ctx.pass.cancel.cloned();
             let name_cfg = ctx.name_cfg;
             let trust_inodes = ctx.pass.trust_inodes;
+            let probe_missing_disks: Vec<String> = ctx.pass.missing_disks.to_vec();
             match tokio::task::spawn_blocking(move || {
                 let is_tracked = |rel: &str| {
                     store_for_lookup
@@ -178,6 +179,7 @@ impl SyncEngine {
                         existing_remote_name: &existing_remote,
                         name_cfg,
                         trust_posix_inodes: trust_inodes,
+                        missing_disks: &probe_missing_disks,
                     },
                     probe_cancel.as_ref(),
                 )
@@ -342,6 +344,7 @@ impl SyncEngine {
         let scan_parent_ignore = Arc::clone(&parent_ignore);
         let name_cfg = ctx.name_cfg;
         let trust_inodes = ctx.pass.trust_inodes;
+        let scan_missing_disks: Vec<String> = ctx.pass.missing_disks.to_vec();
         let (dir_ignore, direct_scan) = match tokio::task::spawn_blocking(move || {
             let is_tracked = |rel: &str| {
                 store_for_lookup
@@ -361,6 +364,7 @@ impl SyncEngine {
                     existing_remote_name: &existing_remote,
                     name_cfg,
                     trust_posix_inodes: trust_inodes,
+                    missing_disks: &scan_missing_disks,
                 },
             )
         })
@@ -744,14 +748,7 @@ impl SyncEngine {
                     top_dir_remote_name
                 } else {
                     let parent_rel = parent_rel_of(top_dir);
-                    self.scan_backup_direct_children_async(
-                        root.id,
-                        root_dir,
-                        parent_rel,
-                        pass.base_ignore,
-                        name_cfg,
-                        pass.trust_inodes,
-                    )
+                    self.scan_backup_direct_children_async(pass, parent_rel, name_cfg)
                     .await
                     .ok()
                     .and_then(|(_, scan)| {
@@ -803,6 +800,12 @@ impl SyncEngine {
             let cached_mapped_rel_names: Option<Arc<HashMap<String, String>>> =
                 if name_cfg.is_zero_overhead_skip() || !name_cfg.preserve_tracked_invalid_names {
                     None
+                } else if let Some(preloaded) = pass.mapped_rel_names {
+                    if preloaded.is_empty() {
+                        None
+                    } else {
+                        Some(Arc::clone(preloaded))
+                    }
                 } else {
                     let map = self.store.list_mapped_rel_paths_for_root(root.id)?;
                     if map.is_empty() {

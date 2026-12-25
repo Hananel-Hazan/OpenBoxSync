@@ -3,7 +3,7 @@
 
 use super::{metadata_mtime_ns, TransferError};
 use crate::db::{DbError, ItemType, StateStore, TrackedItem};
-use crate::platform::{rename_with_lock_retry, to_os_fs_path};
+use crate::platform::{file_identity_for_path, rename_with_lock_retry, to_os_fs_path};
 use crate::reconciler::compute_sha1_hex_sync;
 use std::fs;
 use std::io;
@@ -41,6 +41,56 @@ struct KnownVersion {
 /// The versions of one file that can be replaced or deleted without losing anything.
 #[derive(Default)]
 pub(crate) struct SyncedVersions(Vec<KnownVersion>);
+
+/// Metadata stamp captured during the pre-download `must_keep_edit` check so the pre-rename
+/// re-check can skip a second full-file SHA-1 read whenever the local target file did not change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerifiedTargetStamp {
+    pub(crate) kept_edit: bool,
+    state: TargetStampState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetStampState {
+    Missing,
+    RegularFile {
+        size: u64,
+        mtime_ns: i64,
+        dev: Option<i64>,
+        ino: Option<i64>,
+    },
+    Unstable,
+}
+
+fn capture_target_stamp_state(path: &Path) -> io::Result<TargetStampState> {
+    let os_path = to_os_fs_path(path);
+    match fs::symlink_metadata(&os_path) {
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(TargetStampState::Missing)
+        }
+        Err(err) => Err(err),
+        Ok(meta) if meta.file_type().is_file() => {
+            let Some(mtime_ns) = metadata_mtime_ns(&meta) else {
+                return Ok(TargetStampState::Unstable);
+            };
+            let (dev, ino) = file_identity_for_path(&os_path, Some(&meta))
+                .map(|id| (id.dev, id.ino))
+                .unzip();
+            Ok(TargetStampState::RegularFile {
+                size: meta.len(),
+                mtime_ns,
+                dev,
+                ino,
+            })
+        }
+        Ok(_) => Ok(TargetStampState::Unstable),
+    }
+}
 
 impl SyncedVersions {
     /// What was last synced at `rel_path`, and with the Box file `box_id`.
@@ -134,6 +184,27 @@ impl SyncedVersions {
         rel_path: &str,
         policy: &ReplacePolicy,
     ) -> Result<bool, TransferError> {
+        if matches!(policy, ReplacePolicy::AnyFile) {
+            let os_path = to_os_fs_path(path);
+            match fs::symlink_metadata(&os_path) {
+                Ok(meta) if meta.is_dir() => {
+                    return Err(TransferError::Io(io::Error::new(
+                        io::ErrorKind::IsADirectory,
+                        format!("a folder is in the place of the file '{rel_path}'"),
+                    )));
+                }
+                Ok(_) => return Ok(false),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(err) => return Err(TransferError::Io(err)),
+            }
+        }
         match (self.inspect(path)?, policy) {
             (LocalTarget::Folder, _) => Err(TransferError::Io(io::Error::new(
                 io::ErrorKind::IsADirectory,
@@ -147,6 +218,47 @@ impl SyncedVersions {
             (LocalTarget::Edited, ReplacePolicy::KeepEditAs(_)) => Ok(true),
             _ => Ok(false),
         }
+    }
+
+    /// Runs [`Self::must_keep_edit`] and captures a metadata stamp so
+    /// [`Self::recheck_must_keep_edit`] can avoid re-hashing an unchanged file right before rename.
+    pub(crate) fn must_keep_edit_with_stamp(
+        &self,
+        path: &Path,
+        rel_path: &str,
+        policy: &ReplacePolicy,
+    ) -> Result<VerifiedTargetStamp, TransferError> {
+        let before = capture_target_stamp_state(path)?;
+        let kept_edit = self.must_keep_edit(path, rel_path, policy)?;
+        let after = capture_target_stamp_state(path)?;
+        let state = if before == after && before != TargetStampState::Unstable {
+            before
+        } else {
+            TargetStampState::Unstable
+        };
+        Ok(VerifiedTargetStamp { kept_edit, state })
+    }
+
+    /// Re-verifies the target file right before atomic rename, reusing `prior` without re-hashing
+    /// when `(existed, size, mtime_ns, dev, ino)` is completely unchanged.
+    pub(crate) fn recheck_must_keep_edit(
+        &self,
+        path: &Path,
+        rel_path: &str,
+        policy: &ReplacePolicy,
+        prior: VerifiedTargetStamp,
+    ) -> Result<bool, TransferError> {
+        if matches!(policy, ReplacePolicy::AnyFile) {
+            return self.must_keep_edit(path, rel_path, policy);
+        }
+        if prior.state != TargetStampState::Unstable {
+            if let Ok(now) = capture_target_stamp_state(path) {
+                if now == prior.state {
+                    return Ok(prior.kept_edit);
+                }
+            }
+        }
+        self.must_keep_edit(path, rel_path, policy)
     }
 }
 
@@ -259,5 +371,37 @@ mod tests {
             keep_under_second_name(&file, &copy).is_err(),
             "an earlier copy is never replaced"
         );
+    }
+
+    #[test]
+    fn test_recheck_must_keep_edit_reuses_stamp_when_unchanged_and_detects_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("doc.txt");
+        fs::write(&file, b"synced content").unwrap();
+        let sha = compute_sha1_hex_sync(&file).unwrap();
+        let mut known = SyncedVersions::default();
+        known.add_content(14, &sha);
+
+        // Capture stamp while file matches synced content.
+        let stamp = known
+            .must_keep_edit_with_stamp(&file, "doc.txt", &ReplacePolicy::OnlySyncedContent)
+            .unwrap();
+        assert!(!stamp.kept_edit);
+        // Unchanged file passes fast stamp re-check.
+        assert!(!known
+            .recheck_must_keep_edit(&file, "doc.txt", &ReplacePolicy::OnlySyncedContent, stamp)
+            .unwrap());
+
+        // Modify file size -> stamp invalidated -> full inspect detects local edit!
+        fs::write(&file, b"user modified content!").unwrap();
+        assert!(matches!(
+            known.recheck_must_keep_edit(
+                &file,
+                "doc.txt",
+                &ReplacePolicy::OnlySyncedContent,
+                stamp
+            ),
+            Err(TransferError::LocalTargetChanged { .. })
+        ));
     }
 }

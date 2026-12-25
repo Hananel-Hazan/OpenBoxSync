@@ -476,47 +476,90 @@ impl NativeOAuth2Provider {
 
     /// The newest tokens if they were not on the disk so far, after trying to save them once more.
     /// Tokens that got there meanwhile are of a newer sign-in and are never written over.
+    #[cfg(test)]
     fn unsaved_tokens(&self, holds_file_lock: bool) -> Option<StoredOAuth2Tokens> {
-        self.unsaved_tokens_inner(holds_file_lock, false)
+        Self::run_unsaved_tokens_io(&self.unsaved, &self.tokens_path, holds_file_lock, false)
     }
 
-    fn unsaved_tokens_inner(
-        &self,
+    fn run_unsaved_tokens_io(
+        unsaved: &Arc<StdMutex<Option<UnsavedTokens>>>,
+        tokens_path: &Path,
         holds_file_lock: bool,
         force_save: bool,
     ) -> Option<StoredOAuth2Tokens> {
-        let mut unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
-        let waiting = unsaved.as_mut()?;
-        let tokens = waiting.tokens.clone();
-        let is_time_to_try = force_save || waiting.next_try <= tokio::time::Instant::now();
+        let (tokens, replaced, is_time_to_try) = {
+            let guard = unsaved.lock().unwrap_or_else(|e| e.into_inner());
+            let waiting = guard.as_ref()?;
+            let is_time_to_try = force_save || waiting.next_try <= tokio::time::Instant::now();
+            (
+                waiting.tokens.clone(),
+                waiting.replaced.clone(),
+                is_time_to_try,
+            )
+        };
         if !is_time_to_try && !holds_file_lock {
             return Some(tokens);
         }
-        let lock_path = oauth2_tokens_lock_path(&self.tokens_path);
-        let file_lock = match holds_file_lock {
-            true => None,
-            false => AdvisoryFileLock::try_acquire_exclusive(&lock_path)
+        let lock_path = oauth2_tokens_lock_path(tokens_path);
+        let file_lock = if holds_file_lock {
+            None
+        } else {
+            AdvisoryFileLock::try_acquire_exclusive(&lock_path)
                 .ok()
-                .flatten(),
+                .flatten()
         };
         if file_lock.is_none() && !holds_file_lock {
             return Some(tokens);
         }
-        let on_disk = StoredOAuth2Tokens::load(&self.tokens_path).ok().flatten();
-        let is_known =
-            |token: &String| *token == waiting.replaced || *token == tokens.refresh_token;
+        let on_disk = StoredOAuth2Tokens::load(tokens_path).ok().flatten();
+        let is_known = |token: &String| *token == replaced || *token == tokens.refresh_token;
         if let Some(newer) = on_disk.filter(|on_disk| !is_known(&on_disk.refresh_token)) {
-            *unsaved = None;
+            let mut guard = unsaved.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|w| w.tokens.refresh_token == tokens.refresh_token)
+            {
+                *guard = None;
+            }
             return Some(newer);
         }
         if is_time_to_try {
-            if tokens.save_over_replaced(&self.tokens_path).is_ok() {
-                *unsaved = None;
-            } else {
-                *waiting = UnsavedTokens::new(tokens.clone(), waiting.replaced.clone());
+            let saved = tokens.save_over_replaced(tokens_path).is_ok();
+            let mut guard = unsaved.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(waiting) = guard.as_mut() {
+                if waiting.tokens.refresh_token == tokens.refresh_token {
+                    if saved {
+                        *guard = None;
+                    } else {
+                        *waiting = UnsavedTokens::new(tokens.clone(), replaced);
+                    }
+                }
             }
         }
         Some(tokens)
+    }
+
+    async fn unsaved_tokens_async(
+        &self,
+        holds_file_lock: bool,
+        force_save: bool,
+    ) -> Option<StoredOAuth2Tokens> {
+        {
+            let guard = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
+            let waiting = guard.as_ref()?;
+            let is_time_to_try = force_save || waiting.next_try <= tokio::time::Instant::now();
+            if !is_time_to_try && !holds_file_lock {
+                return Some(waiting.tokens.clone());
+            }
+        }
+        let unsaved = Arc::clone(&self.unsaved);
+        let tokens_path = self.tokens_path.clone();
+        tokio::task::spawn_blocking(move || {
+            Self::run_unsaved_tokens_io(&unsaved, &tokens_path, holds_file_lock, force_save)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Overrides the base retry delay for transient token-endpoint errors (used by tests).
@@ -841,7 +884,7 @@ impl NativeOAuth2Provider {
 
         // Re-read tokens from unsaved in-memory buffer or disk under the cross-process lock:
         // a peer process or earlier refresh may have already rotated the single-use refresh token.
-        let candidate_tokens = if let Some(newest) = self.unsaved_tokens(true) {
+        let candidate_tokens = if let Some(newest) = self.unsaved_tokens_async(true, false).await {
             Some(newest)
         } else {
             load_tokens_tolerating_corrupt(&self.tokens_path)?
@@ -933,7 +976,7 @@ impl AuthProvider for NativeOAuth2Provider {
 
     async fn access_token(&self) -> Result<String, AuthError> {
         let mut guard = self.state.lock().await;
-        if let Some(newest) = self.unsaved_tokens(false) {
+        if let Some(newest) = self.unsaved_tokens_async(false, false).await {
             guard.tokens = Some(newest);
         } else if guard.tokens.is_none() {
             guard.tokens = StoredOAuth2Tokens::load(&self.tokens_path)?;
@@ -992,7 +1035,7 @@ impl AuthProvider for NativeOAuth2Provider {
 
     async fn force_refresh(&self) -> Result<String, AuthError> {
         let mut guard = self.state.lock().await;
-        if let Some(newest) = self.unsaved_tokens(false) {
+        if let Some(newest) = self.unsaved_tokens_async(false, false).await {
             guard.tokens = Some(newest);
         } else if guard.tokens.is_none() {
             guard.tokens = load_tokens_tolerating_corrupt(&self.tokens_path)?;
@@ -1002,7 +1045,7 @@ impl AuthProvider for NativeOAuth2Provider {
 
     async fn force_refresh_if_matches(&self, failed_token: &str) -> Result<String, AuthError> {
         let mut guard = self.state.lock().await;
-        if let Some(newest) = self.unsaved_tokens(false) {
+        if let Some(newest) = self.unsaved_tokens_async(false, false).await {
             guard.tokens = Some(newest);
         } else if guard.tokens.is_none() {
             guard.tokens = load_tokens_tolerating_corrupt(&self.tokens_path)?;
@@ -1038,7 +1081,7 @@ impl AuthProvider for NativeOAuth2Provider {
             return;
         }
         if let Ok(_lock) = acquire_oauth2_tokens_lock(&self.tokens_path).await {
-            let _ = self.unsaved_tokens_inner(true, true);
+            let _ = self.unsaved_tokens_async(true, true).await;
         }
     }
 }

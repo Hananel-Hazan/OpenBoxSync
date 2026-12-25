@@ -203,21 +203,53 @@ impl DaemonController {
     }
 
     /// Notices what no change of the mounts tells: a folder that was deleted, put back or put
-    /// somewhere else.
+    /// somewhere else. Performs at most ONE disk walk per tick (avoiding running both
+    /// `a_folder_is_gone` and `recheck_waiting_folders` back-to-back).
     pub(super) async fn look_after_folders(&self, shutdown_rx: &mut watch::Receiver<bool>) {
-        let mounts = self.current_mount_table();
-        let as_before = detect_unmounted_roots(&self.store, &mounts)
-            .is_ok_and(|unmounted| self.drives_are_as_before(&unmounted));
         let all_wait = {
             let st = self.state.lock().await;
             !st.recovery_issues.is_empty()
         };
-        if as_before && !all_wait && self.a_folder_is_gone().await {
-            self.check_folders(mounts, true, shutdown_rx).await;
-        } else if as_before && !all_wait {
-            self.recheck_waiting_folders().await;
-        } else {
+        let has_waiting = !self.waiting_folder_ids().is_empty();
+        if !all_wait && !has_waiting {
+            let has_disk_roots = self.store.list_sync_roots().ok().is_some_and(|roots| {
+                roots
+                    .iter()
+                    .any(|r| r.enabled && r.sync_mode != SyncMode::OnlineOnly)
+            });
+            if !has_disk_roots {
+                return;
+            }
+        }
+        let mounts = self.current_mount_table();
+        let as_before = detect_unmounted_roots(&self.store, &mounts)
+            .is_ok_and(|unmounted| self.drives_are_as_before(&unmounted));
+        if !as_before || all_wait {
             self.check_folders(mounts, false, shutdown_rx).await;
+            return;
+        }
+        if has_waiting {
+            // Single combined disk walk validates both waiting folders AND active folders together.
+            let found = {
+                let _one_at_a_time = self.folder_check.lock().await;
+                self.look_at_folders(&mounts).await
+            };
+            if let Some(found) = found {
+                let before_waiting = self.waiting_folder_ids();
+                let now_waiting = recovery_issue_root_ids(&found.waiting_folders);
+                if !found.issues.is_empty()
+                    || now_waiting.iter().any(|id| !before_waiting.contains(id))
+                {
+                    self.check_folders(mounts, true, shutdown_rx).await;
+                } else {
+                    self.go_on_without_waiting_folders(found.waiting_folders, &mounts)
+                        .await;
+                }
+            }
+            return;
+        }
+        if self.a_folder_is_gone().await {
+            self.check_folders(mounts, true, shutdown_rx).await;
         }
     }
 

@@ -158,6 +158,7 @@ impl SyncEngine {
             );
             let scan_root_dir = root_dir.clone();
             let scan_ignore = ignore.clone();
+            let scan_missing_disks = self.store.missing_disks(root.id)?;
             let scan_cancel = cancel.cloned();
             let scan_progress = progress.cloned();
             let scan_root_name = root.name.clone();
@@ -201,6 +202,7 @@ impl SyncEngine {
                             existing_remote_name: &existing_remote,
                             name_cfg,
                             trust_posix_inodes: trust_inodes,
+                            missing_disks: &scan_missing_disks,
                         },
                         scan_cancel.as_ref(),
                         |p| {
@@ -496,12 +498,13 @@ impl SyncEngine {
         } else {
             let probe_root_dir = root_dir.to_path_buf();
             let probe_ignore = base_ignore.clone();
+            let probe_missing_disks = self.store.missing_disks(root.id)?;
             let probe_cancel = cancel.cloned();
             let threshold = self.backup_subtree_checkpoint_threshold;
             tokio::task::spawn_blocking(move || {
                 probe_backup_top_level_units(
                     &probe_root_dir,
-                    &probe_ignore,
+                    ScanContext::new(&probe_ignore, &probe_missing_disks),
                     name_cfg,
                     trust_inodes,
                     threshold,
@@ -774,6 +777,7 @@ impl SyncEngine {
         // all `rel_path` strings into a separate `HashSet<String>`.
         let scan_root_dir = root_dir.clone();
         let scan_ignore = base_ignore.clone();
+        let scan_missing_disks = self.store.missing_disks(root.id)?;
         let scan_cancel = cancel.cloned();
         let scan_progress = progress.cloned();
         let scan_root_name = root.name.clone();
@@ -817,6 +821,7 @@ impl SyncEngine {
                         existing_remote_name: &existing_remote,
                         name_cfg,
                         trust_posix_inodes: trust_inodes,
+                        missing_disks: &scan_missing_disks,
                     },
                     scan_cancel.as_ref(),
                     |p| {

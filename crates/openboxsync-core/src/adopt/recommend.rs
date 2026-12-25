@@ -1,6 +1,7 @@
 use crate::db::{ItemType, StateStore, SyncMode, SyncRoot};
 use crate::reconciler::{
-    scan_local_tree_checked, LocalScanOutput, LocalSnapshotEntry, RemoteSnapshotEntry,
+    scan_local_tree_checked_with_context, LocalScanOutput, LocalSnapshotEntry, RemoteSnapshotEntry,
+    ScanContext,
 };
 use crate::startup::effective_sync_root_path;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -687,7 +688,13 @@ pub fn compute_subfolder_disk_summaries(
         return Ok(Vec::new());
     }
     let ignore = store.load_root_ignore_filter(root.id, root_dir)?;
-    let local_scan = scan_local_tree_checked(root_dir, &ignore, None, true)?;
+    let missing_disks = store.missing_disks(root.id)?;
+    let local_scan = scan_local_tree_checked_with_context(
+        root_dir,
+        ScanContext::new(&ignore, &missing_disks),
+        None,
+        true,
+    )?;
     let tracked = store.list_tracked_items_for_root(root.id)?;
 
     #[derive(Default)]

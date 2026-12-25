@@ -537,13 +537,12 @@ impl SyncEngine {
         tokio::task::spawn_blocking(move || parents.iter().for_each(|dir| sync_dir(dir)))
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
-        for item in unlinked.drain(..) {
-            if let Some(existing) = self.store.get_tracked_item_by_box_id(&item.box_id)? {
-                if existing.rel_path == item.rel_path {
-                    self.store.delete_tracked_item(&item.box_id)?;
-                }
-            }
-        }
+        let pairs: Vec<(String, String)> = unlinked
+            .drain(..)
+            .map(|item| (item.box_id, item.rel_path))
+            .collect();
+        self.store
+            .bulk_delete_tracked_items_if_rel_path_matches(&pairs)?;
         Ok(())
     }
 }

@@ -1,6 +1,7 @@
 use crate::db::{ExclusionRule, ExclusionRuleType};
 use globset::{Candidate, Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
@@ -14,7 +15,7 @@ pub const BOXIGNORE_FILENAME: &str = ".boxignore";
 /// expands preset rules or auto-detected environment markers, `BackupUploadOnly` roots with an
 /// active scan checkpoint run a one-time root-wide `untrack_ignored` sweep so already-completed
 /// checkpoint subtrees immediately drop newly-ignored cache/environment rows from SQLite.
-pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v13";
+pub const CURRENT_IGNORE_PRESET_GENERATION: &str = "v14";
 
 /// Built-in secret-file protection patterns automatically applied whenever a sync or backup root
 /// points to Linux `/etc` (overridable via explicit `!negation` rules in global/root rules or
@@ -172,7 +173,7 @@ impl IgnorePresetId {
                 "Skips local IDE workspace state (.idea/, .vscode/, .vs/, .eclipse/, *.iml)."
             }
             Self::LogsAndTemp => {
-                "Skips transient log, backup, and scratch files (*.log, *.tmp, *.temp, *.bak, *.orig) and crash dumps (core.<PID>)."
+                "Skips transient log, backup, partial download, and scratch files (*.log, *.tmp, *.temp, *.bak, *.orig, *.part, *.crdownload) and crash dumps (core.<PID>)."
             }
             Self::GitRepositories => {
                 "Skips internal .git/ repository metadata folders (kept synced by default unless enabled here)."
@@ -239,6 +240,8 @@ impl IgnorePresetId {
                 "*.bak",
                 "*.orig",
                 "*.log",
+                "*.part",
+                "*.crdownload",
                 "core.[0-9][0-9][0-9][0-9]",
                 "core.[0-9][0-9][0-9][0-9][0-9]",
                 "core.[0-9][0-9][0-9][0-9][0-9][0-9]",
@@ -824,37 +827,62 @@ impl<'a> RuleTarget<'a> {
         }
     }
 
-    fn matching_rules<'r>(
-        &'r self,
-        layer: &'r RuleLayer,
-    ) -> impl Iterator<Item = (usize, &'r CompiledPatternRule)> + 'r {
-        let index = layer.covers(self.norm_rel).then(|| layer.index());
-        index
-            .into_iter()
-            .flat_map(|index| {
-                let names = index.by_name.iter().map(|set| (set, &self.name));
-                names.chain(index.by_path.iter().map(|set| (set, &self.path)))
-            })
-            .flat_map(|(set, candidate)| {
-                let matched = set.globs.matches_candidate(candidate);
-                matched.into_iter().map(|i| set.rule_positions[i])
-            })
-            .map(|position| (position, &layer.rules[position]))
-            .filter(|(_, rule)| self.is_dir || !rule.dir_only)
-    }
-
-    /// The rule that decides: the last one that matches.
+    /// The rule that decides: the last one that matches (zero heap allocations when no rule matches).
     fn deciding_rule<'r>(&self, layers: &'r [Arc<RuleLayer>]) -> Option<&'r CompiledPatternRule> {
-        layers.iter().rev().find_map(|layer| {
-            let position = self.matching_rules(layer).map(|(p, _)| p).max()?;
-            Some(&layer.rules[position])
-        })
+        let mut matches = Vec::new();
+        for layer in layers.iter().rev() {
+            if !layer.covers(self.norm_rel) {
+                continue;
+            }
+            let index = layer.index();
+            let mut best: Option<usize> = None;
+            for (sets, candidate) in [
+                (index.by_name.as_slice(), &self.name),
+                (index.by_path.as_slice(), &self.path),
+            ] {
+                for set in sets {
+                    matches.clear();
+                    set.globs.matches_candidate_into(candidate, &mut matches);
+                    for &idx in &matches {
+                        let pos = set.rule_positions[idx];
+                        let rule = &layer.rules[pos];
+                        if (self.is_dir || !rule.dir_only) && best.is_none_or(|b| pos > b) {
+                            best = Some(pos);
+                        }
+                    }
+                }
+            }
+            if let Some(pos) = best {
+                return Some(&layer.rules[pos]);
+            }
+        }
+        None
     }
 
     fn is_matched_by_ignore_rule(&self, layers: &[Arc<RuleLayer>]) -> bool {
-        layers
-            .iter()
-            .any(|layer| self.matching_rules(layer).any(|(_, rule)| !rule.negated))
+        let mut matches = Vec::new();
+        for layer in layers {
+            if !layer.covers(self.norm_rel) {
+                continue;
+            }
+            let index = layer.index();
+            for (sets, candidate) in [
+                (index.by_name.as_slice(), &self.name),
+                (index.by_path.as_slice(), &self.path),
+            ] {
+                for set in sets {
+                    matches.clear();
+                    set.globs.matches_candidate_into(candidate, &mut matches);
+                    for &idx in &matches {
+                        let rule = &layer.rules[set.rule_positions[idx]];
+                        if !rule.negated && (self.is_dir || !rule.dir_only) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -868,8 +896,6 @@ pub struct IgnoreFilter {
     excluded_box_ids: HashSet<String>,
     excluded_rel_paths: HashSet<String>,
     skip_detected_python_conda_envs: bool,
-    /// Folders whose disk is not mounted now, so that their files cannot be seen.
-    pub missing_disks: Arc<[String]>,
 }
 
 impl IgnoreFilter {
@@ -1027,7 +1053,6 @@ impl IgnoreFilter {
             excluded_box_ids,
             excluded_rel_paths,
             skip_detected_python_conda_envs,
-            missing_disks: Arc::default(),
         };
         filter.add_rule_layer("", pattern_rules);
         filter
@@ -1087,13 +1112,98 @@ impl IgnoreFilter {
         self.add_rule_layer(&prefix, rules);
     }
 
+    /// Returns `true` when marker-based environment/cache directory detection is active
+    /// (`EnvAndSystemCaches` or `ScientificAndDataTools`).
+    #[inline]
+    pub fn skips_detected_envs(&self) -> bool {
+        self.skip_detected_python_conda_envs
+    }
+
+    /// Fast O(1) pre-`stat` exclusion check for an immediate child in a top-down traversal whose
+    /// parent directory was already verified non-ignored. Checks only built-in ignored names,
+    /// `.boxnote` virtual items, and exact SQLite `RelPath` exclusions (such as nested FUSE
+    /// carve-outs) without running `GlobSet` or allocating.
+    #[inline]
+    pub fn matches_fast_unconditional_direct_child(
+        &self,
+        norm_rel: &str,
+        child_name: &str,
+    ) -> bool {
+        if is_builtin_local_ignored_name(child_name) || is_remote_virtual_item("file", child_name) {
+            return true;
+        }
+        if !self.excluded_rel_paths.is_empty() {
+            let norm = normalize_rel_path_cow(norm_rel);
+            if self.excluded_rel_paths.contains(norm.as_ref()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evaluates ignore rules for an immediate child in a top-down scan whose ancestors were
+    /// already verified non-ignored (`O(1)` single-target glob evaluation instead of `O(depth)`
+    /// ancestor re-evaluation, with zero heap allocation on normalized paths).
+    pub fn should_ignore_direct_child(
+        &self,
+        norm_rel: &str,
+        child_name: &str,
+        is_dir: bool,
+    ) -> bool {
+        if norm_rel.is_empty() {
+            return false;
+        }
+        if norm_rel.as_bytes().contains(&b'\\') {
+            return self.should_ignore_local(norm_rel, is_dir);
+        }
+        if is_builtin_local_ignored_name(child_name) {
+            return true;
+        }
+        if !is_dir && is_remote_virtual_item("file", child_name) {
+            return true;
+        }
+        if !self.excluded_rel_paths.is_empty() && self.excluded_rel_paths.contains(norm_rel) {
+            return true;
+        }
+        if self.rule_layers.is_empty() {
+            return false;
+        }
+        self.eval_single_target(norm_rel, child_name, is_dir)
+    }
+
+    /// Evaluates marker-based environment/cache skipping for a directory whose entries were
+    /// already read via `fs::read_dir`, eliminating a second `read_dir` pass during top-down scans.
+    pub fn is_skipped_env_with_dir_entries(
+        &self,
+        norm_rel: &str,
+        child_name: &str,
+        dir_disk_path: &Path,
+        entries: &[fs::DirEntry],
+    ) -> bool {
+        if !self.skip_detected_python_conda_envs || norm_rel.is_empty() {
+            return false;
+        }
+        let norm = normalize_rel_path_cow(norm_rel);
+        let name = if matches!(norm, Cow::Borrowed(_)) {
+            child_name
+        } else {
+            rel_basename(&norm)
+        };
+        if self.is_explicitly_unignored_by_negation(&norm, name, true) {
+            return false;
+        }
+        FolderMarkers::from_dir_entries(dir_disk_path, entries)
+            .detected_reason()
+            .is_some()
+    }
+
     /// Returns true if a local path is matched unconditionally regardless of whether it is a file
     /// or directory, without requiring `is_dir` or issuing any VFS `stat`.
     /// Callers scanning a disk root can invoke this BEFORE `symlink_metadata()` so excluded
     /// nested `fuse.openboxsync` mountpoints and unconditional file/glob rules are skipped with
     /// zero FUSE re-entrancy and zero extra `lstat` syscalls.
     pub fn matches_builtin_or_db_exclusion_local(&self, rel_path: &str) -> bool {
-        let norm = normalize_rel_path(rel_path);
+        let norm = normalize_rel_path_cow(rel_path);
         if norm.is_empty() {
             return false;
         }
@@ -1119,7 +1229,7 @@ impl IgnoreFilter {
     /// Returns true if a local path should never be synced (built-in temp/lock, presets, global
     /// rules, per-root SQLite rules, or `.boxignore`).
     pub fn should_ignore_local(&self, rel_path: &str, is_dir: bool) -> bool {
-        let norm = normalize_rel_path(rel_path);
+        let norm = normalize_rel_path_cow(rel_path);
         if norm.is_empty() {
             return false;
         }
@@ -1153,7 +1263,7 @@ impl IgnoreFilter {
         if !self.skip_detected_python_conda_envs {
             return false;
         }
-        let norm = normalize_rel_path(rel_path);
+        let norm = normalize_rel_path_cow(rel_path);
         if norm.is_empty() {
             return false;
         }
@@ -1180,7 +1290,7 @@ impl IgnoreFilter {
         if !self.skip_detected_python_conda_envs {
             return false;
         }
-        let norm = normalize_rel_path(rel_path);
+        let norm = normalize_rel_path_cow(rel_path);
         if norm.is_empty() {
             return false;
         }
@@ -1198,7 +1308,7 @@ impl IgnoreFilter {
         if is_dir {
             let name = rel_basename(&norm);
             if !self.is_explicitly_unignored_by_negation(&norm, name, true)
-                && is_detected_env_or_cache_dir(&root_dir.join(&norm))
+                && is_detected_env_or_cache_dir(&root_dir.join(norm.as_ref()))
             {
                 return true;
             }
@@ -1217,7 +1327,7 @@ impl IgnoreFilter {
         if is_remote_virtual_item(item_type, name) {
             return true;
         }
-        let norm = normalize_rel_path(rel_path);
+        let norm = normalize_rel_path_cow(rel_path);
         if is_builtin_local_ignored_name(name) || norm.split('/').any(is_builtin_local_ignored_name)
         {
             return true;
@@ -1230,7 +1340,7 @@ impl IgnoreFilter {
 
     /// Evaluates `rel_path` with full rule provenance for the UI/CLI Live Pattern Tester.
     pub fn evaluate_local_detailed(&self, rel_path: &str, is_dir: bool) -> IgnorePathEvaluation {
-        let norm = normalize_rel_path(rel_path);
+        let norm = normalize_rel_path_cow(rel_path);
         if norm.is_empty() {
             return IgnorePathEvaluation {
                 ignored: false,
@@ -1280,11 +1390,11 @@ impl IgnoreFilter {
             };
         }
 
-        if self.excluded_rel_paths.contains(&norm) {
+        if self.excluded_rel_paths.contains(norm.as_ref()) {
             return IgnorePathEvaluation {
                 ignored: true,
                 matched_layer: Some(IgnoreRuleLayer::SelectiveSyncRelPath),
-                matched_pattern: Some(norm),
+                matched_pattern: Some(norm.into_owned()),
                 matched_ancestor_dir: None,
                 kept_by_negation: false,
             };
@@ -1394,8 +1504,12 @@ impl IgnoreFilter {
         name: &str,
         is_dir: bool,
     ) -> bool {
-        let (ignored, winning, _) = self.eval_single_target_detailed(norm_rel, name, is_dir);
-        !ignored && winning.is_some_and(|r| r.negated)
+        if self.rule_layers.is_empty() {
+            return false;
+        }
+        RuleTarget::new(norm_rel, name, is_dir)
+            .deciding_rule(&self.rule_layers)
+            .is_some_and(|r| r.negated)
     }
 }
 
@@ -1461,32 +1575,64 @@ impl<'a> FolderMarkers<'a> {
             has_more: false,
         };
         let Ok(entries) = fs::read_dir(crate::platform::to_os_fs_path(dir)) else {
-            markers.has_more = true;
             return markers;
         };
         for (at, entry) in entries.enumerate() {
-            let (Ok(entry), true) = (entry, at < Self::NAMES_TO_READ) else {
+            if at >= Self::NAMES_TO_READ {
                 markers.has_more = true;
                 break;
-            };
-            let name = entry.file_name();
-            let Some(text) = name.to_str() else {
-                continue;
-            };
-            if let Some(marker) = Self::position(text) {
-                markers.present |= 1 << marker;
             }
-            if at < Self::NAMES_TO_SEARCH_FOR_PACKAGES && text.ends_with(".dist-info") {
-                markers.packages.push(name);
-            }
+            let Ok(entry) = entry else {
+                break;
+            };
+            markers.observe_name(at, entry.file_name());
         }
         markers
     }
 
+    fn from_dir_entries(dir: &'a Path, entries: &[fs::DirEntry]) -> Self {
+        let mut markers = Self {
+            dir,
+            present: 0,
+            packages: Vec::new(),
+            has_more: false,
+        };
+        for (at, entry) in entries.iter().enumerate() {
+            markers.observe_name(at, entry.file_name());
+        }
+        markers
+    }
+
+    #[inline]
+    fn observe_name(&mut self, at: usize, name: OsString) {
+        let Some(text) = name.to_str() else {
+            return;
+        };
+        if let Some(marker) = Self::position(text) {
+            self.present |= 1 << marker;
+        }
+        if at < Self::NAMES_TO_SEARCH_FOR_PACKAGES && text.ends_with(".dist-info") {
+            self.packages.push(name);
+        }
+    }
+
+    #[inline]
     fn position(name: &str) -> Option<usize> {
-        FOLDER_MARKER_NAMES
+        let candidates: &[usize] = match name.len() {
+            3 => &[15],          // net
+            4 => &[11, 12, 14],  // shub, oras, blob
+            5 => &[5, 16],       // image, cache
+            7 => &[9, 10, 13],   // volumes, oci-tmp, library
+            8 => &[6, 8],        // buildkit, overlay2
+            9 => &[3],           // engine-id
+            10 => &[0, 1, 4, 7], // pyvenv.cfg, conda-meta, containers, containerd
+            12 => &[2],          // CACHEDIR.TAG
+            _ => return None,
+        };
+        candidates
             .iter()
-            .position(|marker| marker.eq_ignore_ascii_case(name))
+            .find(|&&idx| FOLDER_MARKER_NAMES[idx].eq_ignore_ascii_case(name))
+            .copied()
     }
 
     fn metadata(&self, name: &str) -> Option<fs::Metadata> {
@@ -1506,8 +1652,26 @@ impl<'a> FolderMarkers<'a> {
         self.metadata(name).is_some_and(|m| m.is_dir())
     }
 
-    fn count_dirs(&self, names: &[&str]) -> usize {
-        names.iter().filter(|name| self.has_dir(name)).count()
+    fn has_at_least_n_dirs(&self, names: &[&str], min_count: usize) -> bool {
+        if min_count == 0 {
+            return true;
+        }
+        if names.len() < min_count {
+            return false;
+        }
+        let mut found = 0usize;
+        for (idx, &name) in names.iter().enumerate() {
+            if self.has_dir(name) {
+                found += 1;
+                if found >= min_count {
+                    return true;
+                }
+            }
+            if found + (names.len() - idx - 1) < min_count {
+                return false;
+            }
+        }
+        false
     }
 
     /// A Python virtual environment (`python -m venv`, `uv venv`, `virtualenv`, Poetry/Hatch/PDM
@@ -1534,8 +1698,8 @@ impl<'a> FolderMarkers<'a> {
             "overlay2",
             "volumes",
         ];
-        self.has_file("engine-id") && self.count_dirs(&engine_dirs) >= 2
-            || self.count_dirs(&["overlay2", "image", "containers"]) == 3
+        (self.has_file("engine-id") && self.has_at_least_n_dirs(&engine_dirs, 2))
+            || self.has_at_least_n_dirs(&["overlay2", "image", "containers"], 3)
     }
 
     /// A directory marked as a regenerable cache via a regular non-symlink `CACHEDIR.TAG` file
@@ -1558,16 +1722,24 @@ impl<'a> FolderMarkers<'a> {
     /// subdir (`oci-tmp`/`shub`/`oras`) alongside at least one other cache subdir, so generic
     /// project folders never false-positive.
     fn has_singularity_layout(&self) -> bool {
-        let specific = self.count_dirs(&["oci-tmp", "shub", "oras"]);
-        specific > 0 && specific + self.count_dirs(&["library", "blob", "net"]) >= 2
+        let mut specific = 0usize;
+        for &name in &["oci-tmp", "shub", "oras"] {
+            if self.has_dir(name) {
+                specific += 1;
+                if specific >= 2 {
+                    return true;
+                }
+            }
+        }
+        specific > 0 && self.has_at_least_n_dirs(&["library", "blob", "net"], 1)
     }
 
     /// Such a cache, either the cache root directly or a wrapper folder with the layout in
     /// `cache/`.
     fn is_singularity_cache(&self) -> bool {
         self.has_singularity_layout()
-            || self.metadata("cache").is_some()
-                && FolderMarkers::of(&self.dir.join("cache")).has_singularity_layout()
+            || (self.has_dir("cache")
+                && FolderMarkers::of(&self.dir.join("cache")).has_singularity_layout())
     }
 
     /// A standalone `pip install --target <dir>` / `uv pip install --target <dir>` package
@@ -1597,6 +1769,25 @@ impl<'a> FolderMarkers<'a> {
             .any(|name| self.metadata(name).is_some())
             && self.packages.iter().filter(is_package).nth(1).is_some()
     }
+
+    fn detected_reason(&self) -> Option<&'static str> {
+        if self.present == 0 && !self.has_more && self.packages.is_empty() {
+            return None;
+        }
+        if self.is_tagged_cache() {
+            Some("CACHEDIR.TAG")
+        } else if self.is_python_or_conda_env() {
+            Some("Python/Conda environment")
+        } else if self.is_docker_data_root() {
+            Some("Docker data-root")
+        } else if self.is_singularity_cache() {
+            Some("Singularity/Apptainer cache")
+        } else if self.is_pip_target() {
+            Some("pip --target package directory")
+        } else {
+            None
+        }
+    }
 }
 
 /// Official 43-byte ASCII header from the Cache Directory Tagging Specification
@@ -1607,20 +1798,7 @@ pub const CACHEDIR_TAG_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f0
 /// Returns a short human-readable marker label when `dir_disk_path` is an auto-detected
 /// regenerable environment or cache directory covered by `EnvAndSystemCaches`.
 pub fn detected_env_or_cache_reason(dir_disk_path: &Path) -> Option<&'static str> {
-    let markers = FolderMarkers::of(dir_disk_path);
-    if markers.is_tagged_cache() {
-        Some("CACHEDIR.TAG")
-    } else if markers.is_python_or_conda_env() {
-        Some("Python/Conda environment")
-    } else if markers.is_docker_data_root() {
-        Some("Docker data-root")
-    } else if markers.is_singularity_cache() {
-        Some("Singularity/Apptainer cache")
-    } else if markers.is_pip_target() {
-        Some("pip --target package directory")
-    } else {
-        None
-    }
+    FolderMarkers::of(dir_disk_path).detected_reason()
 }
 
 /// Returns `true` when `dir_disk_path` matches any auto-detected environment or cache marker
@@ -1830,9 +2008,11 @@ fn is_msoffice_owner_lock_name(name: &str) -> bool {
             || ext_bytes[..3].eq_ignore_ascii_case(b"vsd"))
 }
 
-/// Box virtual items (`web_link`, `.boxnote`) are skipped by default.
+/// Box virtual items (`web_link`, `.boxnote`) are skipped by default (zero allocation).
+#[inline]
 pub fn is_remote_virtual_item(item_type: &str, name: &str) -> bool {
-    item_type == "web_link" || name.to_ascii_lowercase().ends_with(".boxnote")
+    item_type == "web_link"
+        || (name.len() >= 8 && name.as_bytes()[name.len() - 8..].eq_ignore_ascii_case(b".boxnote"))
 }
 
 /// Returns true when `folder_name` is a well-known developer build, cache, virtual-env, IDE, or
@@ -1896,6 +2076,10 @@ pub fn classify_custom_cache_folder_name(folder_name: &str) -> Option<&'static s
         return Some("Custom cache folder");
     }
     None
+}
+
+pub fn normalize_rel_path_cow(rel: &str) -> Cow<'_, str> {
+    crate::platform::normalize_rel_path_slashes_cow(rel)
 }
 
 pub fn normalize_rel_path(rel: &str) -> String {
@@ -2891,7 +3075,7 @@ build/
 
     #[test]
     fn test_linux_etc_secret_guard_excludes_secrets_preserves_configs_and_allows_negation() {
-        assert_eq!(CURRENT_IGNORE_PRESET_GENERATION, "v13");
+        assert_eq!(CURRENT_IGNORE_PRESET_GENERATION, "v14");
 
         let etc_filter = IgnoreFilter::from_global_and_exclusion_rules_with_etc_secret_guard(
             &GlobalIgnoreConfig::default(),
@@ -2984,7 +3168,7 @@ build/
 
     #[test]
     fn test_claude_remote_run_ignored_while_claude_config_and_memory_preserved() {
-        assert_eq!(CURRENT_IGNORE_PRESET_GENERATION, "v13");
+        assert_eq!(CURRENT_IGNORE_PRESET_GENERATION, "v14");
         for preset in [
             IgnorePresetId::EnvAndSystemCaches,
             IgnorePresetId::AiCodingAgents,
@@ -3157,6 +3341,100 @@ build/
             fs::remove_dir(dir.join("pyvenv.cfg")).unwrap();
             fs::write(dir.join("pyvenv.cfg"), b"").unwrap();
             assert!(detected_env_or_cache_reason(&dir).is_some(), "{others}");
+        }
+    }
+
+    #[test]
+    fn test_part_and_crdownload_optional_logs_and_temp_preset_only_never_builtin() {
+        let builtin_only = IgnoreFilter::empty();
+        for path in [
+            "archive.tar.part",
+            "sub/video.mp4.crdownload",
+            "download.part",
+            "installer.crdownload",
+        ] {
+            assert!(
+                !builtin_only.should_ignore_local(path, false),
+                "built-in rules must NEVER ignore partial download '{path}'"
+            );
+        }
+
+        let with_preset = IgnoreFilter::from_global_and_exclusion_rules(
+            &GlobalIgnoreConfig {
+                enabled_presets: vec![IgnorePresetId::LogsAndTemp],
+                custom_rules: Vec::new(),
+            },
+            &[ExclusionRule {
+                id: 1,
+                sync_root_id: 1,
+                rule_type: ExclusionRuleType::Glob,
+                pattern: "!keep.part".to_string(),
+                created_at: String::new(),
+            }],
+        );
+        assert!(with_preset.should_ignore_local("archive.tar.part", false));
+        assert!(with_preset.should_ignore_local("sub/video.mp4.crdownload", false));
+        assert!(!with_preset.should_ignore_local("keep.part", false));
+        assert!(with_preset.should_ignore_direct_child(
+            "sub/video.mp4.crdownload",
+            "video.mp4.crdownload",
+            false
+        ));
+        assert!(!with_preset.should_ignore_direct_child("keep.part", "keep.part", false));
+    }
+
+    #[test]
+    fn test_normalize_rel_path_cow_boxnote_and_folder_markers_edge_cases() {
+        // Zero-alloc Cow::Borrowed on already-normalized paths, Owned when normalizing.
+        assert!(matches!(
+            normalize_rel_path_cow("a/b/c.txt"),
+            Cow::Borrowed("a/b/c.txt")
+        ));
+        assert!(matches!(normalize_rel_path_cow(""), Cow::Borrowed("")));
+        assert!(matches!(
+            normalize_rel_path_cow(".git/HEAD"),
+            Cow::Borrowed(".git/HEAD")
+        ));
+        assert_eq!(normalize_rel_path_cow("/a//b/./c\\d/").as_ref(), "a/b/c/d");
+        assert_eq!(normalize_rel_path_cow(".").as_ref(), "");
+        assert_eq!(normalize_rel_path_cow("./file.txt").as_ref(), "file.txt");
+
+        // ASCII case-insensitive .boxnote suffix check.
+        assert!(is_remote_virtual_item("file", "notes.BoxNote"));
+        assert!(is_remote_virtual_item("file", "קובץ.BOXNOTE"));
+        assert!(!is_remote_virtual_item("file", "short"));
+        assert!(!is_remote_virtual_item("file", "notes.boxnote.txt"));
+
+        // FolderMarkers: missing/unreadable dir must not set has_more=true; regular file or
+        // symlink named `cache` must not trigger Singularity wrapper detection.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let missing_dir = tmp.path().join("does_not_exist");
+        let missing = FolderMarkers::of(&missing_dir);
+        assert!(!missing.has_more);
+        assert_eq!(missing.detected_reason(), None);
+
+        let fake_cache_file_dir = tmp.path().join("has_cache_file");
+        fs::create_dir_all(&fake_cache_file_dir).unwrap();
+        fs::write(fake_cache_file_dir.join("cache"), b"not a dir").unwrap();
+        assert_eq!(detected_env_or_cache_reason(&fake_cache_file_dir), None);
+
+        #[cfg(unix)]
+        {
+            let real_sing = tmp.path().join("real_singularity");
+            fs::create_dir_all(real_sing.join("oci-tmp")).unwrap();
+            fs::create_dir_all(real_sing.join("library")).unwrap();
+            assert_eq!(
+                detected_env_or_cache_reason(&real_sing),
+                Some("Singularity/Apptainer cache")
+            );
+            let symlink_wrapper = tmp.path().join("symlink_wrapper");
+            fs::create_dir_all(&symlink_wrapper).unwrap();
+            std::os::unix::fs::symlink(&real_sing, symlink_wrapper.join("cache")).unwrap();
+            assert_eq!(
+                detected_env_or_cache_reason(&symlink_wrapper),
+                None,
+                "symlink named `cache` must never be followed as Singularity cache"
+            );
         }
     }
 }

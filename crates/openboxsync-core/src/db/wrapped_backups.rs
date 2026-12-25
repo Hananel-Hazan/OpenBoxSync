@@ -1,3 +1,4 @@
+use super::TableHint;
 use super::{format_utc, DbError, StateStore};
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension, Row};
@@ -45,10 +46,10 @@ impl StateStore {
     /// Returns `true` when `sync_root_id` currently tracks `>= 1` content-wrapped backup item.
     /// `O(1)` lock-free fast path returning `false` with zero SQLite queries on normal roots.
     pub fn has_wrapped_backups_for_root(&self, sync_root_id: i64) -> Result<bool, DbError> {
-        if !self.may_have_wrapped_backups.may_have() {
+        if !self.may_have(TableHint::WrappedBackups) {
             return Ok(false);
         }
-        let token = self.may_have_wrapped_backups.begin_read();
+        let token = self.hint(TableHint::WrappedBackups).begin_read();
         let conn = self.lock_read_conn();
         let exists_for_root: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM wrapped_backup_items WHERE sync_root_id = ?1 LIMIT 1);",
@@ -62,7 +63,8 @@ impl StateStore {
                 |r| r.get(0),
             )?;
             if !any_global {
-                self.may_have_wrapped_backups.clear_if_unchanged(token);
+                self.hint(TableHint::WrappedBackups)
+                    .clear_if_unchanged(token);
             }
         }
         Ok(exists_for_root)
@@ -73,7 +75,7 @@ impl StateStore {
     pub fn upsert_wrapped_backup(&self, input: &UpsertWrappedBackup<'_>) -> Result<(), DbError> {
         let now = format_utc(Utc::now());
         let conn = self.lock_conn();
-        let _hint_guard = self.may_have_wrapped_backups.begin_write_guard();
+        let _hint_guard = self.hint(TableHint::WrappedBackups).begin_write_guard();
         conn.execute(
             "INSERT INTO wrapped_backup_items (
                 box_id, sync_root_id, content_encoding, original_size,
@@ -105,7 +107,7 @@ impl StateStore {
         &self,
         box_id: &str,
     ) -> Result<Option<WrappedBackupRecord>, DbError> {
-        if !self.may_have_wrapped_backups.may_have() {
+        if !self.may_have(TableHint::WrappedBackups) {
             return Ok(None);
         }
         let conn = self.lock_read_conn();
@@ -122,9 +124,38 @@ impl StateStore {
         Ok(rec)
     }
 
+    /// Batch-loads all `wrapped_backup_items` for direct children of `(sync_root_id, parent_box_id)`,
+    /// avoiding N+1 lookups while building `.openboxsync-namemap.json`.
+    pub fn list_wrapped_backups_in_parent(
+        &self,
+        sync_root_id: i64,
+        parent_box_id: &str,
+    ) -> Result<std::collections::HashMap<String, WrappedBackupRecord>, DbError> {
+        if !self.may_have(TableHint::WrappedBackups) {
+            return Ok(std::collections::HashMap::new());
+        }
+        let conn = self.lock_read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT w.box_id, w.sync_root_id, w.content_encoding, w.original_size,
+                    w.original_sha256, w.original_sha1, w.updated_at
+             FROM wrapped_backup_items w
+             INNER JOIN tracked_items t ON t.box_id = w.box_id
+             WHERE t.sync_root_id = ?1
+               AND t.parent_box_id = ?2
+               AND t.remote_name IS NOT NULL;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, parent_box_id])?;
+        let mut out = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let rec = row_to_wrapped_backup(row)?;
+            out.insert(rec.box_id.clone(), rec);
+        }
+        Ok(out)
+    }
+
     /// Deletes a single wrapped backup metadata row by `box_id` if present.
     pub fn delete_wrapped_backup_by_box_id(&self, box_id: &str) -> Result<bool, DbError> {
-        if !self.may_have_wrapped_backups.may_have() {
+        if !self.may_have(TableHint::WrappedBackups) {
             return Ok(false);
         }
         let conn = self.lock_conn();
@@ -142,7 +173,7 @@ impl StateStore {
         &self,
         conn: &rusqlite::Connection,
     ) {
-        let token = self.may_have_wrapped_backups.begin_read();
+        let token = self.hint(TableHint::WrappedBackups).begin_read();
         let any_left: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM wrapped_backup_items LIMIT 1);",
@@ -151,7 +182,8 @@ impl StateStore {
             )
             .unwrap_or(true);
         if !any_left {
-            self.may_have_wrapped_backups.clear_if_unchanged(token);
+            self.hint(TableHint::WrappedBackups)
+                .clear_if_unchanged(token);
         }
     }
 }

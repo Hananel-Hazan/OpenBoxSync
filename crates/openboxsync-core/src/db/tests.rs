@@ -3076,3 +3076,43 @@ fn test_only_refused_files_that_fit_into_the_account_are_sent_again() {
     let expected = [("large", false), ("middle", false), ("no.txt", true)];
     assert_eq!(states[..3], expected.map(|(p, r)| (p.to_string(), r)));
 }
+
+#[test]
+fn test_prove_writable_writes_zero_wal_frames_and_catches_trigger_error() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("state.sqlite");
+    let store = StateStore::open(&db_path).unwrap();
+
+    // Force WAL truncation checkpoint so WAL starts empty.
+    {
+        let conn = store.lock_conn();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let wal_path = tmp.path().join("state.sqlite-wal");
+    let wal_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
+    // Calling `prove_writable` repeatedly must succeed without growing the WAL file.
+    for _ in 0..5 {
+        store.prove_writable().unwrap();
+    }
+    let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        wal_after, wal_before,
+        "idle write-capability probe must roll back cleanly without appending WAL frames"
+    );
+
+    // A BEFORE INSERT trigger failing on `meta` must still be detected by `prove_writable`.
+    {
+        let conn = store.lock_conn();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_meta_write BEFORE INSERT ON meta
+             BEGIN SELECT RAISE(ABORT, 'simulated disk fault'); END;",
+        )
+        .unwrap();
+    }
+    assert!(
+        store.prove_writable().is_err(),
+        "prove_writable must surface write errors from SQLite"
+    );
+}

@@ -531,6 +531,11 @@ pub struct DaemonController {
     pub(super) adoption_job_seq: AtomicU64,
     pub(super) badge_query_sem: Arc<Semaphore>,
     pub(super) alert_wake: Arc<Notify>,
+    pub(super) events_wake: Arc<Notify>,
+    pub(super) hydration_wake: Arc<Notify>,
+    pub(super) last_public_status_fingerprint: Arc<StdMutex<Option<String>>>,
+    pub(super) last_disks_below_snapshot:
+        StdMutex<Option<std::collections::BTreeMap<i64, std::collections::BTreeSet<String>>>>,
     pub(super) next_weekly_report_check_epoch: AtomicI64,
     pub(super) alert_transport_override: Option<Arc<dyn AlertEmailTransport>>,
     pub(super) own_records_watch: Mutex<OwnRecordsWatch>,

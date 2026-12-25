@@ -1018,7 +1018,15 @@ fn test_cli_parses_six_item_menu_commands_leading_hyphens_and_ui_targets() {
 
 #[test]
 fn test_async_main_future_fits_comfortably_within_windows_1mib_stack() {
-    let fut = async_main();
+    let cli = Cli::try_parse_from(["openboxsync"]).unwrap();
+    let paths = AppPaths::from_root(std::path::PathBuf::from("/tmp/openboxsync-stack-test"));
+    let fut = async_main(
+        cli,
+        paths,
+        false,
+        false,
+        openboxsync_core::logging::LogFormat::Compact,
+    );
     let fut_bytes = std::mem::size_of_val(&fut);
     assert!(
         fut_bytes < 32 * 1024,

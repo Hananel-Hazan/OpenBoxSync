@@ -3,22 +3,21 @@
 //! doing, and the rest came from someone else and is synced.
 
 use super::{
-    collect_watchable_dirs_with_boxignores, RawWatchChange, SuppressionState, WatchedRootState,
-    WatcherState,
+    collect_watchable_dirs_with_boxignores, RawWatchChange, SuppressionState, WatcherState,
 };
 use openboxsync_core::db::{ItemType, StateStore, TrackedItem};
-use openboxsync_core::ignore::is_builtin_local_ignored_name;
+use openboxsync_core::ignore::{is_builtin_local_ignored_name, IgnoreFilter};
 use openboxsync_core::platform::means_nothing_is_there;
-use openboxsync_core::startup::{is_as_recorded, relative_subpath_str, MountTable};
-use std::collections::HashMap;
+use openboxsync_core::startup::{
+    is_as_recorded, normalize_lexical_path, relative_subpath_str, MountTable,
+};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::time::{sleep_until, Instant};
 
-const CHECK_EVERY: Duration = Duration::from_millis(100);
 const MAX_HELD_PATHS_PER_ROOT: usize = 10_000;
 
 /// Where every change seen in a watched folder is reported.
@@ -43,23 +42,88 @@ impl ChangeSink {
     }
 }
 
+/// Lightweight O(1)-cloned root metadata needed to verify ready held changes off the watcher lock
+/// without cloning the entire `watched_dirs` map on every daemon write.
+struct ReadyRootMeta {
+    root_dir: PathBuf,
+    box_folder_id: String,
+    root_dev: Option<u64>,
+    ignore_filter: Arc<IgnoreFilter>,
+    skip_paths: Arc<[PathBuf]>,
+}
+
+impl ReadyRootMeta {
+    fn is_under_skip_path(&self, path: &Path) -> bool {
+        let norm = normalize_lexical_path(path);
+        self.skip_paths
+            .iter()
+            .any(|sk| norm == *sk || norm.starts_with(sk))
+    }
+
+    fn is_event_excluded_lexical(&self, path: &Path, is_watched_dir: bool) -> bool {
+        if self.is_under_skip_path(path) {
+            return true;
+        }
+        if let Some(rel) = relative_subpath_str(&self.root_dir, path) {
+            if rel == openboxsync_core::ignore::BOXIGNORE_FILENAME
+                || rel.ends_with(&format!(
+                    "/{}",
+                    openboxsync_core::ignore::BOXIGNORE_FILENAME
+                ))
+            {
+                return false;
+            }
+            if is_watched_dir {
+                return self.ignore_filter.should_ignore_local(&rel, true);
+            }
+            if self.ignore_filter.should_ignore_local(&rel, false)
+                && self.ignore_filter.should_ignore_local(&rel, true)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 struct Held {
     until: Instant,
+    changes: Vec<RawWatchChange>,
+}
+
+struct ReadyPath {
+    is_watched_dir: bool,
     changes: Vec<RawWatchChange>,
 }
 
 #[derive(Default)]
 struct HeldChanges {
     by_root: HashMap<i64, HashMap<PathBuf, Held>>,
+    whole_root: HashSet<i64>,
 }
+
+type ReadyRootBatch = (ReadyRootMeta, Vec<(PathBuf, ReadyPath)>);
 
 impl HeldChanges {
     fn hold(&mut self, until: Instant, mut change: RawWatchChange) {
-        let paths = self.by_root.entry(change.root_id).or_default();
-        if paths.len() >= MAX_HELD_PATHS_PER_ROOT && !paths.contains_key(&change.path) {
+        let root_id = change.root_id;
+        if self.whole_root.contains(&root_id) {
+            if let Some(paths) = self.by_root.get_mut(&root_id) {
+                if let Some(existing) = paths.values_mut().next() {
+                    existing.until = existing.until.max(until);
+                    return;
+                }
+            }
+            self.whole_root.remove(&root_id);
+        }
+
+        let paths = self.by_root.entry(root_id).or_default();
+        if change.force_full
+            || (paths.len() >= MAX_HELD_PATHS_PER_ROOT && !paths.contains_key(&change.path))
+        {
             let until = paths.values().map(|h| h.until).fold(until, Instant::max);
             paths.clear();
-            change = RawWatchChange::whole_root(change.root_id, change.path);
+            change = RawWatchChange::whole_root(root_id, change.path);
             paths.insert(
                 change.path.clone(),
                 Held {
@@ -67,6 +131,7 @@ impl HeldChanges {
                     changes: vec![change],
                 },
             );
+            self.whole_root.insert(root_id);
             return;
         }
         let held = paths.entry(change.path.clone()).or_insert_with(|| Held {
@@ -79,37 +144,75 @@ impl HeldChanges {
         }
     }
 
-    /// Takes out what nobody is writing to any more.
+    /// Takes out what nobody is writing to any more and returns the earliest `Instant` when any
+    /// remaining held entry can become ready (eliminating fixed-frequency polling).
     fn take_ready(
         &mut self,
         now: Instant,
         state: &Mutex<WatcherState>,
         suppression: &Mutex<SuppressionState>,
-    ) -> Vec<(WatchedRootState, HashMap<PathBuf, Held>)> {
+    ) -> (Vec<ReadyRootBatch>, Option<Instant>) {
         let mut ready = Vec::new();
+        let mut next_deadline: Option<Instant> = None;
+        let whole_root = &mut self.whole_root;
         self.by_root.retain(|&root_id, paths| {
             let state = state.lock().unwrap_or_else(|e| e.into_inner());
             // No longer watched: whatever ended that also takes care of the folder's content.
             let Some(root) = state.roots.get(&root_id) else {
+                whole_root.remove(&root_id);
                 return false;
             };
             let mut guard = suppression.lock().unwrap_or_else(|e| e.into_inner());
-            let mut done = HashMap::new();
+            let mut done = Vec::new();
             paths.retain(|path, held| {
-                let ended = held.until <= now && !guard.is_busy(root_id, &root.root_dir, path, now);
+                let busy_until = guard.busy_until(root_id, &root.root_dir, path, now);
+                let ended = held.until <= now && busy_until.is_none();
                 if ended {
                     let changes = std::mem::take(&mut held.changes);
-                    let until = held.until;
-                    done.insert(path.clone(), Held { until, changes });
+                    let is_watched_dir = root.watched_dirs.contains_key(path);
+                    done.push((
+                        path.clone(),
+                        ReadyPath {
+                            is_watched_dir,
+                            changes,
+                        },
+                    ));
+                } else {
+                    let wake = match busy_until {
+                        Some(b) => held.until.max(b),
+                        None => held.until,
+                    };
+                    next_deadline = Some(next_deadline.map_or(wake, |prev| prev.min(wake)));
                 }
                 !ended
             });
             if !done.is_empty() {
-                ready.push((root.part_below(&root.root_dir), done));
+                ready.push((
+                    ReadyRootMeta {
+                        root_dir: root.root_dir.clone(),
+                        box_folder_id: root.box_folder_id.clone(),
+                        root_dev: root.root_dev,
+                        ignore_filter: Arc::clone(&root.ignore_filter),
+                        skip_paths: Arc::clone(&root.skip_paths),
+                    },
+                    done,
+                ));
             }
-            !paths.is_empty()
+            if paths.is_empty() {
+                whole_root.remove(&root_id);
+                false
+            } else {
+                true
+            }
         });
-        ready
+        (ready, next_deadline)
+    }
+
+    fn earliest_held_until(&self) -> Option<Instant> {
+        self.by_root
+            .values()
+            .flat_map(|paths| paths.values().map(|h| h.until))
+            .min()
     }
 }
 
@@ -117,33 +220,55 @@ pub(super) async fn run_held_changes_loop(
     mut held_rx: mpsc::UnboundedReceiver<(Instant, RawWatchChange)>,
     state: Arc<Mutex<WatcherState>>,
     suppression: Arc<Mutex<SuppressionState>>,
+    suppression_changed: Arc<Notify>,
     changes: mpsc::UnboundedSender<RawWatchChange>,
     store: Arc<StateStore>,
 ) {
     let mut held = HeldChanges::default();
-    let mut next_check = Instant::now();
+    let mut next_check: Option<Instant> = None;
     loop {
-        tokio::select! {
-            item = held_rx.recv() => {
-                let Some((until, change)) = item else {
-                    return;
-                };
-                if held.by_root.is_empty() {
-                    next_check = Instant::now() + CHECK_EVERY;
+        let evaluate_now = if let Some(deadline) = next_check {
+            tokio::select! {
+                item = held_rx.recv() => {
+                    let Some((until, change)) = item else {
+                        return;
+                    };
+                    held.hold(until, change);
+                    while let Ok((u, c)) = held_rx.try_recv() {
+                        held.hold(u, c);
+                    }
+                    // Only pull the timer earlier if a newly held entry can mature before `deadline`.
+                    if let Some(min_u) = held.earliest_held_until() {
+                        if min_u < deadline {
+                            next_check = Some(min_u);
+                        }
+                    }
+                    false
                 }
-                held.hold(until, change);
+                _ = suppression_changed.notified() => true,
+                _ = sleep_until(deadline) => true,
             }
-            _ = sleep_until(next_check), if !held.by_root.is_empty() => {
-                let ready = held.take_ready(Instant::now(), &state, &suppression);
-                if !ready.is_empty() {
-                    let store = Arc::clone(&store);
-                    let changes = changes.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        report_changes_of_others(&store, ready, &changes);
-                    })
-                    .await;
-                }
-                next_check = Instant::now() + CHECK_EVERY;
+        } else {
+            let Some((until, change)) = held_rx.recv().await else {
+                return;
+            };
+            held.hold(until, change);
+            while let Ok((u, c)) = held_rx.try_recv() {
+                held.hold(u, c);
+            }
+            true
+        };
+
+        if evaluate_now {
+            let (ready, next_deadline) = held.take_ready(Instant::now(), &state, &suppression);
+            next_check = next_deadline;
+            if !ready.is_empty() {
+                let store = Arc::clone(&store);
+                let changes = changes.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    report_changes_of_others(&store, ready, &changes);
+                })
+                .await;
             }
         }
     }
@@ -151,22 +276,38 @@ pub(super) async fn run_held_changes_loop(
 
 fn report_changes_of_others(
     store: &StateStore,
-    ready: Vec<(WatchedRootState, HashMap<PathBuf, Held>)>,
+    ready: Vec<(ReadyRootMeta, Vec<(PathBuf, ReadyPath)>)>,
     changes: &mpsc::UnboundedSender<RawWatchChange>,
 ) {
-    let mounts = MountTable::from_proc_mountinfo().ok();
+    let mut mounts: Option<Option<MountTable>> = None;
     for (root, paths) in ready {
-        for (path, held) in paths {
+        for (path, ready_path) in paths {
             // The folder can have been moved, or a part of it left out, in the meantime.
             if !path.starts_with(&root.root_dir)
-                || root.is_event_excluded_lexical(&path, root.watched_dirs.contains(&path))
+                || root.is_event_excluded_lexical(&path, ready_path.is_watched_dir)
             {
                 continue;
             }
-            for change in held.changes {
-                if change.force_full
-                    || !is_own_write(store, &root, change.root_id, &path, mounts.as_ref())
-                {
+            // Memoize `is_own_write` per path (separating shallow vs deep directory checks so
+            // multiple events for the same path never repeat disk + SQLite verification).
+            let mut shallow_own: Option<bool> = None;
+            let mut deep_own: Option<bool> = None;
+            for change in ready_path.changes {
+                if change.force_full {
+                    let _ = changes.send(change);
+                    continue;
+                }
+                let shallow_only = change.shallow_dir || change.shallow_root;
+                let is_own = if shallow_only {
+                    *shallow_own.get_or_insert_with(|| {
+                        is_own_write(store, &root, change.root_id, &path, true, &mut mounts)
+                    })
+                } else {
+                    *deep_own.get_or_insert_with(|| {
+                        is_own_write(store, &root, change.root_id, &path, false, &mut mounts)
+                    })
+                };
+                if !is_own {
                     let _ = changes.send(change);
                 }
             }
@@ -176,11 +317,33 @@ fn report_changes_of_others(
 
 fn is_own_write(
     store: &StateStore,
-    root: &WatchedRootState,
+    root: &ReadyRootMeta,
     root_id: i64,
     path: &Path,
-    mounts: Option<&MountTable>,
+    shallow_only: bool,
+    mounts: &mut Option<Option<MountTable>>,
 ) -> bool {
+    if path == root.root_dir {
+        return match fs::symlink_metadata(path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                if shallow_only {
+                    is_folder_direct_children_as_recorded(
+                        store,
+                        root,
+                        root_id,
+                        path,
+                        "",
+                        &root.box_folder_id,
+                    )
+                } else {
+                    let mt = mounts.get_or_insert_with(|| MountTable::from_proc_mountinfo().ok());
+                    is_folder_as_recorded(store, root, root_id, path, "", mt.as_ref())
+                }
+            }
+            _ => false,
+        };
+    }
+
     let Some(rel_path) = relative_subpath_str(&root.root_dir, path) else {
         return false;
     };
@@ -188,8 +351,25 @@ fn is_own_write(
         return false;
     };
     match (fs::symlink_metadata(path), recorded) {
+        (Ok(meta), recorded_opt) if meta.file_type().is_symlink() => {
+            // Symlinks are never synced: ignore newly created symlinks, but still report if a
+            // symlink replaced an already-tracked file or folder.
+            recorded_opt.is_none()
+        }
         (Ok(meta), Some(item)) if meta.is_dir() && item.item_type == ItemType::Folder => {
-            is_folder_as_recorded(store, root, root_id, path, &rel_path, mounts)
+            if shallow_only {
+                is_folder_direct_children_as_recorded(
+                    store,
+                    root,
+                    root_id,
+                    path,
+                    &rel_path,
+                    &item.box_id,
+                )
+            } else {
+                let mt = mounts.get_or_insert_with(|| MountTable::from_proc_mountinfo().ok());
+                is_folder_as_recorded(store, root, root_id, path, &rel_path, mt.as_ref())
+            }
         }
         (Ok(_), Some(item)) => is_as_recorded(&item, path),
         (Ok(_), None) => false,
@@ -197,15 +377,73 @@ fn is_own_write(
     }
 }
 
+/// Checks only the immediate children of `path` against direct SQLite baseline children, avoiding
+/// recursive subtree walks and full prefix SQLite loads on shallow folder events.
+fn is_folder_direct_children_as_recorded(
+    store: &StateStore,
+    root: &ReadyRootMeta,
+    root_id: i64,
+    path: &Path,
+    rel_path: &str,
+    parent_box_id: &str,
+) -> bool {
+    let Ok(items) = store.list_direct_tracked_children(root_id, parent_box_id, rel_path) else {
+        return false;
+    };
+    let is_ignored = |rel: &str, is_dir: bool| root.ignore_filter.should_ignore_local(rel, is_dir);
+    let mut recorded: HashMap<String, TrackedItem> = items
+        .into_iter()
+        .filter(|i| !is_ignored(&i.rel_path, i.item_type == ItemType::Folder))
+        .map(|i| (i.rel_path.clone(), i))
+        .collect();
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+            continue;
+        }
+        let is_dir = ft.is_dir();
+        let entry_path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            return false;
+        };
+        if is_builtin_local_ignored_name(&name) || root.is_under_skip_path(&entry_path) {
+            continue;
+        }
+        let Some(rel) = relative_subpath_str(&root.root_dir, &entry_path) else {
+            return false;
+        };
+        if is_ignored(&rel, is_dir) {
+            continue;
+        }
+        match recorded.remove(&rel) {
+            Some(item) if is_as_recorded(&item, &entry_path) => {}
+            _ => return false,
+        }
+    }
+    recorded.is_empty()
+}
+
 fn is_folder_as_recorded(
     store: &StateStore,
-    root: &WatchedRootState,
+    root: &ReadyRootMeta,
     root_id: i64,
     path: &Path,
     rel_path: &str,
     mounts: Option<&MountTable>,
 ) -> bool {
-    let Ok(items) = store.list_tracked_items_by_prefix(root_id, rel_path) else {
+    let Ok(items) = (if rel_path.is_empty() {
+        store.list_tracked_items_for_root(root_id)
+    } else {
+        store.list_tracked_items_by_prefix(root_id, rel_path)
+    }) else {
         return false;
     };
     let is_ignored = |rel: &str, is_dir: bool| root.ignore_filter.should_ignore_local(rel, is_dir);
@@ -223,7 +461,7 @@ fn is_folder_as_recorded(
         &root.skip_paths,
         mounts,
     );
-    for dir in dirs {
+    for dir in dirs.into_keys() {
         let Ok(entries) = fs::read_dir(&dir) else {
             return false;
         };
@@ -231,8 +469,14 @@ fn is_folder_as_recorded(
             let Ok(entry) = entry else {
                 return false;
             };
+            let Ok(ft) = entry.file_type() else {
+                return false;
+            };
+            if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+                continue;
+            }
             let entry_path = entry.path();
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            let is_dir = ft.is_dir();
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 return false;
             };
@@ -265,6 +509,7 @@ pub(super) mod tests {
     use openboxsync_core::startup::initialize_sync_root;
     use openboxsync_core::transfers::metadata_mtime_ns;
     use std::collections::BTreeSet;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     /// Records a file and the folders above it, like a download does.

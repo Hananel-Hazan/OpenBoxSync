@@ -1,7 +1,8 @@
 //! Files and folders of this computer that could not be read, so that Box does not have their
 //! present content. Everything else is synced; these are tried again.
 
-use super::{format_utc, DbError, StateStore, SyncMode};
+use super::tracked::rel_path_prefix_bounds;
+use super::{format_utc, DbError, StateStore, SyncMode, TableHint};
 use crate::alerts::{AlertIncidentKind, AlertIncidentUpdate};
 use crate::platform::is_disk_fault;
 use chrono::{DateTime, Duration, Utc};
@@ -48,8 +49,8 @@ impl SkipProblem {
 }
 
 impl StateStore {
-    /// Records that `rel_path` could not be read now. Returns whether the user has not heard of it
-    /// yet.
+    /// Records that `rel_path` could not be read now and updates alert incidents immediately.
+    /// Returns whether the user has not heard of it yet.
     pub fn note_skipped_path(
         &self,
         sync_root_id: i64,
@@ -58,16 +59,98 @@ impl StateStore {
         reason: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, DbError> {
-        let (changed, is_known) = {
-            let conn = self.lock_conn();
-            let known: Option<String> = conn
-                .prepare_cached(
+        let (changed, is_new) =
+            self.note_skipped_path_inner(sync_root_id, rel_path, problem, reason, now)?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        self.update_skipped_paths_alerts(sync_root_id, now)?;
+        Ok(is_new)
+    }
+
+    /// Records that `rel_path` could not be read now WITHOUT rebuilding alert incidents yet; the
+    /// caller must invoke [`Self::refresh_skipped_paths_alerts`] once after the pass finishes.
+    pub fn note_skipped_path_deferred(
+        &self,
+        sync_root_id: i64,
+        rel_path: &str,
+        problem: SkipProblem,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, DbError> {
+        let (changed, is_new) =
+            self.note_skipped_path_inner(sync_root_id, rel_path, problem, reason, now)?;
+        Ok(changed > 0 && is_new)
+    }
+
+    fn note_skipped_path_inner(
+        &self,
+        sync_root_id: i64,
+        rel_path: &str,
+        problem: SkipProblem,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(usize, bool), DbError> {
+        let conn = self.lock_conn();
+        let _hint = self.hint(TableHint::SkippedPaths).begin_write_guard();
+        let known: Option<String> = conn
+            .prepare_cached(
+                "SELECT reason FROM skipped_paths WHERE sync_root_id = ?1 AND rel_path = ?2;",
+            )?
+            .query_row(params![sync_root_id, rel_path], |row| row.get(0))
+            .optional()?;
+        let changed = conn
+            .prepare_cached(
+                "INSERT INTO skipped_paths
+                     (sync_root_id, rel_path, problem, reason, times_seen, last_seen_at,
+                      try_again_at)
+                 SELECT ?1, ?2, ?3, ?4, 1, ?5, ?6
+                 WHERE ?7 OR (SELECT COUNT(*) FROM skipped_paths WHERE sync_root_id = ?1) < ?8
+                 ON CONFLICT (sync_root_id, rel_path) DO UPDATE SET
+                     times_seen = 1 + CASE WHEN problem = excluded.problem THEN times_seen ELSE 0 END,
+                     problem = excluded.problem,
+                     reason = excluded.reason,
+                     last_seen_at = excluded.last_seen_at,
+                     try_again_at = excluded.try_again_at;",
+            )?
+            .execute(params![
+                sync_root_id,
+                rel_path,
+                problem.as_str(),
+                reason,
+                format_utc(now),
+                format_utc(now + problem.wait_before_retry()),
+                known.is_some(),
+                MAX_PER_FOLDER,
+            ])?;
+        Ok((changed, known.as_deref() != Some(reason)))
+    }
+
+    /// Records a batch of skipped paths in a single SQLite transaction and rebuilds alerts ONCE
+    /// at the end (instead of N separate transactions and 2×N alert rebuilds).
+    pub fn note_skipped_paths_batch(
+        &self,
+        sync_root_id: i64,
+        entries: &[(&str, SkipProblem, &str)],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<bool>, DbError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now_str = format_utc(now);
+        let retry_disk_fault = format_utc(now + SkipProblem::DiskFault.wait_before_retry());
+        let retry_normal = format_utc(now + SkipProblem::NotReadable.wait_before_retry());
+        let (any_changed, is_new_flags) = {
+            let mut conn = self.lock_conn();
+            let _hint = self.hint(TableHint::SkippedPaths).begin_write_guard();
+            let tx = conn.transaction()?;
+            let mut flags = Vec::with_capacity(entries.len());
+            let mut total_changed = 0usize;
+            {
+                let mut sel = tx.prepare_cached(
                     "SELECT reason FROM skipped_paths WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                )?
-                .query_row(params![sync_root_id, rel_path], |row| row.get(0))
-                .optional()?;
-            let changed = conn
-                .prepare_cached(
+                )?;
+                let mut ins = tx.prepare_cached(
                     "INSERT INTO skipped_paths
                          (sync_root_id, rel_path, problem, reason, times_seen, last_seen_at,
                           try_again_at)
@@ -79,24 +162,46 @@ impl StateStore {
                          reason = excluded.reason,
                          last_seen_at = excluded.last_seen_at,
                          try_again_at = excluded.try_again_at;",
-                )?
-                .execute(params![
-                    sync_root_id,
-                    rel_path,
-                    problem.as_str(),
-                    reason,
-                    format_utc(now),
-                    format_utc(now + problem.wait_before_retry()),
-                    known.is_some(),
-                    MAX_PER_FOLDER,
-                ])?;
-            (changed, known.as_deref() == Some(reason))
+                )?;
+                for &(rel_path, problem, reason) in entries {
+                    let known: Option<String> = sel
+                        .query_row(params![sync_root_id, rel_path], |row| row.get(0))
+                        .optional()?;
+                    let try_again = if problem == SkipProblem::DiskFault {
+                        &retry_disk_fault
+                    } else {
+                        &retry_normal
+                    };
+                    let changed = ins.execute(params![
+                        sync_root_id,
+                        rel_path,
+                        problem.as_str(),
+                        reason,
+                        &now_str,
+                        try_again,
+                        known.is_some(),
+                        MAX_PER_FOLDER,
+                    ])?;
+                    total_changed += changed;
+                    flags.push(changed > 0 && known.as_deref() != Some(reason));
+                }
+            }
+            tx.commit()?;
+            (total_changed > 0, flags)
         };
-        if changed == 0 {
-            return Ok(false);
+        if any_changed {
+            self.update_skipped_paths_alerts(sync_root_id, now)?;
         }
-        self.update_skipped_paths_alerts(sync_root_id, now)?;
-        Ok(!is_known)
+        Ok(is_new_flags)
+    }
+
+    /// Rebuilds the `UnreadableScanDirs` and `ChronicSkippedLiveFiles` alerts for `sync_root_id`.
+    pub fn refresh_skipped_paths_alerts(
+        &self,
+        sync_root_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(), DbError> {
+        self.update_skipped_paths_alerts(sync_root_id, now)
     }
 
     /// Called after everything below `prefixes` was synced (without any, the whole folder): what
@@ -107,24 +212,47 @@ impl StateStore {
         prefixes: &[String],
         started_at: &str,
     ) -> Result<(), DbError> {
-        let mut forgotten = 0;
-        let whole_folder = [String::new()];
-        let prefixes = if prefixes.is_empty() {
-            &whole_folder
-        } else {
-            prefixes
-        };
-        for prefix in prefixes {
-            forgotten += self
-                .lock_conn()
-                .prepare_cached(
+        if !self.may_have(TableHint::SkippedPaths) {
+            return Ok(());
+        }
+        let forgotten = {
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction()?;
+            let mut deleted = 0usize;
+            if prefixes.is_empty() {
+                deleted += tx.execute(
+                    "DELETE FROM skipped_paths WHERE sync_root_id = ?1 AND last_seen_at < ?2;",
+                    params![sync_root_id, started_at],
+                )?;
+            } else {
+                let mut del_all = tx.prepare_cached(
+                    "DELETE FROM skipped_paths WHERE sync_root_id = ?1 AND last_seen_at < ?2;",
+                )?;
+                let mut del_prefix = tx.prepare_cached(
                     "DELETE FROM skipped_paths
                      WHERE sync_root_id = ?1 AND last_seen_at < ?2
-                       AND (?3 = '' OR rel_path = ?3
-                            OR substr(rel_path, 1, length(?3) + 1) = ?3 || '/');",
-                )?
-                .execute(params![sync_root_id, started_at, prefix])?;
-        }
+                       AND (rel_path = ?3 OR (rel_path >= ?4 AND rel_path < ?5));",
+                )?;
+                for prefix in prefixes {
+                    if let Some((norm, lower, upper)) = rel_path_prefix_bounds(prefix) {
+                        deleted += del_prefix.execute(params![
+                            sync_root_id,
+                            started_at,
+                            norm,
+                            lower,
+                            upper
+                        ])?;
+                    } else {
+                        deleted += del_all.execute(params![sync_root_id, started_at])?;
+                    }
+                }
+            }
+            tx.commit()?;
+            if deleted > 0 {
+                self.refresh_hint_under_writer_lock(&conn, TableHint::SkippedPaths);
+            }
+            deleted
+        };
         if forgotten > 0 {
             self.update_skipped_paths_alerts(sync_root_id, Utc::now())?;
         }
@@ -132,6 +260,9 @@ impl StateStore {
     }
 
     pub fn list_skipped_paths(&self, sync_root_id: i64) -> Result<Vec<(String, String)>, DbError> {
+        if !self.may_have(TableHint::SkippedPaths) {
+            return Ok(Vec::new());
+        }
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT rel_path, reason FROM skipped_paths WHERE sync_root_id = ?1 ORDER BY rel_path;",
@@ -145,6 +276,9 @@ impl StateStore {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<(i64, Vec<String>)>, DbError> {
+        if !self.may_have(TableHint::SkippedPaths) {
+            return Ok(Vec::new());
+        }
         let mut by_folder: BTreeMap<i64, Vec<String>> = BTreeMap::new();
         // A time further away than any wait only means that the clock was put back since.
         let times = params![
@@ -220,24 +354,31 @@ impl StateStore {
             }
             _ => "(problem = 'not_readable' AND times_seen >= 2) OR problem = 'disk_fault'",
         };
-        let (count, disk_faults, examples) = {
-            let conn = self.lock_conn();
+        let (count, disk_faults, examples) = if !self.may_have(TableHint::SkippedPaths) {
+            (0i64, 0i64, Vec::new())
+        } else {
+            let conn = self.lock_read_conn();
             let (count, disk_faults): (i64, i64) = conn
                 .prepare_cached(&format!(
                     "SELECT COUNT(*), COALESCE(SUM(problem = 'disk_fault'), 0)
                      FROM skipped_paths WHERE sync_root_id = ?1 AND ({worth_telling});"
                 ))?
                 .query_row([sync_root_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            let mut stmt = conn.prepare_cached(&format!(
-                "SELECT rel_path, reason FROM skipped_paths
-                 WHERE sync_root_id = ?1 AND ({worth_telling})
-                 ORDER BY problem, rel_path LIMIT 5;"
-            ))?;
-            let rows = stmt.query_map([sync_root_id], |row| {
-                let (rel_path, reason): (String, String) = (row.get(0)?, row.get(1)?);
-                Ok(format!("'{rel_path}' ({reason})"))
-            })?;
-            (count, disk_faults, rows.collect::<Result<Vec<_>, _>>()?)
+            let examples = if count > 0 {
+                let mut stmt = conn.prepare_cached(&format!(
+                    "SELECT rel_path, reason FROM skipped_paths
+                     WHERE sync_root_id = ?1 AND ({worth_telling})
+                     ORDER BY problem, rel_path LIMIT 5;"
+                ))?;
+                let rows = stmt.query_map([sync_root_id], |row| {
+                    let (rel_path, reason): (String, String) = (row.get(0)?, row.get(1)?);
+                    Ok(format!("'{rel_path}' ({reason})"))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
+            (count, disk_faults, examples)
         };
         let key = kind.root_key(sync_root_id);
         if count == 0 {

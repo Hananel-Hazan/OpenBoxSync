@@ -1,5 +1,6 @@
 use super::schema::normalize_db_path;
 use super::tracked::rel_path_prefix_bounds;
+use super::TableHint;
 use super::{
     format_utc, ActivityLevel, BackupDeletePolicy, DbError, ExclusionRuleType, NewActivityEntry,
     RootScanPriority, StateStore, SyncMode, TransferRuntimeSettings,
@@ -894,7 +895,7 @@ impl StateStore {
                                             format!("pending_namemap_parents:{existing_id}"),
                                         ],
                                     )?;
-                                    if self.may_have_split_backups.may_have() {
+                                    if self.may_have(TableHint::SplitBackups) {
                                         let split_folder_ids: Vec<String> = {
                                             let mut stmt = tx.prepare_cached(
                                                 "SELECT split_folder_box_id FROM split_backups WHERE sync_root_id = ?1;",
@@ -937,7 +938,7 @@ impl StateStore {
                                             }
                                         }
                                     }
-                                    if self.may_have_mapped_names.may_have() {
+                                    if self.may_have(TableHint::MappedNames) {
                                         let mapped_items: Vec<(String, String, String)> = {
                                             let mut stmt = tx.prepare_cached(
                                                 "SELECT box_id, item_type, rel_path
@@ -1143,6 +1144,9 @@ impl StateStore {
             }
             if refresh_mapped_hint {
                 self.refresh_mapped_names_hint_under_writer_lock(&conn);
+            }
+            if self.may_have(TableHint::WrappedBackups) {
+                self.refresh_wrapped_backups_hint_under_writer_lock(&conn);
             }
         }
 

@@ -1503,6 +1503,7 @@ async fn test_persisted_upload_session_verifies_parent_folder_and_box_file_name_
         range_len: 1024,
         content_modified_at: None,
         compute_sha256: false,
+        durability: DurabilityMode::Full,
     };
     let session_a = ChunkedSessionContext {
         client: &client,
@@ -1652,6 +1653,7 @@ async fn test_post_refresh_commit_5xx_reconciles_already_committed_entry() {
         range_len: payload.len() as u64,
         content_modified_at: None,
         compute_sha256: false,
+        durability: DurabilityMode::Full,
     };
     let endpoints = UploadSessionEndpoints {
         upload_part: format!("{}/upload", server.uri()),

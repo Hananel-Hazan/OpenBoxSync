@@ -63,7 +63,7 @@ impl OnlineOnlyFs {
             match renamed {
                 Ok(()) => return Ok(()),
                 Err(RenameError::Errno(errno)) => return Err(errno),
-                Err(RenameError::UploadJustFinished) => self.refresh_overlay(),
+                Err(RenameError::UploadJustFinished) => self.refresh_overlay_async().await,
             }
         }
         Err(libc::EIO)
@@ -238,7 +238,7 @@ impl OnlineOnlyFs {
                     .open_writable_existing(&src_spec, false)
                     .await;
                 let copied = copy.and_then(|copy| copy.sync_and_close());
-                self.refresh_overlay();
+                self.refresh_overlay_async().await;
                 copied.map_err(hydration_err_to_errno)?;
                 let renamed = self.rename_dirty_staged_file(&ctx).await;
                 let (root_id, rel) = (self.root.id, &ctx.src_rec.rel_path);
@@ -246,7 +246,7 @@ impl OnlineOnlyFs {
                     // It was not edited, so there is nothing to upload.
                     let id = Some(src_spec.box_file_id.as_str());
                     let _ = self.hydration.discard_dirty_staging(root_id, rel, id).await;
-                    self.refresh_overlay();
+                    self.refresh_overlay_async().await;
                 }
                 return renamed;
             }
@@ -404,7 +404,7 @@ impl OnlineOnlyFs {
                 return Err(hydration_err_to_errno(err));
             }
         };
-        self.refresh_overlay();
+        self.refresh_overlay_async().await;
 
         let (new_ino, prev_open) = {
             let mut meta = self.meta.lock().await;
@@ -539,7 +539,7 @@ impl OnlineOnlyFs {
                 scratch_copy: Some(scr_path.clone()),
             };
             self.just_gone.note(&ctx.src_rec.rel_path, gone);
-            self.refresh_overlay();
+            self.refresh_overlay_async().await;
             let meta_path = scr_path.clone();
             let scr_len = tokio::task::spawn_blocking(move || {
                 fs::metadata(&meta_path).map(|m| m.len()).unwrap_or(0)
@@ -585,7 +585,7 @@ impl OnlineOnlyFs {
                 });
             }
         };
-        self.refresh_overlay();
+        self.refresh_overlay_async().await;
 
         if ctx.dst_target_spec.is_none() {
             // Sent together with the content when Box is out of reach now.
@@ -726,7 +726,7 @@ impl OnlineOnlyFs {
                         Some(&src_spec.box_file_id),
                     )
                     .await;
-                self.refresh_overlay();
+                self.refresh_overlay_async().await;
                 return Err(hydration_err_to_errno(err));
             }
         };
@@ -760,7 +760,7 @@ impl OnlineOnlyFs {
             let up = match up_res {
                 Ok(up) => up,
                 Err(_) => {
-                    self.refresh_overlay();
+                    self.refresh_overlay_async().await;
                     return Err(libc::EIO);
                 }
             };
@@ -796,10 +796,10 @@ impl OnlineOnlyFs {
                         Some(&src_spec.box_file_id),
                     )
                     .await;
-                self.refresh_overlay();
+                self.refresh_overlay_async().await;
                 return Err(hydration_err_to_errno(err));
             }
-            self.refresh_overlay();
+            self.refresh_overlay_async().await;
             // Upload overwrite to `target_spec.box_file_id` and delete `src_spec` atomically;
             // if offline, discard temporary staging on `dst` and return EIO instead of leaving
             // duplicate `src` + `dst` files (`mv` -> `cp` corruption).
@@ -812,7 +812,7 @@ impl OnlineOnlyFs {
                         Some(&target_spec.box_file_id),
                     )
                     .await;
-                self.refresh_overlay();
+                self.refresh_overlay_async().await;
                 return Err(libc::EIO);
             }
         }
@@ -827,7 +827,7 @@ impl OnlineOnlyFs {
             .hydration
             .unpin_item(self.root.id, &src_spec.box_file_id)
             .await;
-        self.refresh_overlay();
+        self.refresh_overlay_async().await;
         let mut meta = self.meta.lock().await;
         let target_backing = meta
             .by_box_id
@@ -885,7 +885,7 @@ impl OnlineOnlyFs {
             .rebind_pinned_items_prefix(self.root.id, &ctx.src_rec.rel_path, &ctx.dst_rel)
             .is_ok_and(|cnt| cnt > 0)
         {
-            self.refresh_overlay();
+            self.refresh_overlay_async().await;
         }
 
         let mod_ns = moved
@@ -940,7 +940,7 @@ impl OnlineOnlyFs {
             .hydration
             .rebind_dirty_staging_prefix(self.root.id, &ctx.src_rec.rel_path, &ctx.dst_rel)
             .await;
-        self.refresh_overlay();
+        self.refresh_overlay_async().await;
         self.rewrite_pending_new_flushes_prefix(&ctx.src_rec.rel_path, &ctx.dst_rel);
         self.retarget_open_writers_under_prefix(&ctx.src_rec.rel_path, &ctx.dst_rel)
             .await;
@@ -1118,7 +1118,7 @@ impl OnlineOnlyFs {
                 };
             }
         }
-        self.refresh_overlay();
+        self.refresh_overlay_async().await;
     }
 
     async fn retarget_open_writers_under_prefix(&self, old_prefix: &str, new_prefix: &str) {

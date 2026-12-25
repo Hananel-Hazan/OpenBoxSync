@@ -13,13 +13,13 @@ use crate::transfers::{
     parse_rfc3339_to_system_time, DownloadRequest, FastSha1, ReplacePolicy, TransferError,
     DEFAULT_HASH_BUFFER_BYTES,
 };
-use flate2::read::GzDecoder;
+use flate2::write::GzDecoder as GzWriteDecoder;
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
 use ring::digest as ring_digest;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, BufReader, Read as StdRead, Write as StdWrite};
+use std::io::{self, BufWriter, Write as StdWrite};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -277,11 +277,47 @@ struct WrappedGzipRestoreParams<'a> {
     cancel: Option<CancelSignal>,
 }
 
+struct HashingLimitWriter<W: StdWrite> {
+    inner: W,
+    sha256: ring_digest::Context,
+    sha1: FastSha1,
+    written: u64,
+    max_allowed: u64,
+}
+
+impl<W: StdWrite> StdWrite for HashingLimitWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let next_total = self.written.saturating_add(buf.len() as u64);
+        if next_total > self.max_allowed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "gzip backup payload expanded past allowed ceiling ({next_total} > {} bytes)",
+                    self.max_allowed
+                ),
+            ));
+        }
+        self.inner.write_all(buf)?;
+        self.sha256.update(buf);
+        self.sha1.update(buf);
+        self.written = next_total;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Streams a gzip-wrapped Box backup file directly through `flate2::write::GzDecoder` into the
+/// destination temporary file (`1x` disk write, `0` intermediate `.gz` files on disk) while
+/// verifying BOTH compressed `(size, sha1)` AND decompressed `(size, sha256, sha1)` + gzip bomb cap.
 async fn restore_wrapped_gzip_file(
     client: &BoxApiClient,
-    store: &StateStore,
+    _store: &StateStore,
     params: WrappedGzipRestoreParams<'_>,
 ) -> Result<u64, TransferError> {
+    let _ = params.ephemeral_root_id;
     check_restore_cancelled(params.cancel.as_ref())?;
     let parent = params
         .target_path
@@ -290,103 +326,180 @@ async fn restore_wrapped_gzip_file(
         .unwrap_or_else(|| Path::new("."));
     tokio::fs::create_dir_all(to_os_fs_path(parent)).await?;
 
-    let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let gz_tmp_path = parent.join(format!(".openboxsync-restore-{nonce}.gz.tmp"));
-    let out_tmp_path = parent.join(format!(".openboxsync-restore-{nonce}.out.tmp"));
-    let gz_guard = RestoreTempFileGuard::new(gz_tmp_path.clone());
-    let _gz_part_guard =
-        RestoreTempFileGuard::new(crate::transfers::boxpart_path_for(&gz_tmp_path));
+    let max_stream_attempts = client.config().max_retries.saturating_add(1).clamp(1, 6);
+    let max_allowed = params.original_size.unwrap_or_else(|| {
+        params
+            .compressed_size
+            .saturating_mul(1024)
+            .max(256 * 1024 * 1024)
+    });
 
-    let req = DownloadRequest {
-        sync_root_id: params.ephemeral_root_id,
-        box_file_id: params.box_file_id,
-        rel_path: params.rel_path,
-        target_path: gz_guard.path(),
-        expected_etag: params.etag,
-        expected_sha1: params.compressed_sha1,
-        expected_size: Some(params.compressed_size),
-        content_modified_at: None,
-        replace: ReplacePolicy::AnyFile,
-    };
-    if let Some(ref sig) = params.cancel {
-        tokio::select! {
-            biased;
-            _ = sig.cancelled() => {
-                return Err(TransferError::Io(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "restore cancelled",
-                )));
-            }
-            res = download_file_resumable(client, store, &req) => {
-                res?;
-            }
-        }
-    } else {
-        download_file_resumable(client, store, &req).await?;
-    }
-
-    let target_owned = params.target_path.to_path_buf();
-    let expected_size = params.original_size;
-    let expected_sha256 = params.original_sha256.map(str::to_string);
-    let expected_sha1 = params.original_sha1.map(str::to_string);
-    let mtime_owned = params.content_modified_at.map(str::to_string);
-    let compressed_size = params.compressed_size;
-    let cancel_bg = params.cancel.clone();
-
-    let decompressed_bytes = tokio::task::spawn_blocking(move || -> Result<u64, TransferError> {
-        let _gz_cleanup = gz_guard;
-        let mut out_guard = RestoreTempFileGuard::new(out_tmp_path.clone());
-        let src_file = std::fs::File::open(to_os_fs_path(_gz_cleanup.path()))?;
-        let mut decoder = GzDecoder::new(BufReader::with_capacity(64 * 1024, src_file));
-
-        let max_allowed = expected_size.unwrap_or_else(|| {
-            compressed_size
-                .saturating_mul(1024)
-                .max(256 * 1024 * 1024)
-        });
-
-        let mut sha256_ctx = ring_digest::Context::new(&ring_digest::SHA256);
-        let mut sha1_ctx = FastSha1::new();
-        let mut total_written: u64 = 0;
-
-        {
-            let mut dst_file = std::fs::File::create(to_os_fs_path(out_guard.path()))?;
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                if cancel_bg.as_ref().is_some_and(CancelSignal::is_cancelled) {
+    for attempt in 0..max_stream_attempts {
+        check_restore_cancelled(params.cancel.as_ref())?;
+        let resp = if let Some(ref sig) = params.cancel {
+            tokio::select! {
+                biased;
+                _ = sig.cancelled() => {
                     return Err(TransferError::Io(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "restore cancelled",
                     )));
                 }
-                let n = decoder.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                total_written = total_written.saturating_add(n as u64);
-                if total_written > max_allowed {
-                    return Err(TransferError::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "gzip backup payload expanded past allowed ceiling ({total_written} > {max_allowed} bytes)"
-                        ),
-                    )));
-                }
-                sha256_ctx.update(&buf[..n]);
-                sha1_ctx.update(&buf[..n]);
-                dst_file.write_all(&buf[..n])?;
+                res = client.download_file_range(params.box_file_id, None, params.etag) => res?,
             }
-            dst_file.flush()?;
-            if let Some(ref ts) = mtime_owned {
-                if let Some(sys_time) = parse_rfc3339_to_system_time(ts) {
-                    let _ = dst_file.set_modified(sys_time);
-                }
-            }
-            dst_file.sync_all()?;
-            // Drop `dst_file` before rename so Windows never hits ERROR_SHARING_VIOLATION.
+        } else {
+            client
+                .download_file_range(params.box_file_id, None, params.etag)
+                .await?
+        };
+        if !resp.status().is_success() {
+            return Err(TransferError::Api(BoxApiError::Api {
+                status: resp.status().as_u16(),
+                code: None,
+                message: format!(
+                    "failed to download wrapped backup file '{}': HTTP {}",
+                    params.rel_path,
+                    resp.status().as_u16()
+                ),
+                request_id: None,
+            }));
         }
 
-        if let Some(exp_sz) = expected_size {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let out_tmp_path = parent.join(format!(".openboxsync-restore-{nonce}.out.tmp"));
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(8);
+        let mtime_owned = params.content_modified_at.map(str::to_string);
+        let cancel_bg = params.cancel.clone();
+
+        let writer_handle = tokio::task::spawn_blocking(
+            move || -> Result<(RestoreTempFileGuard, u64, String, String), TransferError> {
+                let out_guard = RestoreTempFileGuard::new(out_tmp_path);
+                let dst_file = std::fs::File::create(to_os_fs_path(out_guard.path()))?;
+                let hashing_writer = HashingLimitWriter {
+                    inner: BufWriter::with_capacity(64 * 1024, dst_file),
+                    sha256: ring_digest::Context::new(&ring_digest::SHA256),
+                    sha1: FastSha1::new(),
+                    written: 0,
+                    max_allowed,
+                };
+                let mut decoder = GzWriteDecoder::new(hashing_writer);
+                while let Some(chunk) = chunk_rx.blocking_recv() {
+                    if cancel_bg.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                        return Err(TransferError::Io(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "restore cancelled",
+                        )));
+                    }
+                    decoder.write_all(&chunk)?;
+                }
+                let mut hashing = decoder.finish()?;
+                hashing.flush()?;
+                let total_written = hashing.written;
+                let sha256_hex = hex::encode(hashing.sha256.finish().as_ref());
+                let sha1_hex = hex::encode(hashing.sha1.finalize().as_ref());
+                let dst_file = hashing
+                    .inner
+                    .into_inner()
+                    .map_err(|e| TransferError::Io(e.into_error()))?;
+                if let Some(ref ts) = mtime_owned {
+                    if let Some(sys_time) = parse_rfc3339_to_system_time(ts) {
+                        let _ = dst_file.set_modified(sys_time);
+                    }
+                }
+                dst_file.sync_all()?;
+                // Drop `dst_file` before rename so Windows never hits ERROR_SHARING_VIOLATION.
+                drop(dst_file);
+                Ok((out_guard, total_written, sha256_hex, sha1_hex))
+            },
+        );
+
+        let mut compressed_sha1 = FastSha1::new();
+        let mut compressed_written: u64 = 0;
+        let mut stream = resp.bytes_stream();
+        let mut stream_err: Option<TransferError> = None;
+
+        loop {
+            let next_chunk = if let Some(ref sig) = params.cancel {
+                tokio::select! {
+                    biased;
+                    _ = sig.cancelled() => {
+                        stream_err = Some(TransferError::Io(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "restore cancelled",
+                        )));
+                        break;
+                    }
+                    item = stream.next() => item,
+                }
+            } else {
+                stream.next().await
+            };
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    stream_err = Some(TransferError::Api(BoxApiError::Http(
+                        crate::box_api::sanitize_reqwest_error(&e, ""),
+                    )));
+                    break;
+                }
+            };
+            client
+                .bandwidth_limiter()
+                .acquire_download(chunk.len())
+                .await;
+            compressed_sha1.update(&chunk);
+            compressed_written = compressed_written.saturating_add(chunk.len() as u64);
+            if chunk_tx.send(chunk).await.is_err() {
+                // Writer task exited early (e.g., gzip bomb cap or invalid gzip data).
+                break;
+            }
+        }
+        drop(chunk_tx);
+
+        let writer_res = writer_handle.await.map_err(|e| {
+            TransferError::Io(io::Error::other(format!("restore gunzip task failed: {e}")))
+        })?;
+
+        if let Some(err) = stream_err {
+            if matches!(err, TransferError::Api(BoxApiError::Http(_)))
+                && attempt + 1 < max_stream_attempts
+            {
+                let delay = client
+                    .config()
+                    .base_retry_delay
+                    .saturating_mul(1u32 << attempt.min(5))
+                    .min(std::time::Duration::from_secs(2));
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                continue;
+            }
+            return Err(err);
+        }
+
+        let (mut out_guard, total_written, actual_sha256, actual_sha1) = writer_res?;
+
+        if compressed_written != params.compressed_size {
+            return Err(TransferError::SizeMismatch {
+                rel_path: params.rel_path.to_string(),
+                expected: params.compressed_size,
+                actual: compressed_written,
+            });
+        }
+        if let Some(exp_comp_sha1) = params.compressed_sha1 {
+            let actual_comp_sha1 = hex::encode(compressed_sha1.finalize().as_ref());
+            if !actual_comp_sha1.eq_ignore_ascii_case(exp_comp_sha1) {
+                return Err(TransferError::ChecksumMismatch {
+                    rel_path: params.rel_path.to_string(),
+                    expected: exp_comp_sha1.to_string(),
+                    actual: actual_comp_sha1,
+                });
+            }
+        }
+        if let Some(exp_sz) = params.original_size {
             if total_written != exp_sz {
                 return Err(TransferError::Io(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -396,40 +509,45 @@ async fn restore_wrapped_gzip_file(
                 )));
             }
         }
-        if let Some(ref exp_s256) = expected_sha256 {
-            let actual = hex::encode(sha256_ctx.finish().as_ref());
-            if !actual.eq_ignore_ascii_case(exp_s256) {
+        if let Some(exp_s256) = params.original_sha256 {
+            if !actual_sha256.eq_ignore_ascii_case(exp_s256) {
                 return Err(TransferError::Io(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "decompressed backup SHA-256 mismatch (got {actual}, expected {exp_s256})"
+                        "decompressed backup SHA-256 mismatch (got {actual_sha256}, expected {exp_s256})"
                     ),
                 )));
             }
         }
-        if let Some(ref exp_s1) = expected_sha1 {
-            let actual = hex::encode(sha1_ctx.finalize().as_ref());
-            if !actual.eq_ignore_ascii_case(exp_s1) {
+        if let Some(exp_s1) = params.original_sha1 {
+            if !actual_sha1.eq_ignore_ascii_case(exp_s1) {
                 return Err(TransferError::Io(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "decompressed backup SHA-1 mismatch (got {actual}, expected {exp_s1})"
+                        "decompressed backup SHA-1 mismatch (got {actual_sha1}, expected {exp_s1})"
                     ),
                 )));
             }
         }
 
-        rename_with_lock_retry(out_guard.path(), &target_owned)?;
-        if let Some(parent) = target_owned.parent() {
-            crate::platform::sync_dir(parent);
-        }
-        let _ = out_guard.disarm();
-        Ok(total_written)
-    })
-    .await
-    .map_err(|e| TransferError::Io(io::Error::other(format!("restore gunzip task failed: {e}"))))??;
+        let target_owned = params.target_path.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<(), TransferError> {
+            rename_with_lock_retry(out_guard.path(), &target_owned)?;
+            if let Some(parent) = target_owned.parent() {
+                crate::platform::sync_dir(parent);
+            }
+            let _ = out_guard.disarm();
+            Ok(())
+        })
+        .await
+        .map_err(|e| {
+            TransferError::Io(io::Error::other(format!("restore rename task failed: {e}")))
+        })??;
 
-    Ok(decompressed_bytes)
+        return Ok(total_written);
+    }
+
+    unreachable!("bounded restore stream retry loop always returns")
 }
 
 #[derive(Debug, Clone)]

@@ -1,5 +1,6 @@
 use super::schema::reclaim_space_conn;
 use super::tracked::rel_path_prefix_bounds;
+use super::TableHint;
 use super::{format_utc, DbError, ExclusionRuleType, ItemType, StateStore, SyncMode, SyncRoot};
 use crate::ignore::{
     classify_custom_cache_folder_name, classify_known_noisy_folder_name, GlobalIgnoreConfig,
@@ -277,9 +278,11 @@ impl StateStore {
             let ex = list_exclusion_rules_conn(&conn, sync_root_id)?;
             (g, ex)
         };
-        let mut filter = IgnoreFilter::load_from_root_with_global(root_dir, &global, &exclusions);
-        filter.missing_disks = self.missing_disks(sync_root_id)?.into();
-        Ok(filter)
+        Ok(IgnoreFilter::load_from_root_with_global(
+            root_dir,
+            &global,
+            &exclusions,
+        ))
     }
 
     /// Loads `GlobalIgnoreConfig` + per-root `exclusion_rules` under a single SQLite read lock for an
@@ -582,7 +585,7 @@ impl StateStore {
         )?;
 
         let mut stale_split_rels: Vec<String> = Vec::new();
-        if self.may_have_split_backups.may_have() {
+        if self.may_have(TableHint::SplitBackups) {
             let pfx_trimmed = rel_path_prefix
                 .map(|p| p.trim_matches('/'))
                 .filter(|p| !p.is_empty());
@@ -619,9 +622,9 @@ impl StateStore {
         let mut untracked_bytes = 0u64;
         let mut sample_paths = Vec::with_capacity(to_untrack.len().min(15));
         let mut conn = self.lock_conn();
-        let check_splits = self.may_have_split_backups.may_have();
-        let check_rejected = self.may_have_rejected_uploads.may_have();
-        let check_sessions = self.may_have_transfer_sessions.may_have();
+        let check_splits = self.may_have(TableHint::SplitBackups);
+        let check_rejected = self.may_have(TableHint::RejectedUploads);
+        let check_sessions = self.may_have(TableHint::TransferSessions);
         let mut split_removed = 0usize;
         let mut rejected_removed = 0usize;
         let mut sessions_removed = 0usize;
@@ -730,8 +733,13 @@ impl StateStore {
         if sessions_removed > 0 {
             self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
         }
-        if (untracked_files + untracked_folders) > 0 && self.may_have_mapped_names.may_have() {
-            self.refresh_mapped_names_hint_under_writer_lock(&conn);
+        if (untracked_files + untracked_folders) > 0 {
+            if self.may_have(TableHint::MappedNames) {
+                self.refresh_mapped_names_hint_under_writer_lock(&conn);
+            }
+            if self.may_have(TableHint::WrappedBackups) {
+                self.refresh_wrapped_backups_hint_under_writer_lock(&conn);
+            }
         }
 
         let reclaimed_pages = if untracked_files + untracked_folders > 0 {

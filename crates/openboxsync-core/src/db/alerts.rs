@@ -1,5 +1,6 @@
 use super::tracked::rel_path_prefix_bounds;
 use super::unconfirmed_transfers::confirm_transfers_conn;
+use super::TableHint;
 use super::{format_utc, ActivityLevel, DbError, ItemType, StateStore, UploadRejectionReason};
 use crate::alerts::{
     delivery_retry_backoff_secs, redact_sensitive_text, AlertDeliveryRecord, AlertIncident,
@@ -402,7 +403,7 @@ impl StateStore {
         entry: &NewRejectedUpload,
     ) -> Result<RejectedUpload, DbError> {
         let mut conn = self.lock_conn();
-        let _hint = self.may_have_rejected_uploads.begin_write_guard();
+        let _hint = self.hint(TableHint::RejectedUploads).begin_write_guard();
         let now = format_utc(Utc::now());
         let signature =
             format_rejection_signature(entry.item_type, entry.size, entry.mtime_ns, entry.reason);
@@ -432,8 +433,13 @@ impl StateStore {
                 now,
             ],
         )?;
-        confirm_transfers_conn(&tx, entry.sync_root_id, &entry.rel_path)?;
+        let may_unconfirmed = self.may_have(TableHint::UnconfirmedTransfers);
+        let confirmed =
+            confirm_transfers_conn(&tx, entry.sync_root_id, &entry.rel_path, may_unconfirmed)?;
         tx.commit()?;
+        if confirmed > 0 {
+            self.refresh_hint_under_writer_lock(&conn, TableHint::UnconfirmedTransfers);
+        }
         conn.query_row(
             "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
                     signature, message, created_at, updated_at
@@ -454,8 +460,10 @@ impl StateStore {
         }
         let now = format_utc(Utc::now());
         let mut conn = self.lock_conn();
-        let _hint = self.may_have_rejected_uploads.begin_write_guard();
+        let _hint = self.hint(TableHint::RejectedUploads).begin_write_guard();
         let tx = conn.transaction()?;
+        let may_unconfirmed = self.may_have(TableHint::UnconfirmedTransfers);
+        let mut confirmed = 0usize;
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO rejected_uploads (
@@ -489,10 +497,18 @@ impl StateStore {
                     entry.message,
                     now,
                 ])?;
-                confirm_transfers_conn(&tx, entry.sync_root_id, &entry.rel_path)?;
+                confirmed += confirm_transfers_conn(
+                    &tx,
+                    entry.sync_root_id,
+                    &entry.rel_path,
+                    may_unconfirmed,
+                )?;
             }
         }
         tx.commit()?;
+        if confirmed > 0 {
+            self.refresh_hint_under_writer_lock(&conn, TableHint::UnconfirmedTransfers);
+        }
         Ok(())
     }
 
@@ -502,7 +518,7 @@ impl StateStore {
         sync_root_id: i64,
         rel_paths: &[String],
     ) -> Result<usize, DbError> {
-        if rel_paths.is_empty() || !self.may_have_rejected_uploads.may_have() {
+        if rel_paths.is_empty() || !self.may_have(TableHint::RejectedUploads) {
             return Ok(0);
         }
         let mut conn = self.lock_conn();
@@ -533,7 +549,7 @@ impl StateStore {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<Option<RejectedUpload>, DbError> {
-        if !self.may_have_rejected_uploads.may_have() {
+        if !self.may_have(TableHint::RejectedUploads) {
             return Ok(None);
         }
         let conn = self.lock_read_conn();
@@ -555,7 +571,7 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<Vec<RejectedUpload>, DbError> {
-        if !self.may_have_rejected_uploads.may_have() {
+        if !self.may_have(TableHint::RejectedUploads) {
             return Ok(Vec::new());
         }
         let conn = self.lock_read_conn();
@@ -579,7 +595,7 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<Vec<RejectedUpload>, DbError> {
-        if !self.may_have_rejected_uploads.may_have() {
+        if !self.may_have(TableHint::RejectedUploads) {
             return Ok(Vec::new());
         }
         let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
@@ -616,10 +632,10 @@ impl StateStore {
     }
 
     pub fn list_all_rejected_uploads(&self) -> Result<Vec<RejectedUpload>, DbError> {
-        if !self.may_have_rejected_uploads.may_have() {
+        if !self.may_have(TableHint::RejectedUploads) {
             return Ok(Vec::new());
         }
-        let token = self.may_have_rejected_uploads.begin_read();
+        let token = self.hint(TableHint::RejectedUploads).begin_read();
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
@@ -633,7 +649,8 @@ impl StateStore {
             out.push(row_to_rejected_upload(row)?);
         }
         if out.is_empty() {
-            self.may_have_rejected_uploads.clear_if_unchanged(token);
+            self.hint(TableHint::RejectedUploads)
+                .clear_if_unchanged(token);
         }
         Ok(out)
     }
@@ -642,10 +659,10 @@ impl StateStore {
         &self,
         limit: usize,
     ) -> Result<Vec<RejectedUpload>, DbError> {
-        if limit == 0 || !self.may_have_rejected_uploads.may_have() {
+        if limit == 0 || !self.may_have(TableHint::RejectedUploads) {
             return Ok(Vec::new());
         }
-        let token = self.may_have_rejected_uploads.begin_read();
+        let token = self.hint(TableHint::RejectedUploads).begin_read();
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
@@ -660,20 +677,22 @@ impl StateStore {
             out.push(row_to_rejected_upload(row)?);
         }
         if out.is_empty() {
-            self.may_have_rejected_uploads.clear_if_unchanged(token);
+            self.hint(TableHint::RejectedUploads)
+                .clear_if_unchanged(token);
         }
         Ok(out)
     }
 
     pub fn count_rejected_uploads(&self) -> Result<i64, DbError> {
-        if !self.may_have_rejected_uploads.may_have() {
+        if !self.may_have(TableHint::RejectedUploads) {
             return Ok(0);
         }
-        let token = self.may_have_rejected_uploads.begin_read();
+        let token = self.hint(TableHint::RejectedUploads).begin_read();
         let conn = self.lock_read_conn();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM rejected_uploads;", [], |r| r.get(0))?;
         if n == 0 {
-            self.may_have_rejected_uploads.clear_if_unchanged(token);
+            self.hint(TableHint::RejectedUploads)
+                .clear_if_unchanged(token);
         }
         Ok(n)
     }
@@ -683,10 +702,10 @@ impl StateStore {
     pub fn count_rejected_uploads_by_reason(
         &self,
     ) -> Result<std::collections::BTreeMap<String, usize>, DbError> {
-        if !self.may_have_rejected_uploads.may_have() {
+        if !self.may_have(TableHint::RejectedUploads) {
             return Ok(std::collections::BTreeMap::new());
         }
-        let token = self.may_have_rejected_uploads.begin_read();
+        let token = self.hint(TableHint::RejectedUploads).begin_read();
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT reason, COUNT(*) FROM rejected_uploads GROUP BY reason ORDER BY reason ASC;",
@@ -701,14 +720,15 @@ impl StateStore {
             }
         }
         if out.is_empty() {
-            self.may_have_rejected_uploads.clear_if_unchanged(token);
+            self.hint(TableHint::RejectedUploads)
+                .clear_if_unchanged(token);
         }
         Ok(out)
     }
 
     /// Returns `true` if `sync_root_id` has at least one row in `rejected_uploads` (`O(1)` indexed probe).
     pub fn has_rejected_uploads_for_root(&self, sync_root_id: i64) -> Result<bool, DbError> {
-        if !self.may_have_rejected_uploads.may_have() {
+        if !self.may_have(TableHint::RejectedUploads) {
             return Ok(false);
         }
         let conn = self.lock_read_conn();
@@ -723,7 +743,7 @@ impl StateStore {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<bool, DbError> {
-        if !self.may_have_rejected_uploads.may_have() {
+        if !self.may_have(TableHint::RejectedUploads) {
             return Ok(false);
         }
         let conn = self.lock_conn();
@@ -738,7 +758,7 @@ impl StateStore {
     }
 
     pub fn clear_rejected_uploads_for_root(&self, sync_root_id: i64) -> Result<usize, DbError> {
-        if !self.may_have_rejected_uploads.may_have() {
+        if !self.may_have(TableHint::RejectedUploads) {
             return Ok(0);
         }
         let conn = self.lock_conn();
@@ -754,7 +774,7 @@ impl StateStore {
 
     /// Whether Box refused uploads because the account was full or the file too large for it.
     pub fn has_refusals_by_account_limits(&self) -> Result<bool, DbError> {
-        if !self.may_have_rejected_uploads.may_have() {
+        if !self.may_have(TableHint::RejectedUploads) {
             return Ok(false);
         }
         Ok(self.lock_read_conn().query_row(
@@ -772,7 +792,7 @@ impl StateStore {
         &self,
         limits: &crate::box_api::BoxUserAccountLimits,
     ) -> Result<Vec<(i64, Vec<String>)>, DbError> {
-        if !self.may_have_rejected_uploads.may_have() {
+        if !self.may_have(TableHint::RejectedUploads) {
             return Ok(Vec::new());
         }
         let mut free = match (limits.space_amount_bytes, limits.space_used_bytes) {
@@ -817,7 +837,7 @@ impl StateStore {
             }
         }
         let _dirty_hint =
-            (requeued_dirty > 0).then(|| self.may_have_dirty_staging.begin_write_guard());
+            (requeued_dirty > 0).then(|| self.hint(TableHint::DirtyStaging).begin_write_guard());
         tx.commit()?;
         if !taken.is_empty() {
             self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
@@ -832,7 +852,7 @@ impl StateStore {
         sync_root_id: i64,
         reason: UploadRejectionReason,
     ) -> Result<Vec<String>, DbError> {
-        if !self.may_have_rejected_uploads.may_have() {
+        if !self.may_have(TableHint::RejectedUploads) {
             return Ok(Vec::new());
         }
         let mut conn = self.lock_conn();
@@ -870,7 +890,7 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<Vec<String>, DbError> {
-        if !self.may_have_rejected_uploads.may_have() {
+        if !self.may_have(TableHint::RejectedUploads) {
             return Ok(Vec::new());
         }
         let mut conn = self.lock_conn();
@@ -920,7 +940,7 @@ impl StateStore {
     pub fn clear_legacy_waf_rejections_for_safemap_roots(
         &self,
     ) -> Result<Vec<(i64, Vec<String>)>, DbError> {
-        if !self.may_have_rejected_uploads.may_have() {
+        if !self.may_have(TableHint::RejectedUploads) {
             return Ok(Vec::new());
         }
         let roots = self.list_sync_roots()?;
@@ -947,7 +967,7 @@ impl StateStore {
         &self,
         conn: &rusqlite::Connection,
     ) {
-        let token = self.may_have_rejected_uploads.begin_read();
+        let token = self.hint(TableHint::RejectedUploads).begin_read();
         let any_left: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM rejected_uploads LIMIT 1);",
@@ -956,7 +976,8 @@ impl StateStore {
             )
             .unwrap_or(true);
         if !any_left {
-            self.may_have_rejected_uploads.clear_if_unchanged(token);
+            self.hint(TableHint::RejectedUploads)
+                .clear_if_unchanged(token);
         }
     }
 
@@ -965,7 +986,7 @@ impl StateStore {
     /// wording without altering `signature`, `size`, `mtime_ns`, or `created_at`.
     /// `O(1)` no-op when `rejected_uploads` is empty.
     pub fn sanitize_legacy_html_rejected_uploads(&self) -> Result<usize, DbError> {
-        if !self.may_have_rejected_uploads.may_have() || self.count_rejected_uploads()? == 0 {
+        if !self.may_have(TableHint::RejectedUploads) || self.count_rejected_uploads()? == 0 {
             return Ok(0);
         }
         let mut conn = self.lock_conn();
@@ -1006,7 +1027,7 @@ impl StateStore {
     /// pending "Resolved / All Clear" notices exist (enabling `0.0%` idle CPU / `0` SQLite reads).
     #[inline]
     pub fn may_have_pending_alert_work(&self) -> bool {
-        self.may_have_open_alert_incidents.may_have()
+        self.may_have(TableHint::OpenAlertIncidents)
     }
 
     /// Opens a new alert incident (or updates an already-open one, preserving `first_opened_at`,
@@ -1037,7 +1058,7 @@ impl StateStore {
         reopen_cooldown_secs: u64,
     ) -> Result<AlertIncident, DbError> {
         let conn = self.lock_conn();
-        let _guard = self.may_have_open_alert_incidents.begin_write_guard();
+        let _guard = self.hint(TableHint::OpenAlertIncidents).begin_write_guard();
         let now_str = format_utc(now);
         let coalesce_due = now + Duration::seconds(update.effective_coalesce_secs() as i64);
         let initial_due_str = format_utc(coalesce_due);
@@ -1317,11 +1338,11 @@ impl StateStore {
         incident_key: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, DbError> {
-        if !self.may_have_open_alert_incidents.may_have() {
+        if !self.may_have(TableHint::OpenAlertIncidents) {
             return Ok(false);
         }
         let conn = self.lock_conn();
-        if !self.may_have_open_alert_incidents.may_have() {
+        if !self.may_have(TableHint::OpenAlertIncidents) {
             return Ok(false);
         }
         let now_str = format_utc(now);
@@ -1338,7 +1359,7 @@ impl StateStore {
         )?;
         if changed > 0 {
             prune_resolved_alert_incidents_conn(&conn)?;
-            refresh_alert_hint_under_writer_lock(&conn, &self.may_have_open_alert_incidents);
+            refresh_alert_hint_under_writer_lock(&conn, self.hint(TableHint::OpenAlertIncidents));
         }
         Ok(changed > 0)
     }
@@ -1350,11 +1371,11 @@ impl StateStore {
         active_keys: &HashSet<String>,
         now: DateTime<Utc>,
     ) -> Result<usize, DbError> {
-        if !self.may_have_open_alert_incidents.may_have() {
+        if !self.may_have(TableHint::OpenAlertIncidents) {
             return Ok(0);
         }
         let conn = self.lock_conn();
-        if !self.may_have_open_alert_incidents.may_have() {
+        if !self.may_have(TableHint::OpenAlertIncidents) {
             return Ok(0);
         }
         let mut stmt =
@@ -1374,7 +1395,10 @@ impl StateStore {
 
         if to_resolve.is_empty() {
             if !saw_any_open {
-                refresh_alert_hint_under_writer_lock(&conn, &self.may_have_open_alert_incidents);
+                refresh_alert_hint_under_writer_lock(
+                    &conn,
+                    self.hint(TableHint::OpenAlertIncidents),
+                );
             }
             return Ok(0);
         }
@@ -1396,14 +1420,14 @@ impl StateStore {
         }
         if resolved > 0 {
             prune_resolved_alert_incidents_conn(&conn)?;
-            refresh_alert_hint_under_writer_lock(&conn, &self.may_have_open_alert_incidents);
+            refresh_alert_hint_under_writer_lock(&conn, self.hint(TableHint::OpenAlertIncidents));
         }
         Ok(resolved)
     }
 
     /// Lists all currently open alert incidents (uses dedicated WAL read connection + lock-free hint).
     pub fn list_open_alert_incidents(&self) -> Result<Vec<AlertIncident>, DbError> {
-        if !self.may_have_open_alert_incidents.may_have() {
+        if !self.may_have(TableHint::OpenAlertIncidents) {
             return Ok(Vec::new());
         }
         let conn = self.lock_read_conn();
@@ -1428,10 +1452,10 @@ impl StateStore {
     /// Lists resolved incidents that had previously been emailed (`initial_notified_at IS NOT NULL`)
     /// and have not yet emitted a "Resolved / All Clear" confirmation (`resolved_notified_at IS NULL`).
     pub fn list_pending_resolved_alert_notifications(&self) -> Result<Vec<AlertIncident>, DbError> {
-        if !self.may_have_open_alert_incidents.may_have() {
+        if !self.may_have(TableHint::OpenAlertIncidents) {
             return Ok(Vec::new());
         }
-        let token = self.may_have_open_alert_incidents.begin_read();
+        let token = self.hint(TableHint::OpenAlertIncidents).begin_read();
         let mut conn = self.lock_read_conn();
         // Run both the pending-resolved query and the empty-table check inside a single
         // DEFERRED read snapshot so a concurrent open -> resolved transition cannot split across
@@ -1471,7 +1495,8 @@ impl StateStore {
                 )
                 .unwrap_or(true);
             if !still_pending {
-                self.may_have_open_alert_incidents.clear_if_unchanged(token);
+                self.hint(TableHint::OpenAlertIncidents)
+                    .clear_if_unchanged(token);
             }
         }
         tx.finish()?;
@@ -1484,7 +1509,7 @@ impl StateStore {
         include_resolved: bool,
         limit: usize,
     ) -> Result<Vec<AlertIncident>, DbError> {
-        if limit == 0 || (!include_resolved && !self.may_have_open_alert_incidents.may_have()) {
+        if limit == 0 || (!include_resolved && !self.may_have(TableHint::OpenAlertIncidents)) {
             return Ok(Vec::new());
         }
         let conn = self.lock_read_conn();
@@ -1525,7 +1550,7 @@ impl StateStore {
         &self,
         now: DateTime<Utc>,
     ) -> Result<(usize, usize), DbError> {
-        if !self.may_have_open_alert_incidents.may_have() {
+        if !self.may_have(TableHint::OpenAlertIncidents) {
             return Ok((0, 0));
         }
         let open = self.list_open_alert_incidents()?;
@@ -1634,7 +1659,7 @@ impl StateStore {
     /// daily consolidated reminders (while preserving explicit user `--until-changed` acks where
     /// `auto_quiet_after_initial = 0` and preserving explicit timed snoozes).
     pub fn clear_legacy_auto_quiet_incidents(&self, now: DateTime<Utc>) -> Result<usize, DbError> {
-        if !self.may_have_open_alert_incidents.may_have() {
+        if !self.may_have(TableHint::OpenAlertIncidents) {
             return Ok(0);
         }
         let conn = self.lock_conn();
@@ -1660,7 +1685,7 @@ impl StateStore {
             ],
         )?;
         if changed > 0 {
-            refresh_alert_hint_under_writer_lock(&conn, &self.may_have_open_alert_incidents);
+            refresh_alert_hint_under_writer_lock(&conn, self.hint(TableHint::OpenAlertIncidents));
         }
         Ok(changed)
     }
@@ -1736,7 +1761,7 @@ impl StateStore {
         }
         tx.commit()?;
         prune_resolved_alert_incidents_conn(&conn)?;
-        refresh_alert_hint_under_writer_lock(&conn, &self.may_have_open_alert_incidents);
+        refresh_alert_hint_under_writer_lock(&conn, self.hint(TableHint::OpenAlertIncidents));
         Ok(())
     }
 
@@ -1832,7 +1857,7 @@ impl StateStore {
             }
         }
 
-        if self.may_have_rejected_uploads.may_have() {
+        if self.may_have(TableHint::RejectedUploads) {
             let mut stmt = conn.prepare_cached(
                 "SELECT sync_root_id, COUNT(*)
                  FROM rejected_uploads

@@ -33,8 +33,8 @@ impl DaemonController {
                 .is_some_and(|roots| roots.iter().any(root_needs_remote_events));
             if !has_remote_event_roots {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    _ = tokio::time::sleep(poll_fallback.min(Duration::from_secs(15))) => continue,
+                    _ = shutdown_rx.wait_for(|v| *v) => break,
+                    _ = self.events_wake.notified() => continue,
                 }
             }
 
@@ -43,8 +43,9 @@ impl DaemonController {
                 Err(_) => {
                     may_have_missed_events = true;
                     tokio::select! {
-                        _ = shutdown_rx.changed() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                        _ = shutdown_rx.wait_for(|v| *v) => break,
+                        _ = self.events_wake.notified() => continue,
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => continue,
                     }
                 }
             };
@@ -53,8 +54,9 @@ impl DaemonController {
             // `RemoteEventsSync` batch is already active or queued on the coordinator.
             if self.ops.is_remote_events_sync_active_or_queued() {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                    _ = shutdown_rx.wait_for(|v| *v) => break,
+                    _ = self.events_wake.notified() => continue,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
                 }
             }
 

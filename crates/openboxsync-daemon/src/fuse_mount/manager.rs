@@ -346,11 +346,19 @@ impl OnlineOnlyMountHandle {
     /// Cleanly unmounts this `OnlineOnly` mount via `fusermount3 -uz` and waits for the
     /// `/dev/fuse` loop task to exit (preventing any orphaned `ENOTCONN` mountpoint).
     pub async fn unmount(self) -> io::Result<()> {
-        self.fs.clear_fuse_fd();
-        let _ = self.shutdown_tx.send(true);
+        let Self {
+            fs,
+            shutdown_tx,
+            mountpoint,
+            loop_task,
+            device,
+            _cut_on_drop,
+            ..
+        } = self;
+        fs.clear_fuse_fd();
+        let _ = shutdown_tx.send(true);
         {
-            let inflight = self
-                .fs
+            let inflight = fs
                 .in_flight_requests
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -358,15 +366,18 @@ impl OnlineOnlyMountHandle {
                 let _ = tx.send(true);
             }
         }
-        self.fs.hydration_progress.cancel_all();
-        let mp = self.mountpoint.clone();
+        fs.hydration_progress.cancel_all();
+        let mp = mountpoint.clone();
         let unmount_res = tokio::task::spawn_blocking(move || unmount_fuse_mountpoint(&mp))
             .await
             .unwrap_or_else(|e| Err(io::Error::other(e.to_string())));
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.loop_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), loop_task).await;
+        // Abort the kernel FUSE connection immediately after the mount loop stops so any
+        // kernel-blocked invalidation notice or handler releases `device` promptly instead of
+        // waiting the full `LAST_ANSWERS_TIMEOUT` before `_cut_on_drop` drops at return.
+        let _ = tokio::task::spawn_blocking(move || drop(_cut_on_drop)).await;
         let flushes = {
-            let mut guard = self
-                .fs
+            let mut guard = fs
                 .background_flushes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -378,7 +389,7 @@ impl OnlineOnlyMountHandle {
         }
         // Whoever still answers a request or sends a notice holds the device open.
         let deadline = tokio::time::Instant::now() + LAST_ANSWERS_TIMEOUT;
-        while self.device.strong_count() > 0 && tokio::time::Instant::now() < deadline {
+        while device.strong_count() > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         unmount_res

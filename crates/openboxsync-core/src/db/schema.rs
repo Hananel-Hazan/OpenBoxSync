@@ -259,6 +259,43 @@ pub(super) fn migrate_v6_drop_redundant_indexes_if_needed(
     Ok(())
 }
 
+/// Migrates `folder_listings` off `WITHOUT ROWID` (large JSON blobs inline in a `WITHOUT ROWID`
+/// primary B-tree cause severe page splits and write amplification) while preserving all rows.
+pub(super) fn migrate_v7_folder_listings_rowid_if_needed(
+    conn: &mut Connection,
+) -> Result<(), DbError> {
+    let existing_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'folder_listings';",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(sql) = existing_sql else {
+        return Ok(());
+    };
+    if !sql.to_ascii_uppercase().contains("WITHOUT ROWID") {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "
+        CREATE TABLE folder_listings_v7 (
+            sync_root_id  INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+            box_folder_id TEXT NOT NULL,
+            listing       TEXT NOT NULL,
+            PRIMARY KEY (sync_root_id, box_folder_id)
+        );
+        INSERT INTO folder_listings_v7 (sync_root_id, box_folder_id, listing)
+        SELECT sync_root_id, box_folder_id, listing FROM folder_listings;
+        DROP TABLE folder_listings;
+        ALTER TABLE folder_listings_v7 RENAME TO folder_listings;
+        ",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) fn migrate_v1_sync_roots_if_needed(conn: &mut Connection) -> Result<(), DbError> {
     let existing_sql: Option<String> = conn
         .query_row(
@@ -559,6 +596,8 @@ CREATE TABLE IF NOT EXISTS pinned_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pinned_items_root_rel ON pinned_items(sync_root_id, rel_path);
+CREATE INDEX IF NOT EXISTS idx_pinned_items_folder_box_id ON pinned_items(box_id)
+    WHERE item_type = 'folder';
 
 CREATE TABLE IF NOT EXISTS disks_below_roots (
     sync_root_id INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
@@ -572,7 +611,7 @@ CREATE TABLE IF NOT EXISTS folder_listings (
     box_folder_id TEXT NOT NULL,
     listing       TEXT NOT NULL,
     PRIMARY KEY (sync_root_id, box_folder_id)
-) WITHOUT ROWID;
+);
 
 CREATE TABLE IF NOT EXISTS dirty_staging_files (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,

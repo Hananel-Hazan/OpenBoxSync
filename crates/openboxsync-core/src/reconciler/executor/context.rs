@@ -75,6 +75,10 @@ pub(in crate::reconciler) enum TransferOutcomeKind {
         namemap_dirty_parent: Option<(String, String)>,
     },
     Downloaded,
+    DownloadedBatched {
+        tracked: Box<TrackedItem>,
+        activity: Box<NewActivityEntry>,
+    },
     SmallConflictResolved {
         uploaded_copy: bool,
     },

@@ -1,3 +1,4 @@
+use super::TableHint;
 use super::{format_utc, DbError, StateStore};
 use crate::db::tracked::rel_path_prefix_bounds;
 use chrono::Utc;
@@ -144,10 +145,10 @@ impl StateStore {
     /// row in `split_backups`. Costs 1 atomic load and 0 SQLite queries on roots/installs with
     /// no split backups.
     pub fn has_split_backups_for_root(&self, sync_root_id: i64) -> Result<bool, DbError> {
-        if !self.may_have_split_backups.may_have() {
+        if !self.may_have(TableHint::SplitBackups) {
             return Ok(false);
         }
-        let token = self.may_have_split_backups.begin_read();
+        let token = self.hint(TableHint::SplitBackups).begin_read();
         let conn = self.lock_read_conn();
         let mut stmt =
             conn.prepare_cached("SELECT 1 FROM split_backups WHERE sync_root_id = ?1 LIMIT 1;")?;
@@ -162,7 +163,7 @@ impl StateStore {
             )
             .unwrap_or(true);
         if !any_global {
-            self.may_have_split_backups.clear_if_unchanged(token);
+            self.hint(TableHint::SplitBackups).clear_if_unchanged(token);
         }
         Ok(false)
     }
@@ -175,7 +176,7 @@ impl StateStore {
         let now = format_utc(Utc::now());
         let parts_json = serde_json::to_string(&input.parts).unwrap_or_else(|_| "[]".to_string());
         let conn = self.lock_conn();
-        let _hint_guard = self.may_have_split_backups.begin_write_guard();
+        let _hint_guard = self.hint(TableHint::SplitBackups).begin_write_guard();
         conn.execute(
             "INSERT INTO split_backups (
                 sync_root_id, rel_path, parent_box_id, split_folder_box_id, split_folder_name,
@@ -241,7 +242,7 @@ impl StateStore {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<Option<SplitBackupRecord>, DbError> {
-        if !self.may_have_split_backups.may_have() {
+        if !self.may_have(TableHint::SplitBackups) {
             return Ok(None);
         }
         let conn = self.lock_read_conn();
@@ -263,7 +264,7 @@ impl StateStore {
         &self,
         split_folder_box_id: &str,
     ) -> Result<Option<SplitBackupRecord>, DbError> {
-        if !self.may_have_split_backups.may_have() {
+        if !self.may_have(TableHint::SplitBackups) {
             return Ok(None);
         }
         let conn = self.lock_read_conn();
@@ -283,7 +284,7 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<Vec<SplitBackupRecord>, DbError> {
-        if !self.may_have_split_backups.may_have() {
+        if !self.may_have(TableHint::SplitBackups) {
             return Ok(Vec::new());
         }
         let conn = self.lock_read_conn();
@@ -302,12 +303,36 @@ impl StateStore {
         Ok(out)
     }
 
+    /// Batch-loads `(split_folder_box_id -> split_folder_name)` for direct children of
+    /// `(sync_root_id, parent_box_id)`, avoiding N+1 lookups while building `.openboxsync-namemap.json`.
+    pub fn list_split_folder_names_in_parent(
+        &self,
+        sync_root_id: i64,
+        parent_box_id: &str,
+    ) -> Result<std::collections::HashMap<String, String>, DbError> {
+        if !self.may_have(TableHint::SplitBackups) {
+            return Ok(std::collections::HashMap::new());
+        }
+        let conn = self.lock_read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT split_folder_box_id, split_folder_name
+             FROM split_backups
+             WHERE sync_root_id = ?1 AND parent_box_id = ?2;",
+        )?;
+        let mut rows = stmt.query(params![sync_root_id, parent_box_id])?;
+        let mut out = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            out.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+        }
+        Ok(out)
+    }
+
     pub fn delete_split_backup_by_rel_path(
         &self,
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<bool, DbError> {
-        if !self.may_have_split_backups.may_have() {
+        if !self.may_have(TableHint::SplitBackups) {
             return Ok(false);
         }
         let conn = self.lock_conn();
@@ -325,7 +350,7 @@ impl StateStore {
         &self,
         split_folder_box_id: &str,
     ) -> Result<bool, DbError> {
-        if !self.may_have_split_backups.may_have() {
+        if !self.may_have(TableHint::SplitBackups) {
             return Ok(false);
         }
         let conn = self.lock_conn();
@@ -344,7 +369,7 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<usize, DbError> {
-        if !self.may_have_split_backups.may_have() {
+        if !self.may_have(TableHint::SplitBackups) {
             return Ok(0);
         }
         let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
@@ -369,7 +394,7 @@ impl StateStore {
     }
 
     pub(super) fn refresh_split_backups_hint_under_writer_lock(&self, conn: &rusqlite::Connection) {
-        let token = self.may_have_split_backups.begin_read();
+        let token = self.hint(TableHint::SplitBackups).begin_read();
         let any_left: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM split_backups LIMIT 1);",
@@ -378,7 +403,7 @@ impl StateStore {
             )
             .unwrap_or(true);
         if !any_left {
-            self.may_have_split_backups.clear_if_unchanged(token);
+            self.hint(TableHint::SplitBackups).clear_if_unchanged(token);
         }
     }
 }

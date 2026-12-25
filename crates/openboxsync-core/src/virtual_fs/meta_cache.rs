@@ -164,7 +164,10 @@ pub struct MetadataTable {
     pub by_box_id: HashMap<String, u64>,
     pub children_by_parent: HashMap<u64, HashSet<u64>>,
     pub dir_cache: HashMap<u64, CachedDirListing>,
-    pub negative_cache: HashMap<(u64, String), NegativeCacheEntry>,
+    /// Per-parent negative lookup cache (`parent_ino -> (name -> entry)`) so lookup queries borrow
+    /// `&str` with zero `String` allocation and folder invalidation is O(1).
+    pub negative_cache: HashMap<u64, HashMap<String, NegativeCacheEntry>>,
+    negative_cache_len: usize,
     /// Tracks open-but-unlinked nodes by normalized `rel_path` until final handle release completes
     /// deferred staging cleanup, preventing lookups or directory listings from resurrecting an
     /// unlinked `LocalDirtyOnlyFile` while a reader handle is still draining.
@@ -219,6 +222,7 @@ impl MetadataTable {
             children_by_parent: HashMap::new(),
             dir_cache: HashMap::new(),
             negative_cache: HashMap::new(),
+            negative_cache_len: 0,
             unlinked_inos_by_rel: HashMap::new(),
             pending_eviction_invals: Vec::new(),
             pins: NodePins::default(),
@@ -260,25 +264,52 @@ impl MetadataTable {
     }
 
     pub fn record_negative_lookup(&mut self, parent_ino: u64, name: &str, ttl: Duration) {
-        if self.negative_cache.len() >= 8192 {
+        if self.negative_cache_len >= 8192 {
             let now = Instant::now();
-            self.negative_cache.retain(|_, v| v.expires_at > now);
-            if self.negative_cache.len() >= 8192 {
+            let mut remaining = 0usize;
+            self.negative_cache.retain(|_, entries| {
+                entries.retain(|_, v| v.expires_at > now);
+                remaining += entries.len();
+                !entries.is_empty()
+            });
+            self.negative_cache_len = remaining;
+            if self.negative_cache_len >= 8192 {
                 self.negative_cache.clear();
+                self.negative_cache_len = 0;
             }
         }
-        self.negative_cache.insert(
-            (parent_ino, name.to_string()),
-            NegativeCacheEntry {
-                expires_at: Instant::now() + ttl,
-            },
-        );
+        let entries = self.negative_cache.entry(parent_ino).or_default();
+        let entry = NegativeCacheEntry {
+            expires_at: Instant::now() + ttl,
+        };
+        if let Some(slot) = entries.get_mut(name) {
+            *slot = entry;
+        } else {
+            entries.insert(name.to_string(), entry);
+            self.negative_cache_len += 1;
+        }
     }
 
     pub fn is_negative_cached(&self, parent_ino: u64, name: &str) -> bool {
         self.negative_cache
-            .get(&(parent_ino, name.to_string()))
+            .get(&parent_ino)
+            .and_then(|entries| entries.get(name))
             .is_some_and(|e| e.expires_at > Instant::now())
+    }
+
+    pub fn remove_negative_lookup(&mut self, parent_ino: u64, name: &str) -> bool {
+        let Some(entries) = self.negative_cache.get_mut(&parent_ino) else {
+            return false;
+        };
+        if entries.remove(name).is_some() {
+            self.negative_cache_len = self.negative_cache_len.saturating_sub(1);
+            if entries.is_empty() {
+                self.negative_cache.remove(&parent_ino);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub fn upsert_node(
@@ -363,7 +394,7 @@ impl MetadataTable {
         backing: NodeBacking,
         is_own_upload: bool,
     ) -> u64 {
-        self.negative_cache.remove(&(parent_ino, name.clone()));
+        self.remove_negative_lookup(parent_ino, &name);
         let norm_rel = normalize_rel(&rel_path);
         let new_box_id = match &backing {
             NodeBacking::RemoteFolder { box_id, .. } | NodeBacking::RemoteFile { box_id, .. } => {
@@ -510,8 +541,7 @@ impl MetadataTable {
         dst_rel: String,
         new_backing: NodeBacking,
     ) -> u64 {
-        self.negative_cache
-            .remove(&(new_parent_ino, new_name.clone()));
+        self.remove_negative_lookup(new_parent_ino, &new_name);
         let norm_dst = normalize_rel(&dst_rel);
         let new_box_id = match &new_backing {
             NodeBacking::RemoteFolder { box_id, .. } | NodeBacking::RemoteFile { box_id, .. } => {
@@ -711,6 +741,9 @@ impl MetadataTable {
             }
         }
         self.dir_cache.remove(&ino);
+        if let Some(removed_neg) = self.negative_cache.remove(&ino) {
+            self.negative_cache_len = self.negative_cache_len.saturating_sub(removed_neg.len());
+        }
         if let Some(parent_listing) = self.dir_cache.get_mut(&removed.parent_ino) {
             parent_listing.child_inos.retain(|&c| c != ino);
         }
@@ -724,22 +757,56 @@ impl MetadataTable {
             return;
         }
         let old_slash = format!("{old_norm}/");
-        let affected: Vec<(u64, String, String)> = self
-            .inodes
-            .values()
-            .filter_map(|rec| {
-                if rec.unlinked {
-                    return None;
-                }
-                let tail = rec.rel_path.strip_prefix(&old_slash)?;
-                let updated = if new_norm.is_empty() {
-                    tail.to_string()
-                } else {
-                    format!("{new_norm}/{tail}")
+        let mut affected: Vec<(u64, String, String)> = Vec::new();
+        if let Some(&root_ino) = self
+            .by_rel_path
+            .get(&new_norm)
+            .or_else(|| self.by_rel_path.get(&old_norm))
+        {
+            let mut stack = vec![root_ino];
+            while let Some(dir_ino) = stack.pop() {
+                let Some(children) = self.children_by_parent.get(&dir_ino) else {
+                    continue;
                 };
-                Some((rec.ino, rec.rel_path.clone(), updated))
-            })
-            .collect();
+                for &child_ino in children {
+                    if child_ino == dir_ino {
+                        continue;
+                    }
+                    if let Some(rec) = self.inodes.get(&child_ino) {
+                        if !rec.unlinked {
+                            if let Some(tail) = rec.rel_path.strip_prefix(&old_slash) {
+                                let updated = if new_norm.is_empty() {
+                                    tail.to_string()
+                                } else {
+                                    format!("{new_norm}/{tail}")
+                                };
+                                affected.push((rec.ino, rec.rel_path.clone(), updated));
+                            }
+                        }
+                    }
+                    if self.children_by_parent.contains_key(&child_ino) {
+                        stack.push(child_ino);
+                    }
+                }
+            }
+        } else {
+            affected = self
+                .inodes
+                .values()
+                .filter_map(|rec| {
+                    if rec.unlinked {
+                        return None;
+                    }
+                    let tail = rec.rel_path.strip_prefix(&old_slash)?;
+                    let updated = if new_norm.is_empty() {
+                        tail.to_string()
+                    } else {
+                        format!("{new_norm}/{tail}")
+                    };
+                    Some((rec.ino, rec.rel_path.clone(), updated))
+                })
+                .collect();
+        }
 
         for (ino, old_rel, _) in &affected {
             if self.by_rel_path.get(old_rel) == Some(ino) {
@@ -773,9 +840,12 @@ impl MetadataTable {
         }
     }
 
-    pub fn forget(&mut self, ino: u64, nlookup: u64) -> Vec<(u64, String)> {
+    /// Decrements `nlookup` and reaps unlinked closed inodes without running LRU eviction.
+    /// Callers processing a `FUSE_BATCH_FORGET` call this per item and then invoke
+    /// [`Self::evict_excess_if_needed`] once at the end of the batch.
+    pub fn forget_no_evict(&mut self, ino: u64, nlookup: u64) {
         if ino == VIRTUAL_ROOT_NODE_ID {
-            return Vec::new();
+            return;
         }
         let mut drop_unlinked = false;
         if let Some(rec) = self.inodes.get_mut(&ino) {
@@ -787,6 +857,10 @@ impl MetadataTable {
         if drop_unlinked {
             self.remove_inode_completely(ino);
         }
+    }
+
+    pub fn forget(&mut self, ino: u64, nlookup: u64) -> Vec<(u64, String)> {
+        self.forget_no_evict(ino, nlookup);
         if self.inodes.len() > self.max_entries {
             return self.evict_excess_if_needed();
         }
@@ -814,7 +888,6 @@ impl MetadataTable {
             return Vec::new();
         }
 
-        let parent_inos_in_use: HashSet<u64> = self.inodes.values().map(|r| r.parent_ino).collect();
         let dirty_sets = self
             .overlay
             .as_ref()
@@ -832,12 +905,16 @@ impl MetadataTable {
                             _ => false,
                         }
                 });
+                let has_children = self
+                    .children_by_parent
+                    .get(&r.ino)
+                    .is_some_and(|children| !children.is_empty());
                 r.ino != VIRTUAL_ROOT_NODE_ID
                     && !is_protected(r)
                     && !is_dirty
                     && !pins.protects(r.ino, r.parent_ino)
                     && r.open_handles == 0
-                    && !parent_inos_in_use.contains(&r.ino)
+                    && !has_children
                     && matches!(
                         r.backing,
                         NodeBacking::RemoteFile { .. } | NodeBacking::RemoteFolder { .. }
@@ -898,16 +975,11 @@ impl MetadataTable {
         if let Some(listing) = self.dir_cache.get_mut(&folder_ino) {
             listing.ask_again_at = Some(Instant::now());
         }
-        let mut evicted_neg = Vec::new();
-        self.negative_cache.retain(|(p_ino, name), _| {
-            if *p_ino == folder_ino {
-                evicted_neg.push((*p_ino, name.clone()));
-                false
-            } else {
-                true
-            }
-        });
-        evicted_neg
+        let Some(entries) = self.negative_cache.remove(&folder_ino) else {
+            return Vec::new();
+        };
+        self.negative_cache_len = self.negative_cache_len.saturating_sub(entries.len());
+        entries.into_keys().map(|name| (folder_ino, name)).collect()
     }
 
     pub fn invalidate_folder_by_box_id(&mut self, folder_box_id: &str) -> Vec<(u64, String)> {
@@ -923,13 +995,21 @@ impl MetadataTable {
         for listing in self.dir_cache.values_mut() {
             listing.ask_again_at = Some(now);
         }
-        self.negative_cache.drain().map(|(k, _)| k).collect()
+        self.negative_cache_len = 0;
+        self.negative_cache
+            .drain()
+            .flat_map(|(p_ino, entries)| entries.into_keys().map(move |name| (p_ino, name)))
+            .collect()
     }
 
     pub fn invalidate_for_ignore_change(&mut self, ignore: &IgnoreFilter) -> Vec<(u64, String)> {
         self.dir_cache.clear();
-        let mut kernel_invals: Vec<(u64, String)> =
-            self.negative_cache.drain().map(|(k, _)| k).collect();
+        self.negative_cache_len = 0;
+        let mut kernel_invals: Vec<(u64, String)> = self
+            .negative_cache
+            .drain()
+            .flat_map(|(p_ino, entries)| entries.into_keys().map(move |name| (p_ino, name)))
+            .collect();
         let to_evict: Vec<u64> = self
             .inodes
             .values()
@@ -1674,5 +1754,120 @@ mod tests {
             ),
             PathBadgeStatus::PartialOffline
         );
+    }
+
+    #[test]
+    fn test_negative_cache_nested_forget_no_evict_and_subtree_rewrite() {
+        let mut table = MetadataTable::new("0", 16);
+        let dir_a = table.upsert_node(
+            VIRTUAL_ROOT_NODE_ID,
+            "dir_a".to_string(),
+            "dir_a".to_string(),
+            NodeBacking::RemoteFolder {
+                box_id: "fa".to_string(),
+                etag: None,
+                modified_ns: 1,
+            },
+        );
+        let dir_b = table.upsert_node(
+            VIRTUAL_ROOT_NODE_ID,
+            "dir_b".to_string(),
+            "dir_b".to_string(),
+            NodeBacking::RemoteFolder {
+                box_id: "fb".to_string(),
+                etag: None,
+                modified_ns: 1,
+            },
+        );
+        let sub_a = table.upsert_node(
+            dir_a,
+            "sub".to_string(),
+            "dir_a/sub".to_string(),
+            NodeBacking::RemoteFolder {
+                box_id: "fsub".to_string(),
+                etag: None,
+                modified_ns: 1,
+            },
+        );
+        let deep_file = table.upsert_node(
+            sub_a,
+            "leaf.txt".to_string(),
+            "dir_a/sub/leaf.txt".to_string(),
+            NodeBacking::RemoteFile {
+                box_id: "fl".to_string(),
+                parent_box_id: "fsub".to_string(),
+                size: 10,
+                sha1: None,
+                etag: None,
+                content_modified_at: None,
+                modified_ns: 1,
+            },
+        );
+
+        // Nested negative lookup cache isolates per-parent folders and supports zero-alloc reads.
+        table.record_negative_lookup(dir_a, "missing_a", Duration::from_secs(30));
+        table.record_negative_lookup(dir_b, "missing_b", Duration::from_secs(30));
+        assert!(table.is_negative_cached(dir_a, "missing_a"));
+        assert!(table.is_negative_cached(dir_b, "missing_b"));
+        let inv = table.invalidate_folder_by_ino(dir_a);
+        assert_eq!(inv, vec![(dir_a, "missing_a".to_string())]);
+        assert!(!table.is_negative_cached(dir_a, "missing_a"));
+        assert!(table.is_negative_cached(dir_b, "missing_b"));
+
+        // Subtree descendant path rewrite works via `children_by_parent` even after parent rename.
+        table.rebind_inode_on_rename(
+            dir_a,
+            VIRTUAL_ROOT_NODE_ID,
+            "dir_renamed".to_string(),
+            "dir_renamed".to_string(),
+            NodeBacking::RemoteFolder {
+                box_id: "fa".to_string(),
+                etag: None,
+                modified_ns: 2,
+            },
+        );
+        table.rewrite_descendant_paths("dir_a", "dir_renamed");
+        assert_eq!(table.get(sub_a).unwrap().rel_path, "dir_renamed/sub");
+        assert_eq!(
+            table.get(deep_file).unwrap().rel_path,
+            "dir_renamed/sub/leaf.txt"
+        );
+        assert_eq!(
+            table.by_rel_path.get("dir_renamed/sub/leaf.txt"),
+            Some(&deep_file)
+        );
+        assert!(!table.by_rel_path.contains_key("dir_a/sub/leaf.txt"));
+
+        // `forget_no_evict` defers eviction until `evict_excess_if_needed` runs once at batch end,
+        // and `children_by_parent` protects non-empty parent dirs (`dir_a`, `sub_a`) from eviction.
+        let mut extra_inos = Vec::new();
+        for i in 0..24 {
+            let ino = table.upsert_node_deferring_eviction(
+                dir_b,
+                format!("f_{i}.txt"),
+                format!("dir_b/f_{i}.txt"),
+                NodeBacking::RemoteFile {
+                    box_id: format!("bf_{i}"),
+                    parent_box_id: "fb".to_string(),
+                    size: 1,
+                    sha1: None,
+                    etag: None,
+                    content_modified_at: None,
+                    modified_ns: 1,
+                },
+            );
+            table.get_mut(ino).unwrap().nlookup = 1;
+            extra_inos.push(ino);
+        }
+        assert!(table.inodes.len() > 16);
+        for ino in extra_inos {
+            table.forget_no_evict(ino, 1);
+        }
+        // Still over capacity until the single batch-end eviction runs.
+        assert!(table.inodes.len() > 16);
+        let _ = table.evict_excess_if_needed();
+        assert!(table.inodes.len() <= 16);
+        assert!(table.get(dir_a).is_some());
+        assert!(table.get(sub_a).is_some());
     }
 }

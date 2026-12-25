@@ -27,6 +27,8 @@ pub(super) struct BackupPassContext<'a> {
     pub(super) root_dir: &'a Path,
     pub(super) trust_inodes: bool,
     pub(super) base_ignore: &'a IgnoreFilter,
+    pub(super) missing_disks: &'a [String],
+    pub(super) mapped_rel_names: Option<&'a Arc<HashMap<String, String>>>,
     pub(super) yield_probe: Option<&'a BackupYieldProbe>,
     pub(super) cancel: Option<&'a CancelSignal>,
     pub(super) progress: Option<&'a SyncProgressCallback>,
@@ -123,18 +125,21 @@ pub(super) struct BackupSliceRequest<'a> {
 impl SyncEngine {
     pub(super) async fn scan_backup_direct_children_async(
         &self,
-        root_id: i64,
-        root_dir: &Path,
+        pass: BackupPassContext<'_>,
         dir_rel: &str,
-        base_ignore: &IgnoreFilter,
         name_cfg: LocalScanNameConfig,
-        trust_inodes: bool,
     ) -> Result<(Arc<IgnoreFilter>, LocalScanOutput), ReconcileError> {
+        let root_id = pass.root.id;
+        let trust_inodes = pass.trust_inodes;
         let store_for_lookup = Arc::clone(&self.store);
-        let mapped_rel_names = self.store.list_mapped_rel_paths_for_root(root_id)?;
-        let root_dir_owned = root_dir.to_path_buf();
+        let mapped_rel_names: Arc<HashMap<String, String>> = match pass.mapped_rel_names {
+            Some(map) => Arc::clone(map),
+            None => Arc::new(self.store.list_mapped_rel_paths_for_root(root_id)?),
+        };
+        let root_dir_owned = pass.root_dir.to_path_buf();
         let dir_rel_owned = dir_rel.to_string();
-        let base_ignore_owned = base_ignore.clone();
+        let base_ignore_owned = pass.base_ignore.clone();
+        let missing_disks_owned: Vec<String> = pass.missing_disks.to_vec();
         tokio::task::spawn_blocking(move || {
             let is_tracked = |rel: &str| {
                 store_for_lookup
@@ -153,6 +158,7 @@ impl SyncEngine {
                     existing_remote_name: &existing_remote,
                     name_cfg,
                     trust_posix_inodes: trust_inodes,
+                    missing_disks: &missing_disks_owned,
                 },
             )
         })

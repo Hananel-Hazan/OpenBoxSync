@@ -3,7 +3,7 @@
 //! again: what is written there now would be hidden behind the disk then.
 
 use super::tracked::rel_path_prefix_bounds;
-use super::{format_utc, DbError, StateStore, SyncMode};
+use super::{format_utc, DbError, StateStore, SyncMode, TableHint};
 use crate::platform::{rel_path_to_local_path, to_os_fs_path};
 use crate::startup::{effective_sync_root_path, MountTable};
 use chrono::Utc;
@@ -57,67 +57,80 @@ impl StateStore {
                 .iter()
                 .filter(|disk| !known.contains(&((*disk).clone(), true)))
                 .collect();
-            let now_str = format_utc(Utc::now());
-            for disk in &newly_mounted {
-                let mut conn = self.lock_conn();
-                let tx = conn.transaction()?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO disks_below_roots (sync_root_id, rel_path, is_mounted)
-                     VALUES (?1, ?2, 1);",
-                    params![root.id, *disk],
-                )?;
-                // Reset `skipped_paths` for the mount folder itself AND all tracked descendants
-                // below it so everything skipped while the disk was away retries promptly.
-                if let Some((norm, lower, upper)) = rel_path_prefix_bounds(disk) {
-                    tx.execute(
-                        "UPDATE skipped_paths SET try_again_at = ?5
-                         WHERE sync_root_id = ?1
-                           AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4));",
-                        params![root.id, norm, lower, upper, now_str],
-                    )?;
-                } else {
-                    tx.execute(
-                        "UPDATE skipped_paths SET try_again_at = ?3
-                         WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                        params![root.id, *disk, now_str],
-                    )?;
-                }
-                tx.commit()?;
-            }
-            if !newly_mounted.is_empty() {
-                self.retry_blocked_changes_of(root.id)?;
-            }
             let unmounted: Vec<&String> = known
                 .iter()
                 .filter(|(disk, _)| !mounted.contains(disk))
                 .map(|(disk, _)| disk)
                 .collect();
-            if !unmounted.is_empty() {
+            if newly_mounted.is_empty() && unmounted.is_empty() {
+                continue;
+            }
+            let now_str = format_utc(Utc::now());
+            let mut deleted_any = 0usize;
+            {
                 let mut conn = self.lock_conn();
+                let _hint = (!newly_mounted.is_empty())
+                    .then(|| self.hint(TableHint::DisksBelowRoots).begin_write_guard());
                 let tx = conn.transaction()?;
-                for disk in unmounted {
-                    // A disk without synced files is of no interest once it is gone.
+                let check_skipped = self.may_have(TableHint::SkippedPaths);
+                for disk in &newly_mounted {
                     tx.execute(
+                        "INSERT OR REPLACE INTO disks_below_roots (sync_root_id, rel_path, is_mounted)
+                         VALUES (?1, ?2, 1);",
+                        params![root.id, *disk],
+                    )?;
+                    // Reset `skipped_paths` for the mount folder itself AND all tracked descendants
+                    // below it so everything skipped while the disk was away retries promptly.
+                    if check_skipped {
+                        if let Some((norm, lower, upper)) = rel_path_prefix_bounds(disk) {
+                            tx.execute(
+                                "UPDATE skipped_paths SET try_again_at = ?5
+                                 WHERE sync_root_id = ?1
+                                   AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4));",
+                                params![root.id, norm, lower, upper, &now_str],
+                            )?;
+                        } else {
+                            tx.execute(
+                                "UPDATE skipped_paths SET try_again_at = ?3
+                                 WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                                params![root.id, *disk, &now_str],
+                            )?;
+                        }
+                    }
+                }
+                for disk in &unmounted {
+                    // A disk without synced files is of no interest once it is gone.
+                    deleted_any += tx.execute(
                         "DELETE FROM disks_below_roots
                          WHERE sync_root_id = ?1 AND rel_path = ?2 AND NOT EXISTS (
                              SELECT 1 FROM tracked_items
                              WHERE sync_root_id = ?1 AND rel_path > ?2 || '/' AND rel_path < ?2 || '0'
                          );",
-                        params![root.id, disk],
+                        params![root.id, *disk],
                     )?;
                     tx.execute(
                         "UPDATE disks_below_roots SET is_mounted = 0
                          WHERE sync_root_id = ?1 AND rel_path = ?2 AND is_mounted = 1;",
-                        params![root.id, disk],
+                        params![root.id, *disk],
                     )?;
                 }
                 tx.commit()?;
+                drop(_hint);
+                if deleted_any > 0 && newly_mounted.is_empty() {
+                    self.refresh_hint_under_writer_lock(&conn, TableHint::DisksBelowRoots);
+                }
+            }
+            if !newly_mounted.is_empty() {
+                self.retry_blocked_changes_of(root.id)?;
             }
         }
         Ok(())
     }
 
     fn disks_below(&self, sync_root_id: i64) -> Result<BTreeSet<(String, bool)>, DbError> {
+        if !self.may_have(TableHint::DisksBelowRoots) {
+            return Ok(BTreeSet::new());
+        }
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(
             "SELECT rel_path, is_mounted FROM disks_below_roots WHERE sync_root_id = ?1;",
@@ -128,6 +141,9 @@ impl StateStore {
 
     /// Where in the folder a disk belongs that is not mounted now.
     pub fn missing_disks(&self, sync_root_id: i64) -> Result<Vec<String>, DbError> {
+        if !self.may_have(TableHint::DisksBelowRoots) {
+            return Ok(Vec::new());
+        }
         let mut missing = Vec::new();
         for (disk, is_mounted) in self.disks_below(sync_root_id)? {
             if is_mounted {
@@ -135,11 +151,15 @@ impl StateStore {
             }
             if self.is_content_there(sync_root_id, &disk)? {
                 // The user put the files there without the disk. It is an ordinary folder now.
-                self.lock_conn().execute(
+                let conn = self.lock_conn();
+                let deleted = conn.execute(
                     "DELETE FROM disks_below_roots
                      WHERE sync_root_id = ?1 AND rel_path = ?2 AND is_mounted = 0;",
                     params![sync_root_id, disk],
                 )?;
+                if deleted > 0 {
+                    self.refresh_hint_under_writer_lock(&conn, TableHint::DisksBelowRoots);
+                }
             } else {
                 missing.push(disk);
             }

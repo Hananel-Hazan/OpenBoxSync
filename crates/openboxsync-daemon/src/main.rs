@@ -346,6 +346,41 @@ fn main() -> Result<()> {
     openboxsync_core::reconciler::register_allocator_trim_hook(trim_mimalloc_heap);
     raise_open_file_limit();
     end_quietly_without_reader();
+
+    let cli = Cli::parse();
+    let system_mode = is_system_mode_enabled(cli.system);
+    let headless_mode = system_mode || is_headless_environment(cli.headless);
+    let log_format =
+        LogFormat::resolve(cli.log_format.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
+
+    if !system_mode {
+        ensure_not_running_as_root()?;
+    }
+    let paths = AppPaths::resolve_for_mode(cli.home.clone(), system_mode)?;
+
+    if cli.smoke_check && !cli.has_explicit_ui_flag() && cli.command.is_none() {
+        println!(
+            "openboxsync smoke-check ok (version={}, arch={})",
+            openboxsync_core::APP_VERSION,
+            std::env::consts::ARCH
+        );
+        return Ok(());
+    }
+
+    // On Linux AppImage daemon launches, leave the FUSE AppImage mount BEFORE building the Tokio
+    // multi-thread runtime (so exec() happens cleanly single-threaded), and ONLY after probing
+    // whether a live daemon is already serving `run.sock` (so UI re-activation never copies/execs).
+    #[cfg(target_os = "linux")]
+    if cli.command.is_none() && !cli.has_explicit_ui_flag() && cli.ui_targets.is_empty() {
+        let has_graphical_display = openboxsync_core::paths::has_graphical_display(headless_mode);
+        let live_socket_for_ui =
+            should_open_ui_when_already_running(&cli, headless_mode, has_graphical_display)
+                && std::os::unix::net::UnixStream::connect(paths.socket_path()).is_ok();
+        if !live_socket_for_ui && paths.ensure_dirs_for_mode(system_mode).is_ok() {
+            runtime_exe::leave_package_mount(&paths);
+        }
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(daemon_tokio_worker_threads())
         .max_blocking_threads(16)
@@ -357,7 +392,16 @@ fn main() -> Result<()> {
         .context("failed to build Tokio runtime")?;
     // Heap-allocate the top-level future so Windows' 1 MiB default main-thread stack never
     // carries large async state machines in unoptimized debug builds.
-    run_to_end(rt, Box::pin(async_main()))
+    run_to_end(
+        rt,
+        Box::pin(async_main(
+            cli,
+            paths,
+            system_mode,
+            headless_mode,
+            log_format,
+        )),
+    )
 }
 
 /// In `openboxsync activity | head` nobody reads the rest. That is no error to report.
@@ -387,26 +431,13 @@ fn run_to_end<T>(rt: tokio::runtime::Runtime, future: impl std::future::Future<O
     result
 }
 
-async fn async_main() -> Result<()> {
-    let cli = Cli::parse();
-    let system_mode = is_system_mode_enabled(cli.system);
-    let headless_mode = system_mode || is_headless_environment(cli.headless);
-    let log_format =
-        LogFormat::resolve(cli.log_format.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
-
-    if !system_mode {
-        ensure_not_running_as_root()?;
-    }
-    let paths = AppPaths::resolve_for_mode(cli.home.clone(), system_mode)?;
-
-    if cli.smoke_check && !cli.has_explicit_ui_flag() && cli.command.is_none() {
-        println!(
-            "openboxsync smoke-check ok (version={}, arch={})",
-            openboxsync_core::APP_VERSION,
-            std::env::consts::ARCH
-        );
-        return Ok(());
-    }
+async fn async_main(
+    cli: Cli,
+    paths: AppPaths,
+    system_mode: bool,
+    headless_mode: bool,
+    log_format: LogFormat,
+) -> Result<()> {
     if cli.has_explicit_ui_flag() {
         if system_mode {
             bail!("`--ui` cannot be combined with `--system`; open `--ui` as your regular desktop user to view read-only system backup status");
@@ -797,8 +828,6 @@ async fn run_daemon_entrypoint(
     paths
         .ensure_dirs_for_mode(system_mode)
         .map_err(|e| attach_permission_hint(e.into(), paths.root(), system_mode))?;
-    #[cfg(target_os = "linux")]
-    runtime_exe::leave_package_mount(&paths);
     init_daemon_logging_with_format(&paths, true, log_format)
         .map_err(|e| attach_permission_hint(e.into(), paths.root(), system_mode))?;
     let env = StartupEnvironment::from_host(paths.clone())?;

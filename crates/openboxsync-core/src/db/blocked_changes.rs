@@ -1,7 +1,7 @@
 //! Changes made on Box that this computer could not follow, because Box does not hand out the file
 //! or the disk refuses it. Box reports a change once, so without this record it would be forgotten.
 
-use super::{format_utc, DbError, ItemType, StateStore};
+use super::{format_utc, DbError, ItemType, StateStore, TableHint};
 use crate::alerts::{AlertIncidentKind, AlertIncidentUpdate};
 use chrono::{Duration, Utc};
 use rusqlite::{params, OptionalExtension};
@@ -45,6 +45,7 @@ impl StateStore {
     /// Records a change that was tried now. Returns whether the user has not heard of it yet.
     pub fn note_blocked_change(&self, change: &BlockedChange) -> Result<bool, DbError> {
         let conn = self.lock_conn();
+        let _hint = self.hint(TableHint::BlockedChanges).begin_write_guard();
         let known: Option<String> = conn
             .prepare_cached(
                 "SELECT reason FROM blocked_changes WHERE sync_root_id = ?1 AND box_id = ?2;",
@@ -70,7 +71,55 @@ impl StateStore {
         Ok(known.as_deref() != Some(change.reason.as_str()))
     }
 
+    /// Records a batch of blocked changes in a single SQLite transaction, returning for each item
+    /// whether the user has not heard of this `(box_id, reason)` yet.
+    pub fn note_blocked_changes_batch(
+        &self,
+        changes: &[BlockedChange],
+    ) -> Result<Vec<bool>, DbError> {
+        if changes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now_str = format_utc(Utc::now());
+        let mut conn = self.lock_conn();
+        let _hint = self.hint(TableHint::BlockedChanges).begin_write_guard();
+        let tx = conn.transaction()?;
+        let mut is_new = Vec::with_capacity(changes.len());
+        {
+            let mut sel = tx.prepare_cached(
+                "SELECT reason FROM blocked_changes WHERE sync_root_id = ?1 AND box_id = ?2;",
+            )?;
+            let mut ins = tx.prepare_cached(
+                "INSERT OR REPLACE INTO blocked_changes
+                     (sync_root_id, box_id, parent_box_id, item_type, rel_path, is_deletion, reason,
+                      last_tried_at, is_being_retried)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0);",
+            )?;
+            for change in changes {
+                let known: Option<String> = sel
+                    .query_row(params![change.sync_root_id, change.box_id], |r| r.get(0))
+                    .optional()?;
+                ins.execute(params![
+                    change.sync_root_id,
+                    change.box_id,
+                    change.parent_box_id,
+                    change.item_type.as_str(),
+                    change.rel_path,
+                    change.is_deletion,
+                    change.reason,
+                    &now_str,
+                ])?;
+                is_new.push(known.as_deref() != Some(change.reason.as_str()));
+            }
+        }
+        tx.commit()?;
+        Ok(is_new)
+    }
+
     pub fn list_blocked_changes(&self, sync_root_id: i64) -> Result<Vec<BlockedChange>, DbError> {
+        if !self.may_have(TableHint::BlockedChanges) {
+            return Ok(Vec::new());
+        }
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {COLUMNS} FROM blocked_changes WHERE sync_root_id = ?1 ORDER BY rel_path;"
@@ -86,6 +135,9 @@ impl StateStore {
         &self,
         in_the_news: &HashSet<&str>,
     ) -> Result<Vec<BlockedChange>, DbError> {
+        if !self.may_have(TableHint::BlockedChanges) {
+            return Ok(Vec::new());
+        }
         let now = Utc::now();
         let wait = Duration::seconds(BLOCKED_CHANGE_RETRY_SECS);
         let mut conn = self.lock_conn();
@@ -125,6 +177,9 @@ impl StateStore {
 
     /// A pass over the whole folder tries all its changes again.
     pub fn retry_blocked_changes_of(&self, sync_root_id: i64) -> Result<(), DbError> {
+        if !self.may_have(TableHint::BlockedChanges) {
+            return Ok(());
+        }
         if self.has_blocked_changes(sync_root_id, false)? {
             self.lock_conn().execute(
                 "UPDATE blocked_changes SET is_being_retried = 1 WHERE sync_root_id = ?1;",
@@ -136,6 +191,9 @@ impl StateStore {
 
     /// The user asked for it, so nothing waits any longer.
     pub fn retry_blocked_changes_now(&self) -> Result<(), DbError> {
+        if !self.may_have(TableHint::BlockedChanges) {
+            return Ok(());
+        }
         self.lock_conn()
             .execute("UPDATE blocked_changes SET is_being_retried = 1;", [])?;
         Ok(())
@@ -144,17 +202,29 @@ impl StateStore {
     /// Called when a folder was synced without an error: what was retried and not recorded again
     /// is solved.
     pub fn forget_solved_blocked_changes(&self, sync_root_id: i64) -> Result<(), DbError> {
+        if !self.may_have(TableHint::BlockedChanges) {
+            return Ok(());
+        }
         if self.has_blocked_changes(sync_root_id, true)? {
-            self.lock_conn().execute(
-                "DELETE FROM blocked_changes WHERE sync_root_id = ?1 AND is_being_retried = 1;",
-                [sync_root_id],
-            )?;
+            {
+                let conn = self.lock_conn();
+                let deleted = conn.execute(
+                    "DELETE FROM blocked_changes WHERE sync_root_id = ?1 AND is_being_retried = 1;",
+                    [sync_root_id],
+                )?;
+                if deleted > 0 {
+                    self.refresh_hint_under_writer_lock(&conn, TableHint::BlockedChanges);
+                }
+            }
             self.update_blocked_changes_alert(sync_root_id)?;
         }
         Ok(())
     }
 
     fn has_blocked_changes(&self, sync_root_id: i64, retried: bool) -> Result<bool, DbError> {
+        if !self.may_have(TableHint::BlockedChanges) {
+            return Ok(false);
+        }
         Ok(self
             .lock_read_conn()
             .prepare_cached(

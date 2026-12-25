@@ -59,17 +59,59 @@ pub fn validate_box_item_name(name: &str) -> Result<(), &'static str> {
 }
 
 /// Strictly normalizes a relative sync path to forward slashes (`/`), stripping leading/trailing
-/// separators and collapsing repeated slashes. Used across all platforms before storing or
-/// querying `rel_path` in SQLite.
-pub fn normalize_rel_path_slashes(raw: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
+/// separators and collapsing repeated slashes, returning `Cow::Borrowed` with zero allocation
+/// when `raw` is already normalized (no `\`, no leading/trailing `/`, no `//`, and no `.` segment).
+pub fn normalize_rel_path_slashes_cow(raw: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = raw.as_bytes();
+    let mut needs_alloc = false;
+    if !bytes.is_empty() {
+        if bytes[0] == b'/' || bytes[bytes.len() - 1] == b'/' {
+            needs_alloc = true;
+        } else {
+            let mut seg_start = 0usize;
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'\\' {
+                    needs_alloc = true;
+                    break;
+                }
+                if b == b'/' {
+                    let seg_len = i - seg_start;
+                    if seg_len == 0 || (seg_len == 1 && bytes[seg_start] == b'.') {
+                        needs_alloc = true;
+                        break;
+                    }
+                    seg_start = i + 1;
+                }
+            }
+            if !needs_alloc {
+                let seg_len = bytes.len() - seg_start;
+                if seg_len == 1 && bytes[seg_start] == b'.' {
+                    needs_alloc = true;
+                }
+            }
+        }
+    }
+    if !needs_alloc {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
     for seg in raw.split(['/', '\\']) {
         if seg.is_empty() || seg == "." {
             continue;
         }
-        parts.push(seg);
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(seg);
     }
-    parts.join("/")
+    std::borrow::Cow::Owned(out)
+}
+
+/// Strictly normalizes a relative sync path to forward slashes (`/`), stripping leading/trailing
+/// separators and collapsing repeated slashes. Used across all platforms before storing or
+/// querying `rel_path` in SQLite.
+pub fn normalize_rel_path_slashes(raw: &str) -> String {
+    normalize_rel_path_slashes_cow(raw).into_owned()
 }
 
 /// Normalizes an already `/`-delimited POSIX relative path while preserving literal backslash (`\`)

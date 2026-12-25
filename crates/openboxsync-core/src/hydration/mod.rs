@@ -48,6 +48,8 @@ pub trait UploadObserver: Send + Sync {
     async fn hide_withdrawn(&self, entry: &BoxEntry) -> bool;
 }
 
+type StagingKeyLockMap = HashMap<(i64, String), Weak<AsyncMutex<()>>>;
+
 /// Configurable zero-at-rest `OnlineOnly` hydration cache manager.
 ///
 /// Enforces:
@@ -69,6 +71,10 @@ pub struct HydrationCacheManager {
     active_uploads: Mutex<ActiveUploads>,
     pub(super) upload_done_notify: tokio::sync::Notify,
     pub(super) next_dirty_seq: AtomicU64,
+    /// Per-`(sync_root_id, rel_path)` async lock serializing slow disk materialization/copy/sync
+    /// work for the same staging path so `write_staging_lock` stays metadata-only and unrelated
+    /// files never serialize on each other's disk copies or hashing.
+    pub(super) staging_key_locks: Mutex<StagingKeyLockMap>,
     pub(super) write_staging_lock: AsyncMutex<()>,
     pub(super) migration_lock: Arc<RwLock<()>>,
     /// Per-`box_file_id` async lock serializing `send_move_of_edit` calls so concurrent rename/flush
@@ -118,6 +124,7 @@ impl HydrationCacheManager {
             active_uploads: Mutex::new(ActiveUploads::default()),
             upload_done_notify: tokio::sync::Notify::new(),
             next_dirty_seq: AtomicU64::new(1),
+            staging_key_locks: Mutex::new(HashMap::new()),
             write_staging_lock: AsyncMutex::new(()),
             migration_lock: Arc::new(RwLock::new(())),
             edit_move_locks: Mutex::new(HashMap::new()),
@@ -142,6 +149,38 @@ impl HydrationCacheManager {
             .unwrap_or_else(|e| e.into_inner())
             .get(&sync_root_id)
             .and_then(Weak::upgrade)
+    }
+
+    pub(super) fn staging_key_lock(
+        &self,
+        sync_root_id: i64,
+        norm_rel: &str,
+    ) -> Arc<AsyncMutex<()>> {
+        let mut map = self
+            .staging_key_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() > 128 {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let key = (sync_root_id, norm_rel.to_string());
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let fresh = Arc::new(AsyncMutex::new(()));
+        map.insert(key, Arc::downgrade(&fresh));
+        fresh
+    }
+
+    pub(super) async fn run_store<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&StateStore) -> Result<T, crate::db::DbError> + Send + 'static,
+    ) -> Result<T, HydrationError> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || f(&store))
+            .await
+            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))?
+            .map_err(HydrationError::Db)
     }
 
     pub(super) fn edit_move_lock(&self, box_file_id: &str) -> Arc<AsyncMutex<()>> {

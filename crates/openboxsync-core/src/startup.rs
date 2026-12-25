@@ -739,30 +739,31 @@ fn open_for_attributes(path: &Path) -> io::Result<fs::File> {
     writable.or_else(|_| fs::File::open(path))
 }
 
-/// Returns once everything in `path` has reached the disk.
+/// Returns once everything in `path` (files and directory entries) has reached the disk.
+///
+/// Uses scoped file + directory `fsync` rather than Linux `syncfs()`, which would stall the
+/// entire host filesystem flushing unrelated dirty pages.
 pub(crate) fn sync_tree(path: &Path) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let file = fs::File::open(path)?;
-        // SAFETY: the descriptor belongs to `file`, which lives until the call returns.
-        match unsafe { libc::syncfs(file.as_raw_fd()) } {
-            0 => Ok(()),
-            _ => Err(io::Error::last_os_error()),
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let meta = fs::symlink_metadata(path)?;
+    fn sync_tree_inner(path: &Path) -> io::Result<()> {
+        let os_path = to_os_fs_path(path);
+        let meta = fs::symlink_metadata(&os_path)?;
         if meta.is_dir() {
-            for entry in fs::read_dir(path)? {
-                sync_tree(&entry?.path())?;
+            for entry in fs::read_dir(&os_path)? {
+                sync_tree_inner(&entry?.path())?;
             }
+            crate::platform::sync_dir(&os_path);
         } else if meta.is_file() {
-            open_for_attributes(path)?.sync_all()?;
+            open_for_attributes(&os_path)?.sync_all()?;
         }
         Ok(())
     }
+    sync_tree_inner(path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            crate::platform::sync_dir(&to_os_fs_path(parent));
+        }
+    }
+    Ok(())
 }
 
 fn copy_symlink(src: &Path, meta: &fs::Metadata, dst: &Path) -> io::Result<()> {
@@ -1000,8 +1001,26 @@ pub fn fuse_connections_at(mountpoint: &Path) -> Vec<FuseConnection> {
 pub fn release_online_folders_of_killed_run(paths: &AppPaths) {
     // A database that cannot be read is dealt with when it is opened.
     let dirs = StateStore::peek_online_only_dirs(&paths.db_path()).unwrap_or_default();
-    for connection in dirs.iter().flat_map(|dir| fuse_connections_at(dir)) {
-        let _ = connection.abort();
+    if dirs.is_empty() {
+        return;
+    }
+    // Parse `/proc/self/mountinfo` ONCE across all online-only roots instead of once per root.
+    let mounts = openboxsync_fuse_mounts();
+    if mounts.is_empty() {
+        return;
+    }
+    let mount_points: Vec<PathBuf> = mounts.iter().map(|(_, at)| at.clone()).collect();
+    let mut aborted_minors: HashSet<u32> = HashSet::new();
+    for dir in &dirs {
+        let lexical = normalize_lexical_path(dir);
+        let resolved = resolve_existing_prefix_with_fuse_mounts(dir, &mount_points);
+        for &(minor, ref at) in &mounts {
+            if (*at == lexical || *at == resolved) && aborted_minors.insert(minor) {
+                if let Ok(connection) = FuseConnection::open(minor) {
+                    let _ = connection.abort();
+                }
+            }
+        }
     }
 }
 
@@ -1183,7 +1202,13 @@ fn forget_files_of_previous_dir(
         // Box like any unknown file instead of replacing what is there.
         SyncMode::ActiveTwoWay | SyncMode::LowFreqClone => {
             let unproven = store.tracked_box_ids_where(root.id, |item| {
-                !is_as_recorded(item, &dir.join(&item.rel_path))
+                !is_recorded_meta_unchanged(
+                    item.item_type,
+                    item.sync_state,
+                    item.local_mtime_ns,
+                    item.size,
+                    &dir.join(&item.rel_path),
+                )
             })?;
             store.forget_items_and_sync_anew(root.id, &unproven)?;
         }
@@ -1208,17 +1233,33 @@ fn forget_files_of_previous_dir(
 
 /// Whether `path` still holds what the program last recorded for `item`.
 pub fn is_as_recorded(item: &TrackedItem, path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    is_recorded_meta_unchanged(
+        item.item_type,
+        item.sync_state,
+        item.local_mtime_ns,
+        item.size,
+        path,
+    )
+}
+
+fn is_recorded_meta_unchanged(
+    item_type: ItemType,
+    sync_state: SyncState,
+    local_mtime_ns: Option<i64>,
+    size: i64,
+    path: &Path,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(to_os_fs_path(path)) else {
         return false;
     };
-    if item.item_type == ItemType::Folder {
+    if item_type == ItemType::Folder {
         return meta.is_dir();
     }
     // The user is still to choose between the two versions, whichever they are.
-    let awaits_choice = item.sync_state == SyncState::ConflictPendingUser;
-    let unchanged = item.local_mtime_ns.is_some()
-        && item.local_mtime_ns == metadata_mtime_ns(&meta)
-        && item.size == meta.len() as i64;
+    let awaits_choice = sync_state == SyncState::ConflictPendingUser;
+    let unchanged = local_mtime_ns.is_some()
+        && local_mtime_ns == metadata_mtime_ns(&meta)
+        && size == meta.len() as i64;
     meta.is_file() && (awaits_choice || unchanged)
 }
 

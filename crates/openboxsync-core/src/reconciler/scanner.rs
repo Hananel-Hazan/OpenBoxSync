@@ -4,6 +4,7 @@ use crate::platform::is_lack_of_resources;
 use crate::safe_namemap::{
     encode_safe_box_name, is_reserved_namemap_filename, IncompatibleNamePolicy,
 };
+use std::borrow::Cow;
 
 /// Filename compatibility configuration passed into local disk scanners.
 ///
@@ -35,12 +36,39 @@ impl LocalScanNameConfig {
     }
 }
 
+/// Scan-time environment passed to local directory scanners, keeping transient mount state
+/// (`missing_disks`) cleanly separate from pure [`IgnoreFilter`] rules.
+#[derive(Clone, Copy)]
+pub struct ScanContext<'a> {
+    pub ignore: &'a IgnoreFilter,
+    pub missing_disks: &'a [String],
+}
+
+impl<'a> ScanContext<'a> {
+    #[inline]
+    pub const fn new(ignore: &'a IgnoreFilter, missing_disks: &'a [String]) -> Self {
+        Self {
+            ignore,
+            missing_disks,
+        }
+    }
+
+    #[inline]
+    pub const fn ignore_only(ignore: &'a IgnoreFilter) -> Self {
+        Self {
+            ignore,
+            missing_disks: &[],
+        }
+    }
+}
+
 /// Shared lookup closures and policy flags threaded through local directory scanners.
 pub(super) struct LocalScanPolicy<'a, T, R> {
     pub(super) is_tracked: &'a T,
     pub(super) existing_remote_name: &'a R,
     pub(super) name_cfg: LocalScanNameConfig,
     pub(super) trust_posix_inodes: bool,
+    pub(super) missing_disks: &'a [String],
 }
 
 impl<T, R> Clone for LocalScanPolicy<'_, T, R> {
@@ -77,6 +105,23 @@ pub fn scan_local_tree(
     Ok(scan_local_tree_checked(root_dir, base_ignore, None, true)?.entries)
 }
 
+/// Scans a local sync root directory with sibling case-only collision reporting, explicit
+/// missing-disk awareness, and optional tracked-item preference + POSIX-inode policy.
+pub fn scan_local_tree_checked_with_context(
+    root_dir: &Path,
+    ctx: ScanContext<'_>,
+    tracked_rel_paths: Option<&HashSet<String>>,
+    trust_posix_inodes: bool,
+) -> Result<LocalScanOutput, ReconcileError> {
+    scan_local_subtree_checked_with_context(
+        root_dir,
+        "",
+        ctx,
+        tracked_rel_paths,
+        trust_posix_inodes,
+    )
+}
+
 /// Scans a local sync root directory with sibling case-only collision reporting and optional
 /// tracked-item preference + POSIX-inode policy.
 pub fn scan_local_tree_checked(
@@ -85,10 +130,9 @@ pub fn scan_local_tree_checked(
     tracked_rel_paths: Option<&HashSet<String>>,
     trust_posix_inodes: bool,
 ) -> Result<LocalScanOutput, ReconcileError> {
-    scan_local_subtree_checked(
+    scan_local_tree_checked_with_context(
         root_dir,
-        "",
-        base_ignore,
+        ScanContext::ignore_only(base_ignore),
         tracked_rel_paths,
         trust_posix_inodes,
     )
@@ -104,6 +148,25 @@ pub fn scan_local_subtree(
     Ok(scan_local_subtree_checked(root_dir, start_rel, base_ignore, None, true)?.entries)
 }
 
+/// Scans a single relative subtree with explicit missing-disk context.
+pub fn scan_local_subtree_checked_with_context(
+    root_dir: &Path,
+    start_rel: &str,
+    ctx: ScanContext<'_>,
+    tracked_rel_paths: Option<&HashSet<String>>,
+    trust_posix_inodes: bool,
+) -> Result<LocalScanOutput, ReconcileError> {
+    scan_local_subtree_checked_with_context_and_progress(
+        root_dir,
+        start_rel,
+        ctx,
+        tracked_rel_paths,
+        trust_posix_inodes,
+        None,
+        |_| {},
+    )
+}
+
 /// Scans a single relative subtree (`""` for whole root, a folder rel_path, or a file rel_path),
 /// detecting sibling case-only filename collisions so case-colliding newcomers are skipped before upload.
 pub fn scan_local_subtree_checked(
@@ -113,14 +176,12 @@ pub fn scan_local_subtree_checked(
     tracked_rel_paths: Option<&HashSet<String>>,
     trust_posix_inodes: bool,
 ) -> Result<LocalScanOutput, ReconcileError> {
-    scan_local_subtree_checked_with_progress(
+    scan_local_subtree_checked_with_context(
         root_dir,
         start_rel,
-        base_ignore,
+        ScanContext::ignore_only(base_ignore),
         tracked_rel_paths,
         trust_posix_inodes,
-        None,
-        |_| {},
     )
 }
 
@@ -137,6 +198,31 @@ pub(crate) fn scan_local_subtree_checked_with_progress<F>(
 where
     F: FnMut(LocalScanProgress) + Send,
 {
+    scan_local_subtree_checked_with_context_and_progress(
+        root_dir,
+        start_rel,
+        ScanContext::ignore_only(base_ignore),
+        tracked_rel_paths,
+        trust_posix_inodes,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Scans a single relative subtree with explicit missing-disk context, cooperative cancellation,
+/// and live directory progress.
+pub(crate) fn scan_local_subtree_checked_with_context_and_progress<F>(
+    root_dir: &Path,
+    start_rel: &str,
+    ctx: ScanContext<'_>,
+    tracked_rel_paths: Option<&HashSet<String>>,
+    trust_posix_inodes: bool,
+    cancel: Option<&CancelSignal>,
+    on_progress: F,
+) -> Result<LocalScanOutput, ReconcileError>
+where
+    F: FnMut(LocalScanProgress) + Send,
+{
     let is_tracked = |rel: &str| tracked_rel_paths.is_some_and(|set| set.contains(rel));
     let no_remote = |_: &str| None;
     let policy = LocalScanPolicy {
@@ -144,19 +230,29 @@ where
         existing_remote_name: &no_remote,
         name_cfg: LocalScanNameConfig::skip_default(),
         trust_posix_inodes,
+        missing_disks: ctx.missing_disks,
     };
     scan_local_subtree_checked_with_policy_and_lookup_and_progress(
         root_dir,
         start_rel,
-        base_ignore,
+        ctx.ignore,
         policy,
         cancel,
         on_progress,
     )
 }
 
+struct PendingScanDir {
+    dir_path: PathBuf,
+    dir_rel: String,
+    dir_ignore: Arc<IgnoreFilter>,
+    /// Present when this directory's snapshot was deferred until its own single `read_dir`
+    /// verifies it is not an auto-detected environment or cache directory.
+    deferred_snap: Option<LocalSnapshotEntry>,
+}
+
 struct ParallelScanContext<'a, F> {
-    initial_dirs: Vec<(PathBuf, String, Arc<IgnoreFilter>)>,
+    initial_dirs: Vec<PendingScanDir>,
     initial_dirs_scanned: usize,
     initial_entries_len: usize,
     initial_total_bytes: u64,
@@ -186,7 +282,7 @@ where
         .clamp(2, 4)
         .min(ctx.initial_dirs.len());
     struct ParallelScanQueue {
-        pending: VecDeque<(PathBuf, String, Arc<IgnoreFilter>)>,
+        pending: VecDeque<PendingScanDir>,
         active_workers: usize,
         aborted: bool,
     }
@@ -260,7 +356,13 @@ where
                                 q = cv_ref.wait(q).unwrap_or_else(|e| e.into_inner());
                             }
                         };
-                        let Some((dir_path, dir_rel, dir_ignore)) = work else {
+                        let Some(PendingScanDir {
+                            dir_path,
+                            dir_rel,
+                            dir_ignore,
+                            deferred_snap,
+                        }) = work
+                        else {
                             break;
                         };
                         let mut active_guard = ActiveWorkerGuard {
@@ -268,34 +370,63 @@ where
                             cv: cv_ref,
                             armed: true,
                         };
+                        let check_self_as_env = deferred_snap.is_some();
                         let scan_res = read_and_filter_dir_children_with_boxignore_policy_lookup(
-                            &dir_path, &dir_rel, dir_ignore, policy,
+                            &dir_path,
+                            &dir_rel,
+                            dir_ignore,
+                            policy,
+                            check_self_as_env,
+                            DirEnvCheckMode::DeferToChildVisit,
                         );
                         match scan_res {
-                            Ok((eff_ignore, batch)) => {
+                            Ok(ReadDirBatchOutcome::SkippedEnv) => {
+                                let mut q = q_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                q.active_workers = q.active_workers.saturating_sub(1);
+                                active_guard.armed = false;
+                                if q.pending.is_empty() && q.active_workers == 0 {
+                                    cv_ref.notify_all();
+                                }
+                            }
+                            Ok(ReadDirBatchOutcome::Scanned(eff_ignore, batch)) => {
                                 out.collisions.extend(batch.collisions);
                                 out.invalid_names.extend(batch.invalid_names);
                                 out.unreadable.extend(batch.unreadable);
                                 let mut new_dirs = Vec::new();
                                 let mut added_entries = 0usize;
                                 let mut added_bytes = 0u64;
-                                for (full_path, snap) in batch.kept {
-                                    let is_dir = snap.item_type == ItemType::Folder;
-                                    if !is_dir {
-                                        added_bytes = added_bytes.saturating_add(snap.size);
-                                    }
-                                    if is_dir {
-                                        let rel_path = snap.rel_path.clone();
-                                        out.entries.push(snap);
-                                        new_dirs.push((
-                                            full_path,
-                                            rel_path,
-                                            Arc::clone(&eff_ignore),
-                                        ));
-                                    } else {
-                                        out.entries.push(snap);
-                                    }
+                                if let Some(self_snap) = deferred_snap {
+                                    out.entries.push(self_snap);
                                     added_entries += 1;
+                                }
+                                let defer_child_dirs = eff_ignore.skips_detected_envs();
+                                for snap in batch.kept {
+                                    let is_dir = snap.item_type == ItemType::Folder;
+                                    if is_dir {
+                                        let child_path = dir_path.join(&snap.name);
+                                        let rel_path = snap.rel_path.clone();
+                                        if defer_child_dirs {
+                                            new_dirs.push(PendingScanDir {
+                                                dir_path: child_path,
+                                                dir_rel: rel_path,
+                                                dir_ignore: Arc::clone(&eff_ignore),
+                                                deferred_snap: Some(snap),
+                                            });
+                                        } else {
+                                            out.entries.push(snap);
+                                            added_entries += 1;
+                                            new_dirs.push(PendingScanDir {
+                                                dir_path: child_path,
+                                                dir_rel: rel_path,
+                                                dir_ignore: Arc::clone(&eff_ignore),
+                                                deferred_snap: None,
+                                            });
+                                        }
+                                    } else {
+                                        added_bytes = added_bytes.saturating_add(snap.size);
+                                        out.entries.push(snap);
+                                        added_entries += 1;
+                                    }
                                 }
                                 {
                                     let mut q = q_ref.lock().unwrap_or_else(|e| e.into_inner());
@@ -399,26 +530,27 @@ where
     let mut case_collisions = Vec::new();
     let mut invalid_names = Vec::new();
     let mut unreadable_prefixes = Vec::new();
-    let mut stack: Vec<(PathBuf, String, Arc<IgnoreFilter>)> = Vec::new();
+    let mut stack: Vec<PendingScanDir> = Vec::new();
     let mut dirs_scanned = 0usize;
     let mut total_bytes = 0u64;
 
     if norm_start.is_empty() {
-        stack.push((
-            root_dir.to_path_buf(),
-            String::new(),
-            Arc::new(base_ignore.clone()),
-        ));
+        stack.push(PendingScanDir {
+            dir_path: root_dir.to_path_buf(),
+            dir_rel: String::new(),
+            dir_ignore: Arc::new(base_ignore.clone()),
+            deferred_snap: None,
+        });
     } else {
         let start_ignore = ignore_for_rel_prefix(root_dir, &norm_start, base_ignore);
         if start_ignore.matches_builtin_or_db_exclusion_local(&norm_start) {
             return Ok(LocalScanOutput::default());
         }
         let out_of_sight = LocalScanOutput {
-            unreadable_prefixes: missing_disks_around(base_ignore, &norm_start),
+            unreadable_prefixes: missing_disks_around(policy.missing_disks, &norm_start),
             ..Default::default()
         };
-        if is_on_missing_disk(base_ignore, &norm_start) {
+        if is_on_missing_disk(policy.missing_disks, &norm_start) {
             return Ok(out_of_sight);
         }
         let full_start = rel_path_to_local_path(root_dir, &norm_start);
@@ -517,44 +649,80 @@ where
         });
 
         if is_dir {
-            stack.push((full_start, norm_start, Arc::new(start_ignore)));
+            stack.push(PendingScanDir {
+                dir_path: full_start,
+                dir_rel: norm_start,
+                dir_ignore: Arc::new(start_ignore),
+                deferred_snap: None,
+            });
         }
     }
 
     // Expand the initial directory inline first so tiny 1-dir scans avoid spawning worker threads;
     // once multiple subdirectories are queued, fan out gently across 2..=4 scoped OS threads to
     // accelerate metadata walks on NVMe/RAID volumes while keeping peak CPU and memory tiny.
-    if let Some((dir_path, dir_rel, dir_ignore)) = stack.pop() {
+    if let Some(PendingScanDir {
+        dir_path,
+        dir_rel,
+        dir_ignore,
+        deferred_snap,
+    }) = stack.pop()
+    {
         if cancel.is_some_and(CancelSignal::is_cancelled) {
             return Err(ReconcileError::Cancelled);
         }
-        let (eff_ignore, batch) = read_and_filter_dir_children_with_boxignore_policy_lookup(
-            &dir_path, &dir_rel, dir_ignore, policy,
-        )?;
-        case_collisions.extend(batch.collisions);
-        invalid_names.extend(batch.invalid_names);
-        unreadable_prefixes.extend(batch.unreadable);
+        if let ReadDirBatchOutcome::Scanned(eff_ignore, batch) =
+            read_and_filter_dir_children_with_boxignore_policy_lookup(
+                &dir_path,
+                &dir_rel,
+                dir_ignore,
+                policy,
+                deferred_snap.is_some(),
+                DirEnvCheckMode::DeferToChildVisit,
+            )?
+        {
+            if let Some(self_snap) = deferred_snap {
+                entries.push(self_snap);
+            }
+            case_collisions.extend(batch.collisions);
+            invalid_names.extend(batch.invalid_names);
+            unreadable_prefixes.extend(batch.unreadable);
 
-        for (full_path, snap) in batch.kept {
-            let is_dir = snap.item_type == ItemType::Folder;
-            if !is_dir {
-                total_bytes = total_bytes.saturating_add(snap.size);
+            let defer_child_dirs = eff_ignore.skips_detected_envs();
+            for snap in batch.kept {
+                let is_dir = snap.item_type == ItemType::Folder;
+                if is_dir {
+                    let child_path = dir_path.join(&snap.name);
+                    let rel_path = snap.rel_path.clone();
+                    if defer_child_dirs {
+                        stack.push(PendingScanDir {
+                            dir_path: child_path,
+                            dir_rel: rel_path,
+                            dir_ignore: Arc::clone(&eff_ignore),
+                            deferred_snap: Some(snap),
+                        });
+                    } else {
+                        entries.push(snap);
+                        stack.push(PendingScanDir {
+                            dir_path: child_path,
+                            dir_rel: rel_path,
+                            dir_ignore: Arc::clone(&eff_ignore),
+                            deferred_snap: None,
+                        });
+                    }
+                } else {
+                    total_bytes = total_bytes.saturating_add(snap.size);
+                    entries.push(snap);
+                }
             }
-            if is_dir {
-                let rel_path = snap.rel_path.clone();
-                entries.push(snap);
-                stack.push((full_path, rel_path, Arc::clone(&eff_ignore)));
-            } else {
-                entries.push(snap);
-            }
+            dirs_scanned += 1;
+            on_progress(LocalScanProgress {
+                dirs_scanned,
+                entries_found: entries.len(),
+                total_bytes,
+                current_path: (!dir_rel.is_empty()).then_some(dir_rel),
+            });
         }
-        dirs_scanned += 1;
-        on_progress(LocalScanProgress {
-            dirs_scanned,
-            entries_found: entries.len(),
-            total_bytes,
-            current_path: (!dir_rel.is_empty()).then_some(dir_rel),
-        });
     }
 
     if stack.len() >= 2 {
@@ -576,27 +744,59 @@ where
             unreadable_prefixes.extend(w.unreadable);
         }
     } else {
-        while let Some((dir_path, dir_rel, dir_ignore)) = stack.pop() {
+        while let Some(PendingScanDir {
+            dir_path,
+            dir_rel,
+            dir_ignore,
+            deferred_snap,
+        }) = stack.pop()
+        {
             if cancel.is_some_and(CancelSignal::is_cancelled) {
                 return Err(ReconcileError::Cancelled);
             }
-            let (eff_ignore, batch) = read_and_filter_dir_children_with_boxignore_policy_lookup(
-                &dir_path, &dir_rel, dir_ignore, policy,
-            )?;
+            let ReadDirBatchOutcome::Scanned(eff_ignore, batch) =
+                read_and_filter_dir_children_with_boxignore_policy_lookup(
+                    &dir_path,
+                    &dir_rel,
+                    dir_ignore,
+                    policy,
+                    deferred_snap.is_some(),
+                    DirEnvCheckMode::DeferToChildVisit,
+                )?
+            else {
+                continue;
+            };
+            if let Some(self_snap) = deferred_snap {
+                entries.push(self_snap);
+            }
             case_collisions.extend(batch.collisions);
             invalid_names.extend(batch.invalid_names);
             unreadable_prefixes.extend(batch.unreadable);
 
-            for (full_path, snap) in batch.kept {
+            let defer_child_dirs = eff_ignore.skips_detected_envs();
+            for snap in batch.kept {
                 let is_dir = snap.item_type == ItemType::Folder;
-                if !is_dir {
-                    total_bytes = total_bytes.saturating_add(snap.size);
-                }
                 if is_dir {
+                    let child_path = dir_path.join(&snap.name);
                     let rel_path = snap.rel_path.clone();
-                    entries.push(snap);
-                    stack.push((full_path, rel_path, Arc::clone(&eff_ignore)));
+                    if defer_child_dirs {
+                        stack.push(PendingScanDir {
+                            dir_path: child_path,
+                            dir_rel: rel_path,
+                            dir_ignore: Arc::clone(&eff_ignore),
+                            deferred_snap: Some(snap),
+                        });
+                    } else {
+                        entries.push(snap);
+                        stack.push(PendingScanDir {
+                            dir_path: child_path,
+                            dir_rel: rel_path,
+                            dir_ignore: Arc::clone(&eff_ignore),
+                            deferred_snap: None,
+                        });
+                    }
                 } else {
+                    total_bytes = total_bytes.saturating_add(snap.size);
                     entries.push(snap);
                 }
             }
@@ -626,6 +826,30 @@ where
 
 /// Non-recursively scans only the immediate children of `dir_rel` inside `root_dir`,
 /// detecting and skipping sibling case-only filename collision newcomers.
+pub(super) fn scan_local_direct_children_checked_with_context(
+    root_dir: &Path,
+    dir_rel: &str,
+    ctx: ScanContext<'_>,
+    tracked_rel_paths: Option<&HashSet<String>>,
+    trust_posix_inodes: bool,
+) -> Result<LocalScanOutput, ReconcileError> {
+    let lookup = |rel: &str| tracked_rel_paths.is_some_and(|set| set.contains(rel));
+    let no_remote = |_: &str| None;
+    let policy = LocalScanPolicy {
+        is_tracked: &lookup,
+        existing_remote_name: &no_remote,
+        name_cfg: LocalScanNameConfig::skip_default(),
+        trust_posix_inodes,
+        missing_disks: ctx.missing_disks,
+    };
+    scan_local_direct_children_checked_with_policy_lookup(root_dir, dir_rel, ctx.ignore, policy)
+        .map(|(_, out)| out)
+}
+
+/// Non-recursively scans only the immediate children of `dir_rel` inside `root_dir`,
+/// detecting and skipping sibling case-only filename collision newcomers.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn scan_local_direct_children_checked(
     root_dir: &Path,
     dir_rel: &str,
@@ -633,42 +857,16 @@ pub(super) fn scan_local_direct_children_checked(
     tracked_rel_paths: Option<&HashSet<String>>,
     trust_posix_inodes: bool,
 ) -> Result<LocalScanOutput, ReconcileError> {
-    let lookup = |rel: &str| tracked_rel_paths.is_some_and(|set| set.contains(rel));
-    scan_local_direct_children_checked_with_lookup(
+    scan_local_direct_children_checked_with_context(
         root_dir,
         dir_rel,
-        base_ignore,
-        &lookup,
+        ScanContext::ignore_only(base_ignore),
+        tracked_rel_paths,
         trust_posix_inodes,
     )
-    .map(|(_, out)| out)
 }
 
-/// Non-recursively scans immediate children of `dir_rel` using zero-extra-syscall `.boxignore`
-/// detection and a lazy `is_tracked` callback (invoked ONLY when two siblings collide in letter
-/// case, avoiding preloading 1M+ tracked paths into a `HashSet`). Returns the effective
-/// directory `IgnoreFilter` alongside the scan output.
-pub(super) fn scan_local_direct_children_checked_with_lookup<F>(
-    root_dir: &Path,
-    dir_rel: &str,
-    base_ignore: &IgnoreFilter,
-    is_tracked: &F,
-    trust_posix_inodes: bool,
-) -> Result<(Arc<IgnoreFilter>, LocalScanOutput), ReconcileError>
-where
-    F: Fn(&str) -> bool,
-{
-    let no_remote = |_: &str| None;
-    let policy = LocalScanPolicy {
-        is_tracked,
-        existing_remote_name: &no_remote,
-        name_cfg: LocalScanNameConfig::skip_default(),
-        trust_posix_inodes,
-    };
-    scan_local_direct_children_checked_with_policy_lookup(root_dir, dir_rel, base_ignore, policy)
-}
-
-/// Policy-aware variant of [`scan_local_direct_children_checked_with_lookup`].
+/// Policy-aware variant of direct-children local scanning.
 pub(super) fn scan_local_direct_children_checked_with_policy_lookup<F, R>(
     root_dir: &Path,
     dir_rel: &str,
@@ -708,13 +906,19 @@ where
         rel_path_to_local_path(root_dir, norm_dir)
     };
 
-    let (eff_ignore, mut batch) = read_and_filter_dir_children_with_boxignore_policy_lookup(
-        &dir_path,
-        norm_dir,
-        parent_ignore,
-        policy,
-    )?;
-    let mut entries: Vec<LocalSnapshotEntry> = batch.kept.into_iter().map(|(_, s)| s).collect();
+    let ReadDirBatchOutcome::Scanned(eff_ignore, mut batch) =
+        read_and_filter_dir_children_with_boxignore_policy_lookup(
+            &dir_path,
+            norm_dir,
+            parent_ignore,
+            policy,
+            false,
+            DirEnvCheckMode::InlineChildFolders,
+        )?
+    else {
+        unreachable!("check_self_as_env is false");
+    };
+    let mut entries = batch.kept;
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     batch
         .collisions
@@ -741,7 +945,7 @@ where
 /// and flat-root trees). Exits in milliseconds once `threshold` is reached.
 pub(super) fn probe_backup_top_level_units(
     root_dir: &Path,
-    base_ignore: &IgnoreFilter,
+    ctx: ScanContext<'_>,
     name_cfg: LocalScanNameConfig,
     trust_posix_inodes: bool,
     threshold: usize,
@@ -752,6 +956,7 @@ pub(super) fn probe_backup_top_level_units(
     if has_existing_ckpt_or_large_baseline {
         return Ok(true);
     }
+    let base_ignore = ctx.ignore;
     let no_tracked = |_: &str| false;
     let no_remote = |_: &str| None;
     let (_, direct) = scan_local_direct_children_checked_with_policy_lookup(
@@ -763,6 +968,7 @@ pub(super) fn probe_backup_top_level_units(
             existing_remote_name: &no_remote,
             name_cfg,
             trust_posix_inodes,
+            missing_disks: ctx.missing_disks,
         },
     )?;
     let mut counted = direct.entries.len();
@@ -781,17 +987,18 @@ pub(super) fn probe_backup_top_level_units(
 
     let allow_invalid_names =
         name_cfg.policy.is_safe_map() || name_cfg.preserve_tracked_invalid_names;
-    let mut queue: VecDeque<(PathBuf, String, Arc<IgnoreFilter>)> = top_dirs
+    let mut queue: VecDeque<(PathBuf, String, Arc<IgnoreFilter>, bool)> = top_dirs
         .into_iter()
         .map(|d| {
             (
                 rel_path_to_local_path(root_dir, &d),
                 d,
                 Arc::new(base_ignore.clone()),
+                false,
             )
         })
         .collect();
-    while let Some((dir_path, dir_rel, mut dir_ignore)) = queue.pop_front() {
+    while let Some((dir_path, dir_rel, mut dir_ignore, check_self_as_env)) = queue.pop_front() {
         check_cancelled(cancel)?;
         let Ok(read_dir) = fs::read_dir(to_os_fs_path(&dir_path)) else {
             continue;
@@ -804,6 +1011,21 @@ pub(super) fn probe_backup_top_level_units(
             }
             raw_entries.push(entry);
         }
+        if check_self_as_env && dir_ignore.skips_detected_envs() {
+            let dir_name = dir_rel.rsplit('/').next().unwrap_or(&dir_rel);
+            if dir_ignore.is_skipped_env_with_dir_entries(
+                &dir_rel,
+                dir_name,
+                &dir_path,
+                &raw_entries,
+            ) {
+                continue;
+            }
+            counted += 1;
+            if counted >= threshold {
+                return Ok(true);
+            }
+        }
         if saw_boxignore {
             if let Ok(content) =
                 fs::read_to_string(to_os_fs_path(&dir_path.join(BOXIGNORE_FILENAME)))
@@ -811,6 +1033,7 @@ pub(super) fn probe_backup_top_level_units(
                 Arc::make_mut(&mut dir_ignore).add_boxignore_file(&dir_rel, &content);
             }
         }
+        let defer_child_env = dir_ignore.skips_detected_envs();
         for entry in raw_entries {
             let file_name_os = entry.file_name();
             let Some(name) = file_name_os.to_str() else {
@@ -820,7 +1043,7 @@ pub(super) fn probe_backup_top_level_units(
                 continue;
             }
             let rel = format!("{dir_rel}/{name}");
-            if dir_ignore.matches_builtin_or_db_exclusion_local(&rel) {
+            if dir_ignore.matches_fast_unconditional_direct_child(&rel, name) {
                 continue;
             }
             let Ok(ft) = entry.file_type() else {
@@ -833,20 +1056,19 @@ pub(super) fn probe_backup_top_level_units(
             if !is_dir && !ft.is_file() {
                 continue;
             }
-            let entry_path = entry.path();
-            if if is_dir {
-                dir_ignore.should_ignore_local_dir_on_disk(&rel, &entry_path)
-            } else {
-                dir_ignore.should_ignore_local(&rel, false)
-            } {
+            if dir_ignore.should_ignore_direct_child(&rel, name, is_dir) {
                 continue;
             }
-            counted += 1;
-            if counted >= threshold {
-                return Ok(true);
-            }
-            if is_dir {
-                queue.push_back((entry_path, rel, Arc::clone(&dir_ignore)));
+            if is_dir && defer_child_env {
+                queue.push_back((dir_path.join(name), rel, Arc::clone(&dir_ignore), true));
+            } else {
+                counted += 1;
+                if counted >= threshold {
+                    return Ok(true);
+                }
+                if is_dir {
+                    queue.push_back((dir_path.join(name), rel, Arc::clone(&dir_ignore), false));
+                }
             }
         }
     }
@@ -899,10 +1121,10 @@ pub(super) fn probe_subtree_exceeds_limit_with_parent_ignore(
     let allow_invalid_names =
         name_cfg.policy.is_safe_map() || name_cfg.preserve_tracked_invalid_names;
     let mut counted = 0usize;
-    let mut queue: VecDeque<(PathBuf, String, Arc<IgnoreFilter>)> = VecDeque::new();
-    queue.push_back((start_path, norm_start.to_string(), start_ignore));
+    let mut queue: VecDeque<(PathBuf, String, Arc<IgnoreFilter>, bool)> = VecDeque::new();
+    queue.push_back((start_path, norm_start.to_string(), start_ignore, false));
 
-    while let Some((dir_path, dir_rel, mut dir_ignore)) = queue.pop_front() {
+    while let Some((dir_path, dir_rel, mut dir_ignore, check_self_as_env)) = queue.pop_front() {
         check_cancelled(cancel)?;
         let Ok(read_dir) = fs::read_dir(to_os_fs_path(&dir_path)) else {
             continue;
@@ -915,6 +1137,21 @@ pub(super) fn probe_subtree_exceeds_limit_with_parent_ignore(
             }
             raw_entries.push(entry);
         }
+        if check_self_as_env && dir_ignore.skips_detected_envs() {
+            let dir_name = dir_rel.rsplit('/').next().unwrap_or(&dir_rel);
+            if dir_ignore.is_skipped_env_with_dir_entries(
+                &dir_rel,
+                dir_name,
+                &dir_path,
+                &raw_entries,
+            ) {
+                continue;
+            }
+            counted += 1;
+            if counted > limit {
+                return Ok(true);
+            }
+        }
         if saw_boxignore {
             if let Ok(content) =
                 fs::read_to_string(to_os_fs_path(&dir_path.join(BOXIGNORE_FILENAME)))
@@ -922,6 +1159,7 @@ pub(super) fn probe_subtree_exceeds_limit_with_parent_ignore(
                 Arc::make_mut(&mut dir_ignore).add_boxignore_file(&dir_rel, &content);
             }
         }
+        let defer_child_env = dir_ignore.skips_detected_envs();
         for entry in raw_entries {
             let file_name_os = entry.file_name();
             let Some(name) = file_name_os.to_str() else {
@@ -935,7 +1173,7 @@ pub(super) fn probe_subtree_exceeds_limit_with_parent_ignore(
             } else {
                 format!("{dir_rel}/{name}")
             };
-            if dir_ignore.matches_builtin_or_db_exclusion_local(&rel) {
+            if dir_ignore.matches_fast_unconditional_direct_child(&rel, name) {
                 continue;
             }
             let Ok(ft) = entry.file_type() else {
@@ -948,20 +1186,19 @@ pub(super) fn probe_subtree_exceeds_limit_with_parent_ignore(
             if !is_dir && !ft.is_file() {
                 continue;
             }
-            let entry_path = entry.path();
-            if if is_dir {
-                dir_ignore.should_ignore_local_dir_on_disk(&rel, &entry_path)
-            } else {
-                dir_ignore.should_ignore_local(&rel, false)
-            } {
+            if dir_ignore.should_ignore_direct_child(&rel, name, is_dir) {
                 continue;
             }
-            counted += 1;
-            if counted > limit {
-                return Ok(true);
-            }
-            if is_dir {
-                queue.push_back((entry_path, rel, Arc::clone(&dir_ignore)));
+            if is_dir && defer_child_env {
+                queue.push_back((dir_path.join(name), rel, Arc::clone(&dir_ignore), true));
+            } else {
+                counted += 1;
+                if counted > limit {
+                    return Ok(true);
+                }
+                if is_dir {
+                    queue.push_back((dir_path.join(name), rel, Arc::clone(&dir_ignore), false));
+                }
             }
         }
     }
@@ -998,10 +1235,10 @@ where
         return Ok(SubtreeProbeResult::Small(LocalScanOutput::default()));
     }
     let out_of_sight = LocalScanOutput {
-        unreadable_prefixes: missing_disks_around(&start_ignore, norm_start),
+        unreadable_prefixes: missing_disks_around(policy.missing_disks, norm_start),
         ..Default::default()
     };
-    if is_on_missing_disk(&start_ignore, norm_start) {
+    if is_on_missing_disk(policy.missing_disks, norm_start) {
         return Ok(SubtreeProbeResult::Small(out_of_sight));
     }
     let full_start = rel_path_to_local_path(root_dir, norm_start);
@@ -1048,25 +1285,72 @@ where
     let mut case_collisions = Vec::new();
     let mut invalid_names = Vec::new();
     let mut unreadable_prefixes = Vec::new();
-    let mut stack: Vec<(PathBuf, String, Arc<IgnoreFilter>)> =
-        vec![(full_start, norm_start.to_string(), start_ignore)];
+    let mut stack: Vec<PendingScanDir> = vec![PendingScanDir {
+        dir_path: full_start,
+        dir_rel: norm_start.to_string(),
+        dir_ignore: start_ignore,
+        deferred_snap: None,
+    }];
 
-    while let Some((dir_path, dir_rel, dir_ignore)) = stack.pop() {
+    while let Some(PendingScanDir {
+        dir_path,
+        dir_rel,
+        dir_ignore,
+        deferred_snap,
+    }) = stack.pop()
+    {
         check_cancelled(cancel)?;
-        let (child_ignore, batch) = read_and_filter_dir_children_with_boxignore_policy_lookup(
-            &dir_path, &dir_rel, dir_ignore, policy,
-        )?;
+        let ReadDirBatchOutcome::Scanned(child_ignore, batch) =
+            read_and_filter_dir_children_with_boxignore_policy_lookup(
+                &dir_path,
+                &dir_rel,
+                dir_ignore,
+                policy,
+                deferred_snap.is_some(),
+                DirEnvCheckMode::DeferToChildVisit,
+            )?
+        else {
+            continue;
+        };
+        if let Some(self_snap) = deferred_snap {
+            entries.push(self_snap);
+            if entries.len() > limit {
+                return Ok(SubtreeProbeResult::ExceedsLimit);
+            }
+        }
         case_collisions.extend(batch.collisions);
         invalid_names.extend(batch.invalid_names);
         unreadable_prefixes.extend(batch.unreadable);
-        if entries.len().saturating_add(batch.kept.len()) > limit {
-            return Ok(SubtreeProbeResult::ExceedsLimit);
-        }
-        for (child_path, snap) in batch.kept {
+        let defer_child_dirs = child_ignore.skips_detected_envs();
+        for snap in batch.kept {
             if snap.item_type == ItemType::Folder {
-                stack.push((child_path, snap.rel_path.clone(), Arc::clone(&child_ignore)));
+                let child_path = dir_path.join(&snap.name);
+                let child_rel = snap.rel_path.clone();
+                if defer_child_dirs {
+                    stack.push(PendingScanDir {
+                        dir_path: child_path,
+                        dir_rel: child_rel,
+                        dir_ignore: Arc::clone(&child_ignore),
+                        deferred_snap: Some(snap),
+                    });
+                } else {
+                    entries.push(snap);
+                    if entries.len() > limit {
+                        return Ok(SubtreeProbeResult::ExceedsLimit);
+                    }
+                    stack.push(PendingScanDir {
+                        dir_path: child_path,
+                        dir_rel: child_rel,
+                        dir_ignore: Arc::clone(&child_ignore),
+                        deferred_snap: None,
+                    });
+                }
+            } else {
+                entries.push(snap);
+                if entries.len() > limit {
+                    return Ok(SubtreeProbeResult::ExceedsLimit);
+                }
             }
-            entries.push(snap);
         }
     }
 
@@ -1083,14 +1367,22 @@ where
     }))
 }
 
-pub(super) struct RawDirChild {
-    pub(super) full_path: PathBuf,
-    pub(super) snap: LocalSnapshotEntry,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirEnvCheckMode {
+    /// Non-recursive scan: evaluate `is_skipped_env_on_disk` inline on child directories.
+    InlineChildFolders,
+    /// Recursive scan: defer env/cache marker checks to the child's single `read_dir` pass.
+    DeferToChildVisit,
+}
+
+enum ReadDirBatchOutcome {
+    SkippedEnv,
+    Scanned(Arc<IgnoreFilter>, FilteredDirBatch),
 }
 
 #[derive(Default)]
 pub(super) struct FilteredDirBatch {
-    pub(super) kept: Vec<(PathBuf, LocalSnapshotEntry)>,
+    pub(super) kept: Vec<LocalSnapshotEntry>,
     pub(super) collisions: Vec<CaseCollisionWarning>,
     pub(super) invalid_names: Vec<InvalidNameWarning>,
     pub(super) unreadable: Vec<String>,
@@ -1098,10 +1390,12 @@ pub(super) struct FilteredDirBatch {
 
 /// The disks missing at, above or below `dir_rel`: their files cannot be seen now, so nothing may be
 /// concluded about them.
-fn missing_disks_around(ignore: &IgnoreFilter, dir_rel: &str) -> Vec<String> {
+fn missing_disks_around(missing_disks: &[String], dir_rel: &str) -> Vec<String> {
+    if missing_disks.is_empty() {
+        return Vec::new();
+    }
     let is_root = dir_rel.is_empty();
-    ignore
-        .missing_disks
+    missing_disks
         .iter()
         .filter(|disk| {
             is_root || is_same_or_below(dir_rel, disk) || is_same_or_below(disk, dir_rel)
@@ -1110,20 +1404,25 @@ fn missing_disks_around(ignore: &IgnoreFilter, dir_rel: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_on_missing_disk(ignore: &IgnoreFilter, rel_path: &str) -> bool {
-    let mut missing = ignore.missing_disks.iter();
-    missing.any(|disk| is_same_or_below(rel_path, disk))
+#[inline]
+fn is_on_missing_disk(missing_disks: &[String], rel_path: &str) -> bool {
+    !missing_disks.is_empty()
+        && missing_disks
+            .iter()
+            .any(|disk| is_same_or_below(rel_path, disk))
 }
 
-/// Reads and filters a directory's immediate children while loading any nested `.boxignore`
-/// **only** when `.boxignore` actually appears in the `read_dir` entries (eliminating 188K+
-/// redundant `openat(ENOENT)` syscalls on directories without a `.boxignore` file).
-pub(super) fn read_and_filter_dir_children_with_boxignore_policy_lookup<F, R>(
+/// Reads and filters a directory's immediate children in ONE `fs::read_dir` call while loading any
+/// nested `.boxignore` only when present and checking environment/cache markers from the same
+/// directory listing (eliminating the second `read_dir` per directory).
+fn read_and_filter_dir_children_with_boxignore_policy_lookup<F, R>(
     dir_path: &Path,
     dir_rel: &str,
     mut dir_ignore: Arc<IgnoreFilter>,
     policy: LocalScanPolicy<'_, F, R>,
-) -> Result<(Arc<IgnoreFilter>, FilteredDirBatch), ReconcileError>
+    check_self_as_env: bool,
+    child_env_mode: DirEnvCheckMode,
+) -> Result<ReadDirBatchOutcome, ReconcileError>
 where
     F: Fn(&str) -> bool,
     R: Fn(&str) -> Option<String>,
@@ -1131,22 +1430,22 @@ where
     let dir_os_path = to_os_fs_path(dir_path);
     let is_root = dir_rel.is_empty();
     let out_of_sight = FilteredDirBatch {
-        unreadable: missing_disks_around(&dir_ignore, dir_rel),
+        unreadable: missing_disks_around(policy.missing_disks, dir_rel),
         ..Default::default()
     };
-    if is_on_missing_disk(&dir_ignore, dir_rel) {
-        return Ok((dir_ignore, out_of_sight));
+    if is_on_missing_disk(policy.missing_disks, dir_rel) {
+        return Ok(ReadDirBatchOutcome::Scanned(dir_ignore, out_of_sight));
     }
     let read_dir = match fs::read_dir(&dir_os_path) {
         Ok(rd) => rd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok((dir_ignore, out_of_sight));
+            return Ok(ReadDirBatchOutcome::Scanned(dir_ignore, out_of_sight));
         }
         Err(e) if !is_root && e.kind() == io::ErrorKind::NotADirectory => {
-            return Ok((dir_ignore, out_of_sight));
+            return Ok(ReadDirBatchOutcome::Scanned(dir_ignore, out_of_sight));
         }
         Err(e) if !is_root && !is_lack_of_resources(&e) => {
-            return Ok((
+            return Ok(ReadDirBatchOutcome::Scanned(
                 dir_ignore,
                 FilteredDirBatch {
                     unreadable: vec![dir_rel.to_string()],
@@ -1175,37 +1474,62 @@ where
             Err(e) => return Err(ReconcileError::Io(e)),
         }
     }
+    if check_self_as_env && !is_root && dir_ignore.skips_detected_envs() {
+        let dir_name = dir_rel.rsplit('/').next().unwrap_or(dir_rel);
+        if dir_ignore.is_skipped_env_with_dir_entries(dir_rel, dir_name, dir_path, &children) {
+            return Ok(ReadDirBatchOutcome::SkippedEnv);
+        }
+    }
     if saw_boxignore {
         let local_boxignore = to_os_fs_path(&dir_path.join(BOXIGNORE_FILENAME));
         if let Ok(content) = fs::read_to_string(&local_boxignore) {
             Arc::make_mut(&mut dir_ignore).add_boxignore_file(dir_rel, &content);
         }
     }
-    let mut batch =
-        filter_read_dir_entries_with_lookup_and_policy(children, dir_rel, &dir_ignore, policy)?;
-    batch
-        .kept
-        .retain(|(_, snap)| !is_on_missing_disk(&dir_ignore, &snap.rel_path));
+    let mut batch = filter_read_dir_entries_with_lookup_and_policy(
+        dir_path,
+        children,
+        dir_rel,
+        &dir_ignore,
+        policy,
+        child_env_mode,
+    )?;
+    if !policy.missing_disks.is_empty() {
+        batch
+            .kept
+            .retain(|snap| !is_on_missing_disk(policy.missing_disks, &snap.rel_path));
+    }
     if !unreadable.is_empty() {
         unreadable.extend(batch.unreadable);
         batch.unreadable = unreadable;
     }
-    Ok((dir_ignore, batch))
+    Ok(ReadDirBatchOutcome::Scanned(dir_ignore, batch))
+}
+
+#[derive(Clone, Copy)]
+struct InspectChildOpts<'a> {
+    dir_ignore: &'a IgnoreFilter,
+    trust_posix_inodes: bool,
+    check_dir_env_inline: bool,
 }
 
 fn inspect_raw_dir_child(
     child: &fs::DirEntry,
-    full_path: PathBuf,
+    full_path: &Path,
     rel_path: String,
     name: String,
-    dir_ignore: &IgnoreFilter,
-    trust_posix_inodes: bool,
+    opts: InspectChildOpts<'_>,
     unreadable: &mut Vec<String>,
-) -> Result<Option<RawDirChild>, ReconcileError> {
+) -> Result<Option<LocalSnapshotEntry>, ReconcileError> {
+    let InspectChildOpts {
+        dir_ignore,
+        trust_posix_inodes,
+        check_dir_env_inline,
+    } = opts;
     // Fast `d_type` pre-filter from `readdir`: skips symlinks, special files, and `.boxignore`d
     // items (and avoids `lstat` on non-POSIX-inode directories like NTFS-3G / VeraCrypt).
-    // Remember which `is_dir` branch was already evaluated so we never re-run the identical
-    // ignore rules (and `.nobackup` / `CACHEDIR.TAG` / venv disk probes!) after `symlink_metadata`.
+    // Remember which `is_dir` branch was already evaluated so we never re-run ignore rules
+    // after `symlink_metadata`.
     let mut checked_ignore_is_dir: Option<bool> = None;
     if let Ok(ft) = child.file_type() {
         if ft.is_symlink() {
@@ -1215,33 +1539,33 @@ fn inspect_raw_dir_child(
         if !is_dir && !ft.is_file() {
             return Ok(None);
         }
-        if if is_dir {
-            dir_ignore.should_ignore_local_dir_on_disk(&rel_path, &full_path)
-        } else {
-            dir_ignore.should_ignore_local(&rel_path, false)
-        } {
+        if dir_ignore.should_ignore_direct_child(&rel_path, &name, is_dir)
+            || (is_dir
+                && check_dir_env_inline
+                && dir_ignore.is_skipped_env_on_disk(&rel_path, full_path))
+        {
             return Ok(None);
         }
         checked_ignore_is_dir = Some(is_dir);
         if is_dir && !trust_posix_inodes {
-            return Ok(Some(RawDirChild {
-                full_path,
-                snap: LocalSnapshotEntry {
-                    rel_path,
-                    name,
-                    item_type: ItemType::Folder,
-                    size: 0,
-                    mtime_ns: 0,
-                    dev: None,
-                    ino: None,
-                    sha1: None,
-                    remote_name: None,
-                },
+            return Ok(Some(LocalSnapshotEntry {
+                rel_path,
+                name,
+                item_type: ItemType::Folder,
+                size: 0,
+                mtime_ns: 0,
+                dev: None,
+                ino: None,
+                sha1: None,
+                remote_name: None,
             }));
         }
+    } else if dir_ignore.matches_builtin_or_db_exclusion_local(&rel_path) {
+        // Rare `DT_UNKNOWN` fallback: still skip unconditional glob rules before `lstat`.
+        return Ok(None);
     }
 
-    let meta = match fs::symlink_metadata(to_os_fs_path(&full_path)) {
+    let meta = match fs::symlink_metadata(to_os_fs_path(full_path)) {
         Ok(m) => m,
         Err(e) if means_nothing_is_there(&e) => {
             return Ok(None);
@@ -1260,48 +1584,55 @@ fn inspect_raw_dir_child(
         return Ok(None);
     }
     if checked_ignore_is_dir != Some(is_dir)
-        && if is_dir {
-            dir_ignore.should_ignore_local_dir_on_disk(&rel_path, &full_path)
-        } else {
-            dir_ignore.should_ignore_local(&rel_path, false)
-        }
+        && (dir_ignore.should_ignore_direct_child(&rel_path, &name, is_dir)
+            || (is_dir
+                && check_dir_env_inline
+                && dir_ignore.is_skipped_env_on_disk(&rel_path, full_path)))
     {
         return Ok(None);
     }
 
     let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
-    let (dev, ino) = extract_dev_ino(&full_path, &meta, trust_posix_inodes);
+    let (dev, ino) = extract_dev_ino(full_path, &meta, trust_posix_inodes);
 
-    Ok(Some(RawDirChild {
-        full_path,
-        snap: LocalSnapshotEntry {
-            rel_path,
-            name,
-            item_type: if is_dir {
-                ItemType::Folder
-            } else {
-                ItemType::File
-            },
-            size: if is_dir { 0 } else { meta.len() },
-            mtime_ns,
-            dev,
-            ino,
-            sha1: None,
-            remote_name: None,
+    Ok(Some(LocalSnapshotEntry {
+        rel_path,
+        name,
+        item_type: if is_dir {
+            ItemType::Folder
+        } else {
+            ItemType::File
         },
+        size: if is_dir { 0 } else { meta.len() },
+        mtime_ns,
+        dev,
+        ino,
+        sha1: None,
+        remote_name: None,
     }))
 }
 
-enum CaseBucket {
-    One(RawDirChild),
-    Many(Vec<RawDirChild>),
+#[inline]
+fn case_fold_key(name: &str) -> Cow<'_, str> {
+    if name
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        Cow::Borrowed(name)
+    } else if name.is_ascii() {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Owned(name.to_lowercase())
+    }
 }
 
-pub(super) fn filter_read_dir_entries_with_lookup_and_policy<F, R>(
-    mut children: Vec<fs::DirEntry>,
+fn filter_read_dir_entries_with_lookup_and_policy<F, R>(
+    dir_path: &Path,
+    children: Vec<fs::DirEntry>,
     dir_rel: &str,
     dir_ignore: &IgnoreFilter,
     policy: LocalScanPolicy<'_, F, R>,
+    child_env_mode: DirEnvCheckMode,
 ) -> Result<FilteredDirBatch, ReconcileError>
 where
     F: Fn(&str) -> bool,
@@ -1312,30 +1643,46 @@ where
         existing_remote_name,
         name_cfg,
         trust_posix_inodes,
+        missing_disks: _,
     } = policy;
+    let check_dir_env_inline = child_env_mode == DirEnvCheckMode::InlineChildFolders;
     let mut unreadable = Vec::new();
     let mut invalid_names = Vec::new();
-    children.sort_by_cached_key(|e| e.file_name());
 
-    let mut by_case_key: HashMap<String, CaseBucket> = HashMap::with_capacity(children.len());
-    let mut kept = Vec::with_capacity(children.len());
-    let mut invalid_safe_map_candidates: Vec<RawDirChild> = Vec::new();
+    let mut candidates: Vec<LocalSnapshotEntry> = Vec::with_capacity(children.len());
+    let mut invalid_safe_map_candidates: Vec<LocalSnapshotEntry> = Vec::new();
+    let mut preserved_invalid_kept: Vec<LocalSnapshotEntry> = Vec::new();
+    let mut scratch_path = dir_path.to_path_buf();
 
     for child in children {
         let file_name_os = child.file_name();
-        let readable_name = file_name_os.to_str().is_some();
-        let name = file_name_os.to_string_lossy().into_owned();
+        let (name, readable_name, raw_os_fallback) = match file_name_os.into_string() {
+            Ok(s) => (s, true, None),
+            Err(os) => {
+                let lossy = os.to_string_lossy().into_owned();
+                (lossy, false, Some(os))
+            }
+        };
         let rel_path = if dir_rel.is_empty() {
             name.clone()
         } else {
-            format!("{dir_rel}/{name}")
+            let mut s = String::with_capacity(dir_rel.len() + 1 + name.len());
+            s.push_str(dir_rel);
+            s.push('/');
+            s.push_str(&name);
+            s
         };
-        // Skip built-in ignored names and SQLite DB exclusions BEFORE calling `symlink_metadata`
-        // so live nested `fuse.openboxsync` carve-outs never receive synchronous `lstat` calls.
-        if dir_ignore.matches_builtin_or_db_exclusion_local(&rel_path) {
+        // Skip built-in ignored names, `.boxnote`, and exact SQLite `RelPath` exclusions (such as
+        // nested `fuse.openboxsync` carve-outs) BEFORE calling `file_type()` / `symlink_metadata`.
+        if dir_ignore.matches_fast_unconditional_direct_child(&rel_path, &name) {
             continue;
         }
-        let full_path = child.path();
+
+        if let Some(ref raw_os) = raw_os_fallback {
+            scratch_path.push(raw_os);
+        } else {
+            scratch_path.push(&name);
+        }
 
         let problem = if readable_name {
             validate_box_item_name(&name).err().map(|e| e.to_string())
@@ -1344,31 +1691,41 @@ where
         };
         if let Some(problem) = problem {
             if readable_name && name_cfg.policy.is_safe_map() {
-                if let Some(raw_child) = inspect_raw_dir_child(
+                let res = inspect_raw_dir_child(
                     &child,
-                    full_path,
+                    &scratch_path,
                     rel_path,
                     name,
-                    dir_ignore,
-                    trust_posix_inodes,
+                    InspectChildOpts {
+                        dir_ignore,
+                        trust_posix_inodes,
+                        check_dir_env_inline: true,
+                    },
                     &mut unreadable,
-                )? {
-                    invalid_safe_map_candidates.push(raw_child);
+                );
+                scratch_path.pop();
+                if let Some(snap) = res? {
+                    invalid_safe_map_candidates.push(snap);
                 }
                 continue;
             }
             if readable_name && name_cfg.preserve_tracked_invalid_names && is_tracked(&rel_path) {
-                if let Some(mut raw_child) = inspect_raw_dir_child(
+                let res = inspect_raw_dir_child(
                     &child,
-                    full_path,
+                    &scratch_path,
                     rel_path,
                     name,
-                    dir_ignore,
-                    trust_posix_inodes,
+                    InspectChildOpts {
+                        dir_ignore,
+                        trust_posix_inodes,
+                        check_dir_env_inline: true,
+                    },
                     &mut unreadable,
-                )? {
-                    raw_child.snap.remote_name = existing_remote_name(&raw_child.snap.rel_path);
-                    kept.push((raw_child.full_path, raw_child.snap));
+                );
+                scratch_path.pop();
+                if let Some(mut snap) = res? {
+                    snap.remote_name = existing_remote_name(&snap.rel_path);
+                    preserved_invalid_kept.push(snap);
                 }
                 continue;
             }
@@ -1376,217 +1733,291 @@ where
             // Ubuntu `/etc/systemd/system/snap-*\x2d*.mount` files) BEFORE entering sync planning so
             // `\` is never split into a fake folder or fails the root with MissingParentFolder / 400.
             if let Ok(ft) = child.file_type() {
-                if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
-                    continue;
-                }
-                if if ft.is_dir() {
-                    dir_ignore.should_ignore_local_dir_on_disk(&rel_path, &full_path)
-                } else {
-                    dir_ignore.should_ignore_local(&rel_path, false)
-                } {
-                    continue;
-                }
-                let (size, mtime_ns) = fs::symlink_metadata(to_os_fs_path(&full_path))
-                    .ok()
-                    .map(|m| {
-                        (
-                            if ft.is_dir() { 0 } else { m.len() },
-                            metadata_mtime_ns(&m).unwrap_or(0),
-                        )
-                    })
-                    .unwrap_or((0, 0));
-                invalid_names.push(InvalidNameWarning {
-                    skipped_rel_path: rel_path,
-                    skipped_name: name,
-                    reason: problem,
-                    item_type: if ft.is_dir() {
-                        ItemType::Folder
-                    } else {
-                        ItemType::File
-                    },
-                    size,
-                    mtime_ns,
-                });
-            }
-            continue;
-        }
-
-        if let Some(raw_child) = inspect_raw_dir_child(
-            &child,
-            full_path,
-            rel_path,
-            name,
-            dir_ignore,
-            trust_posix_inodes,
-            &mut unreadable,
-        )? {
-            let case_key = if raw_child.snap.name.is_ascii() {
-                raw_child.snap.name.to_ascii_lowercase()
-            } else {
-                raw_child.snap.name.to_lowercase()
-            };
-            match by_case_key.entry(case_key) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(CaseBucket::One(raw_child));
-                }
-                std::collections::hash_map::Entry::Occupied(mut o) => {
-                    let bucket = o.get_mut();
-                    if let CaseBucket::Many(vec) = bucket {
-                        vec.push(raw_child);
-                    } else {
-                        let prev =
-                            std::mem::replace(bucket, CaseBucket::Many(Vec::with_capacity(2)));
-                        if let (CaseBucket::One(first), CaseBucket::Many(vec)) = (prev, bucket) {
-                            vec.push(first);
-                            vec.push(raw_child);
-                        }
+                if !ft.is_symlink() && (ft.is_dir() || ft.is_file()) {
+                    let is_dir = ft.is_dir();
+                    let ignored = dir_ignore.should_ignore_direct_child(&rel_path, &name, is_dir)
+                        || (is_dir && dir_ignore.is_skipped_env_on_disk(&rel_path, &scratch_path));
+                    if !ignored {
+                        let (size, mtime_ns) = fs::symlink_metadata(to_os_fs_path(&scratch_path))
+                            .ok()
+                            .map(|m| {
+                                (
+                                    if is_dir { 0 } else { m.len() },
+                                    metadata_mtime_ns(&m).unwrap_or(0),
+                                )
+                            })
+                            .unwrap_or((0, 0));
+                        invalid_names.push(InvalidNameWarning {
+                            skipped_rel_path: rel_path,
+                            skipped_name: name,
+                            reason: problem,
+                            item_type: if is_dir {
+                                ItemType::Folder
+                            } else {
+                                ItemType::File
+                            },
+                            size,
+                            mtime_ns,
+                        });
                     }
                 }
             }
+            scratch_path.pop();
+            continue;
+        }
+
+        let res = inspect_raw_dir_child(
+            &child,
+            &scratch_path,
+            rel_path,
+            name,
+            InspectChildOpts {
+                dir_ignore,
+                trust_posix_inodes,
+                check_dir_env_inline,
+            },
+            &mut unreadable,
+        );
+        scratch_path.pop();
+        if let Some(snap) = res? {
+            candidates.push(snap);
         }
     }
 
     let mut collisions = Vec::new();
-    let mut deferred_safe_map_losers: Vec<(RawDirChild, Option<String>)> = Vec::new();
+    let mut deferred_safe_map_losers: Vec<(LocalSnapshotEntry, Option<String>)> = Vec::new();
 
-    for (_case_key, bucket) in by_case_key {
-        let group = match bucket {
-            CaseBucket::One(mut single) => {
-                if name_cfg.preserve_tracked_invalid_names {
-                    single.snap.remote_name = existing_remote_name(&single.snap.rel_path);
-                }
-                kept.push((single.full_path, single.snap));
-                continue;
+    // Detect sibling case-only collisions with zero `String` allocations on lowercase ASCII names,
+    // and zero `Vec` re-copying on the 99.99% collision-free directory fast path.
+    let mut kept = if candidates.len() <= 1 {
+        if name_cfg.preserve_tracked_invalid_names {
+            for snap in &mut candidates {
+                snap.remote_name = existing_remote_name(&snap.rel_path);
             }
-            CaseBucket::Many(group) => group,
-        };
-
-        struct CaseCollisionCandidate {
-            child: RawDirChild,
-            tracked: bool,
-            prev_remote_name: Option<String>,
-            created_ns: Option<i64>,
-            raw_ino: Option<i64>,
         }
-
-        // Only fetch extra `statx` `created()` / raw `ino` tie-breaker metadata on rare case collisions!
-        let mut decorated: Vec<CaseCollisionCandidate> = group
-            .into_iter()
-            .map(|mut c| {
-                let meta_opt = fs::symlink_metadata(&c.full_path).ok();
-                if c.snap.mtime_ns == 0 {
-                    if let Some(ref m) = meta_opt {
-                        c.snap.mtime_ns = metadata_mtime_ns(m).unwrap_or(0);
+        candidates
+    } else {
+        enum CaseIdx {
+            One(usize),
+            Many(Vec<usize>),
+        }
+        let mut has_collision = false;
+        let colliding_groups: Vec<Vec<usize>> = {
+            let mut by_case_key: HashMap<Cow<'_, str>, CaseIdx> =
+                HashMap::with_capacity(candidates.len());
+            for (idx, snap) in candidates.iter().enumerate() {
+                let key = case_fold_key(&snap.name);
+                match by_case_key.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(CaseIdx::One(idx));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        has_collision = true;
+                        let bucket = o.get_mut();
+                        if let CaseIdx::Many(vec) = bucket {
+                            vec.push(idx);
+                        } else if let CaseIdx::One(first) = *bucket {
+                            *bucket = CaseIdx::Many(vec![first, idx]);
+                        }
                     }
                 }
-                let tracked = is_tracked(&c.snap.rel_path);
-                let prev_remote_name = if tracked && name_cfg.preserve_tracked_invalid_names {
-                    existing_remote_name(&c.snap.rel_path)
-                } else {
-                    None
-                };
-                let created_ns = meta_opt
-                    .as_ref()
-                    .and_then(|m| m.created().ok())
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos().min(i64::MAX as u128) as i64);
-                let raw_ino = file_identity_for_path(&c.full_path, meta_opt.as_ref())
-                    .map(|id| id.ino)
-                    .filter(|&i| i > 0);
-                CaseCollisionCandidate {
-                    child: c,
-                    tracked,
-                    prev_remote_name,
-                    created_ns,
-                    raw_ino,
-                }
-            })
-            .collect();
-
-        // Order candidates so:
-        //   0: already-tracked clean items (`remote_name == None`) ALWAYS win first,
-        //   1: already-tracked mapped items (`remote_name.is_some()`) win over untracked items,
-        //   2: among untracked items, earlier creation/mtime (then inode, then name) wins.
-        let priority_rank = |c: &CaseCollisionCandidate| -> u8 {
-            match (c.tracked, c.prev_remote_name.is_some()) {
-                (true, false) => 0,
-                (true, true) => 1,
-                (false, _) => 2,
             }
-        };
-        decorated.sort_by(|a, b| {
-            priority_rank(a)
-                .cmp(&priority_rank(b))
-                .then_with(|| {
-                    a.created_ns
-                        .unwrap_or(a.child.snap.mtime_ns)
-                        .cmp(&b.created_ns.unwrap_or(b.child.snap.mtime_ns))
-                })
-                .then_with(|| a.child.snap.mtime_ns.cmp(&b.child.snap.mtime_ns))
-                .then_with(|| {
-                    a.raw_ino
-                        .unwrap_or(i64::MAX)
-                        .cmp(&b.raw_ino.unwrap_or(i64::MAX))
-                })
-                .then_with(|| a.child.snap.name.cmp(&b.child.snap.name))
-        });
-
-        let mut iter = decorated.into_iter();
-        let Some(mut winner) = iter.next() else {
-            continue;
-        };
-        winner.child.snap.remote_name = winner.prev_remote_name;
-        let kept_rel_path = winner.child.snap.rel_path.clone();
-        let kept_name = winner.child.snap.name.clone();
-        kept.push((winner.child.full_path, winner.child.snap));
-
-        for mut newcomer in iter {
-            if name_cfg.policy.is_safe_map() {
-                deferred_safe_map_losers.push((newcomer.child, newcomer.prev_remote_name));
-            } else if newcomer.tracked {
-                // Defensive safety: never hide an already-tracked item from 3-way reconciliation.
-                newcomer.child.snap.remote_name = newcomer.prev_remote_name;
-                kept.push((newcomer.child.full_path, newcomer.child.snap));
+            if has_collision {
+                by_case_key
+                    .into_values()
+                    .filter_map(|b| match b {
+                        CaseIdx::Many(v) => Some(v),
+                        CaseIdx::One(_) => None,
+                    })
+                    .collect()
             } else {
-                collisions.push(CaseCollisionWarning {
-                    skipped_rel_path: newcomer.child.snap.rel_path,
-                    skipped_name: newcomer.child.snap.name,
-                    kept_rel_path: kept_rel_path.clone(),
-                    kept_name: kept_name.clone(),
-                    item_type: newcomer.child.snap.item_type,
-                    size: newcomer.child.snap.size,
-                    mtime_ns: newcomer.child.snap.mtime_ns,
-                });
+                Vec::new()
             }
+        };
+
+        if !has_collision {
+            if name_cfg.preserve_tracked_invalid_names {
+                for snap in &mut candidates {
+                    snap.remote_name = existing_remote_name(&snap.rel_path);
+                }
+            }
+            candidates
+        } else {
+            let mut slots: Vec<Option<LocalSnapshotEntry>> =
+                candidates.into_iter().map(Some).collect();
+            let mut out = Vec::with_capacity(slots.len());
+
+            for group_idxs in colliding_groups {
+                let mut group: Vec<LocalSnapshotEntry> = group_idxs
+                    .into_iter()
+                    .filter_map(|i| slots[i].take())
+                    .collect();
+                // If env detection was deferred for child folders, drop any auto-detected env/cache
+                // folders in the colliding bucket BEFORE deciding whether a real collision exists.
+                if !check_dir_env_inline && dir_ignore.skips_detected_envs() {
+                    group.retain(|c| {
+                        c.item_type != ItemType::Folder
+                            || !dir_ignore
+                                .is_skipped_env_on_disk(&c.rel_path, &dir_path.join(&c.name))
+                    });
+                }
+                if group.is_empty() {
+                    continue;
+                }
+                if group.len() == 1 {
+                    let mut single = group.into_iter().next().expect("len == 1");
+                    if name_cfg.preserve_tracked_invalid_names {
+                        single.remote_name = existing_remote_name(&single.rel_path);
+                    }
+                    out.push(single);
+                    continue;
+                }
+
+                struct CaseCollisionCandidate {
+                    snap: LocalSnapshotEntry,
+                    tracked: bool,
+                    prev_remote_name: Option<String>,
+                    created_ns: Option<i64>,
+                    raw_ino: Option<i64>,
+                }
+
+                // Only fetch extra `statx` `created()` / raw `ino` tie-breaker metadata on rare case collisions!
+                let mut decorated: Vec<CaseCollisionCandidate> = group
+                    .into_iter()
+                    .map(|mut c| {
+                        let full_path = dir_path.join(&c.name);
+                        let meta_opt = fs::symlink_metadata(to_os_fs_path(&full_path)).ok();
+                        if c.mtime_ns == 0 {
+                            if let Some(ref m) = meta_opt {
+                                c.mtime_ns = metadata_mtime_ns(m).unwrap_or(0);
+                            }
+                        }
+                        let tracked = is_tracked(&c.rel_path);
+                        let prev_remote_name = if tracked && name_cfg.preserve_tracked_invalid_names
+                        {
+                            existing_remote_name(&c.rel_path)
+                        } else {
+                            None
+                        };
+                        let created_ns = meta_opt
+                            .as_ref()
+                            .and_then(|m| m.created().ok())
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64);
+                        let raw_ino = file_identity_for_path(&full_path, meta_opt.as_ref())
+                            .map(|id| id.ino)
+                            .filter(|&i| i > 0);
+                        CaseCollisionCandidate {
+                            snap: c,
+                            tracked,
+                            prev_remote_name,
+                            created_ns,
+                            raw_ino,
+                        }
+                    })
+                    .collect();
+
+                // Order candidates so:
+                //   0: already-tracked clean items (`remote_name == None`) ALWAYS win first,
+                //   1: already-tracked mapped items (`remote_name.is_some()`) win over untracked items,
+                //   2: among untracked items, earlier creation/mtime (then inode, then name) wins.
+                let priority_rank = |c: &CaseCollisionCandidate| -> u8 {
+                    match (c.tracked, c.prev_remote_name.is_some()) {
+                        (true, false) => 0,
+                        (true, true) => 1,
+                        (false, _) => 2,
+                    }
+                };
+                decorated.sort_by(|a, b| {
+                    priority_rank(a)
+                        .cmp(&priority_rank(b))
+                        .then_with(|| {
+                            a.created_ns
+                                .unwrap_or(a.snap.mtime_ns)
+                                .cmp(&b.created_ns.unwrap_or(b.snap.mtime_ns))
+                        })
+                        .then_with(|| a.snap.mtime_ns.cmp(&b.snap.mtime_ns))
+                        .then_with(|| {
+                            a.raw_ino
+                                .unwrap_or(i64::MAX)
+                                .cmp(&b.raw_ino.unwrap_or(i64::MAX))
+                        })
+                        .then_with(|| a.snap.name.cmp(&b.snap.name))
+                });
+
+                let mut iter = decorated.into_iter();
+                let Some(mut winner) = iter.next() else {
+                    continue;
+                };
+                winner.snap.remote_name = winner.prev_remote_name;
+                let kept_rel_path = winner.snap.rel_path.clone();
+                let kept_name = winner.snap.name.clone();
+                out.push(winner.snap);
+
+                for mut newcomer in iter {
+                    if name_cfg.policy.is_safe_map() {
+                        deferred_safe_map_losers.push((newcomer.snap, newcomer.prev_remote_name));
+                    } else if newcomer.tracked {
+                        // Defensive safety: never hide an already-tracked item from 3-way reconciliation.
+                        newcomer.snap.remote_name = newcomer.prev_remote_name;
+                        out.push(newcomer.snap);
+                    } else {
+                        collisions.push(CaseCollisionWarning {
+                            skipped_rel_path: newcomer.snap.rel_path,
+                            skipped_name: newcomer.snap.name,
+                            kept_rel_path: kept_rel_path.clone(),
+                            kept_name: kept_name.clone(),
+                            item_type: newcomer.snap.item_type,
+                            size: newcomer.snap.size,
+                            mtime_ns: newcomer.snap.mtime_ns,
+                        });
+                    }
+                }
+            }
+
+            // Append all remaining non-colliding singletons.
+            for mut single in slots.into_iter().flatten() {
+                if name_cfg.preserve_tracked_invalid_names {
+                    single.remote_name = existing_remote_name(&single.rel_path);
+                }
+                out.push(single);
+            }
+            out
         }
+    };
+
+    if !preserved_invalid_kept.is_empty() {
+        kept.extend(preserved_invalid_kept);
     }
 
     if !deferred_safe_map_losers.is_empty() || !invalid_safe_map_candidates.is_empty() {
         if deferred_safe_map_losers.len() > 1 {
             deferred_safe_map_losers.sort_by(|a, b| {
-                a.0.snap
-                    .name
+                a.0.name
                     .to_lowercase()
-                    .cmp(&b.0.snap.name.to_lowercase())
-                    .then_with(|| a.0.snap.name.cmp(&b.0.snap.name))
+                    .cmp(&b.0.name.to_lowercase())
+                    .then_with(|| a.0.name.cmp(&b.0.name))
             });
+        }
+        if invalid_safe_map_candidates.len() > 1 {
+            invalid_safe_map_candidates.sort_by(|a, b| a.name.cmp(&b.name));
         }
         // Pre-seed all effective Box names already claimed by clean singletons and case winners so
         // mapped names never collide with any real sibling in this directory.
         let mut sibling_box_names_lower: HashSet<String> = HashSet::with_capacity(
             kept.len() + deferred_safe_map_losers.len() + invalid_safe_map_candidates.len(),
         );
-        for (_, snap) in &kept {
+        for snap in &kept {
             let eff = snap.remote_name.as_deref().unwrap_or(&snap.name);
             sibling_box_names_lower.insert(eff.to_lowercase());
         }
 
-        let mut to_map: Vec<(RawDirChild, Option<String>)> =
+        let mut to_map: Vec<(LocalSnapshotEntry, Option<String>)> =
             Vec::with_capacity(deferred_safe_map_losers.len() + invalid_safe_map_candidates.len());
         to_map.extend(deferred_safe_map_losers);
         for inv_child in invalid_safe_map_candidates {
             let prev_rn = if name_cfg.preserve_tracked_invalid_names {
-                existing_remote_name(&inv_child.snap.rel_path)
+                existing_remote_name(&inv_child.rel_path)
             } else {
                 None
             };
@@ -1595,8 +2026,8 @@ where
 
         // First claim all valid, non-colliding previously-tracked mapped names so existing backups
         // stay 100% stable across rescans even when new siblings appear.
-        let mut need_fresh_encode: Vec<RawDirChild> = Vec::new();
-        for (mut child, prev_rn_opt) in to_map {
+        let mut need_fresh_encode: Vec<LocalSnapshotEntry> = Vec::new();
+        for (mut snap, prev_rn_opt) in to_map {
             if let Some(prev_rn) = prev_rn_opt {
                 let prev_lower = prev_rn.to_lowercase();
                 if validate_box_item_name(&prev_rn).is_ok()
@@ -1604,29 +2035,24 @@ where
                     && !sibling_box_names_lower.contains(&prev_lower)
                 {
                     sibling_box_names_lower.insert(prev_lower);
-                    child.snap.remote_name = Some(prev_rn);
-                    kept.push((child.full_path, child.snap));
+                    snap.remote_name = Some(prev_rn);
+                    kept.push(snap);
                     continue;
                 }
             }
-            need_fresh_encode.push(child);
+            need_fresh_encode.push(snap);
         }
 
         // Deterministically encode remaining untracked case losers and Box-invalid names.
-        for mut child in need_fresh_encode {
-            let encoded = encode_safe_box_name(
-                &child.snap.name,
-                child.snap.item_type,
-                &sibling_box_names_lower,
-            );
+        for mut snap in need_fresh_encode {
+            let encoded =
+                encode_safe_box_name(&snap.name, snap.item_type, &sibling_box_names_lower);
             sibling_box_names_lower.insert(encoded.to_lowercase());
-            child.snap.remote_name = Some(encoded);
-            kept.push((child.full_path, child.snap));
+            snap.remote_name = Some(encoded);
+            kept.push(snap);
         }
     }
 
-    // Preserve deterministic output order across `HashMap` bucket iteration.
-    kept.sort_by(|a, b| a.1.name.cmp(&b.1.name));
     if collisions.len() > 1 {
         collisions.sort_by(|a, b| a.skipped_rel_path.cmp(&b.skipped_rel_path));
     }
@@ -2536,6 +2962,7 @@ mod safe_namemap_scanner_tests {
                 existing_remote_name: &no_remote,
                 name_cfg: safe_cfg,
                 trust_posix_inodes: true,
+                missing_disks: &[],
             },
             None,
             |_| {},
@@ -2633,6 +3060,7 @@ mod safe_namemap_scanner_tests {
                 existing_remote_name: &no_remote,
                 name_cfg: safe_cfg,
                 trust_posix_inodes: true,
+                missing_disks: &[],
             },
             None,
             |_| {},
@@ -2681,6 +3109,7 @@ mod safe_namemap_scanner_tests {
                 existing_remote_name: &get_remote,
                 name_cfg: safe_cfg,
                 trust_posix_inodes: true,
+                missing_disks: &[],
             },
             None,
             |_| {},
@@ -2739,6 +3168,7 @@ mod safe_namemap_scanner_tests {
                 existing_remote_name: &get_remote,
                 name_cfg: toggled_cfg,
                 trust_posix_inodes: true,
+                missing_disks: &[],
             },
             None,
             |_| {},
@@ -2816,6 +3246,7 @@ mod worker_safety_tests {
                         preserve_tracked_invalid_names: true,
                     },
                     trust_posix_inodes: true,
+                    missing_disks: &[],
                 },
                 None,
                 |_| {},

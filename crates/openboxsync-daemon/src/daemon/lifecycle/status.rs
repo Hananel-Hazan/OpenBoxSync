@@ -131,6 +131,7 @@ impl DaemonController {
             None
         };
 
+        let last_public_fp = Arc::clone(&self.last_public_status_fingerprint);
         if let Ok(status) = tokio::task::spawn_blocking(move || {
             let roots = store.list_sync_roots().unwrap_or_default();
             let autostart_enabled = store.autostart_enabled().unwrap_or(false);
@@ -336,7 +337,26 @@ impl DaemonController {
                     .with_active_unit_progress(active_ckpt_progress)
                     .with_public_observability(upload_bytes_per_sec, open_incidents_by_kind)
                     .with_unsnoozed_alert_incidents(unsnoozed_alert_incidents);
-                let _ = pub_status.write_to_app_paths(&paths);
+                // Write `public-status.json` ONLY when its semantic content changed (ignoring
+                // ticking `uptime_secs` / `updated_at`) or the file does not exist yet so idle
+                // `--system` daemons make zero periodic disk writes.
+                let mut normalized = pub_status.clone();
+                normalized.uptime_secs = 0;
+                normalized.updated_at.clear();
+                let fp_opt = serde_json::to_string(&normalized).ok();
+                let needs_write = match &fp_opt {
+                    Some(fp) => {
+                        let guard = last_public_fp.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.as_deref() != Some(fp.as_str())
+                            || !paths.public_status_path().exists()
+                    }
+                    None => true,
+                };
+                if needs_write && pub_status.write_to_app_paths(&paths).is_ok() {
+                    if let Some(fp) = fp_opt {
+                        *last_public_fp.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
+                    }
+                }
             }
             let pin_tray_icon = store.pin_tray_icon().unwrap_or(false);
             (status, pin_tray_icon)
@@ -400,6 +420,7 @@ impl DaemonController {
     }
 
     pub(in crate::daemon) async fn refresh_tray(&self) {
+        self.events_wake.notify_one();
         let tray_opt = {
             let guard = self.tray_handle.lock().await;
             guard.clone()

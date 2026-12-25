@@ -10,11 +10,10 @@ use chrono::{DateTime, Utc};
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
 use ring::digest::Context as RingDigestContext;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
 
 #[cfg(target_os = "linux")]
 use super::advise_tokio_file_dontneed;
@@ -653,6 +652,7 @@ async fn commit_chunked_session_with_refresh(
             local_path: session.target.local_path,
             source: session.pre_snap,
             sha1_hex: &manifest.file_sha1_hex,
+            durability: session.target.durability,
         },
     )
     .await?;
@@ -791,20 +791,21 @@ async fn upload_missing_parts_chunked(
     let total_size = session.total_size;
     let total_parts = session.total_parts;
     let parts_to_upload = misses_to_upload.len();
-    let sem = Arc::new(Semaphore::new(session.effective_concurrency));
+    let max_in_flight = session.effective_concurrency.max(1);
     let mem_sem = global_chunk_upload_mem_semaphore();
-    let mut futs = FuturesUnordered::new();
+    let local_os_path = Arc::new(to_os_fs_path(target.local_path));
+    let upload_url = Arc::new(session.endpoints.upload_part.clone());
+    let rel_path_shared: Arc<str> = Arc::from(target.session_rel_path);
+    let range_offset = target.range_offset;
+    let client = session.client;
 
-    for part in misses_to_upload {
-        let permit_sem = Arc::clone(&sem);
+    let make_part_fut = |part: PartHash| {
         let mem_permit_sem = Arc::clone(&mem_sem);
-        let upload_url = session.endpoints.upload_part.clone();
-        let local_path = to_os_fs_path(target.local_path);
-        let rel_path_owned = target.session_rel_path.to_string();
-        let disk_offset = target.range_offset + part.offset;
-        let client = session.client;
-
-        futs.push(async move {
+        let upload_url = Arc::clone(&upload_url);
+        let local_path = Arc::clone(&local_os_path);
+        let rel_path = Arc::clone(&rel_path_shared);
+        let disk_offset = range_offset + part.offset;
+        async move {
             let part_meta = InFlightPartMeta {
                 offset: part.offset,
                 size: part.size,
@@ -812,10 +813,6 @@ async fn upload_missing_parts_chunked(
                 sha1_hex: part.sha1_hex.clone(),
             };
             let res: Result<UploadedPart, TransferError> = async {
-                let _permit = permit_sem
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| TransferError::Io(io::Error::other("semaphore closed")))?;
                 let mem_permit = mem_permit_sem
                     .acquire_many_owned(chunk_memory_permits_for_bytes(part.size))
                     .await
@@ -825,7 +822,7 @@ async fn upload_missing_parts_chunked(
                         Ok(c) => c,
                         Err(io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof => {
                             return Err(TransferError::LocalFileChangedDuringTransfer {
-                                rel_path: rel_path_owned,
+                                rel_path: rel_path.to_string(),
                                 detail: format!(
                                     "file truncated before reading part at offset {} ({} bytes)",
                                     disk_offset, part.size
@@ -840,7 +837,7 @@ async fn upload_missing_parts_chunked(
                 if actual_b64 != part.sha1_base64 {
                     recycle_chunk_bytes_to_pool(chunk);
                     return Err(TransferError::LocalFileChangedDuringTransfer {
-                        rel_path: rel_path_owned,
+                        rel_path: rel_path.to_string(),
                         detail: format!(
                             "part bytes at offset {} changed between hashing and upload",
                             disk_offset
@@ -863,7 +860,19 @@ async fn upload_missing_parts_chunked(
             }
             .await;
             (part_meta, res)
-        });
+        }
+    };
+
+    // Lazy-feed `FuturesUnordered` with at most `max_in_flight` futures so multi-thousand-part
+    // resumed/delta files stay O(concurrency) in memory instead of allocating all P futures upfront.
+    let mut pending_parts = misses_to_upload.into_iter();
+    let mut futs = FuturesUnordered::new();
+    for _ in 0..max_in_flight {
+        if let Some(part) = pending_parts.next() {
+            futs.push(make_part_fut(part));
+        } else {
+            break;
+        }
     }
 
     let mut uploaded_so_far = 0usize;
@@ -966,6 +975,9 @@ async fn upload_missing_parts_chunked(
         part_map.insert(uploaded.offset, uploaded);
         uploaded_so_far += 1;
         parts_since_persist += 1;
+        if let Some(next_part) = pending_parts.next() {
+            futs.push(make_part_fut(next_part));
+        }
         let all_parts_done = uploaded_so_far >= parts_to_upload;
         let elapsed_since_anchor = last_session_persist
             .unwrap_or(session.session_started)
@@ -1188,8 +1200,9 @@ fn collect_plan_hits_and_misses(
         }
     }
 
+    let mut miss_offsets: HashSet<u64> = HashSet::with_capacity(plan_resp.misses.len());
     for miss in plan_resp.misses {
-        if !part_map.contains_key(&miss.offset) {
+        if !part_map.contains_key(&miss.offset) && miss_offsets.insert(miss.offset) {
             if let Some(part) = part_index.get(&miss.offset) {
                 misses_to_upload.push((*part).clone());
             }
@@ -1198,9 +1211,7 @@ fn collect_plan_hits_and_misses(
 
     // Defensive check: ensure any part missing from both hits and misses is still uploaded.
     for (offset, part) in part_index {
-        let already_covered =
-            part_map.contains_key(offset) || misses_to_upload.iter().any(|m| m.offset == *offset);
-        if !already_covered {
+        if !part_map.contains_key(offset) && !miss_offsets.contains(offset) {
             misses_to_upload.push((*part).clone());
         }
     }

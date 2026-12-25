@@ -581,6 +581,7 @@ impl SyncEngine {
 
         let mut saw_external_cancel = false;
         let mut saw_split_yield = false;
+        let mut saw_skipped_transient_local = false;
         let mut first_fatal_err: Option<ReconcileError> = None;
         let mut consecutive_outage_errors = 0usize;
         let mut streamed_results = 0usize;
@@ -852,6 +853,61 @@ impl SyncEngine {
                                     ctx.downloads += 1;
                                     ctx.actions_executed += 1;
                                 }
+                                TransferOutcomeKind::DownloadedBatched { tracked, activity } => {
+                                    ctx.downloads += 1;
+                                    ctx.actions_executed += 1;
+                                    pending_upload_items.push(*tracked);
+                                    pending_upload_activities.push(*activity);
+                                    if immediate_flush_mode
+                                        || pending_upload_items.len() >= UPLOAD_DB_BATCH_MAX_ITEMS
+                                        || last_upload_flush.elapsed()
+                                            >= UPLOAD_DB_BATCH_FLUSH_INTERVAL
+                                    {
+                                        let should_refresh_last_sync =
+                                            last_sync_meta_refresh.is_none_or(|t| {
+                                                t.elapsed() >= UPLOAD_LAST_SYNC_REFRESH_INTERVAL
+                                            });
+                                        let refresh_ts = should_refresh_last_sync.then(|| {
+                                            Utc::now()
+                                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                                        });
+                                        let flush_batch = UploadDbFlushBatch {
+                                            items: std::mem::take(&mut pending_upload_items),
+                                            activities: std::mem::take(
+                                                &mut pending_upload_activities,
+                                            ),
+                                            clear_rejected: std::mem::take(
+                                                &mut pending_clear_rejected,
+                                            ),
+                                            last_sync_at_utc: refresh_ts,
+                                        };
+                                        match db_flush_tx.try_send(flush_batch) {
+                                            Ok(()) => {
+                                                let now_flush = std::time::Instant::now();
+                                                last_upload_flush = now_flush;
+                                                if should_refresh_last_sync {
+                                                    last_sync_meta_refresh = Some(now_flush);
+                                                }
+                                            }
+                                            Err(tokio::sync::mpsc::error::TrySendError::Full(
+                                                returned,
+                                            )) => {
+                                                pending_upload_items = returned.items;
+                                                pending_upload_activities = returned.activities;
+                                                pending_clear_rejected = returned.clear_rejected;
+                                            }
+                                            Err(tokio::sync::mpsc::error::TrySendError::Closed(
+                                                returned,
+                                            )) => {
+                                                pending_upload_items = returned.items;
+                                                pending_upload_activities = returned.activities;
+                                                pending_clear_rejected = returned.clear_rejected;
+                                                batch_cancel.cancel();
+                                                schedule_cancel.cancel();
+                                            }
+                                        }
+                                    }
+                                }
                                 TransferOutcomeKind::SmallConflictResolved { uploaded_copy } => {
                                     ctx.small_conflicts_resolved += 1;
                                     ctx.downloads += 1;
@@ -882,7 +938,9 @@ impl SyncEngine {
                                         ctx.dirty_namemap_parents.mark(&self.store, pid, prel);
                                     }
                                 }
-                                TransferOutcomeKind::SkippedTransientLocal => {}
+                                TransferOutcomeKind::SkippedTransientLocal => {
+                                    saw_skipped_transient_local = true;
+                                }
                                 TransferOutcomeKind::SetAside => ctx.changes_set_aside += 1,
                                 TransferOutcomeKind::YieldedSplitBackup => {
                                     saw_split_yield = true;
@@ -930,6 +988,9 @@ impl SyncEngine {
                         Some(ReconcileError::Io(io::Error::other(join_err.to_string())));
                 }
             }
+        }
+        if saw_skipped_transient_local {
+            let _ = self.store.refresh_skipped_paths_alerts(root_id, Utc::now());
         }
         if saw_external_cancel || ext_cancel.is_some_and(CancelSignal::is_cancelled) {
             ctx.dirty_namemap_parents

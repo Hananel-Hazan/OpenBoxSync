@@ -9,14 +9,14 @@ use openboxsync_core::startup::{
     effective_sync_root_path, is_strict_subpath, is_virtual_fuse_fstype, normalize_lexical_path,
     relative_subpath_str, MountTable,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 
@@ -127,32 +127,55 @@ impl DynamicWatchCmd {
     }
 }
 
+/// Platform directory identity (`(st_dev, st_ino)` on Unix) used to detect fast same-name
+/// directory replacements/swaps without re-registering unchanged `inotify` watches on resyncs.
+type DirIdentity = Option<(u64, u64)>;
+
+#[inline]
+fn dir_identity_from_meta(meta: &fs::Metadata) -> DirIdentity {
+    #[cfg(unix)]
+    {
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
 #[derive(Debug)]
 struct WatchedRootState {
     root_dir: PathBuf,
+    box_folder_id: String,
     root_dev: Option<u64>,
     /// Root-level ignore filter (global ignore rules + SQLite exclusion rules + root `.boxignore`),
     /// preserved separately from `boxignore_cache` so removing or replacing a subdirectory with
     /// a cached `.boxignore` can rebuild `ignore_filter` without retaining stale subdirectory rules.
     base_ignore: IgnoreFilter,
-    ignore_filter: IgnoreFilter,
+    ignore_filter: Arc<IgnoreFilter>,
     /// Last observed contents of `.boxignore` files keyed by relative directory (`""` for root).
     boxignore_cache: HashMap<String, String>,
     /// Normalized paths of nested non-watched sync roots (e.g. carved-out `OnlineOnly` mounts)
     /// skipped lexically BEFORE any VFS syscall.
-    skip_paths: Vec<PathBuf>,
-    /// Active per-directory `RecursiveMode::NonRecursive` inotify watch paths for this root,
-    /// kept sorted in a `BTreeSet` so atomic file saves (`Modify(Name)`) probe prefix ranges in
-    /// `O(log D)` instead of scanning all `D` watched directories.
-    watched_dirs: BTreeSet<PathBuf>,
+    skip_paths: Arc<[PathBuf]>,
+    /// Active per-directory `RecursiveMode::NonRecursive` inotify watch paths for this root
+    /// mapped to their `(st_dev, st_ino)` identity on Unix, kept sorted in a `BTreeMap` so
+    /// atomic file saves (`Modify(Name)`) probe prefix ranges in `O(log D)` and fast same-name
+    /// folder swaps rebind watches whenever a directory's inode changes.
+    watched_dirs: BTreeMap<PathBuf, DirIdentity>,
 }
 
 impl WatchedRootState {
     /// The watched folders at and below `path`, in order.
-    fn watched_below<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a PathBuf> {
+    fn watched_below<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> impl Iterator<Item = (&'a PathBuf, DirIdentity)> {
         self.watched_dirs
             .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
-            .take_while(move |dir| dir.starts_with(path))
+            .take_while(move |(dir, _)| dir.starts_with(path))
+            .map(|(dir, &id)| (dir, id))
     }
 
     /// A copy that knows only the watched folders at and below `path`. A copy of them all for
@@ -160,12 +183,16 @@ impl WatchedRootState {
     fn part_below(&self, path: &Path) -> Self {
         Self {
             root_dir: self.root_dir.clone(),
+            box_folder_id: self.box_folder_id.clone(),
             root_dev: self.root_dev,
             base_ignore: self.base_ignore.clone(),
-            ignore_filter: self.ignore_filter.clone(),
+            ignore_filter: Arc::clone(&self.ignore_filter),
             boxignore_cache: self.boxignore_cache.clone(),
-            skip_paths: self.skip_paths.clone(),
-            watched_dirs: self.watched_below(path).cloned().collect(),
+            skip_paths: Arc::clone(&self.skip_paths),
+            watched_dirs: self
+                .watched_below(path)
+                .map(|(dir, id)| (dir.clone(), id))
+                .collect(),
         }
     }
 
@@ -355,30 +382,36 @@ impl SuppressionState {
         path: &Path,
         now: Instant,
     ) -> Option<Instant> {
-        let is_busy = self.is_busy(root_id, root_dir, path, now);
+        let is_busy = self.busy_until(root_id, root_dir, path, now).is_some();
         Self::still_open(&mut self.echoes_until, root_id, now).or(is_busy.then_some(now))
     }
 
-    /// Whether the program itself is at work on `path`. It can be done sooner than announced, so
-    /// this has to be asked again rather than remembered.
-    fn is_busy(&mut self, root_id: i64, root_dir: &Path, path: &Path, now: Instant) -> bool {
-        if Self::still_open(&mut self.roots_until, root_id, now).is_some() {
-            return true;
+    /// The exact deadline until which the program itself is at work on `path` (if any). It can
+    /// finish sooner than announced, so callers also listen to `suppression_changed`.
+    fn busy_until(
+        &mut self,
+        root_id: i64,
+        root_dir: &Path,
+        path: &Path,
+        now: Instant,
+    ) -> Option<Instant> {
+        let mut latest = Self::still_open(&mut self.roots_until, root_id, now);
+        if let Some(paths) = self.paths_until.get_mut(&root_id) {
+            paths.retain(|_, until| *until > now);
+            if paths.is_empty() {
+                self.paths_until.remove(&root_id);
+            } else if let Some(rel) = relative_subpath_str(root_dir, path) {
+                for (busy, &until) in paths.iter() {
+                    if rel
+                        .strip_prefix(busy.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    {
+                        latest = Some(latest.map_or(until, |prev| prev.max(until)));
+                    }
+                }
+            }
         }
-        let Some(paths) = self.paths_until.get_mut(&root_id) else {
-            return false;
-        };
-        paths.retain(|_, until| *until > now);
-        if paths.is_empty() {
-            self.paths_until.remove(&root_id);
-            return false;
-        }
-        relative_subpath_str(root_dir, path).is_some_and(|rel| {
-            paths.keys().any(|busy| {
-                rel.strip_prefix(busy.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            })
-        })
+        latest
     }
 }
 
@@ -487,7 +520,7 @@ impl WatcherCallbackCtx {
                     .filter(|(_, st)| path == st.root_dir || path.starts_with(&st.root_dir))
                     .max_by_key(|(_, st)| st.root_dir.as_os_str().len())
                     .map(|(&id, st)| {
-                        let is_watched_dir = st.watched_dirs.contains(&path);
+                        let is_watched_dir = st.watched_dirs.contains_key(&path);
                         (
                             id,
                             st.root_dir.clone(),
@@ -573,6 +606,7 @@ pub struct ActiveFolderWatcher {
     watch_ops_lock: Arc<Mutex<()>>,
     state: Arc<Mutex<WatcherState>>,
     suppression: Arc<Mutex<SuppressionState>>,
+    suppression_changed: Arc<Notify>,
     watch_limit_exhausted: Arc<AtomicBool>,
     pending_dirty: Arc<Mutex<HashMap<i64, PendingWatchSummary>>>,
     debouncer_task: JoinHandle<()>,
@@ -589,6 +623,7 @@ impl ActiveFolderWatcher {
         let state: Arc<Mutex<WatcherState>> = Arc::new(Mutex::new(WatcherState::default()));
         let suppression: Arc<Mutex<SuppressionState>> =
             Arc::new(Mutex::new(SuppressionState::default()));
+        let suppression_changed = Arc::new(Notify::new());
         let watch_limit_exhausted = Arc::new(AtomicBool::new(false));
         let pending_dirty: Arc<Mutex<HashMap<i64, PendingWatchSummary>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -628,6 +663,7 @@ impl ActiveFolderWatcher {
             held_rx,
             Arc::clone(&state),
             Arc::clone(&suppression),
+            Arc::clone(&suppression_changed),
             raw_tx,
             store,
         ));
@@ -638,6 +674,7 @@ impl ActiveFolderWatcher {
             watch_ops_lock,
             state,
             suppression,
+            suppression_changed,
             watch_limit_exhausted,
             pending_dirty,
             debouncer_task,
@@ -755,55 +792,65 @@ impl ActiveFolderWatcher {
             // `.boxignore` files above and filtering excluded paths in our event handler.
             #[cfg(windows)]
             {
+                let root_id_val = watched_dirs.get(&watch_dir).copied().flatten();
                 watched_dirs.clear();
-                watched_dirs.insert(watch_dir.clone());
+                watched_dirs.insert(watch_dir.clone(), root_id_val);
             }
             #[cfg(not(windows))]
             let _ = &mut watched_dirs;
             boxignore_cache.extend(sub_boxignores);
-            let ignore_filter = build_effective_ignore_with_cache(&base_ignore, &boxignore_cache);
+            let ignore_filter = Arc::new(build_effective_ignore_with_cache(
+                &base_ignore,
+                &boxignore_cache,
+            ));
 
             desired.insert(
                 root.id,
                 WatchedRootState {
                     root_dir: watch_dir,
+                    box_folder_id: root.box_folder_id.clone(),
                     root_dev,
                     base_ignore,
                     ignore_filter,
                     boxignore_cache,
-                    skip_paths,
+                    skip_paths: skip_paths.into(),
                     watched_dirs,
                 },
             );
         }
 
-        let current_dirs_by_root: HashMap<i64, BTreeSet<PathBuf>> = {
+        let all_current_dirs: BTreeMap<PathBuf, DirIdentity> = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .roots
-                .iter()
-                .map(|(&id, st)| (id, st.watched_dirs.clone()))
-                .collect()
+            let mut map = BTreeMap::new();
+            for st in guard.roots.values() {
+                for (dir, &id) in &st.watched_dirs {
+                    map.insert(dir.clone(), id);
+                }
+            }
+            map
         };
 
-        let mut all_desired_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut all_desired_dirs: BTreeMap<PathBuf, DirIdentity> = BTreeMap::new();
         for st in desired.values() {
-            all_desired_dirs.extend(st.watched_dirs.iter().cloned());
-        }
-        let mut all_current_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        for dirs in current_dirs_by_root.values() {
-            all_current_dirs.extend(dirs.iter().cloned());
+            for (dir, &id) in &st.watched_dirs {
+                all_desired_dirs.insert(dir.clone(), id);
+            }
         }
 
         // Unwatch directories removed, disabled, excluded, or switched to OnlineOnly/LowFreqClone.
         let to_unwatch: Vec<PathBuf> = all_current_dirs
-            .difference(&all_desired_dirs)
+            .keys()
+            .filter(|dir| !all_desired_dirs.contains_key(*dir))
             .cloned()
             .collect();
-        let to_watch = dirs_to_watch(&all_desired_dirs, &all_current_dirs);
-        let mut successfully_watched: BTreeSet<PathBuf> = all_desired_dirs
-            .iter()
-            .filter(|dir| !to_watch.contains(*dir))
+        let (to_rebind, to_watch) = dirs_to_watch(&all_desired_dirs, &all_current_dirs);
+        let mut to_watch_set: HashSet<PathBuf> =
+            HashSet::with_capacity(to_rebind.len() + to_watch.len());
+        to_watch_set.extend(to_rebind.iter().cloned());
+        to_watch_set.extend(to_watch.iter().cloned());
+        let mut successfully_watched: HashSet<PathBuf> = all_desired_dirs
+            .keys()
+            .filter(|dir| !to_watch_set.contains(*dir))
             .cloned()
             .collect();
 
@@ -828,7 +875,7 @@ impl ActiveFolderWatcher {
                     }
                 }
                 if let Some(ref mut w) = *w_guard {
-                    for old_dir in &to_unwatch {
+                    for old_dir in to_unwatch.iter().chain(to_rebind.iter()) {
                         if let Err(err) = w.unwatch(old_dir) {
                             tracing::debug!(
                                 path = %old_dir.display(),
@@ -841,7 +888,7 @@ impl ActiveFolderWatcher {
                     let watch_mode = RecursiveMode::Recursive;
                     #[cfg(not(windows))]
                     let watch_mode = RecursiveMode::NonRecursive;
-                    for new_dir in &to_watch {
+                    for new_dir in to_rebind.iter().chain(to_watch.iter()) {
                         match w.watch(new_dir, watch_mode) {
                             Ok(()) => {
                                 successfully_watched.insert(new_dir.clone());
@@ -882,8 +929,9 @@ impl ActiveFolderWatcher {
         }
 
         desired.retain(|_, st| {
-            st.watched_dirs.retain(|d| successfully_watched.contains(d));
-            st.watched_dirs.contains(&st.root_dir)
+            st.watched_dirs
+                .retain(|d, _| successfully_watched.contains(d));
+            st.watched_dirs.contains_key(&st.root_dir)
         });
 
         {
@@ -897,6 +945,7 @@ impl ActiveFolderWatcher {
 
         tracing::debug!(
             unwatched = to_unwatch.len(),
+            rebound = to_rebind.len(),
             newly_watched = to_watch.len(),
             total_watched_dirs = successfully_watched.len(),
             "synchronized mount-boundary-safe NonRecursive inotify watches"
@@ -946,12 +995,15 @@ impl ActiveFolderWatcher {
                 return 0;
             };
             st.base_ignore = new_ignore.clone();
-            st.ignore_filter =
-                build_effective_ignore_with_cache(&st.base_ignore, &st.boxignore_cache);
-            st.skip_paths = compute_skip_paths_for_root(root_id, raw_dir, &st.root_dir, roots);
+            st.ignore_filter = Arc::new(build_effective_ignore_with_cache(
+                &st.base_ignore,
+                &st.boxignore_cache,
+            ));
+            st.skip_paths =
+                compute_skip_paths_for_root(root_id, raw_dir, &st.root_dir, roots).into();
             let stale: Vec<PathBuf> = st
                 .watched_dirs
-                .iter()
+                .keys()
                 .filter(|d| **d != st.root_dir && st.is_path_excluded_lexical(d))
                 .cloned()
                 .collect();
@@ -1027,13 +1079,17 @@ impl ActiveFolderWatcher {
             let Some(st) = guard.roots.get_mut(&root_id) else {
                 return 0;
             };
-            let eff = build_effective_ignore_with_cache(&new_ignore, &st.boxignore_cache);
+            let eff = Arc::new(build_effective_ignore_with_cache(
+                &new_ignore,
+                &st.boxignore_cache,
+            ));
             st.base_ignore = new_ignore.clone();
-            st.ignore_filter = eff.clone();
-            st.skip_paths = compute_skip_paths_for_root(root_id, raw_dir, &st.root_dir, roots);
+            st.ignore_filter = Arc::clone(&eff);
+            st.skip_paths =
+                compute_skip_paths_for_root(root_id, raw_dir, &st.root_dir, roots).into();
             let stale: Vec<PathBuf> = st
                 .watched_dirs
-                .iter()
+                .keys()
                 .filter(|d| **d != st.root_dir && st.is_path_excluded_lexical(d))
                 .cloned()
                 .collect();
@@ -1044,7 +1100,7 @@ impl ActiveFolderWatcher {
                 eff,
                 st.root_dir.clone(),
                 st.root_dev,
-                st.skip_paths.clone(),
+                Arc::clone(&st.skip_paths),
                 st.watched_dirs.clone(),
                 stale,
             )
@@ -1080,8 +1136,10 @@ impl ActiveFolderWatcher {
                 if st.root_dir == root_dir {
                     st.boxignore_cache.extend(new_sub_bis);
                     st.base_ignore = new_ignore.clone();
-                    st.ignore_filter =
-                        build_effective_ignore_with_cache(&st.base_ignore, &st.boxignore_cache);
+                    st.ignore_filter = Arc::new(build_effective_ignore_with_cache(
+                        &st.base_ignore,
+                        &st.boxignore_cache,
+                    ));
                 }
             }
         }
@@ -1092,9 +1150,9 @@ impl ActiveFolderWatcher {
         }
         #[cfg(not(windows))]
         {
-            let to_add: Vec<PathBuf> = discovered
+            let to_add: Vec<(PathBuf, DirIdentity)> = discovered
                 .into_iter()
-                .filter(|d| !already_watched.contains(d))
+                .filter(|(d, id)| already_watched.get(d) != Some(id))
                 .collect();
             if to_add.is_empty() {
                 return 0;
@@ -1104,9 +1162,12 @@ impl ActiveFolderWatcher {
             {
                 let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ref mut w) = *w_guard {
-                    for dir in to_add {
+                    for (dir, id) in to_add {
+                        if already_watched.contains_key(&dir) {
+                            let _ = w.unwatch(&dir);
+                        }
                         match w.watch(&dir, RecursiveMode::NonRecursive) {
-                            Ok(()) => added.push(dir),
+                            Ok(()) => added.push((dir, id)),
                             Err(err) => {
                                 if !note_watch_error_if_limit(
                                     &err,
@@ -1129,9 +1190,9 @@ impl ActiveFolderWatcher {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(st) = guard.roots.get_mut(&root_id) {
                     if st.root_dir == root_dir {
-                        for dir in &added {
+                        for (dir, id) in &added {
                             if !st.is_path_excluded_lexical(dir) {
-                                st.watched_dirs.insert(dir.clone());
+                                st.watched_dirs.insert(dir.clone(), *id);
                             }
                         }
                     }
@@ -1222,7 +1283,7 @@ impl ActiveFolderWatcher {
                 };
             };
 
-            let old_filter = st.ignore_filter.clone();
+            let old_filter = (*st.ignore_filter).clone();
             let mut working_cache = st.boxignore_cache.clone();
             for (norm_dir, new_txt) in disk_contents {
                 let old_txt_owned = st.boxignore_cache.get(&norm_dir).cloned();
@@ -1255,14 +1316,18 @@ impl ActiveFolderWatcher {
             // Build effective watcher ignore including cached + newly edited subdirectory `.boxignore` files.
             // Note: `st.boxignore_cache` is only committed via `commit_boxignore_cache_updates` once
             // reconciliation succeeds, so a preempted/retried relaxation never loses its baseline diff!
-            let effective_ignore = build_effective_ignore_with_cache(&new_ignore, &working_cache);
+            let effective_ignore = Arc::new(build_effective_ignore_with_cache(
+                &new_ignore,
+                &working_cache,
+            ));
 
             st.base_ignore = new_ignore.clone();
-            st.ignore_filter = effective_ignore.clone();
-            st.skip_paths = compute_skip_paths_for_root(root_id, raw_dir, &st.root_dir, roots);
+            st.ignore_filter = Arc::clone(&effective_ignore);
+            st.skip_paths =
+                compute_skip_paths_for_root(root_id, raw_dir, &st.root_dir, roots).into();
             let stale: Vec<PathBuf> = st
                 .watched_dirs
-                .iter()
+                .keys()
                 .filter(|d| **d != st.root_dir && st.is_path_excluded_lexical(d))
                 .cloned()
                 .collect();
@@ -1274,7 +1339,7 @@ impl ActiveFolderWatcher {
                 effective_ignore,
                 st.root_dir.clone(),
                 st.root_dev,
-                st.skip_paths.clone(),
+                Arc::clone(&st.skip_paths),
                 st.watched_dirs.clone(),
                 stale,
             )
@@ -1300,7 +1365,7 @@ impl ActiveFolderWatcher {
         let mut newly_watched_dirs = 0usize;
         if !relaxed_dirs.is_empty() {
             let live_mounts = MountTable::from_proc_mountinfo().ok();
-            let mut candidate_dirs: HashSet<PathBuf> = HashSet::new();
+            let mut candidate_dirs: HashMap<PathBuf, DirIdentity> = HashMap::new();
             let mut discovered_sub_bis: HashMap<String, String> = HashMap::new();
             for r_dir in &relaxed_dirs {
                 let target_dir = if r_dir.is_empty() {
@@ -1319,9 +1384,9 @@ impl ActiveFolderWatcher {
                 for (k, v) in sub_bis {
                     discovered_sub_bis.insert(k, v);
                 }
-                for d in dirs {
-                    if !already_watched.contains(&d) {
-                        candidate_dirs.insert(d);
+                for (d, id) in dirs {
+                    if already_watched.get(&d) != Some(&id) {
+                        candidate_dirs.insert(d, id);
                     }
                 }
             }
@@ -1335,13 +1400,16 @@ impl ActiveFolderWatcher {
             let _ = &candidate_dirs;
             #[cfg(not(windows))]
             if !candidate_dirs.is_empty() {
-                let mut added: Vec<PathBuf> = Vec::new();
+                let mut added: Vec<(PathBuf, DirIdentity)> = Vec::new();
                 {
                     let mut w_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(ref mut w) = *w_guard {
-                        for dir in candidate_dirs {
+                        for (dir, id) in candidate_dirs {
+                            if already_watched.contains_key(&dir) {
+                                let _ = w.unwatch(&dir);
+                            }
                             match w.watch(&dir, RecursiveMode::NonRecursive) {
-                                Ok(()) => added.push(dir),
+                                Ok(()) => added.push((dir, id)),
                                 Err(err) => {
                                     let _ = note_watch_error_if_limit(
                                         &err,
@@ -1357,9 +1425,9 @@ impl ActiveFolderWatcher {
                     let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(st) = guard.roots.get_mut(&root_id) {
                         if st.root_dir == root_dir {
-                            for dir in &added {
+                            for (dir, id) in &added {
                                 if !st.is_path_excluded_lexical(dir) {
-                                    st.watched_dirs.insert(dir.clone());
+                                    st.watched_dirs.insert(dir.clone(), *id);
                                 }
                             }
                         }
@@ -1373,7 +1441,7 @@ impl ActiveFolderWatcher {
             any_rule_changed,
             relaxed_dirs,
             old_root_filter,
-            new_root_filter: Some(effective_ignore),
+            new_root_filter: Some((*effective_ignore).clone()),
             old_boxignore_overrides,
             pending_cache_updates,
             unwatched_dirs,
@@ -1442,7 +1510,7 @@ impl ActiveFolderWatcher {
         let mut paths: Vec<PathBuf> = guard
             .roots
             .get(&root_id)
-            .map(|st| st.watched_dirs.iter().cloned().collect())
+            .map(|st| st.watched_dirs.keys().cloned().collect())
             .unwrap_or_default();
         paths.sort();
         paths
@@ -1451,20 +1519,29 @@ impl ActiveFolderWatcher {
     /// The program is about to change `root_id` itself for up to `duration`. Changes reported
     /// meanwhile are held back, and later synced unless they are what the program recorded.
     pub fn suppress_root(&self, root_id: i64, duration: Duration) {
-        let mut guard = self.suppression.lock().unwrap_or_else(|e| e.into_inner());
-        guard.suppress_root(root_id, duration);
+        {
+            let mut guard = self.suppression.lock().unwrap_or_else(|e| e.into_inner());
+            guard.suppress_root(root_id, duration);
+        }
+        self.suppression_changed.notify_one();
     }
 
     /// The program has just changed `root_id` itself and the reports of that may still arrive.
     pub fn expect_echoes(&self, root_id: i64, duration: Duration) {
-        let mut guard = self.suppression.lock().unwrap_or_else(|e| e.into_inner());
-        guard.expect_echoes(root_id, duration);
+        {
+            let mut guard = self.suppression.lock().unwrap_or_else(|e| e.into_inner());
+            guard.expect_echoes(root_id, duration);
+        }
+        self.suppression_changed.notify_one();
     }
 
     /// The same as [`Self::suppress_root`] for `rel_path` and everything below it only.
     pub fn suppress_rel_path(&self, root_id: i64, rel_path: &str, duration: Duration) {
-        let mut guard = self.suppression.lock().unwrap_or_else(|e| e.into_inner());
-        guard.suppress_rel_path(root_id, rel_path, duration);
+        {
+            let mut guard = self.suppression.lock().unwrap_or_else(|e| e.into_inner());
+            guard.suppress_rel_path(root_id, rel_path, duration);
+        }
+        self.suppression_changed.notify_one();
     }
 
     /// Returns `true` when the kernel `inotify` watch descriptor ceiling (`ENOSPC` / `MaxFilesWatch`)
@@ -1543,46 +1620,43 @@ fn is_dir_watchable(
     ignore_filter: &IgnoreFilter,
     skip_paths: &[PathBuf],
     live_mounts: Option<&MountTable>,
-) -> bool {
+) -> Option<DirIdentity> {
     let norm_dir = normalize_lexical_path(dir);
     let norm_root = normalize_lexical_path(root_dir);
 
     if norm_dir != norm_root {
-        let Some(rel) = relative_subpath_str(&norm_root, &norm_dir) else {
-            return false;
-        };
+        let rel = relative_subpath_str(&norm_root, &norm_dir)?;
         if ignore_filter.should_ignore_local(&rel, true) {
-            return false;
+            return None;
         }
         if skip_paths
             .iter()
             .any(|sk| norm_dir == *sk || norm_dir.starts_with(sk))
         {
-            return false;
+            return None;
         }
     }
 
     // Zero-syscall lexical check against known virtual `fuse*` mountpoints (excluding `fuseblk`
     // block volumes such as NTFS-3G / VeraCrypt) BEFORE `symlink_metadata`.
     if live_mounts.is_some_and(|mt| mt.is_under_virtual_fuse_mount_lexical(&norm_dir)) {
-        return false;
+        return None;
     }
     is_dir_watchable_on_disk(&norm_dir, &norm_root, root_dev, ignore_filter, live_mounts)
 }
 
-/// The part of [`is_dir_watchable`] that has to look at the disk.
+/// The part of [`is_dir_watchable`] that has to look at the disk, returning its platform
+/// directory identity (`(st_dev, st_ino)` on Unix) on success.
 fn is_dir_watchable_on_disk(
     norm_dir: &Path,
     norm_root: &Path,
     root_dev: Option<u64>,
     ignore_filter: &IgnoreFilter,
     live_mounts: Option<&MountTable>,
-) -> bool {
-    let Ok(meta) = fs::symlink_metadata(norm_dir) else {
-        return false;
-    };
+) -> Option<DirIdentity> {
+    let meta = fs::symlink_metadata(norm_dir).ok()?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return false;
+        return None;
     }
 
     #[cfg(not(unix))]
@@ -1608,14 +1682,15 @@ fn is_dir_watchable_on_disk(
                     dir_dev = meta.dev(),
                     "skipping inotify watch across FUSE mount boundary"
                 );
-                return false;
+                return None;
             }
         }
     }
 
-    norm_dir == norm_root
+    let ok = norm_dir == norm_root
         || relative_subpath_str(norm_root, norm_dir)
-            .is_none_or(|rel| !ignore_filter.is_skipped_env_on_disk(&rel, norm_dir))
+            .is_none_or(|rel| !ignore_filter.is_skipped_env_on_disk(&rel, norm_dir));
+    ok.then(|| dir_identity_from_meta(&meta))
 }
 
 fn build_effective_ignore_with_cache(
@@ -1638,9 +1713,8 @@ fn build_effective_ignore_with_cache(
 }
 
 /// Iteratively collects all real, non-symlink, non-excluded, non-FUSE directories rooted at
-/// `start_dir` (inside `root_dir`) without ever issuing VFS syscalls into excluded prefixes or
-/// `fuse*` mountpoints, discovering any nested `sub/.boxignore` files with zero extra syscalls
-/// on directories that have no `.boxignore` entry.
+/// `start_dir` (inside `root_dir`) along with their `(st_dev, st_ino)` identity, without ever
+/// issuing VFS syscalls into excluded prefixes or `fuse*` mountpoints.
 fn collect_watchable_dirs_with_boxignores(
     start_dir: &Path,
     root_dir: &Path,
@@ -1648,25 +1722,25 @@ fn collect_watchable_dirs_with_boxignores(
     ignore_filter: &IgnoreFilter,
     skip_paths: &[PathBuf],
     live_mounts: Option<&MountTable>,
-) -> (BTreeSet<PathBuf>, HashMap<String, String>) {
-    let mut dirs = BTreeSet::new();
+) -> (BTreeMap<PathBuf, DirIdentity>, HashMap<String, String>) {
+    let mut dirs = BTreeMap::new();
     let mut discovered_boxignores = HashMap::new();
     let start_norm = normalize_lexical_path(start_dir);
-    if !is_dir_watchable(
+    let Some(start_id) = is_dir_watchable(
         &start_norm,
         root_dir,
         root_dev,
         ignore_filter,
         skip_paths,
         live_mounts,
-    ) {
+    ) else {
         return (dirs, discovered_boxignores);
-    }
+    };
 
     let norm_root = normalize_lexical_path(root_dir);
     let mut stack: Vec<(PathBuf, Arc<IgnoreFilter>)> =
         vec![(start_norm.clone(), Arc::new(ignore_filter.clone()))];
-    dirs.insert(start_norm);
+    dirs.insert(start_norm, start_id);
 
     while let Some((dir, mut cur_ignore)) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
@@ -1690,7 +1764,7 @@ fn collect_watchable_dirs_with_boxignores(
                 continue;
             }
             let child_path = normalize_lexical_path(&entry.path());
-            if dirs.contains(&child_path) {
+            if dirs.contains_key(&child_path) {
                 continue;
             }
             // Lexical checks BEFORE `entry.file_type()`, which has to ask the disk on some drives:
@@ -1708,17 +1782,17 @@ fn collect_watchable_dirs_with_boxignores(
             let Some(rel) = relative_subpath_str(&norm_root, &child_path) else {
                 continue;
             };
-            if !cur_ignore.should_ignore_local(&rel, true)
-                && is_dir_watchable_on_disk(
+            if !cur_ignore.should_ignore_local(&rel, true) {
+                if let Some(child_id) = is_dir_watchable_on_disk(
                     &child_path,
                     &norm_root,
                     root_dev,
                     &cur_ignore,
                     live_mounts,
-                )
-            {
-                dirs.insert(child_path.clone());
-                stack.push((child_path, Arc::clone(&cur_ignore)));
+                ) {
+                    dirs.insert(child_path.clone(), child_id);
+                    stack.push((child_path, Arc::clone(&cur_ignore)));
+                }
             }
         }
     }
@@ -1734,7 +1808,7 @@ fn collect_watchable_dirs(
     ignore_filter: &IgnoreFilter,
     skip_paths: &[PathBuf],
     live_mounts: Option<&MountTable>,
-) -> BTreeSet<PathBuf> {
+) -> std::collections::BTreeSet<PathBuf> {
     collect_watchable_dirs_with_boxignores(
         start_dir,
         root_dir,
@@ -1744,6 +1818,8 @@ fn collect_watchable_dirs(
         live_mounts,
     )
     .0
+    .into_keys()
+    .collect()
 }
 
 async fn run_dynamic_watch_loop(
@@ -1810,19 +1886,39 @@ fn dir_has_non_ignored_entry(dir: &Path) -> bool {
     false
 }
 
-/// The folders to put a watch on. A folder that was watched before is watched again: another one
-/// can have taken its place unseen (a drive unplugged and back, reports lost by the system).
-/// For a folder that is still the same this changes nothing.
+/// Splits desired directories into `(rebind_changed_inode, newly_added)` so normal watch syncs
+/// only call `inotify_add_watch` on genuinely new directories or directories whose `(dev, ino)`
+/// changed (e.g., drive remounted or folder atomically swapped at the same path).
 #[cfg(not(windows))]
-fn dirs_to_watch(desired: &BTreeSet<PathBuf>, _watched: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
-    desired.clone()
+fn dirs_to_watch(
+    desired: &BTreeMap<PathBuf, DirIdentity>,
+    watched: &BTreeMap<PathBuf, DirIdentity>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut to_rebind = Vec::new();
+    let mut to_add = Vec::new();
+    for (dir, new_id) in desired {
+        match watched.get(dir) {
+            None => to_add.push(dir.clone()),
+            Some(old_id) if old_id != new_id => to_rebind.push(dir.clone()),
+            Some(_) => {}
+        }
+    }
+    (to_rebind, to_add)
 }
 
-/// The folders to put a watch on. Only whole roots are watched here, and watching one again
-/// would lose what happens in between.
+/// On Windows, only whole roots are watched recursively (`ReadDirectoryChangesW`); re-watching an
+/// unchanged root would lose events in between.
 #[cfg(windows)]
-fn dirs_to_watch(desired: &BTreeSet<PathBuf>, watched: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
-    desired.difference(watched).cloned().collect()
+fn dirs_to_watch(
+    desired: &BTreeMap<PathBuf, DirIdentity>,
+    watched: &BTreeMap<PathBuf, DirIdentity>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let to_add = desired
+        .keys()
+        .filter(|dir| !watched.contains_key(*dir))
+        .cloned()
+        .collect();
+    (Vec::new(), to_add)
 }
 
 fn process_dynamic_watch_cmd(
@@ -1854,21 +1950,28 @@ fn process_dynamic_watch_cmd(
                 &root_st.skip_paths,
                 live_mounts,
             );
-            let to_add: Vec<PathBuf> = discovered
+            let to_add: Vec<(PathBuf, DirIdentity, bool)> = discovered
                 .into_iter()
-                .filter(|d| !root_st.watched_dirs.contains(d))
+                .filter_map(|(d, id)| match root_st.watched_dirs.get(&d) {
+                    None => Some((d, id, false)),
+                    Some(old_id) if old_id != &id => Some((d, id, true)),
+                    Some(_) => None,
+                })
                 .collect();
             if to_add.is_empty() && new_sub_bis.is_empty() {
                 return;
             }
-            let mut added: Vec<PathBuf> = Vec::new();
+            let mut added: Vec<(PathBuf, DirIdentity)> = Vec::new();
             #[cfg(not(windows))]
             if !to_add.is_empty() {
                 let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ref mut w) = *w_guard {
-                    for dir in to_add {
+                    for (dir, id, rebind) in to_add {
+                        if rebind {
+                            let _ = w.unwatch(&dir);
+                        }
                         match w.watch(&dir, RecursiveMode::NonRecursive) {
-                            Ok(()) => added.push(dir),
+                            Ok(()) => added.push((dir, id)),
                             Err(err) => {
                                 let _ =
                                     note_watch_error_if_limit(&err, &dir, watch_limit_exhausted);
@@ -1885,13 +1988,19 @@ fn process_dynamic_watch_cmd(
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(live_st) = guard.roots.get_mut(&root_id) {
                         if live_st.root_dir == root_st.root_dir {
-                            for (k, v) in new_sub_bis {
-                                live_st.ignore_filter.add_boxignore_file(&k, &v);
-                                live_st.boxignore_cache.insert(k, v);
+                            if !new_sub_bis.is_empty() {
+                                for (k, v) in new_sub_bis {
+                                    live_st.boxignore_cache.insert(k, v);
+                                }
+                                live_st.ignore_filter =
+                                    Arc::new(build_effective_ignore_with_cache(
+                                        &live_st.base_ignore,
+                                        &live_st.boxignore_cache,
+                                    ));
                             }
-                            for dir in &added {
+                            for (dir, id) in &added {
                                 if !live_st.is_path_excluded_lexical(dir) {
-                                    live_st.watched_dirs.insert(dir.clone());
+                                    live_st.watched_dirs.insert(dir.clone(), *id);
                                     inserted_dirs.push(dir.clone());
                                 }
                             }
@@ -1915,19 +2024,31 @@ fn process_dynamic_watch_cmd(
         DynamicWatchCmd::RefreshAfterRenameOrRemove { path, gone, .. } => {
             let norm_path = normalize_lexical_path(path);
 
-            // 1. Watches of folders that are gone or excluded by now.
-            let stale: Vec<PathBuf> = root_st
+            // 1. Watches of folders that are gone, excluded, or replaced by a different `(dev, ino)`
+            //    (handles fast same-name watched two-way folder swaps cleanly).
+            let stale: HashSet<PathBuf> = root_st
                 .watched_dirs
                 .iter()
-                .filter(|d| {
-                    **d != root_st.root_dir
-                        && (*gone
-                            || root_st.is_path_excluded_lexical(d)
-                            || !fs::symlink_metadata(d)
-                                .map(|m| !m.file_type().is_symlink() && m.is_dir())
-                                .unwrap_or(false))
+                .filter(|(d, old_id)| {
+                    if **d == root_st.root_dir {
+                        // Never drop the root watch on `gone`, but DO rebind if the root directory
+                        // was atomically swapped to a different `(dev, ino)`.
+                        return !*gone
+                            && fs::symlink_metadata(d)
+                                .ok()
+                                .filter(|m| !m.file_type().is_symlink() && m.is_dir())
+                                .is_some_and(|m| dir_identity_from_meta(&m) != **old_id);
+                    }
+                    *gone
+                        || root_st.is_path_excluded_lexical(d)
+                        || match fs::symlink_metadata(d) {
+                            Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
+                                dir_identity_from_meta(&m) != **old_id
+                            }
+                            _ => true,
+                        }
                 })
-                .cloned()
+                .map(|(d, _)| d.clone())
                 .collect();
 
             if !stale.is_empty() {
@@ -1964,11 +2085,13 @@ fn process_dynamic_watch_cmd(
                     &trimmed_cache,
                 ))
             };
-            let scan_ignore = scan_ignore_owned.as_ref().unwrap_or(&root_st.ignore_filter);
+            let scan_ignore = scan_ignore_owned
+                .as_ref()
+                .unwrap_or(root_st.ignore_filter.as_ref());
 
-            // 2. If `path` is a newly renamed-in directory, attach `NonRecursive` watches to it
-            //    and all watchable subdirectories underneath it, and emit a deep dirty prefix so
-            //    renaming a populated directory over an existing folder scans its subtree.
+            // 2. If `path` is a newly renamed-in or swapped directory, attach `NonRecursive`
+            //    watches to it and all watchable subdirectories underneath it, and emit a deep
+            //    dirty prefix so renaming a populated directory over an existing folder scans its subtree.
             let (discovered, new_sub_bis) = collect_watchable_dirs_with_boxignores(
                 path,
                 &root_st.root_dir,
@@ -1978,15 +2101,21 @@ fn process_dynamic_watch_cmd(
                 live_mounts,
             );
             let is_live_dir = !discovered.is_empty();
-            let mut added: Vec<PathBuf> = Vec::new();
+            let mut added: Vec<(PathBuf, DirIdentity)> = Vec::new();
             #[cfg(not(windows))]
             if is_live_dir {
                 let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ref mut w) = *w_guard {
-                    for dir in discovered {
-                        if !root_st.watched_dirs.contains(&dir) || stale.iter().any(|s| s == &dir) {
+                    for (dir, id) in discovered {
+                        let old_id = root_st.watched_dirs.get(&dir);
+                        let needs_watch =
+                            old_id.is_none() || stale.contains(&dir) || old_id != Some(&id);
+                        if needs_watch {
+                            if old_id.is_some() && !stale.contains(&dir) {
+                                let _ = w.unwatch(&dir);
+                            }
                             match w.watch(&dir, RecursiveMode::NonRecursive) {
-                                Ok(()) => added.push(dir),
+                                Ok(()) => added.push((dir, id)),
                                 Err(err) => {
                                     let _ = note_watch_error_if_limit(
                                         &err,
@@ -2021,17 +2150,17 @@ fn process_dynamic_watch_cmd(
                             rebuild_ignore = true;
                         }
                         if rebuild_ignore {
-                            live_st.ignore_filter = build_effective_ignore_with_cache(
+                            live_st.ignore_filter = Arc::new(build_effective_ignore_with_cache(
                                 &live_st.base_ignore,
                                 &live_st.boxignore_cache,
-                            );
+                            ));
                         }
                         for s in stale {
                             live_st.watched_dirs.remove(&s);
                         }
-                        for dir in added {
+                        for (dir, id) in added {
                             if !live_st.is_path_excluded_lexical(&dir) {
-                                live_st.watched_dirs.insert(dir);
+                                live_st.watched_dirs.insert(dir, id);
                             }
                         }
                     }
@@ -2056,28 +2185,34 @@ fn process_dynamic_watch_cmd(
             );
             #[cfg(windows)]
             {
+                let root_id_val = desired.get(&root_st.root_dir).copied().flatten();
                 desired.clear();
-                desired.insert(root_st.root_dir.clone());
+                desired.insert(root_st.root_dir.clone(), root_id_val);
             }
             #[cfg(not(windows))]
             let _ = &mut desired;
-            let to_unwatch: Vec<PathBuf> =
-                root_st.watched_dirs.difference(&desired).cloned().collect();
-            let to_watch = dirs_to_watch(&desired, &root_st.watched_dirs);
-            let mut added = Vec::new();
+            let to_unwatch: Vec<PathBuf> = root_st
+                .watched_dirs
+                .keys()
+                .filter(|d| !desired.contains_key(*d))
+                .cloned()
+                .collect();
+            let (to_rebind, to_watch) = dirs_to_watch(&desired, &root_st.watched_dirs);
+            let mut added: Vec<(PathBuf, DirIdentity)> = Vec::new();
             {
                 let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ref mut w) = *w_guard {
-                    for old_dir in &to_unwatch {
+                    for old_dir in to_unwatch.iter().chain(to_rebind.iter()) {
                         let _ = w.unwatch(old_dir);
                     }
                     #[cfg(windows)]
                     let watch_mode = RecursiveMode::Recursive;
                     #[cfg(not(windows))]
                     let watch_mode = RecursiveMode::NonRecursive;
-                    for new_dir in to_watch {
+                    for new_dir in to_rebind.into_iter().chain(to_watch) {
+                        let new_id = desired.get(&new_dir).copied().flatten();
                         match w.watch(&new_dir, watch_mode) {
-                            Ok(()) => added.push(new_dir),
+                            Ok(()) => added.push((new_dir, new_id)),
                             Err(err) => {
                                 let _ = note_watch_error_if_limit(
                                     &err,
@@ -2092,15 +2227,20 @@ fn process_dynamic_watch_cmd(
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(live_st) = guard.roots.get_mut(&root_id) {
                 if live_st.root_dir == root_st.root_dir {
-                    for (k, v) in new_sub_bis {
-                        live_st.ignore_filter.add_boxignore_file(&k, &v);
-                        live_st.boxignore_cache.insert(k, v);
+                    if !new_sub_bis.is_empty() {
+                        for (k, v) in new_sub_bis {
+                            live_st.boxignore_cache.insert(k, v);
+                        }
+                        live_st.ignore_filter = Arc::new(build_effective_ignore_with_cache(
+                            &live_st.base_ignore,
+                            &live_st.boxignore_cache,
+                        ));
                     }
                     for s in to_unwatch {
                         live_st.watched_dirs.remove(&s);
                     }
-                    for dir in added {
-                        live_st.watched_dirs.insert(dir);
+                    for (dir, id) in added {
+                        live_st.watched_dirs.insert(dir, id);
                     }
                 }
             }
@@ -3351,5 +3491,54 @@ mod tests {
         for rel in ["a.txt", "Docs/a.txt", "Docs/Work/a.txt"] {
             assert!(watched.is_noticed(rel).await, "{rel}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_fast_same_name_folder_swap_from_outside_rebinds_nested_watches() {
+        let mut watched = Watched::new();
+        let (docs, work) = (watched.path("Docs"), watched.path("Docs/Work"));
+        let staging = watched.tmp.path().join("staging_docs");
+        fs::create_dir_all(staging.join("Work")).unwrap();
+        let old_outside = watched.tmp.path().join("old_docs");
+
+        // Swap `Docs` (including nested `Docs/Work`) with a pre-populated staging directory of
+        // the exact same layout while watch processing is held back so both renames complete
+        // before the watcher inspects disk.
+        at_once(&watched, || {
+            fs::rename(&docs, &old_outside).unwrap();
+            fs::rename(&staging, &docs).unwrap();
+        });
+
+        assert!(work.is_dir());
+        assert!(
+            watched.is_noticed("Docs/after_swap.txt").await,
+            "swapped folder must receive events after same-name replacement"
+        );
+        assert!(
+            watched.is_noticed("Docs/Work/after_swap.txt").await,
+            "nested subfolder inside swapped folder must rebind watch via (dev, ino)"
+        );
+    }
+
+    #[test]
+    fn test_dirs_to_watch_skips_unchanged_dirs_and_rebinds_changed_inode() {
+        let mut watched = BTreeMap::new();
+        watched.insert(PathBuf::from("/root"), Some((1, 100)));
+        watched.insert(PathBuf::from("/root/a"), Some((1, 101)));
+        watched.insert(PathBuf::from("/root/b"), Some((1, 102)));
+
+        let mut desired = watched.clone();
+        // Unchanged sync: zero rebinds, zero adds!
+        let (rebind, add) = dirs_to_watch(&desired, &watched);
+        assert!(rebind.is_empty());
+        assert!(add.is_empty());
+
+        // Swap `/root/a` to a new inode and add `/root/c`:
+        desired.insert(PathBuf::from("/root/a"), Some((1, 999)));
+        desired.insert(PathBuf::from("/root/c"), Some((1, 103)));
+        let (rebind, add) = dirs_to_watch(&desired, &watched);
+        #[cfg(not(windows))]
+        assert_eq!(rebind, vec![PathBuf::from("/root/a")]);
+        assert_eq!(add, vec![PathBuf::from("/root/c")]);
     }
 }

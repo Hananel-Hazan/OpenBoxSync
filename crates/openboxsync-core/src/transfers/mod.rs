@@ -11,6 +11,7 @@ mod small;
 mod tests;
 
 pub use crate::box_api::BandwidthLimiter;
+pub(crate) use download::download_file_resumable_with_activity_mode;
 pub use download::{
     boxpart_path_for, download_file_resumable, format_mtime_ns_rfc3339, metadata_mtime_ns,
     parse_rfc3339_to_system_time,
@@ -271,6 +272,18 @@ pub struct DownloadOutcome {
     pub kept_edit: bool,
 }
 
+/// Pre-commit disk durability policy for uploads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DurabilityMode {
+    /// Sync recently-modified local files and durably record an `unconfirmed_transfers` row
+    /// (`PRAGMA synchronous = FULL`) before Box can accept the uploaded bytes.
+    #[default]
+    Full,
+    /// Skip pre-commit `fsync` and `unconfirmed_transfers` writes (used by `BackupUploadOnly`
+    /// where local files always win and by temporary WAF gzip wrappers).
+    None,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ChunkedUploadTarget<'a> {
     pub(super) sync_root_id: i64,
@@ -284,6 +297,7 @@ pub(super) struct ChunkedUploadTarget<'a> {
     pub(super) range_len: u64,
     pub(super) content_modified_at: Option<&'a str>,
     pub(super) compute_sha256: bool,
+    pub(super) durability: DurabilityMode,
 }
 
 #[derive(Debug, Clone, Copy)]

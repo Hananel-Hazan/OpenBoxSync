@@ -1,8 +1,10 @@
 use openboxsync_core::ipc::{read_line_capped, IpcRequest, IpcResponse};
 use openboxsync_core::paths::AppPaths;
+#[cfg(target_os = "linux")]
+use openboxsync_core::platform::is_process_pid_alive;
 use openboxsync_core::platform::{
-    is_process_pid_alive, probe_ipc_endpoint_alive, split_ipc_server_stream, AdvisoryFileLock,
-    IpcServerListener, IpcServerStream,
+    probe_ipc_endpoint_alive, split_ipc_server_stream, AdvisoryFileLock, IpcServerListener,
+    IpcServerStream,
 };
 use std::future::Future;
 use std::io;
@@ -46,6 +48,8 @@ pub async fn become_the_only_run(
 ) -> Result<Option<AdvisoryFileLock>, IpcServerError> {
     let lock_path = paths.run_lock_path();
     let start = Instant::now();
+    #[cfg(target_os = "linux")]
+    let mut released_dead_pid: Option<u32> = None;
     loop {
         match AdvisoryFileLock::try_acquire_exclusive(&lock_path) {
             Ok(Some(mut lock)) => {
@@ -67,18 +71,29 @@ pub async fn become_the_only_run(
                 "daemon startup cancelled by shutdown signal while waiting for run.lock",
             )));
         }
-        let holder = std::fs::read_to_string(&lock_path).ok();
-        let holder = holder.and_then(|pid| pid.trim().parse().ok());
-        if holder.is_some_and(|pid| !is_process_pid_alive(pid)) {
-            #[cfg(target_os = "linux")]
-            openboxsync_core::startup::release_online_folders_of_killed_run(paths);
-        }
+        // Probe `run.sock` immediately instead of stalling 5 seconds behind an already-live daemon.
+        // A shutting-down predecessor unbinds/stops listening on `run.sock` BEFORE finishing flush
+        // and releasing `run.lock`, so an active listener proves another daemon is running now.
         let socket_path = paths.socket_path();
-        if start.elapsed() >= IPC_PREDECESSOR_EXIT_TIMEOUT
-            && probe_ipc_endpoint_alive(&socket_path, Duration::from_millis(250)).await
-        {
+        if probe_ipc_endpoint_alive(&socket_path, Duration::from_millis(250)).await {
             return Err(IpcServerError::AlreadyRunning(socket_path));
         }
+        let holder: Option<u32> = std::fs::read_to_string(&lock_path)
+            .ok()
+            .and_then(|pid| pid.trim().parse().ok());
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = holder {
+            if !is_process_pid_alive(pid) && released_dead_pid != Some(pid) {
+                released_dead_pid = Some(pid);
+                let paths_owned = paths.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    openboxsync_core::startup::release_online_folders_of_killed_run(&paths_owned);
+                })
+                .await;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = holder;
         if start.elapsed() >= LONGEST_SHUTDOWN {
             return Err(IpcServerError::PreviousRunNotEnded);
         }

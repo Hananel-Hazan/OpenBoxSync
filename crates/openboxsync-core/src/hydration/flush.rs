@@ -59,17 +59,21 @@ impl HydrationCacheManager {
         let norm_rel = normalize_rel(rel_path);
 
         // Snapshot staging row, metadata, and mutation generation atomically under the same
-        // `migration_lock -> write_staging_lock` lock order used by all staging writers.
+        // `migration_lock -> staging_key_lock -> write_staging_lock` lock order used by all
+        // staging writers so in-place truncates on the same file never race snapshot start.
         let (mut snapshot, _upload_guard) = {
             let _mig_guard = self.migration_lock.read().await;
+            let key_lock = self.staging_key_lock(sync_root_id, &norm_rel);
+            let _key_guard = key_lock.lock().await;
             let _stg_guard = self.write_staging_lock.lock().await;
             if self.writer_count(sync_root_id, &norm_rel) > 0 {
                 return Ok(DirtyFlushOutcome::SkippedOpenHandle);
             }
 
+            let rel_lookup = norm_rel.clone();
             let Some(dirty) = self
-                .store
-                .get_dirty_staging_by_rel_path(sync_root_id, &norm_rel)?
+                .run_store(move |s| s.get_dirty_staging_by_rel_path(sync_root_id, &rel_lookup))
+                .await?
             else {
                 return Err(HydrationError::Db(DbError::NotFound(format!(
                     "dirty_staging_file root={sync_root_id} rel_path={norm_rel}"
@@ -88,18 +92,26 @@ impl HydrationCacheManager {
                 return Ok(DirtyFlushOutcome::SkippedOpenHandle);
             }
 
-            let meta = fs::metadata(&stg_path)?;
-            let disk_size = meta.len();
-            let disk_mtime_ns = metadata_mtime_ns(&meta).unwrap_or(dirty.local_mtime_ns);
+            let stg_path_meta = stg_path.clone();
+            let fallback_mtime_ns = dirty.local_mtime_ns;
+            let (disk_size, disk_mtime_ns) =
+                tokio::task::spawn_blocking(move || -> io::Result<(u64, i64)> {
+                    let meta = fs::metadata(&stg_path_meta)?;
+                    Ok((
+                        meta.len(),
+                        metadata_mtime_ns(&meta).unwrap_or(fallback_mtime_ns),
+                    ))
+                })
+                .await
+                .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
             let mtime_rfc = format_mtime_ns_rfc3339(disk_mtime_ns);
             let start_seq = self.dirty_seq(sync_root_id, &norm_rel);
 
-            self.store.update_dirty_staging_state(
-                dirty.id,
-                DirtyStagingState::Uploading,
-                None,
-                None,
-            )?;
+            let dirty_id = dirty.id;
+            self.run_store(move |s| {
+                s.update_dirty_staging_state(dirty_id, DirtyStagingState::Uploading, None, None)
+            })
+            .await?;
             let upload_guard = self.begin_staging_upload(
                 stg_path.clone(),
                 dirty.sync_root_id,
@@ -301,7 +313,10 @@ impl HydrationCacheManager {
                 edit.base_etag.clone_from(&moved.etag);
             }
         }
-        self.store.note_move_sent(edit)?;
+        let edit_snap = edit.clone();
+        self.run_store(move |s| s.note_move_sent(&edit_snap))
+            .await
+            .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))?;
         Ok(Some(moved))
     }
 
@@ -506,6 +521,24 @@ impl HydrationCacheManager {
         // Finalize strictly under `migration_lock -> write_staging_lock` so concurrent
         // opens, writes, renames, folder renames, or atomic-save replacements can NEVER
         // have their live staging file unlinked or SQLite dirty row deleted out from under them.
+        // Heavy disk I/O (moving staged bytes into pinned storage or unlinking superseded files)
+        // runs strictly AFTER releasing `write_staging_lock` while `_upload_guard` still protects
+        // `stg_path` from interference.
+        enum PostFinalizeIo {
+            None,
+            MoveToPin {
+                sync_root_id: i64,
+                box_file_id: String,
+                stg_path: PathBuf,
+                pin_path: PathBuf,
+                strict_perms: bool,
+                size: u64,
+                sha1: String,
+                etag: Option<String>,
+            },
+            UnlinkIfUnreferenced(String),
+        }
+        let mut post_io = PostFinalizeIo::None;
         let mut should_reclaim_space = false;
         let mut is_wanted = true;
         let mut final_rel_path = norm_rel.to_string();
@@ -513,10 +546,17 @@ impl HydrationCacheManager {
             let _mig_guard = self.migration_lock.read().await;
             let _stg_guard = self.write_staging_lock.lock().await;
 
-            let current_by_rel = self
-                .store
-                .get_dirty_staging_by_rel_path(dirty.sync_root_id, norm_rel)?;
-            let current_by_id = self.store.get_dirty_staging_by_id(dirty.id)?;
+            let root_id = dirty.sync_root_id;
+            let rel_lookup = norm_rel.to_string();
+            let dirty_id = dirty.id;
+            let (current_by_rel, current_by_id) = self
+                .run_store(move |s| {
+                    Ok((
+                        s.get_dirty_staging_by_rel_path(root_id, &rel_lookup)?,
+                        s.get_dirty_staging_by_id(dirty_id)?,
+                    ))
+                })
+                .await?;
 
             // Another file may have the old name by now.
             let is_renamed = current_by_id.as_ref().is_some_and(|row| {
@@ -531,7 +571,12 @@ impl HydrationCacheManager {
                     }
                     let cur_writers = self.writer_count(dirty.sync_root_id, norm_rel);
                     let cur_seq = self.dirty_seq(dirty.sync_root_id, norm_rel);
-                    let cur_meta = fs::metadata(&stg_path).ok();
+                    let stg_check = stg_path.clone();
+                    let cur_meta =
+                        tokio::task::spawn_blocking(move || fs::metadata(&stg_check).ok())
+                            .await
+                            .ok()
+                            .flatten();
                     let mutated_during_upload = cur_writers > 0
                         || cur_seq != start_seq
                         || cur_meta.as_ref().is_none_or(|m| {
@@ -545,7 +590,7 @@ impl HydrationCacheManager {
                             .as_ref()
                             .and_then(metadata_mtime_ns)
                             .unwrap_or(disk_mtime_ns);
-                        self.store.upsert_dirty_staging_file(&NewDirtyStagingFile {
+                        let new_row = NewDirtyStagingFile {
                             sync_root_id: dirty.sync_root_id,
                             rel_path: dirty.rel_path,
                             parent_box_id: dirty.parent_box_id,
@@ -559,42 +604,42 @@ impl HydrationCacheManager {
                             dirty_state: DirtyStagingState::PendingUpload,
                             rejection_reason: None,
                             last_error: None,
-                        })?;
+                        };
+                        self.run_store(move |s| s.upsert_dirty_staging_file(&new_row))
+                            .await?;
                     } else {
                         let settings = self.settings.read().await.clone();
                         let strict_perms =
                             is_path_inside(&settings.cache_dir, self.app_paths.root());
 
-                        self.store.delete_dirty_staging_file(dirty.id)?;
-                        if self
-                            .store
-                            .get_pinned_item_by_box_id(dirty.sync_root_id, &up.entry.id)?
-                            .is_some()
-                        {
+                        let del_id = dirty.id;
+                        let pin_root_id = dirty.sync_root_id;
+                        let pin_box_id = up.entry.id.clone();
+                        let is_pinned = self
+                            .run_store(move |s| {
+                                s.delete_dirty_staging_file(del_id)?;
+                                Ok(s.get_pinned_item_by_box_id(pin_root_id, &pin_box_id)?
+                                    .is_some())
+                            })
+                            .await?;
+                        if is_pinned {
                             let pin_path = pinned_subdir(&settings.cache_dir).join(format!(
                                 "{}_{}.pin",
                                 dirty.sync_root_id,
                                 sanitize_id(&up.entry.id)
                             ));
-                            let stg_io = stg_path.clone();
-                            let pin_io = pin_path.clone();
-                            let pin_exists = tokio::task::spawn_blocking(move || {
-                                let _ = move_file_with_fallback(&stg_io, &pin_io, strict_perms);
-                                pin_io.is_file()
-                            })
-                            .await
-                            .unwrap_or(false);
-                            let _ = self.store.update_pinned_item_hydration(
-                                dirty.sync_root_id,
-                                &up.entry.id,
-                                Some(&pin_path.to_string_lossy()),
-                                Some(disk_size),
-                                Some(&up.file_sha1_hex),
-                                up.entry.etag.as_deref(),
-                                pin_exists,
-                            );
+                            post_io = PostFinalizeIo::MoveToPin {
+                                sync_root_id: dirty.sync_root_id,
+                                box_file_id: up.entry.id.clone(),
+                                stg_path: stg_path.clone(),
+                                pin_path,
+                                strict_perms,
+                                size: disk_size,
+                                sha1: up.file_sha1_hex.clone(),
+                                etag: up.entry.etag.clone(),
+                            };
                         } else {
-                            self.remove_staging_path_if_unreferenced(&dirty.staging_path);
+                            post_io = PostFinalizeIo::UnlinkIfUnreferenced(dirty.staging_path);
                         }
 
                         self.clear_dirty_seq_if_idle(dirty.sync_root_id, norm_rel);
@@ -624,7 +669,7 @@ impl HydrationCacheManager {
                         }
                         self.retarget_dirty_row_to_uploaded(cur, &up)?;
                     }
-                    self.remove_staging_path_if_unreferenced(&dirty.staging_path);
+                    post_io = PostFinalizeIo::UnlinkIfUnreferenced(dirty.staging_path);
                 }
                 None => {
                     if let Some(rebound) = current_by_id {
@@ -645,7 +690,13 @@ impl HydrationCacheManager {
                             if rebound.staging_path == dirty.staging_path {
                                 let cur_writers =
                                     self.writer_count(rebound.sync_root_id, &rebound.rel_path);
-                                let cur_meta = fs::metadata(&stg_path).ok();
+                                let stg_check = stg_path.clone();
+                                let cur_meta = tokio::task::spawn_blocking(move || {
+                                    fs::metadata(&stg_check).ok()
+                                })
+                                .await
+                                .ok()
+                                .flatten();
                                 let mutated = cur_writers > 0
                                     || rebound.dirty_state != DirtyStagingState::Uploading
                                     || cur_meta.as_ref().is_none_or(|m| {
@@ -660,7 +711,7 @@ impl HydrationCacheManager {
                                         .as_ref()
                                         .and_then(metadata_mtime_ns)
                                         .unwrap_or(disk_mtime_ns);
-                                    self.store.upsert_dirty_staging_file(&NewDirtyStagingFile {
+                                    let new_row = NewDirtyStagingFile {
                                         sync_root_id: rebound.sync_root_id,
                                         rel_path: rebound.rel_path,
                                         parent_box_id: rebound.parent_box_id,
@@ -674,50 +725,46 @@ impl HydrationCacheManager {
                                         dirty_state: DirtyStagingState::PendingUpload,
                                         rejection_reason: None,
                                         last_error: None,
-                                    })?;
+                                    };
+                                    self.run_store(move |s| s.upsert_dirty_staging_file(&new_row))
+                                        .await?;
                                 } else {
                                     let settings = self.settings.read().await.clone();
                                     let strict_perms =
                                         is_path_inside(&settings.cache_dir, self.app_paths.root());
-                                    self.store.delete_dirty_staging_file(rebound.id)?;
-                                    if self
-                                        .store
-                                        .get_pinned_item_by_box_id(
-                                            rebound.sync_root_id,
-                                            &up.entry.id,
-                                        )?
-                                        .is_some()
-                                    {
+                                    let del_id = rebound.id;
+                                    let pin_root_id = rebound.sync_root_id;
+                                    let pin_box_id = up.entry.id.clone();
+                                    let is_pinned = self
+                                        .run_store(move |s| {
+                                            s.delete_dirty_staging_file(del_id)?;
+                                            Ok(s.get_pinned_item_by_box_id(
+                                                pin_root_id,
+                                                &pin_box_id,
+                                            )?
+                                            .is_some())
+                                        })
+                                        .await?;
+                                    if is_pinned {
                                         let pin_path =
                                             pinned_subdir(&settings.cache_dir).join(format!(
                                                 "{}_{}.pin",
                                                 rebound.sync_root_id,
                                                 sanitize_id(&up.entry.id)
                                             ));
-                                        let stg_io = stg_path.clone();
-                                        let pin_io = pin_path.clone();
-                                        let pin_exists = tokio::task::spawn_blocking(move || {
-                                            let _ = move_file_with_fallback(
-                                                &stg_io,
-                                                &pin_io,
-                                                strict_perms,
-                                            );
-                                            pin_io.is_file()
-                                        })
-                                        .await
-                                        .unwrap_or(false);
-                                        let _ = self.store.update_pinned_item_hydration(
-                                            rebound.sync_root_id,
-                                            &up.entry.id,
-                                            Some(&pin_path.to_string_lossy()),
-                                            Some(disk_size),
-                                            Some(&up.file_sha1_hex),
-                                            up.entry.etag.as_deref(),
-                                            pin_exists,
-                                        );
+                                        post_io = PostFinalizeIo::MoveToPin {
+                                            sync_root_id: rebound.sync_root_id,
+                                            box_file_id: up.entry.id.clone(),
+                                            stg_path: stg_path.clone(),
+                                            pin_path,
+                                            strict_perms,
+                                            size: disk_size,
+                                            sha1: up.file_sha1_hex.clone(),
+                                            etag: up.entry.etag.clone(),
+                                        };
                                     } else {
-                                        self.remove_staging_path_if_unreferenced(
-                                            &dirty.staging_path,
+                                        post_io = PostFinalizeIo::UnlinkIfUnreferenced(
+                                            dirty.staging_path,
                                         );
                                     }
                                     self.clear_dirty_seq_if_idle(
@@ -730,7 +777,7 @@ impl HydrationCacheManager {
                                 // Rebound row already forked to a newer `.stg` file; update its
                                 // Box target metadata and drop only our superseded `stg_path`.
                                 self.retarget_dirty_row_to_uploaded(rebound, &up)?;
-                                self.remove_staging_path_if_unreferenced(&dirty.staging_path);
+                                post_io = PostFinalizeIo::UnlinkIfUnreferenced(dirty.staging_path);
                             }
                         } else {
                             // File was renamed/moved to a different filename or folder while
@@ -749,7 +796,7 @@ impl HydrationCacheManager {
                                     }
                                 }
                             }
-                            self.remove_staging_path_if_unreferenced(&dirty.staging_path);
+                            post_io = PostFinalizeIo::UnlinkIfUnreferenced(dirty.staging_path);
                         }
                     } else {
                         // Row was deleted/unlinked while uploading.
@@ -759,10 +806,55 @@ impl HydrationCacheManager {
                                 obs.uploaded(&final_rel_path, &up.entry).await;
                             }
                         }
-                        self.remove_staging_path_if_unreferenced(&dirty.staging_path);
+                        post_io = PostFinalizeIo::UnlinkIfUnreferenced(dirty.staging_path);
                     }
                     self.clear_dirty_seq_if_idle(dirty.sync_root_id, norm_rel);
                 }
+            }
+        }
+
+        match post_io {
+            PostFinalizeIo::None => {}
+            PostFinalizeIo::MoveToPin {
+                sync_root_id,
+                box_file_id,
+                stg_path,
+                pin_path,
+                strict_perms,
+                size,
+                sha1,
+                etag,
+            } => {
+                let store = Arc::clone(&self.store);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = move_file_with_fallback(&stg_path, &pin_path, strict_perms);
+                    let pin_exists = pin_path.is_file();
+                    let _ = store.update_pinned_item_hydration(
+                        sync_root_id,
+                        &box_file_id,
+                        Some(&pin_path.to_string_lossy()),
+                        Some(size),
+                        Some(&sha1),
+                        etag.as_deref(),
+                        pin_exists,
+                    );
+                })
+                .await;
+            }
+            PostFinalizeIo::UnlinkIfUnreferenced(stg_path_str) => {
+                let store = Arc::clone(&self.store);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if !store
+                        .has_dirty_staging_with_path(&stg_path_str)
+                        .unwrap_or(true)
+                    {
+                        let p = Path::new(&stg_path_str);
+                        if p.exists() {
+                            let _ = fs::remove_file(p);
+                        }
+                    }
+                })
+                .await;
             }
         }
 

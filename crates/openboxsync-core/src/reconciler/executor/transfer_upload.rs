@@ -356,6 +356,7 @@ async fn handle_upload_new_file_conflict_409(
                     box_name_override,
                     ctx.transfer_config,
                     true,
+                    DurabilityMode::None,
                 )
                 .await;
                 return match retry_res {
@@ -533,6 +534,11 @@ pub(super) async fn execute_upload_new_file(
         local_path: &local_path,
         content_modified_at: mtime_rfc.as_deref(),
     };
+    let durability = if ctx.root_sync_mode == SyncMode::BackupUploadOnly {
+        DurabilityMode::None
+    } else {
+        DurabilityMode::Full
+    };
     let res = if let Some(override_name) = box_name_override {
         upload_file_smart_with_box_name_and_activity_mode(
             ctx.client,
@@ -542,6 +548,7 @@ pub(super) async fn execute_upload_new_file(
             Some(override_name),
             ctx.transfer_config,
             false,
+            durability,
         )
         .await
     } else {
@@ -552,6 +559,7 @@ pub(super) async fn execute_upload_new_file(
             &req,
             ctx.transfer_config,
             false,
+            durability,
         )
         .await
     };
@@ -797,6 +805,11 @@ async fn handle_upload_version_not_found_404(
     // Remote file was deleted/trashed on Box before our version upload landed:
     // untrack the vanished Box ID and re-upload cleanly as a fresh file.
     let _ = ctx.store.delete_tracked_item(&box_id)?;
+    let durability = if ctx.root_sync_mode == SyncMode::BackupUploadOnly {
+        DurabilityMode::None
+    } else {
+        DurabilityMode::Full
+    };
     let fresh_res = upload_file_smart_with_box_name_and_activity_mode(
         ctx.client,
         ctx.store,
@@ -813,6 +826,7 @@ async fn handle_upload_version_not_found_404(
         box_name_override,
         ctx.transfer_config,
         true,
+        durability,
     )
     .await;
     match fresh_res {
@@ -1039,6 +1053,7 @@ async fn handle_upload_version_precondition_412(
             box_name_override,
             ctx.transfer_config,
             true,
+            DurabilityMode::None,
         )
         .await;
         return match retry_res {
@@ -1244,6 +1259,11 @@ pub(super) async fn execute_upload_file_version(
         .await;
     }
 
+    let durability = if ctx.root_sync_mode == SyncMode::BackupUploadOnly {
+        DurabilityMode::None
+    } else {
+        DurabilityMode::Full
+    };
     let res = upload_file_smart_with_box_name_and_activity_mode(
         ctx.client,
         ctx.store,
@@ -1260,6 +1280,7 @@ pub(super) async fn execute_upload_file_version(
         box_name_override,
         ctx.transfer_config,
         false,
+        durability,
     )
     .await;
 

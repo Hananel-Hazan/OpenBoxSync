@@ -19,7 +19,7 @@ use super::small::compute_file_sha1;
 use super::{
     keep_under_second_name, DownloadOutcome, DownloadRequest, FastSha1, KeptSecondNameKind,
     ReplacePolicy, SyncedVersions, TransferError, ACTIVITY_CATEGORY_FILE_DOWNLOADED,
-    DEFAULT_HASH_BUFFER_BYTES,
+    DEFAULT_CHUNKED_THRESHOLD_BYTES, DEFAULT_HASH_BUFFER_BYTES,
 };
 
 /// Computes the sibling `.boxpart` temporary path in the target file's parent directory
@@ -52,53 +52,140 @@ pub async fn download_file_resumable(
     store: &StateStore,
     req: &DownloadRequest<'_>,
 ) -> Result<DownloadOutcome, TransferError> {
+    let (outcome, _) =
+        download_file_resumable_with_activity_mode(client, store, None, req, true).await?;
+    Ok(outcome)
+}
+
+/// Variant of [`download_file_resumable`] that runs SQLite state checks/commits off Tokio workers
+/// when `store_arc` is provided and returns [`NewActivityEntry`] for batched `TrackedItem` +
+/// `activity_log` commits when `log_activity_inline` is `false`.
+pub(crate) async fn download_file_resumable_with_activity_mode(
+    client: &BoxApiClient,
+    store: &StateStore,
+    store_arc: Option<&Arc<StateStore>>,
+    req: &DownloadRequest<'_>,
+    log_activity_inline: bool,
+) -> Result<(DownloadOutcome, NewActivityEntry), TransferError> {
     let target_os_path = to_os_fs_path(req.target_path);
     if let Some(parent) = target_os_path.parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent).await?;
         }
     }
-    let mut replaceable =
-        SyncedVersions::load(store, req.sync_root_id, req.rel_path, req.box_file_id)?;
-    if let (Some(size), Some(sha1)) = (req.expected_size, req.expected_sha1) {
-        replaceable.add_content(size, sha1);
-    }
+
     let replace = req.replace.clone();
-    let must_keep_edit = {
-        let (path, rel_path) = (target_os_path.clone(), req.rel_path.to_string());
-        let (replaceable, policy) = (Arc::new(replaceable), replace.clone());
-        move || replaceable.must_keep_edit(&path, &rel_path, &policy)
-    };
-    tokio::task::spawn_blocking(must_keep_edit.clone())
+    let expected_size = req.expected_size;
+    let expected_sha1_owned = req.expected_sha1.map(str::to_string);
+    let sync_root_id = req.sync_root_id;
+    let rel_path_owned = req.rel_path.to_string();
+    let box_file_id_owned = req.box_file_id.to_string();
+
+    // Load `SyncedVersions` and perform the pre-download target inspection in ONE blocking task
+    // off Tokio's async workers (skipping SQLite completely for `ReplacePolicy::AnyFile`).
+    let (replaceable, initial_stamp) = if let Some(st_arc) = store_arc {
+        let st = Arc::clone(st_arc);
+        let target_check = target_os_path.clone();
+        let rel_check = rel_path_owned.clone();
+        let box_id_check = box_file_id_owned.clone();
+        let policy_check = replace.clone();
+        let sha1_check = expected_sha1_owned.clone();
+        tokio::task::spawn_blocking(move || -> Result<_, TransferError> {
+            let mut rv = if matches!(policy_check, ReplacePolicy::AnyFile) {
+                SyncedVersions::default()
+            } else {
+                SyncedVersions::load(&st, sync_root_id, &rel_check, &box_id_check)?
+            };
+            if let (Some(size), Some(sha1)) = (expected_size, sha1_check.as_deref()) {
+                rv.add_content(size, sha1);
+            }
+            let stamp = rv.must_keep_edit_with_stamp(&target_check, &rel_check, &policy_check)?;
+            Ok((Arc::new(rv), stamp))
+        })
+        .await
+        .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??
+    } else {
+        let mut rv = if matches!(replace, ReplacePolicy::AnyFile) {
+            SyncedVersions::default()
+        } else {
+            SyncedVersions::load(store, sync_root_id, req.rel_path, req.box_file_id)?
+        };
+        if let (Some(size), Some(sha1)) = (req.expected_size, req.expected_sha1) {
+            rv.add_content(size, sha1);
+        }
+        let rv = Arc::new(rv);
+        let rv_c = Arc::clone(&rv);
+        let target_check = target_os_path.clone();
+        let rel_check = rel_path_owned.clone();
+        let policy_check = replace.clone();
+        let stamp = tokio::task::spawn_blocking(move || {
+            rv_c.must_keep_edit_with_stamp(&target_check, &rel_check, &policy_check)
+        })
         .await
         .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
+        (rv, stamp)
+    };
 
     let boxpart_path = to_os_fs_path(&boxpart_path_for(req.target_path));
-
-    let now = Utc::now();
     let session_id = format!("dl:{}:{}", req.sync_root_id, req.box_file_id);
-    let now_str = format_utc(now);
-    store.upsert_transfer_session(&TransferSession {
-        session_id: session_id.clone(),
-        sync_root_id: req.sync_root_id,
-        box_item_id: Some(req.box_file_id.to_string()),
-        rel_path: req.rel_path.to_string(),
-        direction: TransferDirection::Download,
-        local_temp_path: Some(boxpart_path.to_string_lossy().into_owned()),
-        total_size: req.expected_size.unwrap_or(0) as i64,
-        part_size: 0,
-        completed_parts_json: "[]".to_string(),
-        etag: req.expected_etag.map(str::to_string),
-        expires_at: format_utc(now + ChronoDuration::hours(24)),
-        created_at: now_str.clone(),
-        updated_at: now_str,
-    })?;
+    // Lazily persist `transfer_sessions` upfront only for large (`>= 20 MiB`) or unknown-size
+    // downloads (or on mid-stream interruption) so clean small/medium downloads do 0 session writes.
+    let should_persist_session_upfront = req
+        .expected_size
+        .is_none_or(|sz| sz >= DEFAULT_CHUNKED_THRESHOLD_BYTES);
+    let mut persisted_session = false;
+    let build_dl_session = || {
+        let now = Utc::now();
+        let now_str = format_utc(now);
+        TransferSession {
+            session_id: session_id.clone(),
+            sync_root_id: req.sync_root_id,
+            box_item_id: Some(req.box_file_id.to_string()),
+            rel_path: req.rel_path.to_string(),
+            direction: TransferDirection::Download,
+            local_temp_path: Some(boxpart_path.to_string_lossy().into_owned()),
+            total_size: req.expected_size.unwrap_or(0) as i64,
+            part_size: 0,
+            completed_parts_json: "[]".to_string(),
+            etag: req.expected_etag.map(str::to_string),
+            expires_at: format_utc(now + ChronoDuration::hours(24)),
+            created_at: now_str.clone(),
+            updated_at: now_str,
+        }
+    };
+    if should_persist_session_upfront {
+        let row = build_dl_session();
+        if let Some(st_arc) = store_arc {
+            let st = Arc::clone(st_arc);
+            tokio::task::spawn_blocking(move || st.upsert_transfer_session(&row))
+                .await
+                .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
+        } else {
+            store.upsert_transfer_session(&row)?;
+        }
+        persisted_session = true;
+    }
 
     if req.expected_sha1.is_none() {
         // Nobody could tell whether a part that was left here belongs to this version.
         let _ = tokio::fs::remove_file(&boxpart_path).await;
     }
-    let mut part = download_to_part(client, req, &boxpart_path).await?;
+    let mut part = match download_to_part(client, req, &boxpart_path).await {
+        Ok(p) => p,
+        Err(err) => {
+            if !persisted_session && boxpart_path.exists() {
+                let row = build_dl_session();
+                if let Some(st_arc) = store_arc {
+                    let st = Arc::clone(st_arc);
+                    let _ =
+                        tokio::task::spawn_blocking(move || st.upsert_transfer_session(&row)).await;
+                } else {
+                    let _ = store.upsert_transfer_session(&row);
+                }
+            }
+            return Err(err);
+        }
+    };
     if part.resumed_from_bytes > 0 && part.check_against(req).is_err() {
         // It was begun with an earlier version of the file, before the program was stopped.
         let _ = tokio::fs::remove_file(&boxpart_path).await;
@@ -106,7 +193,15 @@ pub async fn download_file_resumable(
     }
     if let Err(err) = part.check_against(req) {
         let _ = tokio::fs::remove_file(&boxpart_path).await;
-        let _ = store.delete_transfer_session(&session_id);
+        if persisted_session {
+            if let Some(st_arc) = store_arc {
+                let st = Arc::clone(st_arc);
+                let sid = session_id.clone();
+                let _ = tokio::task::spawn_blocking(move || st.delete_transfer_session(&sid)).await;
+            } else {
+                let _ = store.delete_transfer_session(&session_id);
+            }
+        }
         return Err(err);
     }
     let DownloadedPart {
@@ -129,28 +224,100 @@ pub async fn download_file_resumable(
         None
     };
 
-    let src_for_mtime = boxpart_path.clone();
-    let (mtime_ns, dev, ino) = tokio::task::spawn_blocking(move || {
+    struct PlacedDownload {
+        mtime_ns: Option<i64>,
+        dev: Option<i64>,
+        ino: Option<i64>,
+        kept_edit: bool,
+    }
+
+    let apply_mtime_and_place = |st: &StateStore,
+                                 boxpart_path: &Path,
+                                 target_os_path: &Path,
+                                 parsed_remote_mtime: Option<(SystemTime, String)>,
+                                 mut unconfirmed: UnconfirmedTransfer,
+                                 replaceable: &SyncedVersions,
+                                 rel_path: &str,
+                                 replace: &ReplacePolicy,
+                                 initial_stamp: super::local_target::VerifiedTargetStamp,
+                                 delete_session_id: Option<&str>|
+     -> Result<PlacedDownload, TransferError> {
         if let Some((remote_mtime, raw_ts)) = parsed_remote_mtime {
             if let Err(err) = fs::OpenOptions::new()
                 .write(true)
-                .open(&src_for_mtime)
+                .open(boxpart_path)
                 .and_then(|f| f.set_modified(remote_mtime))
             {
                 tracing::warn!(
-                    path = %src_for_mtime.display(),
+                    path = %boxpart_path.display(),
                     timestamp = %raw_ts,
                     error = %err,
                     "failed to apply remote content_modified_at mtime before rename"
                 );
             }
         }
-        mtime_and_identity(&src_for_mtime)
-    })
-    .await
-    .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
+        let (mtime_ns, dev, ino) = mtime_and_identity(boxpart_path)?;
+        unconfirmed.local_mtime_ns = mtime_ns;
+        unconfirmed.local_dev = dev;
+        unconfirmed.local_ino = ino;
+        st.note_unconfirmed_transfer(&unconfirmed)?;
 
-    let unconfirmed = UnconfirmedTransfer {
+        let kept_edit = match replaceable.recheck_must_keep_edit(
+            target_os_path,
+            rel_path,
+            replace,
+            initial_stamp,
+        ) {
+            Ok(k) => k,
+            Err(err) => {
+                let _ = st.forget_unconfirmed_transfer(&unconfirmed);
+                return Err(err);
+            }
+        };
+        let mut hard_linked_copy: Option<PathBuf> = None;
+        if let (true, ReplacePolicy::KeepEditAs(copy)) = (kept_edit, replace) {
+            match keep_under_second_name(target_os_path, copy) {
+                Ok(kind) => {
+                    if kind == KeptSecondNameKind::HardLinked {
+                        hard_linked_copy = Some(to_os_fs_path(copy));
+                    }
+                }
+                Err(err) => {
+                    let _ = st.forget_unconfirmed_transfer(&unconfirmed);
+                    return Err(TransferError::Io(err));
+                }
+            }
+        }
+        if let Err(err) = rename_with_lock_retry(boxpart_path, target_os_path) {
+            if let Some(copy_path) = hard_linked_copy {
+                let _ = fs::remove_file(&copy_path);
+            }
+            let _ = st.forget_unconfirmed_transfer(&unconfirmed);
+            return Err(TransferError::Io(err));
+        }
+        if let Some(parent) = target_os_path.parent() {
+            sync_dir(parent);
+        }
+        if let (true, ReplacePolicy::KeepEditAs(copy)) = (kept_edit, replace) {
+            if let Some(copy_parent) = copy.parent() {
+                if target_os_path.parent() != Some(copy_parent) {
+                    sync_dir(copy_parent);
+                }
+            }
+        }
+        let (local_mtime_ns, local_dev, local_ino) = mtime_and_identity(target_os_path)?;
+        if let Some(sid) = delete_session_id {
+            let _ = st.delete_transfer_session(sid);
+        }
+        Ok(PlacedDownload {
+            mtime_ns: local_mtime_ns,
+            dev: local_dev,
+            ino: local_ino,
+            kept_edit,
+        })
+    };
+
+    let unconfirmed_template = UnconfirmedTransfer {
         direction: TransferDirection::Download,
         sync_root_id: req.sync_root_id,
         rel_path: req.rel_path.to_string(),
@@ -160,79 +327,57 @@ pub async fn download_file_resumable(
         etag: req.expected_etag.map(str::to_string),
         remote_modified_at: req.content_modified_at.map(str::to_string),
         size: actual_size,
-        local_mtime_ns: mtime_ns,
-        local_dev: dev,
-        local_ino: ino,
+        local_mtime_ns: None,
+        local_dev: None,
+        local_ino: None,
         noted_at: Utc::now(),
     };
-    struct PlacedDownload {
-        mtime_ns: Option<i64>,
-        dev: Option<i64>,
-        ino: Option<i64>,
-        kept_edit: bool,
-    }
-    store.note_unconfirmed_transfer(&unconfirmed)?;
-    let placed =
-        tokio::task::spawn_blocking(move || -> Result<PlacedDownload, (TransferError, bool)> {
-            let kept_edit = must_keep_edit().map_err(|e| (e, false))?;
-            let mut hard_linked_copy: Option<PathBuf> = None;
-            if let (true, ReplacePolicy::KeepEditAs(copy)) = (kept_edit, &replace) {
-                let kind = keep_under_second_name(&target_os_path, copy)
-                    .map_err(|e| (TransferError::Io(e), false))?;
-                if kind == KeptSecondNameKind::HardLinked {
-                    hard_linked_copy = Some(to_os_fs_path(copy));
-                }
-            }
-            if let Err(err) = rename_with_lock_retry(&boxpart_path, &target_os_path) {
-                if let Some(copy_path) = hard_linked_copy {
-                    let _ = fs::remove_file(&copy_path);
-                }
-                return Err((TransferError::Io(err), false));
-            }
-            if let Some(parent) = target_os_path.parent() {
-                sync_dir(parent);
-            }
-            if let (true, ReplacePolicy::KeepEditAs(copy)) = (kept_edit, &replace) {
-                if let Some(copy_parent) = copy.parent() {
-                    if target_os_path.parent() != Some(copy_parent) {
-                        sync_dir(copy_parent);
-                    }
-                }
-            }
-            let (mtime_ns, dev, ino) =
-                mtime_and_identity(&target_os_path).map_err(|e| (TransferError::Io(e), true))?;
-            Ok(PlacedDownload {
-                mtime_ns,
-                dev,
-                ino,
-                kept_edit,
-            })
-        })
-        .await
-        .map_err(|e| (TransferError::Io(io::Error::other(e.to_string())), false));
+    let delete_sid = persisted_session.then(|| session_id.clone());
+
     let PlacedDownload {
         mtime_ns: local_mtime_ns,
         dev: local_dev,
         ino: local_ino,
         kept_edit,
-    } = match placed {
-        Ok(Ok(ok)) => ok,
-        Ok(Err((err, rename_landed))) => {
-            if !rename_landed {
-                // Placement did not land: forget the unconfirmed transfer note on all placement
-                // errors (not only `LocalTargetChanged`).
-                let _ = store.forget_unconfirmed_transfer(&unconfirmed);
-            }
-            return Err(err);
-        }
-        Err((err, _)) => {
-            let _ = store.forget_unconfirmed_transfer(&unconfirmed);
-            return Err(err);
-        }
+    } = if let Some(st_arc) = store_arc {
+        let st = Arc::clone(st_arc);
+        let bp = boxpart_path.clone();
+        let tp = target_os_path.clone();
+        let rv = Arc::clone(&replaceable);
+        let rel = rel_path_owned.clone();
+        let pol = replace.clone();
+        tokio::task::spawn_blocking(move || {
+            apply_mtime_and_place(
+                &st,
+                &bp,
+                &tp,
+                parsed_remote_mtime,
+                unconfirmed_template,
+                &rv,
+                &rel,
+                &pol,
+                initial_stamp,
+                delete_sid.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??
+    } else {
+        apply_mtime_and_place(
+            store,
+            &boxpart_path,
+            &target_os_path,
+            parsed_remote_mtime,
+            unconfirmed_template,
+            &replaceable,
+            req.rel_path,
+            &replace,
+            initial_stamp,
+            delete_sid.as_deref(),
+        )?
     };
 
-    let _ = store.delete_transfer_session(&session_id);
-    let _ = store.log_activity(&NewActivityEntry {
+    let activity = NewActivityEntry {
         level: ActivityLevel::Info,
         category: ACTIVITY_CATEGORY_FILE_DOWNLOADED.to_string(),
         sync_root_id: Some(req.sync_root_id),
@@ -244,17 +389,29 @@ pub async fn download_file_resumable(
             format_human_bytes(actual_size)
         ),
         details_json: Some(serde_json::json!({ "size": actual_size }).to_string()),
-    });
+    };
+    if log_activity_inline {
+        if let Some(st_arc) = store_arc {
+            let st = Arc::clone(st_arc);
+            let act = activity.clone();
+            let _ = tokio::task::spawn_blocking(move || st.log_activity(&act)).await;
+        } else {
+            let _ = store.log_activity(&activity);
+        }
+    }
 
-    Ok(DownloadOutcome {
-        size: actual_size,
-        sha1_hex: actual_sha1_hex,
-        resumed_from_bytes,
-        local_mtime_ns,
-        local_dev,
-        local_ino,
-        kept_edit,
-    })
+    Ok((
+        DownloadOutcome {
+            size: actual_size,
+            sha1_hex: actual_sha1_hex,
+            resumed_from_bytes,
+            local_mtime_ns,
+            local_dev,
+            local_ino,
+            kept_edit,
+        },
+        activity,
+    ))
 }
 
 struct DownloadedPart {

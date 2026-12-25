@@ -372,15 +372,16 @@ impl SyncEngine {
                     &global_ignore,
                     &exclusions,
                 );
+                let missing_disks_scan = self.store.missing_disks(root.id)?;
                 let root_dir_scan = root_dir.clone();
                 let trimmed_scan = trimmed.clone();
                 let ignore_scan = ignore.clone();
                 let known_scan = known_tracked_rels.clone();
                 let scan_out = tokio::task::spawn_blocking(move || {
-                    scan_local_subtree_checked(
+                    scan_local_subtree_checked_with_context(
                         &root_dir_scan,
                         &trimmed_scan,
-                        &ignore_scan,
+                        ScanContext::new(&ignore_scan, &missing_disks_scan),
                         Some(&known_scan),
                         true,
                     )
@@ -491,11 +492,17 @@ impl SyncEngine {
                 tracked.iter().map(|t| t.rel_path.clone()).collect();
 
             let ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
+            let missing_disks_scan = self.store.missing_disks(root.id)?;
             let root_dir_scan = root_dir.clone();
             let ignore_scan = ignore.clone();
             let known_scan = known_tracked_rels.clone();
             let scan_out = tokio::task::spawn_blocking(move || {
-                scan_local_tree_checked(&root_dir_scan, &ignore_scan, Some(&known_scan), true)
+                scan_local_tree_checked_with_context(
+                    &root_dir_scan,
+                    ScanContext::new(&ignore_scan, &missing_disks_scan),
+                    Some(&known_scan),
+                    true,
+                )
             })
             .await
             .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
@@ -683,8 +690,13 @@ impl SyncEngine {
         let global_ignore = self.store.load_global_ignore_config()?;
         let ignore =
             IgnoreFilter::load_from_root_with_global(&root_dir, &global_ignore, &exclusions);
-        let scan_out =
-            scan_local_tree_checked(&root_dir, &ignore, Some(&known_tracked_rels), true)?;
+        let missing_disks = self.store.missing_disks(root.id)?;
+        let scan_out = scan_local_tree_checked_with_context(
+            &root_dir,
+            ScanContext::new(&ignore, &missing_disks),
+            Some(&known_tracked_rels),
+            true,
+        )?;
         for l in scan_out.entries {
             if l.item_type != ItemType::File {
                 continue;
@@ -922,10 +934,11 @@ impl SyncEngine {
                     &global_ignore,
                     &exclusions,
                 );
-                let scan_out = scan_local_subtree_checked(
+                let missing_disks = self.store.missing_disks(root.id)?;
+                let scan_out = scan_local_subtree_checked_with_context(
                     &root_dir,
                     &trimmed,
-                    &ignore,
+                    ScanContext::new(&ignore, &missing_disks),
                     Some(&known_tracked_rels),
                     true,
                 )?;

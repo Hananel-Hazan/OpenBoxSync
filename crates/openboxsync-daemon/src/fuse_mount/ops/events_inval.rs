@@ -31,7 +31,7 @@ impl UploadObserver for OnlineOnlyFs {
     }
 
     async fn upload_settled(&self, rel_path: &str, entry: &BoxEntry) {
-        self.refresh_overlay_at(rel_path);
+        self.refresh_overlay_at_async(rel_path).await;
         self.update_inode_from_uploaded_entry(rel_path, entry).await;
     }
 
@@ -243,10 +243,25 @@ impl OnlineOnlyFs {
         self.overlay.refresh_from_store(&self.store);
     }
 
+    pub(crate) async fn refresh_overlay_async(&self) {
+        let overlay = Arc::clone(&self.overlay);
+        let store = Arc::clone(&self.store);
+        let _ = tokio::task::spawn_blocking(move || {
+            overlay.refresh_from_store(&store);
+        })
+        .await;
+    }
+
     /// The same after only the file at `rel_path` changed. It takes as long no matter how many files
     /// wait for their upload.
-    pub(crate) fn refresh_overlay_at(&self, rel_path: &str) {
-        self.overlay.refresh_path(&self.store, rel_path);
+    pub(crate) async fn refresh_overlay_at_async(&self, rel_path: &str) {
+        let overlay = Arc::clone(&self.overlay);
+        let store = Arc::clone(&self.store);
+        let rel = rel_path.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            overlay.refresh_path(&store, &rel);
+        })
+        .await;
     }
 
     pub(super) fn current_ignore_filter(&self) -> Arc<IgnoreFilter> {
@@ -274,7 +289,7 @@ impl OnlineOnlyFs {
         &self,
         shared_global_ignore: Option<Arc<IgnoreFilter>>,
     ) {
-        self.refresh_overlay();
+        self.refresh_overlay_async().await;
         let ignore = self.reload_ignore_filter_with_shared(shared_global_ignore);
         let kernel_invals = {
             let mut meta = self.meta.lock().await;
@@ -319,7 +334,7 @@ impl OnlineOnlyFs {
         invalidate_shared_hydration: bool,
     ) {
         if full_invalidation {
-            self.refresh_overlay();
+            self.refresh_overlay_async().await;
             let (neg_invals, dir_inos) = {
                 let mut meta = self.meta.lock().await;
                 let dir_inos: Vec<u64> = meta.dir_cache.keys().copied().collect();
@@ -390,7 +405,7 @@ impl OnlineOnlyFs {
                     }
                 }
                 if overlay_mutated {
-                    self.refresh_overlay();
+                    self.refresh_overlay_async().await;
                 }
             }
         }
@@ -431,7 +446,7 @@ impl OnlineOnlyFs {
                 if let Some(p_ino) = parent_ino {
                     folders_to_invalidate_inos.insert(p_ino);
                     if !src.name.is_empty() {
-                        meta.negative_cache.remove(&(p_ino, src.name.clone()));
+                        meta.remove_negative_lookup(p_ino, &src.name);
                         entry_invals.push((p_ino, src.name.clone()));
                     }
                 }
@@ -618,9 +633,9 @@ impl OnlineOnlyFs {
             .await;
         match &res {
             Ok(DirtyFlushOutcome::Uploaded { .. } | DirtyFlushOutcome::SkippedOpenHandle) => {
-                self.refresh_overlay_at(&norm_rel);
+                self.refresh_overlay_at_async(&norm_rel).await;
             }
-            _ => self.refresh_overlay(),
+            _ => self.refresh_overlay_async().await,
         }
         match res {
             Ok(DirtyFlushOutcome::Uploaded { .. }) => true,

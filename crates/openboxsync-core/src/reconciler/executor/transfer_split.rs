@@ -424,6 +424,7 @@ async fn handle_shrunk_split_replacement_conflict_409(
                 box_name_override,
                 ctx.transfer_config,
                 true,
+                DurabilityMode::None,
             )
             .await;
             return match overwrite_res {
@@ -527,6 +528,7 @@ pub(super) async fn execute_upload_version_for_existing_split(
             params.box_name_override,
             ctx.transfer_config,
             false,
+            DurabilityMode::None,
         )
         .await;
         return match normal_res {

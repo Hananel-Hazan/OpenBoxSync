@@ -25,12 +25,14 @@ pub use self::planner::{reconcile_three_way, reconcile_three_way_with_inode_poli
 pub(crate) use self::scanner::{
     compute_sha1_hex_async, compute_sha1_hex_sync, fetch_remote_subtree,
     fetch_remote_subtrees_concurrent, fetch_remote_subtrees_concurrent_with_folder_filter,
-    scan_local_subtree_checked_with_progress, snapshot_single_local_with_inodes,
+    scan_local_subtree_checked_with_context_and_progress, scan_local_subtree_checked_with_progress,
+    snapshot_single_local_with_inodes,
 };
 pub use self::scanner::{
     compute_sha1_hex_cancellable, fetch_remote_tree, find_newly_unignored_local_prefixes,
     find_newly_unignored_local_prefixes_with_old_boxignores, scan_local_subtree,
-    scan_local_subtree_checked, scan_local_tree, scan_local_tree_checked,
+    scan_local_subtree_checked, scan_local_subtree_checked_with_context, scan_local_tree,
+    scan_local_tree_checked, scan_local_tree_checked_with_context, ScanContext,
 };
 use self::scanner::{fetch_remote_subtrees_with_options, RemoteCrawlOptions};
 pub(crate) use self::unfinished_transfers::MAY_STILL_ARRIVE;
@@ -67,9 +69,10 @@ use crate::startup::{
 use crate::startup::{is_root_mount_missing, SharedMounts};
 use crate::transfers::{
     advise_std_file_dontneed, advise_std_file_sequential, download_file_resumable,
-    format_mtime_ns_rfc3339, metadata_mtime_ns, upload_file_smart,
-    upload_file_smart_with_activity_mode, DownloadRequest, FastSha1, ReplacePolicy, TransferConfig,
-    TransferError, UploadOutcome, UploadRequest, DEFAULT_HASH_BUFFER_BYTES,
+    download_file_resumable_with_activity_mode, format_mtime_ns_rfc3339, metadata_mtime_ns,
+    upload_file_smart, upload_file_smart_with_activity_mode, DownloadRequest, DurabilityMode,
+    FastSha1, ReplacePolicy, TransferConfig, TransferError, UploadOutcome, UploadRequest,
+    DEFAULT_HASH_BUFFER_BYTES,
 };
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -802,32 +805,45 @@ pub struct LocalScanOutput {
     pub unreadable_prefixes: Vec<String>,
 }
 
-/// Records what a scan could not read. The user hears of it once.
+/// Records what a scan could not read in one SQLite transaction + one alert rebuild. The user hears of each once.
 pub(super) fn log_unreadable_scan_prefixes(store: &StateStore, root_id: i64, prefixes: &[String]) {
     const MAX_LOGGED: usize = 16;
+    if prefixes.is_empty() {
+        return;
+    }
     let Ok(Some(root)) = store.get_sync_root(root_id) else {
         return;
     };
     let root_dir = effective_sync_root_path(&root);
     let missing_disks = store.missing_disks(root_id).unwrap_or_default();
-    for (at, prefix) in prefixes.iter().enumerate() {
-        let error = if missing_disks.contains(prefix) {
-            Some(io::Error::other(
-                "the disk that belongs there is not connected",
-            ))
-        } else {
-            look_again(&rel_path_to_local_path(root_dir, prefix))
-        };
-        let (problem, reason) = match &error {
-            Some(err) => (SkipProblem::of(err), why_not_readable(err)),
-            None => (
-                SkipProblem::NotReadable,
-                "it could not be read for a moment".to_string(),
-            ),
-        };
-        let is_new = store
-            .note_skipped_path(root_id, prefix, problem, &reason, Utc::now())
-            .unwrap_or(false);
+    let classified: Vec<(&str, SkipProblem, String)> = prefixes
+        .iter()
+        .map(|prefix| {
+            let error = if missing_disks.contains(prefix) {
+                Some(io::Error::other(
+                    "the disk that belongs there is not connected",
+                ))
+            } else {
+                look_again(&rel_path_to_local_path(root_dir, prefix))
+            };
+            let (problem, reason) = match &error {
+                Some(err) => (SkipProblem::of(err), why_not_readable(err)),
+                None => (
+                    SkipProblem::NotReadable,
+                    "it could not be read for a moment".to_string(),
+                ),
+            };
+            (prefix.as_str(), problem, reason)
+        })
+        .collect();
+    let batch_refs: Vec<(&str, SkipProblem, &str)> = classified
+        .iter()
+        .map(|(p, prob, r)| (*p, *prob, r.as_str()))
+        .collect();
+    let is_new_flags = store
+        .note_skipped_paths_batch(root_id, &batch_refs, Utc::now())
+        .unwrap_or_else(|_| vec![false; classified.len()]);
+    for (at, ((prefix, _, reason), is_new)) in classified.iter().zip(is_new_flags).enumerate() {
         if !is_new || at >= MAX_LOGGED {
             continue;
         }
@@ -840,7 +856,7 @@ pub(super) fn log_unreadable_scan_prefixes(store: &StateStore, root_id: i64, pre
             category: "scan_skipped_unreadable".to_string(),
             sync_root_id: Some(root_id),
             box_id: None,
-            rel_path: Some(prefix.clone()),
+            rel_path: Some((*prefix).to_string()),
             message,
             details_json: None,
         });

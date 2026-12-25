@@ -92,6 +92,7 @@ pub(super) struct PipelineWorkerState {
     first_fatal_err: Option<ReconcileError>,
     completed_totals: SyncRunTotals,
     saw_rejected: bool,
+    saw_skipped_transient_local: bool,
 }
 
 struct DriverDeltaReply {
@@ -857,6 +858,7 @@ impl PipelineWorkerState {
             first_fatal_err: None,
             completed_totals: SyncRunTotals::default(),
             saw_rejected: false,
+            saw_skipped_transient_local: false,
         }
     }
 
@@ -1196,7 +1198,10 @@ impl PipelineWorkerState {
                             self.dirty_namemap_parents.mark(&handles.store, pid, prel);
                         }
                     }
-                    TransferOutcomeKind::SkippedTransientLocal | TransferOutcomeKind::SetAside => {}
+                    TransferOutcomeKind::SkippedTransientLocal => {
+                        self.saw_skipped_transient_local = true;
+                    }
+                    TransferOutcomeKind::SetAside => {}
                     TransferOutcomeKind::YieldedSplitBackup => {
                         self.clear_unstarted_queued_heavy();
                         if let Some(ref p) = self.yield_probe {
@@ -1204,6 +1209,7 @@ impl PipelineWorkerState {
                         }
                     }
                     TransferOutcomeKind::Downloaded
+                    | TransferOutcomeKind::DownloadedBatched { .. }
                     | TransferOutcomeKind::SmallConflictResolved { .. }
                     | TransferOutcomeKind::LargeConflictFlagged
                     | TransferOutcomeKind::ReadOnlyPreserved => {
@@ -1397,6 +1403,12 @@ impl PipelineWorkerState {
                 .advance_contiguous_cursor(handles, ckpt_key, true)
                 .await;
         }
+        if self.saw_skipped_transient_local {
+            self.saw_skipped_transient_local = false;
+            let _ = handles
+                .store
+                .refresh_skipped_paths_alerts(self.root_id, Utc::now());
+        }
         self.had_active_heavy_since_pool_trim = false;
         release_idle_transfer_pools_and_trim_heap();
         if self.saw_external_cancel
@@ -1445,12 +1457,32 @@ impl PipelineWorkerState {
             self.queued_heavy.push_back((slice_id, task));
         }
         if let Some(cursor) = cursor_after {
-            self.pending_slices.push_back(PendingCheckpointSlice {
-                slice_id,
-                cursor_after: cursor,
-                remaining_heavy: heavy_count,
-                fast_uploads: fast_uploads_in_slice,
-            });
+            // Coalesce consecutive 0-heavy checkpoint slices so fast-lane progress queued behind
+            // a long-running heavy upload stays O(in_flight_heavy) instead of growing unboundedly.
+            let coalesced = if heavy_count == 0 {
+                if let Some(back) = self.pending_slices.back_mut() {
+                    if back.remaining_heavy == 0 {
+                        back.slice_id = slice_id;
+                        back.cursor_after = cursor.clone();
+                        back.fast_uploads = back.fast_uploads.saturating_add(fast_uploads_in_slice);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !coalesced {
+                self.pending_slices.push_back(PendingCheckpointSlice {
+                    slice_id,
+                    cursor_after: cursor,
+                    remaining_heavy: heavy_count,
+                    fast_uploads: fast_uploads_in_slice,
+                });
+            }
             if let Err(err) = self
                 .advance_contiguous_cursor(handles, ckpt_key, force_save)
                 .await
@@ -1551,6 +1583,12 @@ impl PipelineWorkerState {
                 self.record_fatal_and_cancel(err);
             }
         }
+        if self.saw_skipped_transient_local {
+            self.saw_skipped_transient_local = false;
+            let _ = handles
+                .store
+                .refresh_skipped_paths_alerts(self.root_id, Utc::now());
+        }
         self.had_active_heavy_since_pool_trim = false;
         release_idle_transfer_pools_and_trim_heap();
         if self.saw_external_cancel
@@ -1617,6 +1655,12 @@ impl PipelineWorkerState {
                     self.ckpt_dirty = false;
                 }
             }
+        }
+        if self.saw_skipped_transient_local {
+            self.saw_skipped_transient_local = false;
+            let _ = handles
+                .store
+                .refresh_skipped_paths_alerts(self.root_id, Utc::now());
         }
         self.had_active_heavy_since_pool_trim = false;
         release_idle_transfer_pools_and_trim_heap();

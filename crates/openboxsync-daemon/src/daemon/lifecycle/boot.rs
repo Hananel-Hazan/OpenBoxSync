@@ -427,7 +427,13 @@ async fn start_with_records(
     }
 
     #[cfg(target_os = "linux")]
-    openboxsync_core::startup::release_online_folders_of_killed_run(&config.paths);
+    {
+        let paths_for_release = config.paths.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            openboxsync_core::startup::release_online_folders_of_killed_run(&paths_for_release);
+        })
+        .await;
+    }
 
     let store = Arc::new(StateStore::open_in_app_paths_for_mode(
         &config.paths,
@@ -646,6 +652,10 @@ async fn start_with_records(
         badge_query_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BADGE_QUERIES)),
         ignore_mutation_lock: Arc::new(Mutex::new(())),
         alert_wake: Arc::new(Notify::new()),
+        events_wake: Arc::new(Notify::new()),
+        hydration_wake: Arc::new(Notify::new()),
+        last_public_status_fingerprint: Arc::new(StdMutex::new(None)),
+        last_disks_below_snapshot: StdMutex::new(None),
         next_weekly_report_check_epoch: AtomicI64::new(0),
         alert_transport_override: config.alert_transport_override.clone(),
         own_records_watch: Default::default(),

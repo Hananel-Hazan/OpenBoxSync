@@ -2,6 +2,7 @@ use super::alerts::NewActivityEntry;
 use super::schema::reclaim_space_conn;
 use super::unconfirmed_transfers::confirm_transfers_conn;
 use super::wrapped_backups::UpsertWrappedBackup;
+use super::TableHint;
 use super::{
     format_utc, root_volume_uuid_key, DbError, DeselectReport, ItemType, StateStore, SyncState,
     TransferDirection,
@@ -102,18 +103,35 @@ pub struct DiskRootBadgeBatchSnapshot {
     pub small_subtrees: std::collections::HashMap<String, Option<Vec<TrackedItem>>>,
 }
 
+/// Minimal columns loaded per tracked item by [`StateStore::tracked_box_ids_where`] so
+/// large-root filesystem verification pages avoid loading unused metadata strings or holding
+/// a SQLite WAL read lock during filesystem `stat()` calls.
+#[derive(Debug, Clone)]
+pub struct TrackedItemCheck {
+    pub box_id: String,
+    pub item_type: ItemType,
+    pub rel_path: String,
+    pub size: i64,
+    pub local_mtime_ns: Option<i64>,
+    pub sync_state: SyncState,
+}
+
 impl StateStore {
     // --- tracked_items ---
 
     pub fn upsert_tracked_item(&self, item: &TrackedItem) -> Result<(), DbError> {
         let mut conn = self.lock_conn();
+        let may_unconfirmed = self.may_have(TableHint::UnconfirmedTransfers);
         let _mapped_guard = item
             .remote_name
             .is_some()
-            .then(|| self.may_have_mapped_names.begin_write_guard());
+            .then(|| self.hint(TableHint::MappedNames).begin_write_guard());
         let tx = conn.transaction()?;
-        upsert_tracked_item_conn(&tx, item)?;
+        let confirmed = upsert_tracked_item_conn(&tx, item, may_unconfirmed)?;
         tx.commit()?;
+        if confirmed > 0 {
+            self.refresh_hint_under_writer_lock(&conn, TableHint::UnconfirmedTransfers);
+        }
         Ok(())
     }
 
@@ -123,15 +141,16 @@ impl StateStore {
     /// inside a single SQLite WAL transaction.
     pub fn commit_upload_outcome(&self, commit: &UploadOutcomeCommit<'_>) -> Result<(), DbError> {
         let mut conn = self.lock_conn();
+        let may_unconfirmed = self.may_have(TableHint::UnconfirmedTransfers);
         let _mapped_guard = commit
             .tracked
             .remote_name
             .is_some()
-            .then(|| self.may_have_mapped_names.begin_write_guard());
+            .then(|| self.hint(TableHint::MappedNames).begin_write_guard());
         let _wrapped_guard = commit
             .wrapped_backup
             .is_some()
-            .then(|| self.may_have_wrapped_backups.begin_write_guard());
+            .then(|| self.hint(TableHint::WrappedBackups).begin_write_guard());
         let tx = conn.transaction()?;
 
         if let Some(old_box_id) = commit.delete_old_box_id {
@@ -140,7 +159,7 @@ impl StateStore {
             }
         }
 
-        upsert_tracked_item_conn(&tx, commit.tracked)?;
+        let confirmed = upsert_tracked_item_conn(&tx, commit.tracked, may_unconfirmed)?;
 
         if let Some(wrapped) = commit.wrapped_backup {
             let now = format_utc(Utc::now());
@@ -170,7 +189,7 @@ impl StateStore {
 
         let mut cleared_rejected = false;
         if let Some(rel_path) = commit.clear_rejected_rel_path {
-            if self.may_have_rejected_uploads.may_have() {
+            if self.may_have(TableHint::RejectedUploads) {
                 cleared_rejected = tx.execute(
                     "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
                     params![commit.tracked.sync_root_id, rel_path],
@@ -231,20 +250,28 @@ impl StateStore {
         if cleared_rejected {
             self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
         }
+        if confirmed > 0 {
+            self.refresh_hint_under_writer_lock(&conn, TableHint::UnconfirmedTransfers);
+        }
         Ok(())
     }
 
     pub fn bulk_upsert_tracked_items(&self, items: &[TrackedItem]) -> Result<(), DbError> {
         let mut conn = self.lock_conn();
+        let may_unconfirmed = self.may_have(TableHint::UnconfirmedTransfers);
         let _mapped_guard = items
             .iter()
             .any(|i| i.remote_name.is_some())
-            .then(|| self.may_have_mapped_names.begin_write_guard());
+            .then(|| self.hint(TableHint::MappedNames).begin_write_guard());
         let tx = conn.transaction()?;
+        let mut confirmed = 0usize;
         for item in items {
-            upsert_tracked_item_conn(&tx, item)?;
+            confirmed += upsert_tracked_item_conn(&tx, item, may_unconfirmed)?;
         }
         tx.commit()?;
+        if confirmed > 0 {
+            self.refresh_hint_under_writer_lock(&conn, TableHint::UnconfirmedTransfers);
+        }
         if items.len() >= 1_000 {
             // Complete and truncate the multi-megabyte bulk-import WAL immediately so the next
             // small interactive write transaction never stalls on a deferred `walRestart` sync.
@@ -277,13 +304,15 @@ impl StateStore {
             return Ok(());
         }
         let mut conn = self.lock_conn();
+        let may_unconfirmed = self.may_have(TableHint::UnconfirmedTransfers);
         let _mapped_guard = items
             .iter()
             .any(|i| i.remote_name.is_some())
-            .then(|| self.may_have_mapped_names.begin_write_guard());
+            .then(|| self.hint(TableHint::MappedNames).begin_write_guard());
         let tx = conn.transaction()?;
+        let mut confirmed = 0usize;
         for item in items {
-            upsert_tracked_item_conn(&tx, item)?;
+            confirmed += upsert_tracked_item_conn(&tx, item, may_unconfirmed)?;
         }
         if !activities.is_empty() {
             let now = format_utc(Utc::now());
@@ -314,6 +343,9 @@ impl StateStore {
             )?;
         }
         tx.commit()?;
+        if confirmed > 0 {
+            self.refresh_hint_under_writer_lock(&conn, TableHint::UnconfirmedTransfers);
+        }
         if items.len() >= 1_000 {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         }
@@ -419,28 +451,79 @@ impl StateStore {
         Ok(out)
     }
 
-    /// Box ids of the items that satisfy `matches`. Only those are held in memory, so this is fit for
-    /// roots with millions of items.
+    /// Box ids of the items that satisfy `matches`. Pages 512 minimal rows at a time and drops
+    /// the SQLite WAL read lock before invoking `matches` so filesystem `stat()` calls never stall
+    /// WAL checkpoints or hold unnecessary metadata columns in memory.
     pub fn tracked_box_ids_where(
         &self,
         sync_root_id: i64,
-        matches: impl Fn(&TrackedItem) -> bool,
+        matches: impl Fn(&TrackedItemCheck) -> bool,
     ) -> Result<Vec<String>, DbError> {
-        let conn = self.lock_read_conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
-                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                    sync_state, last_synced_at, updated_at, remote_name
-             FROM tracked_items
-             WHERE sync_root_id = ?1;",
-        )?;
-        let mut rows = stmt.query([sync_root_id])?;
+        const PAGE_SIZE: i64 = 512;
         let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            let item = row_to_tracked_item(row)?;
-            if matches(&item) {
-                out.push(item.box_id);
+        let mut cursor: Option<String> = None;
+        let mut page: Vec<TrackedItemCheck> = Vec::with_capacity(PAGE_SIZE as usize);
+        loop {
+            page.clear();
+            {
+                let conn = self.lock_read_conn();
+                if let Some(ref after) = cursor {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT box_id, item_type, rel_path, size, local_mtime_ns, sync_state
+                         FROM tracked_items
+                         WHERE sync_root_id = ?1 AND rel_path > ?2
+                         ORDER BY rel_path ASC
+                         LIMIT ?3;",
+                    )?;
+                    let mut rows = stmt.query(params![sync_root_id, after, PAGE_SIZE])?;
+                    while let Some(row) = rows.next()? {
+                        let item_type_s: String = row.get(1)?;
+                        let sync_state_s: String = row.get(5)?;
+                        page.push(TrackedItemCheck {
+                            box_id: row.get(0)?,
+                            item_type: ItemType::parse(&item_type_s)?,
+                            rel_path: row.get(2)?,
+                            size: row.get(3)?,
+                            local_mtime_ns: row.get(4)?,
+                            sync_state: SyncState::parse(&sync_state_s)?,
+                        });
+                    }
+                } else {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT box_id, item_type, rel_path, size, local_mtime_ns, sync_state
+                         FROM tracked_items
+                         WHERE sync_root_id = ?1
+                         ORDER BY rel_path ASC
+                         LIMIT ?2;",
+                    )?;
+                    let mut rows = stmt.query(params![sync_root_id, PAGE_SIZE])?;
+                    while let Some(row) = rows.next()? {
+                        let item_type_s: String = row.get(1)?;
+                        let sync_state_s: String = row.get(5)?;
+                        page.push(TrackedItemCheck {
+                            box_id: row.get(0)?,
+                            item_type: ItemType::parse(&item_type_s)?,
+                            rel_path: row.get(2)?,
+                            size: row.get(3)?,
+                            local_mtime_ns: row.get(4)?,
+                            sync_state: SyncState::parse(&sync_state_s)?,
+                        });
+                    }
+                }
             }
+            if page.is_empty() {
+                break;
+            }
+            let got = page.len();
+            for item in &page {
+                if matches(item) {
+                    out.push(item.box_id.clone());
+                }
+            }
+            if (got as i64) < PAGE_SIZE {
+                break;
+            }
+            cursor = page.last().map(|i| i.rel_path.clone());
         }
         Ok(out)
     }
@@ -620,7 +703,7 @@ impl StateStore {
         let conn = self.lock_read_conn();
         let mut snap = DiskRootBadgeBatchSnapshot::default();
 
-        if self.may_have_transfer_sessions.may_have() {
+        if self.may_have(TableHint::TransferSessions) {
             let mut stmt = conn.prepare_cached(
                 "SELECT rel_path, expires_at FROM transfer_sessions WHERE sync_root_id = ?1;",
             )?;
@@ -653,7 +736,7 @@ impl StateStore {
             }
         }
 
-        if self.may_have_rejected_uploads.may_have() {
+        if self.may_have(TableHint::RejectedUploads) {
             let mut stmt = conn.prepare_cached(
                 "SELECT rel_path, message
                  FROM rejected_uploads
@@ -1324,7 +1407,7 @@ impl StateStore {
     pub fn delete_tracked_item(&self, box_id: &str) -> Result<bool, DbError> {
         let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM tracked_items WHERE box_id = ?1;", [box_id])?;
-        if self.may_have_split_backups.may_have() {
+        if self.may_have(TableHint::SplitBackups) {
             let split_removed = conn.execute(
                 "DELETE FROM split_backups WHERE split_folder_box_id = ?1;",
                 [box_id],
@@ -1333,10 +1416,65 @@ impl StateStore {
                 self.refresh_split_backups_hint_under_writer_lock(&conn);
             }
         }
-        if changed > 0 && self.may_have_mapped_names.may_have() {
-            self.refresh_mapped_names_hint_under_writer_lock(&conn);
+        if changed > 0 {
+            if self.may_have(TableHint::MappedNames) {
+                self.refresh_mapped_names_hint_under_writer_lock(&conn);
+            }
+            if self.may_have(TableHint::WrappedBackups) {
+                self.refresh_wrapped_backups_hint_under_writer_lock(&conn);
+            }
         }
         Ok(changed > 0)
+    }
+
+    /// Deletes a batch of `tracked_items` by `(box_id, rel_path)` inside a single SQLite
+    /// transaction, only deleting rows whose current `rel_path` still matches (used after local
+    /// unlinks so a concurrently relocated `box_id` is never deleted).
+    pub fn bulk_delete_tracked_items_if_rel_path_matches(
+        &self,
+        items: &[(String, String)],
+    ) -> Result<usize, DbError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let check_splits = self.may_have(TableHint::SplitBackups);
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let mut removed = 0usize;
+        let mut split_removed = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached("DELETE FROM tracked_items WHERE box_id = ?1 AND rel_path = ?2;")?;
+            let mut split_stmt = if check_splits {
+                Some(tx.prepare_cached(
+                    "DELETE FROM split_backups WHERE split_folder_box_id = ?1 AND rel_path = ?2;",
+                )?)
+            } else {
+                None
+            };
+            for (box_id, rel_path) in items {
+                let del = stmt.execute(params![box_id, rel_path])?;
+                if del > 0 {
+                    removed += del;
+                    if let Some(ref mut ss) = split_stmt {
+                        split_removed += ss.execute(params![box_id, rel_path])?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        if split_removed > 0 {
+            self.refresh_split_backups_hint_under_writer_lock(&conn);
+        }
+        if removed > 0 {
+            if self.may_have(TableHint::MappedNames) {
+                self.refresh_mapped_names_hint_under_writer_lock(&conn);
+            }
+            if self.may_have(TableHint::WrappedBackups) {
+                self.refresh_wrapped_backups_hint_under_writer_lock(&conn);
+            }
+        }
+        Ok(removed)
     }
 
     /// Deletes a batch of `tracked_items` by `box_id` inside a single SQLite transaction.
@@ -1344,7 +1482,7 @@ impl StateStore {
         if box_ids.is_empty() {
             return Ok(0);
         }
-        let check_splits = self.may_have_split_backups.may_have();
+        let check_splits = self.may_have(TableHint::SplitBackups);
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let mut removed = 0usize;
@@ -1371,8 +1509,13 @@ impl StateStore {
         if split_removed > 0 {
             self.refresh_split_backups_hint_under_writer_lock(&conn);
         }
-        if removed > 0 && self.may_have_mapped_names.may_have() {
-            self.refresh_mapped_names_hint_under_writer_lock(&conn);
+        if removed > 0 {
+            if self.may_have(TableHint::MappedNames) {
+                self.refresh_mapped_names_hint_under_writer_lock(&conn);
+            }
+            if self.may_have(TableHint::WrappedBackups) {
+                self.refresh_wrapped_backups_hint_under_writer_lock(&conn);
+            }
         }
         Ok(removed)
     }
@@ -1401,7 +1544,7 @@ impl StateStore {
                 params![sync_root_id, lower, upper],
             )?;
             let mut rejected_removed = 0usize;
-            if self.may_have_rejected_uploads.may_have() {
+            if self.may_have(TableHint::RejectedUploads) {
                 rejected_removed += tx.execute(
                     "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
                     params![sync_root_id, trimmed],
@@ -1412,7 +1555,7 @@ impl StateStore {
                 )?;
             }
             let mut sessions_removed = 0usize;
-            if self.may_have_transfer_sessions.may_have() {
+            if self.may_have(TableHint::TransferSessions) {
                 sessions_removed += tx.execute(
                     "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path = ?2;",
                     params![sync_root_id, trimmed],
@@ -1423,8 +1566,8 @@ impl StateStore {
                 )?;
             }
             let mut split_removed = 0usize;
-            if self.may_have_split_backups.may_have() {
-                if self.may_have_transfer_sessions.may_have() {
+            if self.may_have(TableHint::SplitBackups) {
+                if self.may_have(TableHint::TransferSessions) {
                     let split_sess_lo = format!("{trimmed}#split:");
                     let split_sess_hi = format!("{trimmed}#split;");
                     sessions_removed += tx.execute(
@@ -1459,8 +1602,13 @@ impl StateStore {
         if sessions_removed > 0 {
             self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
         }
-        if removed > 0 && self.may_have_mapped_names.may_have() {
-            self.refresh_mapped_names_hint_under_writer_lock(&conn);
+        if removed > 0 {
+            if self.may_have(TableHint::MappedNames) {
+                self.refresh_mapped_names_hint_under_writer_lock(&conn);
+            }
+            if self.may_have(TableHint::WrappedBackups) {
+                self.refresh_wrapped_backups_hint_under_writer_lock(&conn);
+            }
         }
         if removed >= 1_000 {
             let mut stmt = conn.prepare("PRAGMA incremental_vacuum;")?;
@@ -1691,7 +1839,7 @@ impl StateStore {
         let _mapped_guard = reloc
             .new_remote_name
             .is_some()
-            .then(|| self.may_have_mapped_names.begin_write_guard());
+            .then(|| self.hint(TableHint::MappedNames).begin_write_guard());
         let tx = conn.transaction()?;
         let now = format_utc(Utc::now());
 
@@ -1730,7 +1878,7 @@ impl StateStore {
             updated_at: now.clone(),
             remote_name: reloc.new_remote_name.map(str::to_string),
         };
-        upsert_tracked_item_conn(&tx, &folder_item)?;
+        upsert_tracked_item_conn(&tx, &folder_item, false)?;
 
         let mut total_updated = 1usize;
         if effective_from != to_trimmed {
@@ -1766,7 +1914,7 @@ impl StateStore {
                 // Keep any `rejected_uploads` rows under the moved folder aligned with the new prefix
                 // using split exact + range indexed seeks on `UNIQUE(sync_root_id, rel_path)`.
                 let moving_into_own_subtree = to_trimmed.starts_with(&from_lower);
-                if self.may_have_rejected_uploads.may_have() {
+                if self.may_have(TableHint::RejectedUploads) {
                     let exact_id: Option<i64> = tx
                         .prepare_cached(
                             "SELECT id FROM rejected_uploads
@@ -1839,7 +1987,7 @@ impl StateStore {
 
                 // Keep any `split_backups` rows under the moved folder aligned with the new prefix
                 // using split exact + range indexed seeks on `UNIQUE(sync_root_id, rel_path)`.
-                if self.may_have_split_backups.may_have() {
+                if self.may_have(TableHint::SplitBackups) {
                     let exact_id: Option<i64> = tx
                         .prepare_cached(
                             "SELECT id FROM split_backups
@@ -2018,7 +2166,7 @@ impl StateStore {
         }
 
         tx.commit()?;
-        if reloc.new_remote_name.is_none() && self.may_have_mapped_names.may_have() {
+        if reloc.new_remote_name.is_none() && self.may_have(TableHint::MappedNames) {
             self.refresh_mapped_names_hint_under_writer_lock(&conn);
         }
         Ok(total_updated)
@@ -2128,7 +2276,7 @@ impl StateStore {
 
     pub fn upsert_transfer_session(&self, session: &TransferSession) -> Result<(), DbError> {
         let conn = self.lock_conn();
-        let _hint = self.may_have_transfer_sessions.begin_write_guard();
+        let _hint = self.hint(TableHint::TransferSessions).begin_write_guard();
         conn.execute(
             "INSERT INTO transfer_sessions (
                 session_id, sync_root_id, box_item_id, rel_path, direction,
@@ -2168,7 +2316,7 @@ impl StateStore {
 
     /// Lists `local_temp_path` entries for transfer sessions that are NOT expired as of `now`.
     pub fn list_active_temp_paths(&self, now: DateTime<Utc>) -> Result<Vec<String>, DbError> {
-        if !self.may_have_transfer_sessions.may_have() {
+        if !self.may_have(TableHint::TransferSessions) {
             return Ok(Vec::new());
         }
         let conn = self.lock_read_conn();
@@ -2197,10 +2345,10 @@ impl StateStore {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<TransferSession>, DbError> {
-        if !self.may_have_transfer_sessions.may_have() {
+        if !self.may_have(TableHint::TransferSessions) {
             return Ok(Vec::new());
         }
-        let token = self.may_have_transfer_sessions.begin_read();
+        let token = self.hint(TableHint::TransferSessions).begin_read();
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT session_id, sync_root_id, box_item_id, rel_path, direction,
@@ -2223,7 +2371,8 @@ impl StateStore {
             }
         }
         if !saw_any {
-            self.may_have_transfer_sessions.clear_if_unchanged(token);
+            self.hint(TableHint::TransferSessions)
+                .clear_if_unchanged(token);
         }
         Ok(active)
     }
@@ -2233,7 +2382,7 @@ impl StateStore {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<TransferSession>, DbError> {
-        if !self.may_have_transfer_sessions.may_have() {
+        if !self.may_have(TableHint::TransferSessions) {
             return Ok(Vec::new());
         }
         let conn = self.lock_read_conn();
@@ -2260,7 +2409,7 @@ impl StateStore {
     }
 
     pub fn delete_transfer_session(&self, session_id: &str) -> Result<bool, DbError> {
-        if !self.may_have_transfer_sessions.may_have() {
+        if !self.may_have(TableHint::TransferSessions) {
             return Ok(false);
         }
         let conn = self.lock_conn();
@@ -2275,7 +2424,7 @@ impl StateStore {
     }
 
     pub(super) fn refresh_transfer_sessions_hint_under_writer_lock(&self, conn: &Connection) {
-        let token = self.may_have_transfer_sessions.begin_read();
+        let token = self.hint(TableHint::TransferSessions).begin_read();
         let any_left: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM transfer_sessions LIMIT 1);",
@@ -2284,7 +2433,8 @@ impl StateStore {
             )
             .unwrap_or(true);
         if !any_left {
-            self.may_have_transfer_sessions.clear_if_unchanged(token);
+            self.hint(TableHint::TransferSessions)
+                .clear_if_unchanged(token);
         }
     }
 
@@ -2292,7 +2442,7 @@ impl StateStore {
         &self,
         session_id: &str,
     ) -> Result<Option<TransferSession>, DbError> {
-        if !self.may_have_transfer_sessions.may_have() {
+        if !self.may_have(TableHint::TransferSessions) {
             return Ok(None);
         }
         let conn = self.lock_read_conn();
@@ -2318,7 +2468,7 @@ impl StateStore {
         direction: TransferDirection,
         now: DateTime<Utc>,
     ) -> Result<Option<TransferSession>, DbError> {
-        if !self.may_have_transfer_sessions.may_have() {
+        if !self.may_have(TableHint::TransferSessions) {
             return Ok(None);
         }
         let conn = self.lock_read_conn();
@@ -2351,7 +2501,7 @@ impl StateStore {
         rel_path_prefix: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, DbError> {
-        if !self.may_have_transfer_sessions.may_have() {
+        if !self.may_have(TableHint::TransferSessions) {
             return Ok(false);
         }
         let conn = self.lock_read_conn();
@@ -2408,7 +2558,7 @@ impl StateStore {
                 [sync_root_id],
                 |r| r.get::<_, i64>(0).map(|v| v as usize),
             )?;
-            let sessions: usize = if self.may_have_transfer_sessions.may_have() {
+            let sessions: usize = if self.may_have(TableHint::TransferSessions) {
                 tx.query_row(
                     "SELECT COUNT(*) FROM transfer_sessions WHERE sync_root_id = ?1;",
                     [sync_root_id],
@@ -2453,26 +2603,29 @@ impl StateStore {
             tx.commit()?;
             (items, sessions)
         };
-        if self.may_have_split_backups.may_have() {
-            self.refresh_split_backups_hint_under_writer_lock(&conn);
+        for h in [
+            TableHint::SplitBackups,
+            TableHint::MappedNames,
+            TableHint::WrappedBackups,
+            TableHint::RejectedUploads,
+            TableHint::TransferSessions,
+            TableHint::PinnedItems,
+            TableHint::PendingOperations,
+            TableHint::UnconfirmedTransfers,
+            TableHint::UnconfirmedMoves,
+            TableHint::WithdrawnUploads,
+            TableHint::KeptFolders,
+            TableHint::BlockedChanges,
+            TableHint::SkippedPaths,
+            TableHint::DisksBelowRoots,
+            TableHint::FolderListings,
+        ] {
+            if self.may_have(h) {
+                self.refresh_hint_under_writer_lock(&conn, h);
+            }
         }
-        if self.may_have_mapped_names.may_have() {
-            self.refresh_mapped_names_hint_under_writer_lock(&conn);
-        }
-        if self.may_have_rejected_uploads.may_have() {
-            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
-        }
-        if self.may_have_transfer_sessions.may_have() {
-            self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
-        }
-        if self.may_have_pinned_items.may_have() {
-            self.refresh_pinned_items_hint_under_writer_lock(&conn);
-        }
-        if self.may_have_any_dirty_staging.may_have() {
+        if self.may_have(TableHint::AnyDirtyStaging) {
             self.refresh_dirty_staging_hints_under_writer_lock(&conn);
-        }
-        if self.may_have_pending_operations.may_have() {
-            self.refresh_pending_operations_hint_under_writer_lock(&conn);
         }
 
         let freed_pages_before_vacuum: i64 =
@@ -2510,7 +2663,7 @@ impl StateStore {
                 )?;
 
                 let mut del_sessions = 0usize;
-                if self.may_have_transfer_sessions.may_have() {
+                if self.may_have(TableHint::TransferSessions) {
                     del_sessions += tx.execute(
                         "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path = ?2;",
                         params![sync_root_id, trimmed],
@@ -2523,7 +2676,7 @@ impl StateStore {
                 }
 
                 let mut del_rej = 0usize;
-                if self.may_have_rejected_uploads.may_have() {
+                if self.may_have(TableHint::RejectedUploads) {
                     del_rej += tx.execute(
                         "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
                         params![sync_root_id, trimmed],
@@ -2536,7 +2689,7 @@ impl StateStore {
                 }
 
                 let mut del_pin = 0usize;
-                if self.may_have_pinned_items.may_have() {
+                if self.may_have(TableHint::PinnedItems) {
                     del_pin += tx.execute(
                         "DELETE FROM pinned_items WHERE sync_root_id = ?1 AND rel_path = ?2;",
                         params![sync_root_id, trimmed],
@@ -2549,7 +2702,7 @@ impl StateStore {
                 }
 
                 let mut del_dirty = 0usize;
-                if self.may_have_any_dirty_staging.may_have() {
+                if self.may_have(TableHint::AnyDirtyStaging) {
                     del_dirty += tx.execute(
                         "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1 AND rel_path = ?2;",
                         params![sync_root_id, trimmed],
@@ -2560,8 +2713,8 @@ impl StateStore {
                         params![sync_root_id, lower, upper],
                     )?;
                 }
-                if self.may_have_split_backups.may_have() {
-                    if self.may_have_transfer_sessions.may_have() {
+                if self.may_have(TableHint::SplitBackups) {
+                    if self.may_have(TableHint::TransferSessions) {
                         let split_sess_lo = format!("{trimmed}#split:");
                         let split_sess_hi = format!("{trimmed}#split;");
                         del_sessions += tx.execute(
@@ -2588,7 +2741,7 @@ impl StateStore {
                     "DELETE FROM tracked_items WHERE sync_root_id = ?1;",
                     [sync_root_id],
                 )?;
-                let del_sessions = if self.may_have_transfer_sessions.may_have() {
+                let del_sessions = if self.may_have(TableHint::TransferSessions) {
                     tx.execute(
                         "DELETE FROM transfer_sessions WHERE sync_root_id = ?1;",
                         [sync_root_id],
@@ -2596,7 +2749,7 @@ impl StateStore {
                 } else {
                     0
                 };
-                let del_rej = if self.may_have_rejected_uploads.may_have() {
+                let del_rej = if self.may_have(TableHint::RejectedUploads) {
                     tx.execute(
                         "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
                         [sync_root_id],
@@ -2604,7 +2757,7 @@ impl StateStore {
                 } else {
                     0
                 };
-                let del_pin = if self.may_have_pinned_items.may_have() {
+                let del_pin = if self.may_have(TableHint::PinnedItems) {
                     tx.execute(
                         "DELETE FROM pinned_items WHERE sync_root_id = ?1;",
                         [sync_root_id],
@@ -2612,7 +2765,7 @@ impl StateStore {
                 } else {
                     0
                 };
-                let del_dirty = if self.may_have_any_dirty_staging.may_have() {
+                let del_dirty = if self.may_have(TableHint::AnyDirtyStaging) {
                     tx.execute(
                         "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1;",
                         [sync_root_id],
@@ -2620,7 +2773,7 @@ impl StateStore {
                 } else {
                     0
                 };
-                if self.may_have_split_backups.may_have() {
+                if self.may_have(TableHint::SplitBackups) {
                     tx.execute(
                         "DELETE FROM split_backups WHERE sync_root_id = ?1;",
                         [sync_root_id],
@@ -2630,11 +2783,14 @@ impl StateStore {
                 (del_items, del_sessions, del_rej, del_pin, del_dirty)
             }
         };
-        if self.may_have_split_backups.may_have() {
+        if self.may_have(TableHint::SplitBackups) {
             self.refresh_split_backups_hint_under_writer_lock(&conn);
         }
-        if self.may_have_mapped_names.may_have() {
+        if self.may_have(TableHint::MappedNames) {
             self.refresh_mapped_names_hint_under_writer_lock(&conn);
+        }
+        if self.may_have(TableHint::WrappedBackups) {
+            self.refresh_wrapped_backups_hint_under_writer_lock(&conn);
         }
         if del_rej > 0 {
             self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
@@ -2693,8 +2849,8 @@ impl StateStore {
         sync_root_id: i64,
         only_forget: Option<&[String]>,
     ) -> Result<DeselectReport, DbError> {
-        let mut conn = self.lock_conn_durable()?;
         let (deleted_items, deleted_sessions, del_rej) = {
+            let mut conn = self.lock_conn_durable()?;
             let tx = conn.transaction()?;
             let deleted_items = if let Some(box_ids) = only_forget {
                 let mut stmt = tx.prepare_cached(
@@ -2711,7 +2867,7 @@ impl StateStore {
                     [sync_root_id],
                 )?
             };
-            let deleted_sessions = if self.may_have_transfer_sessions.may_have() {
+            let deleted_sessions = if self.may_have(TableHint::TransferSessions) {
                 tx.execute(
                     "DELETE FROM transfer_sessions WHERE sync_root_id = ?1;",
                     [sync_root_id],
@@ -2719,7 +2875,7 @@ impl StateStore {
             } else {
                 0
             };
-            let del_rej = if self.may_have_rejected_uploads.may_have() {
+            let del_rej = if self.may_have(TableHint::RejectedUploads) {
                 tx.execute(
                     "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
                     [sync_root_id],
@@ -2727,7 +2883,7 @@ impl StateStore {
             } else {
                 0
             };
-            if self.may_have_split_backups.may_have() {
+            if self.may_have(TableHint::SplitBackups) {
                 tx.execute(
                     "DELETE FROM split_backups WHERE sync_root_id = ?1;",
                     [sync_root_id],
@@ -2737,29 +2893,41 @@ impl StateStore {
                 "DELETE FROM meta WHERE key = ?1;",
                 [format!("pending_namemap_parents:{sync_root_id}")],
             )?;
-            for notes in [
-                "unconfirmed_transfers",
-                "unconfirmed_moves",
-                "withdrawn_uploads",
-                "kept_folders",
+            for (hint, table) in [
+                (TableHint::UnconfirmedTransfers, "unconfirmed_transfers"),
+                (TableHint::UnconfirmedMoves, "unconfirmed_moves"),
+                (TableHint::WithdrawnUploads, "withdrawn_uploads"),
+                (TableHint::KeptFolders, "kept_folders"),
             ] {
-                tx.execute(
-                    &format!("DELETE FROM {notes} WHERE sync_root_id = ?1;"),
-                    [sync_root_id],
-                )?;
+                if self.may_have(hint) {
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE sync_root_id = ?1;"),
+                        [sync_root_id],
+                    )?;
+                }
             }
             tx.execute(
                 "UPDATE sync_roots SET last_full_scan_at = NULL WHERE id = ?1;",
                 [sync_root_id],
             )?;
             tx.commit()?;
+            // Drop `DurableConn` (`PRAGMA synchronous = FULL`) BEFORE refreshing hints and running
+            // `reclaim_space_conn` (`incremental_vacuum` + `wal_checkpoint(TRUNCATE)`).
             (deleted_items, deleted_sessions, del_rej)
         };
-        if self.may_have_split_backups.may_have() {
-            self.refresh_split_backups_hint_under_writer_lock(&conn);
-        }
-        if self.may_have_mapped_names.may_have() {
-            self.refresh_mapped_names_hint_under_writer_lock(&conn);
+        let conn = self.lock_conn();
+        for h in [
+            TableHint::SplitBackups,
+            TableHint::MappedNames,
+            TableHint::WrappedBackups,
+            TableHint::UnconfirmedTransfers,
+            TableHint::UnconfirmedMoves,
+            TableHint::WithdrawnUploads,
+            TableHint::KeptFolders,
+        ] {
+            if self.may_have(h) {
+                self.refresh_hint_under_writer_lock(&conn, h);
+            }
         }
         if deleted_sessions > 0 {
             self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
@@ -2782,7 +2950,7 @@ impl StateStore {
     /// O(1) lock-free-hint-backed check returning `true` if `sync_root_id` currently has at least
     /// one tracked item with a non-NULL `remote_name` (uses `idx_tracked_items_remote_name`).
     pub fn has_mapped_names_for_root(&self, sync_root_id: i64) -> Result<bool, DbError> {
-        if !self.may_have_mapped_names.may_have() {
+        if !self.may_have(TableHint::MappedNames) {
             return Ok(false);
         }
         let conn = self.lock_read_conn();
@@ -2803,7 +2971,7 @@ impl StateStore {
         sync_root_id: i64,
         parent_box_id: &str,
     ) -> Result<Vec<TrackedItem>, DbError> {
-        if !self.may_have_mapped_names.may_have() {
+        if !self.may_have(TableHint::MappedNames) {
             return Ok(Vec::new());
         }
         let conn = self.lock_read_conn();
@@ -2831,7 +2999,7 @@ impl StateStore {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<Option<String>, DbError> {
-        if !self.may_have_mapped_names.may_have() {
+        if !self.may_have(TableHint::MappedNames) {
             return Ok(None);
         }
         let conn = self.lock_read_conn();
@@ -2852,7 +3020,7 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<HashMap<String, String>, DbError> {
-        if !self.may_have_mapped_names.may_have() {
+        if !self.may_have(TableHint::MappedNames) {
             return Ok(HashMap::new());
         }
         let conn = self.lock_read_conn();
@@ -2872,7 +3040,7 @@ impl StateStore {
     /// Refreshes the in-memory `may_have_mapped_names` hint when a mapped item's `remote_name`
     /// is cleared back to `None` (e.g., renaming an invalid-named file to a clean name).
     pub fn refresh_mapped_names_hint(&self) {
-        if !self.may_have_mapped_names.may_have() {
+        if !self.may_have(TableHint::MappedNames) {
             return;
         }
         let conn = self.lock_conn();
@@ -2880,20 +3048,7 @@ impl StateStore {
     }
 
     pub(super) fn refresh_mapped_names_hint_under_writer_lock(&self, conn: &Connection) {
-        let token = self.may_have_mapped_names.begin_read();
-        let any_left: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM tracked_items WHERE remote_name IS NOT NULL LIMIT 1);",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(true);
-        if !any_left {
-            self.may_have_mapped_names.clear_if_unchanged(token);
-        }
-        if self.may_have_wrapped_backups.may_have() {
-            self.refresh_wrapped_backups_hint_under_writer_lock(conn);
-        }
+        self.refresh_hint_under_writer_lock(conn, TableHint::MappedNames);
     }
 }
 
@@ -3012,7 +3167,8 @@ pub(super) fn has_tracked_file_under_prefix_conn(
 pub(super) fn upsert_tracked_item_conn(
     conn: &Connection,
     item: &TrackedItem,
-) -> Result<(), DbError> {
+    may_have_unconfirmed: bool,
+) -> Result<usize, DbError> {
     let mut stmt = conn.prepare_cached(
         "INSERT INTO tracked_items (
             box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
@@ -3056,10 +3212,17 @@ pub(super) fn upsert_tracked_item_conn(
         item.updated_at,
         item.remote_name,
     ])?;
-    if item.item_type == ItemType::File {
-        confirm_transfers_conn(conn, item.sync_root_id, &item.rel_path)?;
-    }
-    Ok(())
+    let confirmed = if item.item_type == ItemType::File {
+        confirm_transfers_conn(
+            conn,
+            item.sync_root_id,
+            &item.rel_path,
+            may_have_unconfirmed,
+        )?
+    } else {
+        0
+    };
+    Ok(confirmed)
 }
 
 pub(super) fn row_to_tracked_item(row: &rusqlite::Row<'_>) -> Result<TrackedItem, DbError> {
@@ -3247,7 +3410,7 @@ mod tests {
             .unwrap();
         assert_eq!(legacy_row.remote_name, None);
         assert!(!store.has_mapped_names_for_root(1).unwrap());
-        assert!(!store.may_have_mapped_names.may_have());
+        assert!(!store.may_have(TableHint::MappedNames));
 
         // Inserting a mapped row round-trips cleanly across close/reopen.
         let mapped = sample_tracked(
@@ -3263,7 +3426,7 @@ mod tests {
         drop(store);
 
         let reopened = StateStore::open(&db_path).unwrap();
-        assert!(reopened.may_have_mapped_names.may_have());
+        assert!(reopened.may_have(TableHint::MappedNames));
         assert!(reopened.has_mapped_names_for_root(1).unwrap());
         let fetched = reopened
             .get_tracked_item_by_box_id("mapped-file-1")
@@ -3281,7 +3444,7 @@ mod tests {
         let root_a = insert_backup_root(&store, "a");
         let root_b = insert_backup_root(&store, "b");
 
-        assert!(!store.may_have_mapped_names.may_have());
+        assert!(!store.may_have(TableHint::MappedNames));
         assert!(!store.has_mapped_names_for_root(root_a).unwrap());
         assert!(store
             .list_mapped_tracked_items_in_parent(root_a, "root-a")
@@ -3319,7 +3482,7 @@ mod tests {
                 None,
             ))
             .unwrap();
-        assert!(!store.may_have_mapped_names.may_have());
+        assert!(!store.may_have(TableHint::MappedNames));
 
         // Mapped insert enables hint & point/parent lookups.
         store
@@ -3333,7 +3496,7 @@ mod tests {
                 Some("a.obs-name-11111111.tif"),
             ))
             .unwrap();
-        assert!(store.may_have_mapped_names.may_have());
+        assert!(store.may_have(TableHint::MappedNames));
         assert!(store.has_mapped_names_for_root(root_a).unwrap());
         assert!(!store.has_mapped_names_for_root(root_b).unwrap());
         assert_eq!(
@@ -3382,7 +3545,7 @@ mod tests {
             ))
             .unwrap();
         store.refresh_mapped_names_hint();
-        assert!(!store.may_have_mapped_names.may_have());
+        assert!(!store.may_have(TableHint::MappedNames));
         assert!(!store.has_mapped_names_for_root(root_a).unwrap());
 
         // Re-insert mapped row and verify deleting it clears `may_have_mapped_names` back to false!
@@ -3397,9 +3560,9 @@ mod tests {
                 Some("a.obs-name-11111111.tif"),
             ))
             .unwrap();
-        assert!(store.may_have_mapped_names.may_have());
+        assert!(store.may_have(TableHint::MappedNames));
         assert!(store.delete_tracked_item("map-1").unwrap());
-        assert!(!store.may_have_mapped_names.may_have());
+        assert!(!store.may_have(TableHint::MappedNames));
         assert!(!store.has_mapped_names_for_root(root_a).unwrap());
 
         // Verify `clear_tracked_and_sessions_for_root` clears `pending_namemap_parents` + hint!
@@ -3425,7 +3588,7 @@ mod tests {
             .get_meta(&format!("pending_namemap_parents:{root_a}"))
             .unwrap()
             .is_none());
-        assert!(!store.may_have_mapped_names.may_have());
+        assert!(!store.may_have(TableHint::MappedNames));
 
         // Verify hint clearing after `deselect_subtree` and `deselect_sync_root`.
         store
@@ -3450,15 +3613,15 @@ mod tests {
                 ),
             ])
             .unwrap();
-        assert!(store.may_have_mapped_names.may_have());
+        assert!(store.may_have(TableHint::MappedNames));
         store.deselect_subtree(root_a, "sub").unwrap();
         assert!(!store.has_mapped_names_for_root(root_a).unwrap());
         assert!(
-            store.may_have_mapped_names.may_have(),
+            store.may_have(TableHint::MappedNames),
             "root_b still has mapped item"
         );
         store.deselect_sync_root(root_b).unwrap();
-        assert!(!store.may_have_mapped_names.may_have());
+        assert!(!store.may_have(TableHint::MappedNames));
 
         // Verify hint clearing after `relocate_tracked_folder_subtree` removes mapping.
         store
@@ -3472,7 +3635,7 @@ mod tests {
                 Some("Dir.obs-name-44444444"),
             ))
             .unwrap();
-        assert!(store.may_have_mapped_names.may_have());
+        assert!(store.may_have(TableHint::MappedNames));
         store
             .relocate_tracked_folder_subtree(&FolderSubtreeRelocation {
                 sync_root_id: root_a,
@@ -3489,7 +3652,7 @@ mod tests {
                 new_remote_name: None,
             })
             .unwrap();
-        assert!(!store.may_have_mapped_names.may_have());
+        assert!(!store.may_have(TableHint::MappedNames));
     }
 
     #[test]
@@ -3547,7 +3710,7 @@ mod tests {
                 ),
             ])
             .unwrap();
-        assert!(store.may_have_mapped_names.may_have());
+        assert!(store.may_have(TableHint::MappedNames));
 
         let updated = store
             .update_sync_root_mode(root_id, SyncMode::ActiveTwoWay)
@@ -3592,6 +3755,114 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(!store.has_mapped_names_for_root(root_id).unwrap());
-        assert!(!store.may_have_mapped_names.may_have());
+        assert!(!store.may_have(TableHint::MappedNames));
+    }
+
+    #[test]
+    fn test_tracked_box_ids_where_paginates_across_chunks_and_folder_listings_migrates_rowid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("state.db");
+        let store = StateStore::open(&db_path).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "root-pag".to_string(),
+                name: "Pag".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: tmp.path().join("root").to_string_lossy().to_string(),
+                local_override_path: None,
+                root_marker_uuid: "m-pag".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        // Insert 600 tracked items (> 512 page size) and ensure pagination returns all matching items.
+        let items: Vec<TrackedItem> = (0..600)
+            .map(|i| {
+                sample_tracked(
+                    root.id,
+                    &format!("box-{i:04}"),
+                    "root-pag",
+                    ItemType::File,
+                    &format!("file-{i:04}.txt"),
+                    &format!("file-{i:04}.txt"),
+                    None,
+                )
+            })
+            .collect();
+        store.bulk_upsert_tracked_items(&items).unwrap();
+
+        let evens = store
+            .tracked_box_ids_where(root.id, |item| {
+                item.box_id
+                    .strip_prefix("box-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n % 2 == 0)
+            })
+            .unwrap();
+        assert_eq!(evens.len(), 300);
+
+        // Verify folder_listings is a rowid table (not WITHOUT ROWID) and partial index exists.
+        {
+            let conn = store.lock_read_conn();
+            let table_sql: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'folder_listings';",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!table_sql.to_ascii_uppercase().contains("WITHOUT ROWID"));
+            let idx_exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_pinned_items_folder_box_id');",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(idx_exists);
+        }
+
+        // Simulate legacy WITHOUT ROWID folder_listings table and verify reopen migrates preserving data.
+        {
+            let conn = store.lock_conn();
+            conn.execute_batch(
+                "DROP TABLE folder_listings;
+                 CREATE TABLE folder_listings (
+                     sync_root_id  INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+                     box_folder_id TEXT NOT NULL,
+                     listing       TEXT NOT NULL,
+                     PRIMARY KEY (sync_root_id, box_folder_id)
+                 ) WITHOUT ROWID;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO folder_listings (sync_root_id, box_folder_id, listing)
+                 VALUES (?1, 'f1', '[]');",
+                [root.id],
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        let reopened = StateStore::open(&db_path).unwrap();
+        let conn = reopened.lock_read_conn();
+        let table_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'folder_listings';",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!table_sql.to_ascii_uppercase().contains("WITHOUT ROWID"));
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM folder_listings WHERE box_folder_id = 'f1';",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

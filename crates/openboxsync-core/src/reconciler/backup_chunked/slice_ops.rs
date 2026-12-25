@@ -314,14 +314,7 @@ impl SyncEngine {
             } else {
                 let parent_rel = parent_rel_of(dir_rel);
                 let (_, parent_scan) = self
-                    .scan_backup_direct_children_async(
-                        root.id,
-                        root_dir,
-                        parent_rel,
-                        pass.base_ignore,
-                        name_cfg,
-                        pass.trust_inodes,
-                    )
+                    .scan_backup_direct_children_async(pass, parent_rel, name_cfg)
                     .await?;
                 let Some(found) = parent_scan
                     .entries

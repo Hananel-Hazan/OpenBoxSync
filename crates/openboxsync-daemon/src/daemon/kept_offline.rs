@@ -60,12 +60,29 @@ impl DaemonController {
                 .store(true, Ordering::SeqCst);
         }
         self.kept_offline.due.store(true, Ordering::SeqCst);
+        self.hydration_wake.notify_one();
     }
 
     /// Fetches what is outdated, in the background and one pass at a time.
     pub(super) async fn refresh_kept_offline(self: &Arc<Self>) {
         let kept = &self.kept_offline;
-        if !kept.due.load(Ordering::SeqCst) || self.ensure_sync_allowed().await.is_err() {
+        if !kept.due.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.store.may_have_pinned_items() {
+            kept.due.store(false, Ordering::Release);
+            return;
+        }
+        // Check lock contention and retry backoff BEFORE spawning a Tokio task.
+        {
+            let Ok(pause) = kept.pause.try_lock() else {
+                return;
+            };
+            if pause.1.is_some_and(|until| Instant::now() < until) {
+                return;
+            }
+        }
+        if self.ensure_sync_allowed().await.is_err() {
             return;
         }
         let ctrl = Arc::clone(self);

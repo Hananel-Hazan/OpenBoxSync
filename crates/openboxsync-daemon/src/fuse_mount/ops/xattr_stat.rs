@@ -134,14 +134,16 @@ impl OnlineOnlyFs {
                 Ok((PathBadgeStatus::Syncing, false, false, None))
             }
             NodeBacking::RemoteFile { box_id, size, .. } => {
-                let pinned = self.overlay.is_item_pinned(Some(box_id), &rec.rel_path);
-                let (dirty_opt, pin_opt) = self.overlay.get_file_overlay(box_id, &rec.rel_path);
+                let box_id = box_id.clone();
+                let size = *size;
+                let pinned = self.overlay.is_item_pinned(Some(&box_id), &rec.rel_path);
+                let (dirty_opt, pin_opt) = self.overlay.get_file_overlay(&box_id, &rec.rel_path);
 
                 if self
                     .hydration
                     .writer_count_for_path(self.root.id, &rec.rel_path)
                     > 0
-                    || active_hyd_ids.contains(box_id)
+                    || active_hyd_ids.contains(&box_id)
                 {
                     return Ok((PathBadgeStatus::Syncing, pinned, false, None));
                 }
@@ -164,22 +166,33 @@ impl OnlineOnlyFs {
                     return Ok((PathBadgeStatus::Error, pinned, false, Some(rej.message)));
                 }
 
-                let resident = self.hydration.item_resident_bytes_from_overlay(
-                    Some(box_id),
-                    dirty_opt.as_ref(),
-                    pin_opt.as_ref(),
-                );
-                let pin_hydrated = pin_opt.is_some_and(|p| p.hydrated);
-
-                let status = if (pinned && (pin_hydrated || *size == 0))
-                    || (*size > 0 && resident >= *size)
-                {
-                    PathBadgeStatus::Offline
-                } else if resident > 0 && resident < *size {
-                    PathBadgeStatus::PartialOffline
+                // Release `self.meta` before any `fs::metadata` disk stat on hydrated pinned files.
+                drop(meta);
+                let pin_hydrated = pin_opt.as_ref().is_some_and(|p| p.hydrated);
+                let pin_disk_path = pin_opt
+                    .as_ref()
+                    .filter(|p| p.hydrated)
+                    .and_then(|p| p.pinned_path.clone());
+                let resident = if let Some(p_str) = pin_disk_path {
+                    let disk_len = tokio::task::spawn_blocking(move || {
+                        std::fs::metadata(p_str).ok().map(|m| m.len())
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    disk_len.unwrap_or_else(|| self.hydration.cached_clean_bytes_for_file(&box_id))
                 } else {
-                    PathBadgeStatus::OnlineOnly
+                    self.hydration.cached_clean_bytes_for_file(&box_id)
                 };
+
+                let status =
+                    if (pinned && (pin_hydrated || size == 0)) || (size > 0 && resident >= size) {
+                        PathBadgeStatus::Offline
+                    } else if resident > 0 && resident < size {
+                        PathBadgeStatus::PartialOffline
+                    } else {
+                        PathBadgeStatus::OnlineOnly
+                    };
 
                 Ok((status, pinned, false, None))
             }
@@ -308,7 +321,7 @@ impl OnlineOnlyFs {
                         .await
                         .map_err(hydration_err_to_errno)?;
                 }
-                self.refresh_overlay();
+                self.refresh_overlay_async().await;
                 self.push_kernel_inode_attr_invalidation(ino);
             }
             NodeBacking::RemoteFolder { .. } => {
@@ -389,7 +402,7 @@ impl OnlineOnlyFs {
                         self.push_kernel_inode_attr_invalidation(f_ino);
                     }
                 }
-                self.refresh_overlay();
+                self.refresh_overlay_async().await;
             }
         }
 

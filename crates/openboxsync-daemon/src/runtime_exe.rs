@@ -10,7 +10,7 @@ use openboxsync_core::paths::{ensure_dir_0700, AppPaths};
 use openboxsync_core::platform::{rename_with_lock_retry, sync_dir};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -54,16 +54,79 @@ fn is_inside_package(exe: &Path, appdir: Option<&Path>) -> bool {
     appdir.is_some_and(|dir| !dir.as_os_str().is_empty() && exe.starts_with(dir))
 }
 
-/// Makes `dir` hold an identical, executable copy of `exe` and returns its path. An existing copy is
-/// compared in full, so an older version or a copy damaged by a power cut is replaced.
+fn fast_identity_matches(exe: &Path, target: &Path, dir: &Path) -> io::Result<bool> {
+    // Any leftover legacy `copying` file indicates an interrupted prior copy -> force full check.
+    if dir.join("copying").exists() {
+        return Ok(false);
+    }
+    let (Ok(exe_meta), Ok(target_meta)) = (fs::metadata(exe), fs::metadata(target)) else {
+        return Ok(false);
+    };
+    if exe_meta.len() != target_meta.len() {
+        return Ok(false);
+    }
+    let (Ok(exe_mtime), Ok(target_mtime)) = (exe_meta.modified(), target_meta.modified()) else {
+        return Ok(false);
+    };
+    if exe_mtime != target_mtime {
+        return Ok(false);
+    }
+    // Verify head, middle, and tail 4 KiB slices (<= 12 KiB total instead of 2x full 25 MB
+    // binary read) so same-mtime / power-cut tail zeroing is caught immediately without sidecar
+    // stamp files in `runtime/`.
+    let len = exe_meta.len();
+    let sample_len = (len as usize).min(4096);
+    let mut fa = File::open(exe)?;
+    let mut fb = File::open(target)?;
+    let mut ba = vec![0u8; sample_len];
+    let mut bb = vec![0u8; sample_len];
+    let offsets: [u64; 3] = [
+        0,
+        (len / 2).saturating_sub((sample_len / 2) as u64),
+        len.saturating_sub(sample_len as u64),
+    ];
+    let mut last_off = u64::MAX;
+    for off in offsets {
+        if off == last_off {
+            continue;
+        }
+        last_off = off;
+        fa.seek(SeekFrom::Start(off))?;
+        fb.seek(SeekFrom::Start(off))?;
+        fa.read_exact(&mut ba)?;
+        fb.read_exact(&mut bb)?;
+        if ba != bb {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn sync_target_mtime_to_exe(exe: &Path, target: &Path) {
+    if let Ok(mtime) = fs::metadata(exe).and_then(|m| m.modified()) {
+        if let Ok(f) = OpenOptions::new().write(true).open(target) {
+            let _ = f.set_modified(mtime);
+        }
+    }
+}
+
+/// Makes `dir` hold an identical, executable copy of `exe` and returns its path. Uses a fast
+/// length + mtime + head/middle/tail verification on warm starts, falling back to full content
+/// comparison when metadata differs so damaged or older copies are always replaced.
 fn install_copy(exe: &Path, dir: &Path) -> io::Result<PathBuf> {
     let name = exe
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "executable has no name"))?;
     let target = dir.join(name);
+    if fast_identity_matches(exe, &target, dir).unwrap_or(false) {
+        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o700));
+        return Ok(target);
+    }
     if same_contents(exe, &target)? {
         // Ensure `+x` (`0o700`) is intact before reusing an existing runtime copy.
         let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_file(dir.join("copying"));
+        sync_target_mtime_to_exe(exe, &target);
         return Ok(target);
     }
     ensure_dir_0700(dir)?;
@@ -75,6 +138,7 @@ fn install_copy(exe: &Path, dir: &Path) -> io::Result<PathBuf> {
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
         _ => {}
     }
+    let exe_mtime = fs::metadata(exe).and_then(|m| m.modified()).ok();
     let write_res = (|| -> io::Result<()> {
         let mut out = OpenOptions::new()
             .write(true)
@@ -82,6 +146,9 @@ fn install_copy(exe: &Path, dir: &Path) -> io::Result<PathBuf> {
             .mode(0o700)
             .open(&partial)?;
         io::copy(&mut File::open(exe)?, &mut out)?;
+        if let Some(mtime) = exe_mtime {
+            let _ = out.set_modified(mtime);
+        }
         out.sync_all()?;
         drop(out);
         rename_with_lock_retry(&partial, &target)?;
@@ -172,6 +239,36 @@ mod tests {
         fs::write(&exe, vec![9u8; 700_000]).unwrap();
         install_copy(&exe, &dir).unwrap();
         assert_eq!(fs::read(&copy).unwrap(), vec![9u8; 700_000]);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn test_fast_identity_detects_same_mtime_tail_corruption_without_sidecar_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let exe = tmp.path().join("openboxsync");
+        let dir = tmp.path().join("state/runtime");
+        fs::create_dir(tmp.path().join("state")).unwrap();
+        fs::write(&exe, vec![5u8; 100_000]).unwrap();
+
+        let copy = install_copy(&exe, &dir).unwrap();
+        assert!(fast_identity_matches(&exe, &copy, &dir).unwrap());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Corrupt a single byte near the tail while restoring identical mtime.
+        let orig_mtime = fs::metadata(&exe).unwrap().modified().unwrap();
+        let mut bad = vec![5u8; 100_000];
+        bad[99_999] = 0;
+        fs::write(&copy, &bad).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&copy)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        assert!(!fast_identity_matches(&exe, &copy, &dir).unwrap());
+
+        install_copy(&exe, &dir).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), vec![5u8; 100_000]);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 }

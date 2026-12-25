@@ -21,9 +21,10 @@ pub(super) async fn execute_download_file(
         Duration::from_secs(120),
     );
     let target_path = rel_path_to_local_path(ctx.root_dir, &remote.rel_path);
-    let dl_res = download_file_resumable(
+    let dl_res = download_file_resumable_with_activity_mode(
         ctx.client,
         ctx.store,
+        Some(ctx.store),
         &DownloadRequest {
             sync_root_id: ctx.root_id,
             box_file_id: &remote.box_id,
@@ -35,6 +36,7 @@ pub(super) async fn execute_download_file(
             content_modified_at: remote.effective_modified_at(),
             replace: ReplacePolicy::OnlySyncedContent,
         },
+        false,
     )
     .await;
     notify_local_write_hook(
@@ -43,19 +45,17 @@ pub(super) async fn execute_download_file(
         &remote.rel_path,
         Duration::from_millis(600),
     );
-    let dl = match dl_res {
+    let (dl, activity) = match dl_res {
         Err(TransferError::LocalTargetChanged { .. }) => {
             return settle_edit_on_both_sides(ctx, &remote.rel_path, remote).await;
         }
         other => other?,
     };
-    ctx.store.upsert_tracked_item(&tracked_from_download(
-        ctx.root_id,
-        remote,
-        &dl,
-        ctx.trust_inodes,
-    ))?;
-    Ok(TransferOutcomeKind::Downloaded)
+    let tracked = tracked_from_download(ctx.root_id, remote, &dl, ctx.trust_inodes);
+    Ok(TransferOutcomeKind::DownloadedBatched {
+        tracked: Box::new(tracked),
+        activity: Box::new(activity),
+    })
 }
 
 /// Puts Box's version in place and keeps the local edit beside it as a conflicted copy, which is
@@ -225,6 +225,7 @@ async fn upload_conflict_copy(copy: ConflictCopyUpload<'_>) -> Result<bool, Reco
         }
         Err(ref err) if err.is_skippable_local_source_error() => {
             log_skipped_transient_upload_error(store, root_id, rel_path, err);
+            let _ = store.refresh_skipped_paths_alerts(root_id, Utc::now());
             return Ok(false);
         }
         Err(TransferError::Api(BoxApiError::Forbidden { message, .. })) => (

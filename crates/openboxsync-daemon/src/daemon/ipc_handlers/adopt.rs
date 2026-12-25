@@ -383,6 +383,7 @@ impl DaemonController {
                             let mut cache = ctrl.last_adoption_preview.lock().await;
                             *cache = Some((Instant::now(), preview));
                         }
+                        ctrl.hydration_wake.notify_one();
                         if let Some(ref mut job) = *guard {
                             job.outcome = AdoptionJobOutcome::ScanCompleted(Box::new(compacted));
                             job.finished_at = Some(Instant::now());

@@ -38,8 +38,8 @@ pub use self::split_backups::{
     SplitBackupPartRecord, SplitBackupRecord, SplitBackupState, UpsertSplitBackup,
 };
 pub use self::tracked::{
-    DiskRootBadgeBatchSnapshot, FolderSubtreeRelocation, TrackedItem, TransferSession,
-    UploadOutcomeCommit,
+    DiskRootBadgeBatchSnapshot, FolderSubtreeRelocation, TrackedItem, TrackedItemCheck,
+    TransferSession, UploadOutcomeCommit,
 };
 pub use self::unconfirmed_moves::UnconfirmedMove;
 pub use self::unconfirmed_transfers::UnconfirmedTransfer;
@@ -51,8 +51,10 @@ use self::schema::{
     add_unsent_move_mark_if_needed, migrate_v1_sync_roots_if_needed,
     migrate_v2_lean_indexes_if_needed, migrate_v3_rejected_uploads_if_needed,
     migrate_v4_alert_incident_fingerprints_if_needed, migrate_v5_tracked_remote_name_if_needed,
-    migrate_v6_drop_redundant_indexes_if_needed, normalize_db_path, reclaim_space_conn, SCHEMA_SQL,
+    migrate_v6_drop_redundant_indexes_if_needed, migrate_v7_folder_listings_rowid_if_needed,
+    normalize_db_path, reclaim_space_conn, SCHEMA_SQL,
 };
+use self::unconfirmed_transfers::UnconfirmedBatcher;
 use crate::ignore::IgnoreFilter;
 use crate::paths::{ensure_dir_0700, AppPaths};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -852,91 +854,134 @@ impl AtomicTableNonEmptyHint {
     }
 }
 
-struct ProbedTableHints {
-    actionable_dirty_staging: bool,
-    any_dirty_staging: bool,
-    pending_operations: bool,
-    transfer_sessions: bool,
-    open_alert_incidents: bool,
-    split_backups: bool,
-    mapped_names: bool,
-    wrapped_backups: bool,
-    rejected_uploads: bool,
-    pinned_items: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(super) enum TableHint {
+    DirtyStaging = 0,
+    AnyDirtyStaging = 1,
+    PendingOperations = 2,
+    TransferSessions = 3,
+    OpenAlertIncidents = 4,
+    SplitBackups = 5,
+    MappedNames = 6,
+    WrappedBackups = 7,
+    RejectedUploads = 8,
+    PinnedItems = 9,
+    UnconfirmedTransfers = 10,
+    UnconfirmedMoves = 11,
+    WithdrawnUploads = 12,
+    KeptFolders = 13,
+    BlockedChanges = 14,
+    SkippedPaths = 15,
+    DisksBelowRoots = 16,
+    FolderListings = 17,
 }
 
-struct SharedTableHints {
-    may_have_dirty_staging: Arc<AtomicTableNonEmptyHint>,
-    may_have_any_dirty_staging: Arc<AtomicTableNonEmptyHint>,
-    may_have_pending_operations: Arc<AtomicTableNonEmptyHint>,
-    may_have_transfer_sessions: Arc<AtomicTableNonEmptyHint>,
-    may_have_open_alert_incidents: Arc<AtomicTableNonEmptyHint>,
-    may_have_split_backups: Arc<AtomicTableNonEmptyHint>,
-    may_have_mapped_names: Arc<AtomicTableNonEmptyHint>,
-    may_have_wrapped_backups: Arc<AtomicTableNonEmptyHint>,
-    may_have_rejected_uploads: Arc<AtomicTableNonEmptyHint>,
-    may_have_pinned_items: Arc<AtomicTableNonEmptyHint>,
+impl TableHint {
+    pub(super) const COUNT: usize = 18;
+
+    const ALL: [Self; Self::COUNT] = [
+        Self::DirtyStaging,
+        Self::AnyDirtyStaging,
+        Self::PendingOperations,
+        Self::TransferSessions,
+        Self::OpenAlertIncidents,
+        Self::SplitBackups,
+        Self::MappedNames,
+        Self::WrappedBackups,
+        Self::RejectedUploads,
+        Self::PinnedItems,
+        Self::UnconfirmedTransfers,
+        Self::UnconfirmedMoves,
+        Self::WithdrawnUploads,
+        Self::KeptFolders,
+        Self::BlockedChanges,
+        Self::SkippedPaths,
+        Self::DisksBelowRoots,
+        Self::FolderListings,
+    ];
+
+    pub(super) const fn probe_sql(self) -> &'static str {
+        match self {
+            Self::DirtyStaging => {
+                "SELECT EXISTS(SELECT 1 FROM dirty_staging_files WHERE dirty_state IN ('pending_upload', 'uploading') LIMIT 1);"
+            }
+            Self::AnyDirtyStaging => "SELECT EXISTS(SELECT 1 FROM dirty_staging_files LIMIT 1);",
+            Self::PendingOperations => "SELECT EXISTS(SELECT 1 FROM pending_operations LIMIT 1);",
+            Self::TransferSessions => "SELECT EXISTS(SELECT 1 FROM transfer_sessions LIMIT 1);",
+            Self::OpenAlertIncidents => {
+                "SELECT EXISTS(SELECT 1 FROM alert_incidents WHERE status = 'open' OR (status = 'resolved' AND initial_notified_at IS NOT NULL AND resolved_notified_at IS NULL) LIMIT 1);"
+            }
+            Self::SplitBackups => "SELECT EXISTS(SELECT 1 FROM split_backups LIMIT 1);",
+            Self::MappedNames => {
+                "SELECT EXISTS(SELECT 1 FROM tracked_items WHERE remote_name IS NOT NULL LIMIT 1);"
+            }
+            Self::WrappedBackups => "SELECT EXISTS(SELECT 1 FROM wrapped_backup_items LIMIT 1);",
+            Self::RejectedUploads => "SELECT EXISTS(SELECT 1 FROM rejected_uploads LIMIT 1);",
+            Self::PinnedItems => "SELECT EXISTS(SELECT 1 FROM pinned_items LIMIT 1);",
+            Self::UnconfirmedTransfers => {
+                "SELECT EXISTS(SELECT 1 FROM unconfirmed_transfers LIMIT 1);"
+            }
+            Self::UnconfirmedMoves => "SELECT EXISTS(SELECT 1 FROM unconfirmed_moves LIMIT 1);",
+            Self::WithdrawnUploads => "SELECT EXISTS(SELECT 1 FROM withdrawn_uploads LIMIT 1);",
+            Self::KeptFolders => "SELECT EXISTS(SELECT 1 FROM kept_folders LIMIT 1);",
+            Self::BlockedChanges => "SELECT EXISTS(SELECT 1 FROM blocked_changes LIMIT 1);",
+            Self::SkippedPaths => "SELECT EXISTS(SELECT 1 FROM skipped_paths LIMIT 1);",
+            Self::DisksBelowRoots => "SELECT EXISTS(SELECT 1 FROM disks_below_roots LIMIT 1);",
+            Self::FolderListings => "SELECT EXISTS(SELECT 1 FROM folder_listings LIMIT 1);",
+        }
+    }
+}
+
+pub(super) struct SharedTableHints {
+    hints: [AtomicTableNonEmptyHint; TableHint::COUNT],
 }
 
 impl SharedTableHints {
-    fn from_probed(p: ProbedTableHints) -> Self {
+    fn all_empty() -> Self {
+        Self::from_probed([false; TableHint::COUNT])
+    }
+
+    fn from_probed(probed: [bool; TableHint::COUNT]) -> Self {
         Self {
-            may_have_dirty_staging: Arc::new(AtomicTableNonEmptyHint::new(
-                p.actionable_dirty_staging,
-            )),
-            may_have_any_dirty_staging: Arc::new(AtomicTableNonEmptyHint::new(p.any_dirty_staging)),
-            may_have_pending_operations: Arc::new(AtomicTableNonEmptyHint::new(
-                p.pending_operations,
-            )),
-            may_have_transfer_sessions: Arc::new(AtomicTableNonEmptyHint::new(p.transfer_sessions)),
-            may_have_open_alert_incidents: Arc::new(AtomicTableNonEmptyHint::new(
-                p.open_alert_incidents,
-            )),
-            may_have_split_backups: Arc::new(AtomicTableNonEmptyHint::new(p.split_backups)),
-            may_have_mapped_names: Arc::new(AtomicTableNonEmptyHint::new(p.mapped_names)),
-            may_have_wrapped_backups: Arc::new(AtomicTableNonEmptyHint::new(p.wrapped_backups)),
-            may_have_rejected_uploads: Arc::new(AtomicTableNonEmptyHint::new(p.rejected_uploads)),
-            may_have_pinned_items: Arc::new(AtomicTableNonEmptyHint::new(p.pinned_items)),
+            hints: std::array::from_fn(|i| AtomicTableNonEmptyHint::new(probed[i])),
         }
     }
 
-    fn merge_probed_non_empty(&self, p: ProbedTableHints) {
-        if p.actionable_dirty_staging {
-            self.may_have_dirty_staging.mark_non_empty();
-        }
-        if p.any_dirty_staging {
-            self.may_have_any_dirty_staging.mark_non_empty();
-        }
-        if p.pending_operations {
-            self.may_have_pending_operations.mark_non_empty();
-        }
-        if p.transfer_sessions {
-            self.may_have_transfer_sessions.mark_non_empty();
-        }
-        if p.open_alert_incidents {
-            self.may_have_open_alert_incidents.mark_non_empty();
-        }
-        if p.split_backups {
-            self.may_have_split_backups.mark_non_empty();
-        }
-        if p.mapped_names {
-            self.may_have_mapped_names.mark_non_empty();
-        }
-        if p.wrapped_backups {
-            self.may_have_wrapped_backups.mark_non_empty();
-        }
-        if p.rejected_uploads {
-            self.may_have_rejected_uploads.mark_non_empty();
-        }
-        if p.pinned_items {
-            self.may_have_pinned_items.mark_non_empty();
+    fn merge_probed_non_empty(&self, probed: [bool; TableHint::COUNT]) {
+        for (i, is_non_empty) in probed.into_iter().enumerate() {
+            if is_non_empty {
+                self.hints[i].mark_non_empty();
+            }
         }
     }
+}
+
+fn probe_all_table_hints(conn: &Connection) -> [bool; TableHint::COUNT] {
+    let mut probed = [false; TableHint::COUNT];
+    // Probe `AnyDirtyStaging` first so we skip the filtered `DirtyStaging` probe when empty.
+    let any_dirty: bool = conn
+        .query_row(TableHint::AnyDirtyStaging.probe_sql(), [], |r| r.get(0))
+        .unwrap_or(true);
+    probed[TableHint::AnyDirtyStaging as usize] = any_dirty;
+    for h in TableHint::ALL {
+        if h == TableHint::AnyDirtyStaging {
+            continue;
+        }
+        if h == TableHint::DirtyStaging && !any_dirty {
+            probed[h as usize] = false;
+            continue;
+        }
+        probed[h as usize] = conn
+            .query_row(h.probe_sql(), [], |r| r.get(0))
+            .unwrap_or(true);
+    }
+    probed
 }
 
 fn acquire_shared_table_hints(
     canonical_db_path: PathBuf,
-    probed: ProbedTableHints,
+    probed: [bool; TableHint::COUNT],
 ) -> Arc<SharedTableHints> {
     static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<SharedTableHints>>>> = OnceLock::new();
     let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
@@ -986,17 +1031,8 @@ pub struct StateStore {
     /// The run that the records name has not ended.
     run_goes_on: AtomicBool,
     pub(super) db_path: Option<PathBuf>,
-    _shared_hints: Arc<SharedTableHints>,
-    pub(super) may_have_dirty_staging: Arc<AtomicTableNonEmptyHint>,
-    pub(super) may_have_any_dirty_staging: Arc<AtomicTableNonEmptyHint>,
-    pub(super) may_have_pending_operations: Arc<AtomicTableNonEmptyHint>,
-    pub(super) may_have_transfer_sessions: Arc<AtomicTableNonEmptyHint>,
-    pub(super) may_have_open_alert_incidents: Arc<AtomicTableNonEmptyHint>,
-    pub(super) may_have_split_backups: Arc<AtomicTableNonEmptyHint>,
-    pub(super) may_have_mapped_names: Arc<AtomicTableNonEmptyHint>,
-    pub(super) may_have_wrapped_backups: Arc<AtomicTableNonEmptyHint>,
-    pub(super) may_have_rejected_uploads: Arc<AtomicTableNonEmptyHint>,
-    pub(super) may_have_pinned_items: Arc<AtomicTableNonEmptyHint>,
+    hints: Arc<SharedTableHints>,
+    unconfirmed_batcher: UnconfirmedBatcher,
 }
 
 impl StateStore {
@@ -1081,35 +1117,15 @@ impl StateStore {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA_SQL)?;
-        let shared = Arc::new(SharedTableHints::from_probed(ProbedTableHints {
-            actionable_dirty_staging: false,
-            any_dirty_staging: false,
-            pending_operations: false,
-            transfer_sessions: false,
-            open_alert_incidents: false,
-            split_backups: false,
-            mapped_names: false,
-            wrapped_backups: false,
-            rejected_uploads: false,
-            pinned_items: false,
-        }));
+        let shared = Arc::new(SharedTableHints::all_empty());
         let store = Self {
             conn: Mutex::new(conn),
             read_conns: Vec::new(),
             next_read_conn: AtomicUsize::new(0),
             run_goes_on: AtomicBool::new(false),
             db_path: None,
-            may_have_dirty_staging: Arc::clone(&shared.may_have_dirty_staging),
-            may_have_any_dirty_staging: Arc::clone(&shared.may_have_any_dirty_staging),
-            may_have_pending_operations: Arc::clone(&shared.may_have_pending_operations),
-            may_have_transfer_sessions: Arc::clone(&shared.may_have_transfer_sessions),
-            may_have_open_alert_incidents: Arc::clone(&shared.may_have_open_alert_incidents),
-            may_have_split_backups: Arc::clone(&shared.may_have_split_backups),
-            may_have_mapped_names: Arc::clone(&shared.may_have_mapped_names),
-            may_have_wrapped_backups: Arc::clone(&shared.may_have_wrapped_backups),
-            may_have_rejected_uploads: Arc::clone(&shared.may_have_rejected_uploads),
-            may_have_pinned_items: Arc::clone(&shared.may_have_pinned_items),
-            _shared_hints: shared,
+            hints: shared,
+            unconfirmed_batcher: UnconfirmedBatcher::new(),
         };
         store.set_meta("schema_version", "3")?;
         Ok(store)
@@ -1171,6 +1187,7 @@ impl StateStore {
         add_unsent_move_mark_if_needed(&conn)?;
         migrate_v4_alert_incident_fingerprints_if_needed(&mut conn)?;
         migrate_v6_drop_redundant_indexes_if_needed(&mut conn)?;
+        migrate_v7_folder_listings_rowid_if_needed(&mut conn)?;
         conn.execute_batch(
             "INSERT INTO tracked_root_counts (sync_root_id, item_count)
              SELECT s.id, (SELECT COUNT(*) FROM tracked_items t WHERE t.sync_root_id = s.id)
@@ -1180,105 +1197,9 @@ impl StateStore {
              );",
         )?;
 
-        let has_transfer_sessions: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM transfer_sessions LIMIT 1);",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(true);
-        let has_pending_alerts: bool = conn
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM alert_incidents
-                    WHERE status = 'open'
-                       OR (status = 'resolved' AND initial_notified_at IS NOT NULL AND resolved_notified_at IS NULL)
-                    LIMIT 1
-                );",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(true);
-        let has_split_backups: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM split_backups LIMIT 1);",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(true);
-        let has_mapped_names: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM tracked_items WHERE remote_name IS NOT NULL LIMIT 1);",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(true);
-        let has_wrapped_backups: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM wrapped_backup_items LIMIT 1);",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(true);
-        let has_rejected_uploads: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM rejected_uploads LIMIT 1);",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(true);
-        let has_pinned_items: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pinned_items LIMIT 1);",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(true);
-        let has_any_dirty_staging: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM dirty_staging_files LIMIT 1);",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(true);
-        let has_actionable_dirty_staging: bool = if has_any_dirty_staging {
-            conn.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM dirty_staging_files
-                    WHERE dirty_state IN ('pending_upload', 'uploading')
-                    LIMIT 1
-                );",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(true)
-        } else {
-            false
-        };
-        let has_pending_operations: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pending_operations LIMIT 1);",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(true);
-
+        let probed = probe_all_table_hints(&conn);
         let canonical_key = fs::canonicalize(path).unwrap_or_else(|_| normalize_db_path(path));
-        let shared = acquire_shared_table_hints(
-            canonical_key,
-            ProbedTableHints {
-                actionable_dirty_staging: has_actionable_dirty_staging,
-                any_dirty_staging: has_any_dirty_staging,
-                pending_operations: has_pending_operations,
-                transfer_sessions: has_transfer_sessions,
-                open_alert_incidents: has_pending_alerts,
-                split_backups: has_split_backups,
-                mapped_names: has_mapped_names,
-                wrapped_backups: has_wrapped_backups,
-                rejected_uploads: has_rejected_uploads,
-                pinned_items: has_pinned_items,
-            },
-        );
+        let shared = acquire_shared_table_hints(canonical_key, probed);
 
         let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut read_conns = Vec::with_capacity(SQLITE_READ_POOL_SIZE);
@@ -1300,17 +1221,8 @@ impl StateStore {
             next_read_conn: AtomicUsize::new(0),
             run_goes_on: AtomicBool::new(false),
             db_path: Some(path.to_path_buf()),
-            may_have_dirty_staging: Arc::clone(&shared.may_have_dirty_staging),
-            may_have_any_dirty_staging: Arc::clone(&shared.may_have_any_dirty_staging),
-            may_have_pending_operations: Arc::clone(&shared.may_have_pending_operations),
-            may_have_transfer_sessions: Arc::clone(&shared.may_have_transfer_sessions),
-            may_have_open_alert_incidents: Arc::clone(&shared.may_have_open_alert_incidents),
-            may_have_split_backups: Arc::clone(&shared.may_have_split_backups),
-            may_have_mapped_names: Arc::clone(&shared.may_have_mapped_names),
-            may_have_wrapped_backups: Arc::clone(&shared.may_have_wrapped_backups),
-            may_have_rejected_uploads: Arc::clone(&shared.may_have_rejected_uploads),
-            may_have_pinned_items: Arc::clone(&shared.may_have_pinned_items),
-            _shared_hints: shared,
+            hints: shared,
+            unconfirmed_batcher: UnconfirmedBatcher::new(),
         };
         if store.get_meta("schema_version")?.as_deref() != Some("3") {
             store.set_meta("schema_version", "3")?;
@@ -1334,32 +1246,58 @@ impl StateStore {
         Ok(store)
     }
 
+    #[inline]
+    pub(super) fn hint(&self, hint: TableHint) -> &AtomicTableNonEmptyHint {
+        &self.hints.hints[hint as usize]
+    }
+
+    #[inline]
+    pub(super) fn may_have(&self, hint: TableHint) -> bool {
+        self.hint(hint).may_have()
+    }
+
+    pub(super) fn refresh_hint_under_writer_lock(&self, conn: &Connection, hint: TableHint) {
+        let cell = self.hint(hint);
+        let token = cell.begin_read();
+        let any_left: bool = conn
+            .query_row(hint.probe_sql(), [], |r| r.get(0))
+            .unwrap_or(true);
+        if !any_left {
+            cell.clear_if_unchanged(token);
+        }
+    }
+
     /// Lock-free hint returning `false` when `dirty_staging_files` has no actionable
     /// (`pending_upload` / `uploading`) rows and no dirty staging mutations have occurred since.
     pub fn may_have_dirty_staging(&self) -> bool {
-        self.may_have_dirty_staging.may_have()
+        self.may_have(TableHint::DirtyStaging)
     }
 
     /// Lock-free hint returning `false` when `dirty_staging_files` is verified completely empty
     /// (including `rejected` / `conflict` rows).
     pub fn may_have_any_dirty_staging(&self) -> bool {
-        self.may_have_any_dirty_staging.may_have()
+        self.may_have(TableHint::AnyDirtyStaging)
     }
 
     /// Lock-free hint returning `false` when `rejected_uploads` is verified empty.
     pub fn may_have_rejected_uploads(&self) -> bool {
-        self.may_have_rejected_uploads.may_have()
+        self.may_have(TableHint::RejectedUploads)
     }
 
     /// Lock-free hint returning `false` when `pinned_items` is verified empty.
     pub fn may_have_pinned_items(&self) -> bool {
-        self.may_have_pinned_items.may_have()
+        self.may_have(TableHint::PinnedItems)
     }
 
     /// Lock-free hint returning `false` when `pending_operations` has been verified empty and no
     /// operation enqueue/requeue mutations have occurred since.
     pub fn may_have_pending_operations(&self) -> bool {
-        self.may_have_pending_operations.may_have()
+        self.may_have(TableHint::PendingOperations)
+    }
+
+    /// Lock-free hint returning `false` when `unconfirmed_transfers` is verified empty.
+    pub fn may_have_unconfirmed_transfers(&self) -> bool {
+        self.may_have(TableHint::UnconfirmedTransfers)
     }
 
     /// Number of dedicated read-only WAL connections in this store (`0` for ephemeral `:memory:` DBs).
@@ -1570,15 +1508,27 @@ impl StateStore {
         Ok(())
     }
 
-    /// Writes something small. Another program that is just writing is no failure.
+    /// Verifies the SQLite database and `meta` table are writable without committing idle WAL
+    /// frames (`BEGIN IMMEDIATE; INSERT ...; ROLLBACK;`). Fires `BEFORE INSERT ON meta` triggers
+    /// and surfaces `SQLITE_READONLY` / `SQLITE_IOERR` / `SQLITE_FULL` while tolerating `SQLITE_BUSY`.
     pub fn prove_writable(&self) -> Result<(), DbError> {
-        match self.set_meta("last_write_check", "ok") {
-            Err(DbError::Sqlite(err))
-                if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
-            {
+        let mut conn = self.lock_conn();
+        let now = format_utc(Utc::now());
+        let res: rusqlite::Result<()> = (|| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO meta (key, value, updated_at) VALUES ('last_write_check', 'ok', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;",
+                params![now],
+            )?;
+            tx.rollback()
+        })();
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
                 Ok(())
             }
-            result => result,
+            Err(err) => Err(DbError::Sqlite(err)),
         }
     }
 
@@ -1942,10 +1892,10 @@ impl StateStore {
             .sync_mode;
         let check_splits = prev_mode == SyncMode::BackupUploadOnly
             && sync_mode != SyncMode::BackupUploadOnly
-            && self.may_have_split_backups.may_have();
+            && self.may_have(TableHint::SplitBackups);
         let check_mapped = prev_mode == SyncMode::BackupUploadOnly
             && sync_mode != SyncMode::BackupUploadOnly
-            && self.may_have_mapped_names.may_have();
+            && self.may_have(TableHint::MappedNames);
 
         let (split_removed, mapped_removed) = {
             let tx = conn.transaction()?;
@@ -1989,7 +1939,7 @@ impl StateStore {
                         }
                         removed_splits =
                             tx.execute("DELETE FROM split_backups WHERE sync_root_id = ?1;", [id])?;
-                        if self.may_have_transfer_sessions.may_have() {
+                        if self.may_have(TableHint::TransferSessions) {
                             let _ = tx.execute(
                                 "DELETE FROM transfer_sessions
                                  WHERE sync_root_id = ?1 AND instr(rel_path, '#split:') > 0;",
@@ -2046,12 +1996,15 @@ impl StateStore {
         };
         if split_removed > 0 {
             self.refresh_split_backups_hint_under_writer_lock(&conn);
-            if self.may_have_transfer_sessions.may_have() {
+            if self.may_have(TableHint::TransferSessions) {
                 self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
             }
         }
         if mapped_removed > 0 || check_mapped {
             self.refresh_mapped_names_hint_under_writer_lock(&conn);
+        }
+        if (mapped_removed > 0 || check_mapped) && self.may_have(TableHint::WrappedBackups) {
+            self.refresh_wrapped_backups_hint_under_writer_lock(&conn);
         }
         get_sync_root_conn(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
     }
@@ -2199,7 +2152,7 @@ impl StateStore {
     /// Resets any `pending_operations` left in `running` or `preempted` state after a restart/crash
     /// back to `queued` (clearing any retry backoff) so pending work resumes cleanly on startup.
     pub fn reset_interrupted_pending_operations_on_startup(&self) -> Result<usize, DbError> {
-        if !self.may_have_pending_operations.may_have() {
+        if !self.may_have(TableHint::PendingOperations) {
             return Ok(0);
         }
         let conn = self.lock_conn();
@@ -2211,7 +2164,7 @@ impl StateStore {
             [&now],
         )?;
         if n > 0 {
-            self.may_have_pending_operations.mark_non_empty();
+            self.hint(TableHint::PendingOperations).mark_non_empty();
         } else {
             self.refresh_pending_operations_hint_under_writer_lock(&conn);
         }
@@ -2224,7 +2177,7 @@ impl StateStore {
         op: &NewPendingOperation,
     ) -> Result<PendingOperation, DbError> {
         let conn = self.lock_conn();
-        let _hint = self.may_have_pending_operations.begin_write_guard();
+        let _hint = self.hint(TableHint::PendingOperations).begin_write_guard();
         let now = format_utc(Utc::now());
         conn.execute(
             "INSERT INTO pending_operations
@@ -2262,7 +2215,7 @@ impl StateStore {
         F: FnOnce(&str, &str) -> (String, String),
     {
         let mut conn = self.lock_conn();
-        let _hint = self.may_have_pending_operations.begin_write_guard();
+        let _hint = self.hint(TableHint::PendingOperations).begin_write_guard();
         let tx = conn.transaction()?;
         let now = format_utc(Utc::now());
 
@@ -2539,7 +2492,7 @@ impl StateStore {
         dedup_key: &str,
         priority: i32,
     ) -> Result<usize, DbError> {
-        if !self.may_have_pending_operations.may_have() {
+        if !self.may_have(TableHint::PendingOperations) {
             return Ok(0);
         }
         let conn = self.lock_conn();
@@ -2562,7 +2515,7 @@ impl StateStore {
         &self,
         ordered_dedup_keys: &[(String, i32)],
     ) -> Result<usize, DbError> {
-        if ordered_dedup_keys.is_empty() || !self.may_have_pending_operations.may_have() {
+        if ordered_dedup_keys.is_empty() || !self.may_have(TableHint::PendingOperations) {
             return Ok(0);
         }
         let mut conn = self.lock_conn();
@@ -2588,7 +2541,8 @@ impl StateStore {
             let Some(op) = existing else {
                 continue;
             };
-            _hint.get_or_insert_with(|| self.may_have_pending_operations.begin_write_guard());
+            _hint
+                .get_or_insert_with(|| self.hint(TableHint::PendingOperations).begin_write_guard());
             tx.execute(
                 "DELETE FROM pending_operations
                  WHERE dedup_key = ?1 AND status IN ('queued', 'preempted');",
@@ -2644,7 +2598,7 @@ impl StateStore {
         max_priority: i32,
         now: DateTime<Utc>,
     ) -> Result<bool, DbError> {
-        if !self.may_have_pending_operations.may_have() {
+        if !self.may_have(TableHint::PendingOperations) {
             return Ok(false);
         }
         let conn = self.lock_read_conn();
@@ -2668,7 +2622,7 @@ impl StateStore {
     /// Returns `true` if any active or waiting pending operation row currently exists for
     /// `dedup_key` (with `status IN ('queued', 'preempted', 'running')`).
     pub fn has_pending_operation_with_dedup_key(&self, dedup_key: &str) -> Result<bool, DbError> {
-        if !self.may_have_pending_operations.may_have() {
+        if !self.may_have(TableHint::PendingOperations) {
             return Ok(false);
         }
         let conn = self.lock_read_conn();
@@ -2687,7 +2641,7 @@ impl StateStore {
 
     /// The operation failed and waits for the time of its next try.
     pub fn is_operation_waiting_after_failure(&self, dedup_key: &str) -> Result<bool, DbError> {
-        if !self.may_have_pending_operations.may_have() {
+        if !self.may_have(TableHint::PendingOperations) {
             return Ok(false);
         }
         let now = Utc::now();
@@ -2724,7 +2678,7 @@ impl StateStore {
         new_priority: Option<i32>,
     ) -> Result<bool, DbError> {
         let mut conn = self.lock_conn();
-        let _hint = self.may_have_pending_operations.begin_write_guard();
+        let _hint = self.hint(TableHint::PendingOperations).begin_write_guard();
         let tx = conn.transaction()?;
         let existing: Option<PendingOperation> = tx
             .query_row(
@@ -2829,7 +2783,7 @@ impl StateStore {
         max_priority: i32,
         now: DateTime<Utc>,
     ) -> Result<Option<PendingOperation>, DbError> {
-        if !self.may_have_pending_operations.may_have() {
+        if !self.may_have(TableHint::PendingOperations) {
             return Ok(None);
         }
         let mut conn = self.lock_conn();
@@ -2889,11 +2843,11 @@ impl StateStore {
     /// Marks an active operation as `preempted` (reverting its attempt counter since cooperative
     /// preemption is not a failure) so it resumes automatically once higher-priority work finishes.
     pub fn mark_pending_operation_preempted(&self, id: i64) -> Result<(), DbError> {
-        if !self.may_have_pending_operations.may_have() {
+        if !self.may_have(TableHint::PendingOperations) {
             return Ok(());
         }
         let conn = self.lock_conn();
-        let _hint = self.may_have_pending_operations.begin_write_guard();
+        let _hint = self.hint(TableHint::PendingOperations).begin_write_guard();
         let now = format_utc(Utc::now());
         conn.execute(
             "UPDATE pending_operations
@@ -2928,7 +2882,7 @@ impl StateStore {
         reset_attempts: bool,
     ) -> Result<(), DbError> {
         let conn = self.lock_conn();
-        let _hint = self.may_have_pending_operations.begin_write_guard();
+        let _hint = self.hint(TableHint::PendingOperations).begin_write_guard();
         let now = format_utc(Utc::now());
         let nb = format_utc(not_before);
         if reset_attempts {
@@ -2959,7 +2913,7 @@ impl StateStore {
     /// Ends the wait of every operation that failed earlier, because what stopped them is over.
     /// Returns how many there were.
     pub fn end_waits_of_pending_operations(&self) -> Result<usize, DbError> {
-        if !self.may_have_pending_operations.may_have() {
+        if !self.may_have(TableHint::PendingOperations) {
             return Ok(0);
         }
         Ok(self.lock_conn().execute(
@@ -2972,7 +2926,7 @@ impl StateStore {
     /// Removes a completed (or permanently terminated) operation from `pending_operations` so the
     /// table stays at zero rows whenever the daemon is idle.
     pub fn complete_pending_operation(&self, id: i64) -> Result<bool, DbError> {
-        if !self.may_have_pending_operations.may_have() {
+        if !self.may_have(TableHint::PendingOperations) {
             return Ok(false);
         }
         let conn = self.lock_conn();
@@ -2988,7 +2942,7 @@ impl StateStore {
         &self,
         sync_root_id: i64,
     ) -> Result<usize, DbError> {
-        if !self.may_have_pending_operations.may_have() {
+        if !self.may_have(TableHint::PendingOperations) {
             return Ok(0);
         }
         let conn = self.lock_conn();
@@ -3007,10 +2961,10 @@ impl StateStore {
 
     /// Returns up to `limit` pending operations ordered by priority and scheduling order.
     pub fn list_pending_operations(&self, limit: usize) -> Result<Vec<PendingOperation>, DbError> {
-        if limit == 0 || !self.may_have_pending_operations.may_have() {
+        if limit == 0 || !self.may_have(TableHint::PendingOperations) {
             return Ok(Vec::new());
         }
-        let token = self.may_have_pending_operations.begin_read();
+        let token = self.hint(TableHint::PendingOperations).begin_read();
         let conn = self.lock_read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, priority, op_kind, dedup_key, sync_root_id, label, payload_json,
@@ -3027,17 +2981,18 @@ impl StateStore {
             out.push(r??);
         }
         if out.is_empty() {
-            self.may_have_pending_operations.clear_if_unchanged(token);
+            self.hint(TableHint::PendingOperations)
+                .clear_if_unchanged(token);
         }
         Ok(out)
     }
 
     /// Counts all currently queued/preempted operations (excluding any single `running` row).
     pub fn count_queued_pending_operations(&self) -> Result<usize, DbError> {
-        if !self.may_have_pending_operations.may_have() {
+        if !self.may_have(TableHint::PendingOperations) {
             return Ok(0);
         }
-        let token = self.may_have_pending_operations.begin_read();
+        let token = self.hint(TableHint::PendingOperations).begin_read();
         let conn = self.lock_read_conn();
         let n: i64 = conn.query_row(
             "SELECT COUNT(*) FROM pending_operations WHERE status IN ('queued', 'preempted');",
@@ -3053,7 +3008,8 @@ impl StateStore {
                 )
                 .unwrap_or(true);
             if !any_row {
-                self.may_have_pending_operations.clear_if_unchanged(token);
+                self.hint(TableHint::PendingOperations)
+                    .clear_if_unchanged(token);
             }
         }
         Ok(n.max(0) as usize)
@@ -3064,10 +3020,10 @@ impl StateStore {
         &self,
         max_priority: i32,
     ) -> Result<bool, DbError> {
-        if !self.may_have_pending_operations.may_have() {
+        if !self.may_have(TableHint::PendingOperations) {
             return Ok(false);
         }
-        let token = self.may_have_pending_operations.begin_read();
+        let token = self.hint(TableHint::PendingOperations).begin_read();
         let conn = self.lock_read_conn();
         let exists: Option<i64> = conn
             .query_row(
@@ -3087,7 +3043,8 @@ impl StateStore {
                 )
                 .unwrap_or(true);
             if !any_row {
-                self.may_have_pending_operations.clear_if_unchanged(token);
+                self.hint(TableHint::PendingOperations)
+                    .clear_if_unchanged(token);
             }
         }
         Ok(exists.is_some())
@@ -3099,10 +3056,10 @@ impl StateStore {
         &self,
         max_priority: i32,
     ) -> Result<Option<String>, DbError> {
-        if !self.may_have_pending_operations.may_have() {
+        if !self.may_have(TableHint::PendingOperations) {
             return Ok(None);
         }
-        let token = self.may_have_pending_operations.begin_read();
+        let token = self.hint(TableHint::PendingOperations).begin_read();
         let conn = self.lock_read_conn();
         let next: Option<String> = conn
             .query_row(
@@ -3124,14 +3081,15 @@ impl StateStore {
                 )
                 .unwrap_or(true);
             if !any_row {
-                self.may_have_pending_operations.clear_if_unchanged(token);
+                self.hint(TableHint::PendingOperations)
+                    .clear_if_unchanged(token);
             }
         }
         Ok(next)
     }
 
     pub(super) fn refresh_pending_operations_hint_under_writer_lock(&self, conn: &Connection) {
-        let token = self.may_have_pending_operations.begin_read();
+        let token = self.hint(TableHint::PendingOperations).begin_read();
         let any_left: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pending_operations LIMIT 1);",
@@ -3140,7 +3098,8 @@ impl StateStore {
             )
             .unwrap_or(true);
         if !any_left {
-            self.may_have_pending_operations.clear_if_unchanged(token);
+            self.hint(TableHint::PendingOperations)
+                .clear_if_unchanged(token);
         }
     }
 

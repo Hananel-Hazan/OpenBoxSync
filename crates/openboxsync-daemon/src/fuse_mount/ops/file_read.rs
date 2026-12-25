@@ -12,7 +12,6 @@ use crate::notifications::{NotificationSpec, NotificationUrgency};
 use openboxsync_core::hydration::RemoteFileSpec;
 use openboxsync_core::virtual_fs::{HydrationNoticeEvent, InodeRecord, NodeBacking};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::{watch, Mutex};
@@ -78,12 +77,18 @@ impl OnlineOnlyFs {
 
         let open_handle = match &rec.backing {
             NodeBacking::LocalScratchFile { scratch_path, .. } => {
-                let mut opts = OpenOptions::new();
-                opts.read(true).write(is_write);
-                if truncate && is_write {
-                    opts.truncate(true);
-                }
-                let f = opts.open(scratch_path).map_err(io_err_to_errno)?;
+                let scr_path = scratch_path.clone();
+                let f = tokio::task::spawn_blocking(move || {
+                    let mut opts = OpenOptions::new();
+                    opts.read(true).write(is_write);
+                    if truncate && is_write {
+                        opts.truncate(true);
+                    }
+                    opts.open(&scr_path)
+                })
+                .await
+                .map_err(|_| libc::EIO)?
+                .map_err(io_err_to_errno)?;
                 OpenFileHandle::LocalScratch {
                     ino,
                     file: Arc::new(StdMutex::new(f)),
@@ -101,17 +106,24 @@ impl OnlineOnlyFs {
                         is_new_unlinked_box_id: is_new,
                     }
                 } else {
-                    let staging_file = self
-                        .overlay
-                        .get_dirty_by_rel(&rec.rel_path)
-                        .or_else(|| {
-                            self.store
-                                .get_dirty_staging_by_rel_path(self.root.id, &rec.rel_path)
-                                .ok()
-                                .flatten()
-                        })
-                        .and_then(|d| fs::File::open(&d.staging_path).ok())
-                        .map(|f| Arc::new(StdMutex::new(f)));
+                    let overlay_dirty = self.overlay.get_dirty_by_rel(&rec.rel_path);
+                    let store = Arc::clone(&self.store);
+                    let root_id = self.root.id;
+                    let rel_lookup = rec.rel_path.clone();
+                    let staging_file = tokio::task::spawn_blocking(move || {
+                        overlay_dirty
+                            .or_else(|| {
+                                store
+                                    .get_dirty_staging_by_rel_path(root_id, &rel_lookup)
+                                    .ok()
+                                    .flatten()
+                            })
+                            .and_then(|d| fs::File::open(&d.staging_path).ok())
+                            .map(|f| Arc::new(StdMutex::new(f)))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
                     OpenFileHandle::ReadOnlyLocalDirty {
                         ino,
                         rel_path: Arc::new(StdRwLock::new(rec.rel_path.clone())),
@@ -132,7 +144,7 @@ impl OnlineOnlyFs {
                         .open_writable_existing(&spec, truncate)
                         .await
                         .map_err(hydration_err_to_errno)?;
-                    self.refresh_overlay();
+                    self.refresh_overlay_async().await;
                     OpenFileHandle::WritableStaging {
                         ino,
                         writer: Arc::new(Mutex::new(Some(w))),
@@ -415,23 +427,7 @@ impl OnlineOnlyFs {
                 Ok(data[start..end].to_vec())
             }
             OpenFileHandle::LocalScratch { file, .. } => {
-                let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
-                let len = f.metadata().map_err(io_err_to_errno)?.len();
-                if offset >= len {
-                    return Ok(Vec::new());
-                }
-                f.seek(SeekFrom::Start(offset)).map_err(io_err_to_errno)?;
-                let mut buf = vec![0u8; want.min((len - offset) as usize)];
-                let mut total = 0usize;
-                while total < buf.len() {
-                    let n = f.read(&mut buf[total..]).map_err(io_err_to_errno)?;
-                    if n == 0 {
-                        break;
-                    }
-                    total += n;
-                }
-                buf.truncate(total);
-                Ok(buf)
+                Self::read_std_file_slice_async(file, offset, want).await
             }
             OpenFileHandle::WritableStaging { ino, writer, .. } => {
                 let mut guard = writer.lock().await;
@@ -442,12 +438,9 @@ impl OnlineOnlyFs {
                 let Some(ref w) = *guard else {
                     return Err(libc::EBADF);
                 };
-                let mut buf = vec![0u8; want];
-                let n = w
-                    .read_at(offset, &mut buf)
-                    .map_err(hydration_err_to_errno)?;
-                buf.truncate(n);
-                Ok(buf)
+                w.read_at_async(offset, want)
+                    .await
+                    .map_err(hydration_err_to_errno)
             }
             OpenFileHandle::LazyReadWriteCloud {
                 ino,
@@ -458,12 +451,10 @@ impl OnlineOnlyFs {
                 {
                     let guard = promoted_writer.lock().await;
                     if let Some(ref w) = *guard {
-                        let mut buf = vec![0u8; want];
-                        let n = w
-                            .read_at(offset, &mut buf)
-                            .map_err(hydration_err_to_errno)?;
-                        buf.truncate(n);
-                        return Ok(buf);
+                        return w
+                            .read_at_async(offset, want)
+                            .await
+                            .map_err(hydration_err_to_errno);
                     }
                 }
                 let is_other_version = |rec: &InodeRecord| rec.foreign_versions != opened_version;
@@ -497,22 +488,19 @@ impl OnlineOnlyFs {
                     meta.get(ino).is_some_and(|r| r.unlinked)
                 };
                 if is_unlinked {
-                    if let Some(ref stg_f) = staging_file {
-                        return Self::read_std_file_slice(stg_f, offset, want);
+                    if let Some(stg_f) = staging_file {
+                        return Self::read_std_file_slice_async(stg_f, offset, want).await;
                     }
                     return Ok(Vec::new());
                 }
                 let cur_rel = rel_path.read().unwrap_or_else(|e| e.into_inner()).clone();
-                let mut buf = vec![0u8; want];
                 match self
                     .hydration
-                    .read_local_or_dirty_at(self.root.id, &cur_rel, offset, &mut buf)
+                    .read_local_or_dirty_at_async(self.root.id, cur_rel.clone(), offset, want)
+                    .await
                     .map_err(hydration_err_to_errno)?
                 {
-                    Some(n) => {
-                        buf.truncate(n);
-                        Ok(buf)
-                    }
+                    Some(buf) => Ok(buf),
                     None => {
                         // Coalesced background flush uploaded the new file to Box and removed its
                         // dirty staging row while this reader handle was open: seamlessly fall back
@@ -535,8 +523,8 @@ impl OnlineOnlyFs {
                                 req_cancel_rx,
                             )
                             .await
-                        } else if let Some(ref stg_f) = staging_file {
-                            Self::read_std_file_slice(stg_f, offset, want)
+                        } else if let Some(stg_f) = staging_file {
+                            Self::read_std_file_slice_async(stg_f, offset, want).await
                         } else {
                             Ok(Vec::new())
                         }

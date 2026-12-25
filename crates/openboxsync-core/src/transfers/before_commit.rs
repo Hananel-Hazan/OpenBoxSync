@@ -1,6 +1,6 @@
 //! What has to be safe on disk before Box can accept a file.
 
-use super::{SourceFileSnapshot, TransferError};
+use super::{DurabilityMode, SourceFileSnapshot, TransferError};
 use crate::db::{StateStore, TransferDirection, UnconfirmedTransfer};
 use crate::platform::sync_if_recently_changed;
 use chrono::Utc;
@@ -16,18 +16,22 @@ pub(super) struct UploadAboutToCommit<'a> {
     pub(super) local_path: &'a Path,
     pub(super) source: SourceFileSnapshot,
     pub(super) sha1_hex: &'a str,
+    pub(super) durability: DurabilityMode,
 }
 
 /// Must finish before the request that lets Box accept the content is sent.
 ///
-/// Syncs a file that was saved moments ago. Otherwise a power cut could leave Box with the new
-/// content and the disk with an older, empty or missing file, which would then look like a newer
-/// change made by the user. Also notes the upload ([`StateStore::note_unconfirmed_transfer`]).
+/// Under [`DurabilityMode::Full`], syncs a file that was saved moments ago and notes the upload
+/// ([`StateStore::note_unconfirmed_transfer`]). Under [`DurabilityMode::None`] (e.g.
+/// `BackupUploadOnly` or WAF gzip temp files), executes zero `fsync`s and zero SQLite writes.
 pub(super) async fn secure_upload_before_commit(
     store: &StateStore,
     store_arc: Option<&Arc<StateStore>>,
     upload: UploadAboutToCommit<'_>,
 ) -> Result<(), TransferError> {
+    if upload.durability == DurabilityMode::None {
+        return Ok(());
+    }
     let local_path = upload.local_path.to_path_buf();
     let note = UnconfirmedTransfer {
         direction: TransferDirection::Upload,

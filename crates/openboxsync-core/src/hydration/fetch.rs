@@ -68,6 +68,30 @@ impl HydrationCacheManager {
         Ok(Some(n))
     }
 
+    /// Async wrapper over [`Self::read_local_or_dirty_at`] that keeps SQLite + staging disk reads
+    /// off Tokio worker threads.
+    pub async fn read_local_or_dirty_at_async(
+        self: &Arc<Self>,
+        sync_root_id: i64,
+        rel_path: String,
+        offset: u64,
+        want: usize,
+    ) -> Result<Option<Vec<u8>>, HydrationError> {
+        let mgr = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let mut buf = vec![0u8; want];
+            match mgr.read_local_or_dirty_at(sync_root_id, &rel_path, offset, &mut buf)? {
+                Some(n) => {
+                    buf.truncate(n);
+                    Ok(Some(buf))
+                }
+                None => Ok(None),
+            }
+        })
+        .await
+        .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))?
+    }
+
     /// Reads `[offset .. offset + buf.len())` of `spec`, serving seamlessly from:
     /// 1. A locked local `DirtyStagingFile` if the file has uncommitted local edits,
     /// 2. A verified local `PinnedOffline` file if pinned and hydrated, or

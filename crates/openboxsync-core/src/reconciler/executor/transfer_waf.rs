@@ -78,6 +78,8 @@ struct BitWriter<W: StdWrite> {
     out: W,
     buf: u64,
     bits: u32,
+    chunk: [u8; 4096],
+    pos: usize,
 }
 
 impl<W: StdWrite> BitWriter<W> {
@@ -86,7 +88,28 @@ impl<W: StdWrite> BitWriter<W> {
             out,
             buf: 0,
             bits: 0,
+            chunk: [0u8; 4096],
+            pos: 0,
         }
+    }
+
+    #[inline]
+    fn flush_chunk(&mut self) -> io::Result<()> {
+        if self.pos > 0 {
+            self.out.write_all(&self.chunk[..self.pos])?;
+            self.pos = 0;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_byte(&mut self, b: u8) -> io::Result<()> {
+        if self.pos == self.chunk.len() {
+            self.flush_chunk()?;
+        }
+        self.chunk[self.pos] = b;
+        self.pos += 1;
+        Ok(())
     }
 
     #[inline]
@@ -94,7 +117,7 @@ impl<W: StdWrite> BitWriter<W> {
         self.buf |= u64::from(val) << self.bits;
         self.bits += count;
         while self.bits >= 8 {
-            self.out.write_all(&[(self.buf & 0xFF) as u8])?;
+            self.push_byte((self.buf & 0xFF) as u8)?;
             self.buf >>= 8;
             self.bits -= 8;
         }
@@ -109,10 +132,11 @@ impl<W: StdWrite> BitWriter<W> {
 
     fn finish(mut self) -> io::Result<W> {
         if self.bits > 0 {
-            self.out.write_all(&[(self.buf & 0xFF) as u8])?;
+            self.push_byte((self.buf & 0xFF) as u8)?;
             self.buf = 0;
             self.bits = 0;
         }
+        self.flush_chunk()?;
         Ok(self.out)
     }
 }
@@ -173,18 +197,355 @@ fn write_fixed_huffman_gzip(
     Ok(())
 }
 
-/// Returns `true` when the 10-byte-header gzip file at `path` starts with an uncompressed DEFLATE
-/// stored block (`BTYPE=00` in bits 1..=2 of byte offset 10).
+struct BitReader<R: StdRead> {
+    inner: R,
+    chunk: [u8; 4096],
+    pos: usize,
+    len: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl<R: StdRead> BitReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            chunk: [0u8; 4096],
+            pos: 0,
+            len: 0,
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    #[inline]
+    fn next_byte(&mut self) -> io::Result<u8> {
+        if self.pos == self.len {
+            let n = self.inner.read(&mut self.chunk)?;
+            if n == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            self.pos = 0;
+            self.len = n;
+        }
+        let b = self.chunk[self.pos];
+        self.pos += 1;
+        Ok(b)
+    }
+
+    #[inline]
+    fn read_bits(&mut self, count: u32) -> io::Result<u32> {
+        if count == 0 {
+            return Ok(0);
+        }
+        while self.bits < count {
+            let b = self.next_byte()?;
+            self.buf |= u64::from(b) << self.bits;
+            self.bits += 8;
+        }
+        let mask = (1u64 << count) - 1;
+        let out = (self.buf & mask) as u32;
+        self.buf >>= count;
+        self.bits -= count;
+        Ok(out)
+    }
+}
+
+struct CanonicalHuffman {
+    max_bits: usize,
+    first_code: [u32; 16],
+    count: [u32; 16],
+    offset: [u32; 16],
+    symbols: Vec<u16>,
+}
+
+impl CanonicalHuffman {
+    fn from_lengths(lengths: &[u8]) -> Option<Self> {
+        let mut count = [0u32; 16];
+        let mut max_bits = 0usize;
+        let mut total = 0usize;
+        for &len in lengths {
+            let l = usize::from(len);
+            if l > 15 {
+                return None;
+            }
+            if l > 0 {
+                count[l] += 1;
+                max_bits = max_bits.max(l);
+                total += 1;
+            }
+        }
+        if total == 0 {
+            return Some(Self {
+                max_bits: 0,
+                first_code: [0; 16],
+                count,
+                offset: [0; 16],
+                symbols: Vec::new(),
+            });
+        }
+        let mut first_code = [0u32; 16];
+        let mut offset = [0u32; 16];
+        let mut code = 0u32;
+        let mut running_off = 0u32;
+        for bits in 1..=15 {
+            code = (code + count[bits - 1]) << 1;
+            first_code[bits] = code;
+            offset[bits] = running_off;
+            running_off += count[bits];
+        }
+        let mut next_pos = offset;
+        let mut symbols = vec![0u16; total];
+        for (sym, &len) in lengths.iter().enumerate() {
+            let l = usize::from(len);
+            if l > 0 {
+                symbols[next_pos[l] as usize] = sym as u16;
+                next_pos[l] += 1;
+            }
+        }
+        Some(Self {
+            max_bits,
+            first_code,
+            count,
+            offset,
+            symbols,
+        })
+    }
+
+    #[inline]
+    fn decode<R: StdRead>(&self, br: &mut BitReader<R>) -> io::Result<u16> {
+        let mut code = 0u32;
+        for len in 1..=self.max_bits {
+            code = (code << 1) | br.read_bits(1)?;
+            let cnt = self.count[len];
+            if cnt > 0 {
+                let fc = self.first_code[len];
+                if code >= fc && code - fc < cnt {
+                    return Ok(self.symbols[(self.offset[len] + (code - fc)) as usize]);
+                }
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::InvalidData))
+    }
+}
+
+fn fixed_deflate_tables() -> (CanonicalHuffman, CanonicalHuffman) {
+    let mut lit = [0u8; 288];
+    for b in &mut lit[0..=143] {
+        *b = 8;
+    }
+    for b in &mut lit[144..=255] {
+        *b = 9;
+    }
+    for b in &mut lit[256..=279] {
+        *b = 7;
+    }
+    for b in &mut lit[280..=287] {
+        *b = 8;
+    }
+    let dist = [5u8; 32];
+    (
+        CanonicalHuffman::from_lengths(&lit).expect("fixed lit table"),
+        CanonicalHuffman::from_lengths(&dist).expect("fixed dist table"),
+    )
+}
+
+fn skip_gzip_header<R: StdRead>(br: &mut BitReader<R>) -> io::Result<()> {
+    let mut hdr = [0u8; 10];
+    for b in &mut hdr {
+        *b = br.next_byte()?;
+    }
+    if hdr[0] != 0x1f || hdr[1] != 0x8b || hdr[2] != 0x08 {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    let flg = hdr[3];
+    if (flg & 0x04) != 0 {
+        let lo = u16::from(br.next_byte()?);
+        let hi = u16::from(br.next_byte()?);
+        let xlen = lo | (hi << 8);
+        for _ in 0..xlen {
+            let _ = br.next_byte()?;
+        }
+    }
+    if (flg & 0x08) != 0 {
+        while br.next_byte()? != 0 {}
+    }
+    if (flg & 0x10) != 0 {
+        while br.next_byte()? != 0 {}
+    }
+    if (flg & 0x02) != 0 {
+        let _ = br.next_byte()?;
+        let _ = br.next_byte()?;
+    }
+    Ok(())
+}
+
+/// Scans EVERY DEFLATE block in the gzip stream at `path` (not just block 0) and returns `true`
+/// if ANY block uses uncompressed stored encoding (`BTYPE=00`) or if the stream cannot be parsed.
 fn gzip_uses_stored_block(path: &Path) -> bool {
-    let Ok(mut f) = std::fs::File::open(to_os_fs_path(path)) else {
+    const CL_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    const LEN_EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_EXTRA: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    let Ok(f) = std::fs::File::open(to_os_fs_path(path)) else {
         return false;
     };
-    let mut hdr = [0u8; 11];
-    if f.read_exact(&mut hdr).is_err() {
-        return false;
+    let mut br = BitReader::new(f);
+    if skip_gzip_header(&mut br).is_err() {
+        return true;
     }
-    // Standard 10-byte header with FLG == 0 puts the first DEFLATE block header at byte 10.
-    hdr[0] == 0x1f && hdr[1] == 0x8b && hdr[3] == 0x00 && (hdr[10] & 0b0000_0110) == 0
+
+    let mut fixed_tables: Option<(CanonicalHuffman, CanonicalHuffman)> = None;
+    loop {
+        let Ok(bfinal) = br.read_bits(1) else {
+            return true;
+        };
+        let Ok(btype) = br.read_bits(2) else {
+            return true;
+        };
+        match btype {
+            0 => return true, // Stored uncompressed block (`BTYPE=00`)!
+            1 => {
+                let (lit, dist) = fixed_tables.get_or_insert_with(fixed_deflate_tables);
+                loop {
+                    let Ok(sym) = lit.decode(&mut br) else {
+                        return true;
+                    };
+                    if sym < 256 {
+                        continue;
+                    }
+                    if sym == 256 {
+                        break;
+                    }
+                    let idx = usize::from(sym - 257);
+                    if idx >= LEN_EXTRA.len() {
+                        return true;
+                    }
+                    if br.read_bits(LEN_EXTRA[idx]).is_err() {
+                        return true;
+                    }
+                    let Ok(dsym) = dist.decode(&mut br) else {
+                        return true;
+                    };
+                    if usize::from(dsym) >= DIST_EXTRA.len()
+                        || br.read_bits(DIST_EXTRA[usize::from(dsym)]).is_err()
+                    {
+                        return true;
+                    }
+                }
+            }
+            2 => {
+                let (Ok(hlit_raw), Ok(hdist_raw), Ok(hclen_raw)) =
+                    (br.read_bits(5), br.read_bits(5), br.read_bits(4))
+                else {
+                    return true;
+                };
+                let hlit = (hlit_raw as usize) + 257;
+                let hdist = (hdist_raw as usize) + 1;
+                let hclen = (hclen_raw as usize) + 4;
+                if hlit > 286 || hdist > 30 || hclen > 19 {
+                    return true;
+                }
+                let mut cl_lens = [0u8; 19];
+                for &idx in &CL_ORDER[..hclen] {
+                    let Ok(v) = br.read_bits(3) else {
+                        return true;
+                    };
+                    cl_lens[idx] = v as u8;
+                }
+                let Some(cl_table) = CanonicalHuffman::from_lengths(&cl_lens) else {
+                    return true;
+                };
+                let total_lens = hlit + hdist;
+                let mut all_lens = Vec::with_capacity(total_lens);
+                while all_lens.len() < total_lens {
+                    let Ok(sym) = cl_table.decode(&mut br) else {
+                        return true;
+                    };
+                    match sym {
+                        0..=15 => all_lens.push(sym as u8),
+                        16 => {
+                            let Some(&prev) = all_lens.last() else {
+                                return true;
+                            };
+                            let Ok(extra) = br.read_bits(2) else {
+                                return true;
+                            };
+                            let rep = (extra as usize) + 3;
+                            if all_lens.len() + rep > total_lens {
+                                return true;
+                            }
+                            all_lens.resize(all_lens.len() + rep, prev);
+                        }
+                        17 => {
+                            let Ok(extra) = br.read_bits(3) else {
+                                return true;
+                            };
+                            let rep = (extra as usize) + 3;
+                            if all_lens.len() + rep > total_lens {
+                                return true;
+                            }
+                            all_lens.resize(all_lens.len() + rep, 0);
+                        }
+                        18 => {
+                            let Ok(extra) = br.read_bits(7) else {
+                                return true;
+                            };
+                            let rep = (extra as usize) + 11;
+                            if all_lens.len() + rep > total_lens {
+                                return true;
+                            }
+                            all_lens.resize(all_lens.len() + rep, 0);
+                        }
+                        _ => return true,
+                    }
+                }
+                let (Some(lit), Some(dist)) = (
+                    CanonicalHuffman::from_lengths(&all_lens[..hlit]),
+                    CanonicalHuffman::from_lengths(&all_lens[hlit..]),
+                ) else {
+                    return true;
+                };
+                loop {
+                    let Ok(sym) = lit.decode(&mut br) else {
+                        return true;
+                    };
+                    if sym < 256 {
+                        continue;
+                    }
+                    if sym == 256 {
+                        break;
+                    }
+                    let idx = usize::from(sym - 257);
+                    if idx >= LEN_EXTRA.len() {
+                        return true;
+                    }
+                    if br.read_bits(LEN_EXTRA[idx]).is_err() {
+                        return true;
+                    }
+                    let Ok(dsym) = dist.decode(&mut br) else {
+                        return true;
+                    };
+                    if usize::from(dsym) >= DIST_EXTRA.len()
+                        || br.read_bits(DIST_EXTRA[usize::from(dsym)]).is_err()
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => return true,
+        }
+        if bfinal != 0 {
+            return false;
+        }
+    }
 }
 
 fn create_private_temp_file(dir: &Path) -> io::Result<(WafTempFileGuard, std::fs::File)> {
@@ -406,6 +767,7 @@ pub(super) async fn run_waf_gzip_backup_upload_action(
         Some(&wrapped_box_name),
         ctx.transfer_config,
         false,
+        DurabilityMode::None,
     )
     .await
     {
@@ -424,6 +786,7 @@ pub(super) async fn run_waf_gzip_backup_upload_action(
                 Some(&wrapped_box_name),
                 ctx.transfer_config,
                 false,
+                DurabilityMode::None,
             )
             .await
         }
@@ -443,6 +806,7 @@ pub(super) async fn run_waf_gzip_backup_upload_action(
                 Some(&wrapped_box_name),
                 ctx.transfer_config,
                 false,
+                DurabilityMode::None,
             )
             .await
         }
@@ -473,6 +837,7 @@ pub(super) async fn run_waf_gzip_backup_upload_action(
                 Some(&wrapped_box_name),
                 ctx.transfer_config,
                 false,
+                DurabilityMode::None,
             )
             .await
         }
@@ -710,6 +1075,7 @@ pub(super) async fn retry_reactive_invalid_name_new_file(
         Some(&safe_box_name),
         ctx.transfer_config,
         false,
+        DurabilityMode::None,
     )
     .await
     {
@@ -780,5 +1146,76 @@ pub(super) async fn retry_reactive_invalid_name_new_file(
             Ok(TransferOutcomeKind::SkippedTransientLocal)
         }
         Err(err) => Err(ReconcileError::Transfer(err)),
+    }
+}
+
+#[cfg(test)]
+mod waf_deflate_tests {
+    use super::*;
+    use flate2::read::GzDecoder;
+
+    #[test]
+    fn test_gzip_uses_stored_block_detects_later_stored_block_and_accepts_fixed_huffman() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("payload.php");
+        let payload = b"<?php echo 'hello world'; // repeated repeated repeated ?>";
+        std::fs::write(&src_path, payload).unwrap();
+
+        // 1) write_fixed_huffman_gzip produces valid gzip with zero stored blocks.
+        let fixed_path = dir.path().join("fixed.gz");
+        let mut src = std::fs::File::open(&src_path).unwrap();
+        let dst = std::fs::File::create(&fixed_path).unwrap();
+        write_fixed_huffman_gzip(&mut src, dst, None).unwrap();
+        assert!(
+            !gzip_uses_stored_block(&fixed_path),
+            "fixed-huffman gzip must have zero stored blocks"
+        );
+        let mut decoded = Vec::new();
+        GzDecoder::new(std::fs::File::open(&fixed_path).unwrap())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, payload);
+
+        // 2) Multi-block gzip: block 0 is Fixed Huffman (BFINAL=0, BTYPE=01), block 1 is Stored (BFINAL=1, BTYPE=00).
+        let multi_path = dir.path().join("multi_stored.gz");
+        {
+            let f = std::fs::File::create(&multi_path).unwrap();
+            let mut bw = BitWriter::new(f);
+            bw.out
+                .write_all(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff])
+                .unwrap();
+            // Block 0: BFINAL=0, BTYPE=01 -> bits LSB-first = 0b010
+            bw.write_bits_lsb(0b010, 3).unwrap();
+            // Literal 'A' (65 <= 143 -> 0x30 + 65 = 0x71, 8 bits MSB)
+            bw.write_huffman_msb(0x30 + u16::from(b'A'), 8).unwrap();
+            // End-of-block 256 (0, 7 bits)
+            bw.write_huffman_msb(0, 7).unwrap();
+            // Block 1: BFINAL=1, BTYPE=00 -> bits LSB-first = 0b001
+            bw.write_bits_lsb(0b001, 3).unwrap();
+            // Finish pads remaining bits to byte boundary for stored block header.
+            let mut f = bw.finish().unwrap();
+            let stored = b"<?php";
+            let len = stored.len() as u16;
+            f.write_all(&len.to_le_bytes()).unwrap();
+            f.write_all(&(!len).to_le_bytes()).unwrap();
+            f.write_all(stored).unwrap();
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(b"A");
+            crc.update(stored);
+            f.write_all(&crc.finalize().to_le_bytes()).unwrap();
+            f.write_all(&(1u32 + u32::from(len)).to_le_bytes()).unwrap();
+            f.flush().unwrap();
+        }
+        // Verify our crafted multi-block stream is genuinely valid RFC 1952 gzip first.
+        let mut multi_decoded = Vec::new();
+        GzDecoder::new(std::fs::File::open(&multi_path).unwrap())
+            .read_to_end(&mut multi_decoded)
+            .unwrap();
+        assert_eq!(multi_decoded, b"A<?php");
+        // Now verify gzip_uses_stored_block catches block 1 (stored)!
+        assert!(
+            gzip_uses_stored_block(&multi_path),
+            "must detect stored BTYPE=00 block even after a compressed block 0"
+        );
     }
 }
