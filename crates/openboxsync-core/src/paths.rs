@@ -414,6 +414,16 @@ impl AppPaths {
         self.root.join("state.sqlite")
     }
 
+    /// Edits of online-only files whose names were lost with the records about them.
+    pub fn recovered_edits_dir(&self) -> PathBuf {
+        self.root.join("recovered edits")
+    }
+
+    /// Locked by the running program from its first step to its last.
+    pub fn run_lock_path(&self) -> PathBuf {
+        self.root.join("run.lock")
+    }
+
     pub fn socket_path(&self) -> PathBuf {
         self.root.join("run.sock")
     }
@@ -542,6 +552,16 @@ pub fn write_file_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub fn write_secret_file_atomic(path: &Path, plaintext: &[u8]) -> io::Result<()> {
     let protected = protect_secret_bytes(plaintext)?;
     write_file_atomic_0600(path, &protected)
+}
+
+/// Writes over an existing secret file. This works on a full disk, where a new file has no room,
+/// but being killed in the middle damages the file: only for content that is worthless by now.
+pub fn overwrite_secret_file(path: &Path, plaintext: &[u8]) -> io::Result<()> {
+    let protected = protect_secret_bytes(plaintext)?;
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    file.write_all(&protected)?;
+    file.set_len(protected.len() as u64)?;
+    file.sync_all()
 }
 
 /// Reads an auth/credential secret file written by [`write_secret_file_atomic`], transparently
@@ -1030,10 +1050,19 @@ where
     cmd
 }
 
+/// How the next run of the program was started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonLaunch {
+    /// As a process of its own, with this id.
+    Process(u32),
+    /// By the service manager, which first stops this process and then watches over the new one.
+    ByServiceManager,
+}
+
 /// Spawns the background `openboxsync` daemon detached in its own session (`setsid()` on Unix)
 /// and reaps the child handle on a background helper thread so closing the UI never terminates
 /// the daemon and stopping the daemon never leaves a zombie process.
-pub fn spawn_detached_daemon(launch: &DetachedDaemonLaunch) -> io::Result<u32> {
+pub fn spawn_detached_daemon(launch: &DetachedDaemonLaunch) -> io::Result<DaemonLaunch> {
     let target = resolve_daemon_executable();
     spawn_detached_daemon_with_target(&target, launch, false)
 }
@@ -1049,7 +1078,7 @@ pub fn spawn_detached_daemon_with_target(
     target: &DaemonLaunchExecutable,
     launch: &DetachedDaemonLaunch,
     relaunch_ui_on_startup: bool,
-) -> io::Result<u32> {
+) -> io::Result<DaemonLaunch> {
     spawn_detached_daemon_with_options(target, launch, relaunch_ui_on_startup, &[])
 }
 
@@ -1060,12 +1089,12 @@ pub fn spawn_detached_daemon_with_options(
     launch: &DetachedDaemonLaunch,
     relaunch_ui_on_startup: bool,
     extra_args: &[String],
-) -> io::Result<u32> {
+) -> io::Result<DaemonLaunch> {
     let real_home = RealUserHome::resolve().ok();
 
     #[cfg(target_os = "linux")]
     if try_handoff_systemd_user_service_restart(real_home.as_ref(), &launch.state_root) {
-        return Ok(0);
+        return Ok(DaemonLaunch::ByServiceManager);
     }
 
     #[cfg(target_os = "linux")]
@@ -1077,7 +1106,7 @@ pub fn spawn_detached_daemon_with_options(
             extra_args,
             real_home.as_ref(),
         ) {
-            return Ok(pid);
+            return Ok(DaemonLaunch::Process(pid));
         }
     }
 
@@ -1097,7 +1126,7 @@ pub fn spawn_detached_daemon_with_options(
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(pid)
+    Ok(DaemonLaunch::Process(pid))
 }
 
 #[cfg(target_os = "linux")]
@@ -1181,15 +1210,8 @@ fn try_handoff_systemd_user_service_restart(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    match restart.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            true
-        }
-        Err(_) => false,
-    }
+    // Only until the request is accepted. It would die with this process otherwise.
+    restart.status().is_ok_and(|status| status.success())
 }
 
 fn build_daemon_spawn_command<I, K, V>(

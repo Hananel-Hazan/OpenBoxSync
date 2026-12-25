@@ -1,7 +1,5 @@
-use super::executor::{ExecutePlanRequest, FolderMapScope};
-use super::planner::{
-    is_equal_or_under_any_prefix, parent_rel_of, CircuitBreakerTripInput, ThreeWayBlockingRequest,
-};
+use super::executor::{leave_out_unreadable, ExecutePlanRequest, FolderMapScope};
+use super::planner::{parent_rel_of, CircuitBreakerTripInput, ThreeWayBlockingRequest};
 use super::scanner::{
     ignore_for_rel_prefix, scan_local_direct_children_checked,
     should_fallback_for_scoped_deletes_async,
@@ -31,6 +29,9 @@ pub struct RemoteEventsCycleOutcome {
     /// scoped folder or full-root reconciliation), vs. `false` when all events belonged to
     /// unselected folders or background sibling-host traffic.
     pub any_disk_scope_matched: bool,
+    /// Folders that could not be updated, each with the reason. They are marked for a full
+    /// comparison with Box, so the events of the other folders need not wait for them.
+    pub failed_roots: Vec<(i64, String)>,
 }
 
 const LIVE_TRICKLE_TAIL_MAX_ENTRIES: usize = 64;
@@ -164,15 +165,11 @@ impl SyncEngine {
         cancel: Option<&CancelSignal>,
     ) -> Result<RemoteEventsFetch, ReconcileError> {
         check_cancelled(cancel)?;
-        let Some(initial_pos) = self.store.event_stream_position()? else {
-            let now_pos =
-                await_cancellable_api(cancel, self.client.get_current_stream_position()).await?;
-            return Ok(RemoteEventsFetch {
-                initial_pos: None,
-                next_cursor: now_pos,
-                events: Vec::new(),
-                hit_page_cap: false,
-            });
+        let Some(initial_pos) = self
+            .store
+            .usable_event_stream_position(chrono::Utc::now())?
+        else {
+            return self.start_reading_events_from_now(cancel).await;
         };
 
         const MAX_EVENT_PAGES: usize = 50;
@@ -185,8 +182,19 @@ impl SyncEngine {
 
         for page_idx in 0..MAX_EVENT_PAGES {
             check_cancelled(cancel)?;
-            let events =
-                await_cancellable_api(cancel, self.client.get_events(&cursor, 500)).await?;
+            let events = match await_cancellable_api(cancel, self.client.get_events(&cursor, 500))
+                .await
+            {
+                Err(ReconcileError::Api(BoxApiError::Api {
+                    status: 400,
+                    message,
+                    ..
+                })) => {
+                    tracing::warn!(%message, "Box does not know the position in its list of changes any more; comparing in full");
+                    return self.start_reading_events_from_now(cancel).await;
+                }
+                answer => answer?,
+            };
             let page_len = events.entries.len();
             let has_entries = page_len > 0;
             all_events.extend(events.entries);
@@ -220,11 +228,30 @@ impl SyncEngine {
             }
         }
 
+        if cursor == initial_pos {
+            self.store.note_event_stream_read(chrono::Utc::now())?;
+        }
+        self.add_blocked_changes_to_retry(&mut all_events)?;
         Ok(RemoteEventsFetch {
             initial_pos: Some(initial_pos),
             next_cursor: cursor,
             events: all_events,
             hit_page_cap,
+        })
+    }
+
+    /// Without a position everything has to be compared once.
+    async fn start_reading_events_from_now(
+        &self,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<RemoteEventsFetch, ReconcileError> {
+        let next_cursor =
+            await_cancellable_api(cancel, self.client.get_current_stream_position()).await?;
+        Ok(RemoteEventsFetch {
+            initial_pos: None,
+            next_cursor,
+            events: Vec::new(),
+            hit_page_cap: false,
         })
     }
 
@@ -285,24 +312,25 @@ impl SyncEngine {
         }
         let disk_roots: Vec<SyncRoot> = roots
             .iter()
-            .filter(|r| {
-                !matches!(
-                    r.sync_mode,
-                    SyncMode::OnlineOnly | SyncMode::BackupUploadOnly
-                )
-            })
+            .filter(|r| r.sync_mode.brings_box_changes())
             .cloned()
             .collect();
+        let mut failed_roots = Vec::new();
 
         if fetched.initial_pos.is_none() {
             let mut reports = Vec::with_capacity(disk_roots.len());
             for root in &disk_roots {
                 check_cancelled(cancel)?;
                 let scan_local = root.sync_mode.uses_inotify();
-                let report = self
+                let result = self
                     .reconcile_and_sync_root_with_hooks(root, scan_local, cancel, progress)
-                    .await?;
-                reports.push((root.id, report));
+                    .await;
+                self.keep_report_or_note_failed_root(
+                    root,
+                    result,
+                    &mut reports,
+                    &mut failed_roots,
+                )?;
             }
             if advance_cursor
                 && !reports
@@ -317,6 +345,7 @@ impl SyncEngine {
                 full_invalidation: true,
                 has_more_pages: false,
                 any_disk_scope_matched: !disk_roots.is_empty(),
+                failed_roots,
             });
         }
 
@@ -364,7 +393,9 @@ impl SyncEngine {
                 check_cancelled(cancel)?;
                 let scan_local = root.sync_mode.uses_inotify();
                 match scope {
-                    RootEventScope::Untouched => {}
+                    RootEventScope::Untouched => {
+                        self.store.forget_solved_blocked_changes(root.id)?;
+                    }
                     RootEventScope::FullRoot => {
                         any_disk_scope_matched = true;
                         tracing::info!(
@@ -374,10 +405,15 @@ impl SyncEngine {
                             hit_page_cap = fetched.hit_page_cap,
                             "remote Box events triggered full-root reconciliation"
                         );
-                        let report = self
+                        let result = self
                             .reconcile_and_sync_root_with_hooks(root, scan_local, cancel, progress)
-                            .await?;
-                        reports.push((root.id, report));
+                            .await;
+                        self.keep_report_or_note_failed_root(
+                            root,
+                            result,
+                            &mut reports,
+                            &mut failed_roots,
+                        )?;
                     }
                     RootEventScope::Folders(affected_folders) => {
                         any_disk_scope_matched = true;
@@ -387,7 +423,7 @@ impl SyncEngine {
                             affected_folder_count = affected_folders.len(),
                             "remote Box events triggered scoped folder reconciliation"
                         );
-                        let report = self
+                        let result = self
                             .reconcile_remote_folders_with_hooks(
                                 root,
                                 &affected_folders,
@@ -395,8 +431,13 @@ impl SyncEngine {
                                 cancel,
                                 progress,
                             )
-                            .await?;
-                        reports.push((root.id, report));
+                            .await;
+                        self.keep_report_or_note_failed_root(
+                            root,
+                            result,
+                            &mut reports,
+                            &mut failed_roots,
+                        )?;
                     }
                 }
             }
@@ -419,7 +460,40 @@ impl SyncEngine {
             full_invalidation: false,
             has_more_pages: fetched.hit_page_cap && cursor_advanced,
             any_disk_scope_matched,
+            failed_roots,
         })
+    }
+
+    /// Files the result of one folder's update. An error that concerns only this folder must not
+    /// hold back the others, and Box reports each change once: the folder is marked for a full
+    /// comparison instead. Only an error that would meet every folder is returned.
+    fn keep_report_or_note_failed_root(
+        &self,
+        root: &SyncRoot,
+        result: Result<SyncRunReport, ReconcileError>,
+        reports: &mut Vec<(i64, SyncRunReport)>,
+        failed_roots: &mut Vec<(i64, String)>,
+    ) -> Result<(), ReconcileError> {
+        match result {
+            Ok(report) => {
+                if matches!(report, SyncRunReport::Completed { .. }) {
+                    self.store.forget_solved_blocked_changes(root.id)?;
+                }
+                reports.push((root.id, report));
+            }
+            Err(err) if err.concerns_every_folder() => return Err(err),
+            Err(err) => {
+                tracing::warn!(
+                    root_id = root.id,
+                    root_name = %root.name,
+                    error = %err,
+                    "changes from Box could not be applied to this folder; it will be compared in full"
+                );
+                self.store.request_full_comparison(root.id)?;
+                failed_roots.push((root.id, err.to_string()));
+            }
+        }
+        Ok(())
     }
 
     /// Consumes Box User Event Stream updates across both disk-synced roots (`ActiveTwoWay` /
@@ -455,6 +529,8 @@ impl SyncEngine {
         let root_dir = effective_sync_root_path(root).to_path_buf();
         self.verify_sync_root_marker(root, &root_dir)?;
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
+        self.settle_unfinished_work(root, &root_dir, trust_inodes, cancel)
+            .await?;
 
         // Untrack newly-ignored baseline items first so `LowFreqClone` (`scan_local == false`)
         // never emits `DeleteLocal` when `.boxignore` or exclusion rules exclude tracked rows.
@@ -666,9 +742,13 @@ impl SyncEngine {
             unreadable_prefixes.sort();
             unreadable_prefixes.dedup();
             log_unreadable_scan_prefixes(&self.store, root.id, &unreadable_prefixes);
-            baseline.retain(|b| !is_equal_or_under_any_prefix(&b.rel_path, &unreadable_prefixes));
-            remote_entries
-                .retain(|r| !is_equal_or_under_any_prefix(&r.rel_path, &unreadable_prefixes));
+            leave_out_unreadable(
+                &self.store,
+                root.id,
+                &mut baseline,
+                &mut remote_entries,
+                &unreadable_prefixes,
+            )?;
         }
         let local_opt = if scan_local {
             let mut v: Vec<LocalSnapshotEntry> = local_by_rel.into_values().collect();
@@ -701,7 +781,7 @@ impl SyncEngine {
                 topmost_missing_prefixes,
                 folder_summaries,
                 sample_paths,
-            } => Ok(self.record_circuit_breaker_trip(CircuitBreakerTripInput {
+            } => self.record_circuit_breaker_trip(CircuitBreakerTripInput {
                 root,
                 detected_file_deletes,
                 already_deleted_before_trip: 0,
@@ -710,7 +790,7 @@ impl SyncEngine {
                 topmost_missing_prefixes,
                 folder_summaries,
                 sample_paths,
-            })),
+            }),
             ReconcileOutcome::Planned { actions } => {
                 if scan_local
                     && should_fallback_for_scoped_deletes_async(

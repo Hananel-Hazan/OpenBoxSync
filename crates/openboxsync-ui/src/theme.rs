@@ -624,10 +624,12 @@ pub fn friendly_sync_mode_tooltip(mode: SyncMode) -> &'static str {
     }
 }
 
-/// Plain-English summary for the Overview hero banner and status indicator.
+/// Plain-English summary for the Overview hero banner and status indicator. `is_retrying` means
+/// that the last sync did not finish and is tried again.
 pub fn friendly_status_summary(
     phase: DaemonPhase,
     active_transfer_count: usize,
+    is_retrying: bool,
 ) -> (&'static str, &'static str, Tone) {
     if phase == DaemonPhase::Syncing || active_transfer_count > 0 {
         (
@@ -641,6 +643,11 @@ pub fn friendly_status_summary(
                 "Starting OpenBoxSync...",
                 "Checking your folders and connecting to Box.",
                 Tone::Info,
+            ),
+            DaemonPhase::Idle if is_retrying => (
+                "Not everything is synced yet",
+                "The last sync did not finish. OpenBoxSync tries again by itself; your files are safe on this computer.",
+                Tone::Warning,
             ),
             DaemonPhase::Idle => (
                 "Everything is up to date",
@@ -690,12 +697,14 @@ pub fn friendly_status_summary(
 pub fn friendly_short_status(
     phase: DaemonPhase,
     active_transfer_count: usize,
+    is_retrying: bool,
 ) -> (&'static str, Tone) {
     if phase == DaemonPhase::Syncing || active_transfer_count > 0 {
         ("Syncing...", Tone::Info)
     } else {
         match phase {
             DaemonPhase::Starting => ("Starting...", Tone::Info),
+            DaemonPhase::Idle if is_retrying => ("Trying again", Tone::Warning),
             DaemonPhase::Idle => ("Up to date", Tone::Success),
             DaemonPhase::Syncing => ("Syncing...", Tone::Info),
             DaemonPhase::Paused => ("Paused", Tone::Warning),
@@ -796,13 +805,22 @@ mod tests {
             "Online-Only (0 B)"
         );
 
-        let (title, _, tone) = friendly_status_summary(DaemonPhase::Idle, 0);
+        let (title, _, tone) = friendly_status_summary(DaemonPhase::Idle, 0, false);
         assert_eq!(title, "Everything is up to date");
         assert_eq!(tone, Tone::Success);
 
-        let (title_sync, _, tone_sync) = friendly_status_summary(DaemonPhase::Idle, 1);
+        let (title_sync, _, tone_sync) = friendly_status_summary(DaemonPhase::Idle, 1, false);
         assert_eq!(title_sync, "Syncing your files...");
         assert_eq!(tone_sync, Tone::Info);
+
+        // A sync that did not finish is neither "up to date" nor a safety pause.
+        let (title, _, tone) = friendly_status_summary(DaemonPhase::Idle, 0, true);
+        assert_eq!(title, "Not everything is synced yet");
+        assert_eq!(tone, Tone::Warning);
+        assert_eq!(
+            friendly_short_status(DaemonPhase::Idle, 0, true),
+            ("Trying again", Tone::Warning)
+        );
     }
 
     #[test]

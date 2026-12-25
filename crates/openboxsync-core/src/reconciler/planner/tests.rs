@@ -81,7 +81,7 @@ mod step1_chain_tests {
         let outcome = reconcile_three_way_with_inode_policy(
             1,
             &baseline,
-            Some(&local),
+            &local,
             &remote,
             &policy,
             true,

@@ -1,4 +1,5 @@
 use super::tracked::rel_path_prefix_bounds;
+use super::unconfirmed_transfers::confirm_transfers_conn;
 use super::{format_utc, ActivityLevel, DbError, ItemType, StateStore, UploadRejectionReason};
 use crate::alerts::{
     delivery_retry_backoff_secs, redact_sensitive_text, AlertDeliveryRecord, AlertIncident,
@@ -400,12 +401,13 @@ impl StateStore {
         &self,
         entry: &NewRejectedUpload,
     ) -> Result<RejectedUpload, DbError> {
-        let conn = self.lock_conn();
+        let mut conn = self.lock_conn();
         let _hint = self.may_have_rejected_uploads.begin_write_guard();
         let now = format_utc(Utc::now());
         let signature =
             format_rejection_signature(entry.item_type, entry.size, entry.mtime_ns, entry.reason);
-        conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO rejected_uploads (
                 sync_root_id, rel_path, item_type, size, mtime_ns, reason,
                 signature, message, created_at, updated_at
@@ -430,6 +432,8 @@ impl StateStore {
                 now,
             ],
         )?;
+        confirm_transfers_conn(&tx, entry.sync_root_id, &entry.rel_path)?;
+        tx.commit()?;
         conn.query_row(
             "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
                     signature, message, created_at, updated_at
@@ -485,6 +489,7 @@ impl StateStore {
                     entry.message,
                     now,
                 ])?;
+                confirm_transfers_conn(&tx, entry.sync_root_id, &entry.rel_path)?;
             }
         }
         tx.commit()?;
@@ -745,6 +750,68 @@ impl StateStore {
             self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
         }
         Ok(changed)
+    }
+
+    /// Whether Box refused uploads because the account was full or the file too large for it.
+    pub fn has_refusals_by_account_limits(&self) -> Result<bool, DbError> {
+        if !self.may_have_rejected_uploads.may_have() {
+            return Ok(false);
+        }
+        Ok(self.lock_read_conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM rejected_uploads
+             WHERE reason IN ('storage_quota_exceeded', 'file_size_limit_exceeded'));",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Forgets the refusals that no longer hold with the present limits of the account, smallest
+    /// files first, and returns what can be sent now by sync root. Unsent online-only edits among
+    /// them are queued again.
+    pub fn take_refusals_that_fit(
+        &self,
+        limits: &crate::box_api::BoxUserAccountLimits,
+    ) -> Result<Vec<(i64, Vec<String>)>, DbError> {
+        let mut free = match (limits.space_amount_bytes, limits.space_used_bytes) {
+            (Some(amount), Some(used)) => amount.saturating_sub(used),
+            _ => u64::MAX,
+        };
+        let largest = limits.max_upload_size_bytes.unwrap_or(u64::MAX);
+        let mut conn = self.lock_conn();
+        let _hint = self.may_have_dirty_staging.begin_write_guard();
+        let tx = conn.transaction()?;
+        let mut taken: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        {
+            let mut refused = tx.prepare(
+                "SELECT id, sync_root_id, rel_path, size FROM rejected_uploads
+                 WHERE reason IN ('storage_quota_exceeded', 'file_size_limit_exceeded')
+                 ORDER BY size, id;",
+            )?;
+            let mut forget = tx.prepare("DELETE FROM rejected_uploads WHERE id = ?1;")?;
+            let mut queue_edit = tx.prepare(
+                "UPDATE dirty_staging_files
+                 SET dirty_state = 'pending_upload', rejection_reason = NULL, last_error = NULL
+                 WHERE sync_root_id = ?1 AND rel_path = ?2 AND dirty_state = 'rejected';",
+            )?;
+            let mut rows = refused.query([])?;
+            while let Some(row) = rows.next()? {
+                let (id, root_id): (i64, i64) = (row.get(0)?, row.get(1)?);
+                let rel_path: String = row.get(2)?;
+                let size = row.get::<_, i64>(3)?.max(0) as u64;
+                if size > largest || size >= free {
+                    break;
+                }
+                free -= size;
+                forget.execute([id])?;
+                queue_edit.execute(params![root_id, rel_path])?;
+                taken.entry(root_id).or_default().push(rel_path);
+            }
+        }
+        tx.commit()?;
+        if !taken.is_empty() {
+            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
+        }
+        Ok(taken.into_iter().collect())
     }
 
     /// Deletes all `rejected_uploads` rows for `sync_root_id` matching `reason`, returning the
@@ -2156,172 +2223,6 @@ impl StateStore {
             retryable_targets,
             items: filtered,
         })
-    }
-
-    /// Tracks repeated unreadable scan directories per root (`meta` key
-    /// `unreadable_scan_streak:<root_id>`). Once observed on `>= 2` passes, opens/updates the
-    /// `unreadable_scan_dirs:root:<root_id>` alert incident.
-    pub fn record_unreadable_scan_dirs_pass(
-        &self,
-        sync_root_id: i64,
-        prefixes: &[String],
-        now: DateTime<Utc>,
-    ) -> Result<(), DbError> {
-        if prefixes.is_empty() {
-            return Ok(());
-        }
-        let key = format!("unreadable_scan_streak:{sync_root_id}");
-        #[derive(Default, Serialize, Deserialize)]
-        struct Streak {
-            passes: u32,
-            samples: Vec<String>,
-        }
-        let mut st: Streak = self
-            .get_meta(&key)?
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        st.passes = st.passes.saturating_add(1);
-        for p in prefixes.iter().take(10) {
-            if !st.samples.contains(p) && st.samples.len() < 10 {
-                st.samples.push(p.clone());
-            }
-        }
-        if let Ok(json) = serde_json::to_string(&st) {
-            self.set_meta(&key, &json)?;
-        }
-        if st.passes >= 2 {
-            let root_label = self
-                .get_sync_root(sync_root_id)?
-                .map(|r| r.name)
-                .unwrap_or_else(|| format!("Root #{sync_root_id}"));
-            let sample_list = st
-                .samples
-                .iter()
-                .take(5)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ");
-            let update = AlertIncidentUpdate::new(
-                AlertIncidentKind::UnreadableScanDirs.root_key(sync_root_id),
-                AlertIncidentKind::UnreadableScanDirs,
-                Some(sync_root_id),
-                format!(
-                    "Unreadable directories skipped on '{}' across {} consecutive scan pass(es)",
-                    root_label, st.passes
-                ),
-                format!(
-                    "Skipped {} unreadable path(s) (permission denied); existing Box items preserved. Examples: {}",
-                    prefixes.len().max(st.samples.len()),
-                    sample_list
-                ),
-            );
-            let _ = self.upsert_open_alert_incident(&update, now)?;
-        }
-        Ok(())
-    }
-
-    /// Clears the unreadable scan directory streak for `sync_root_id` and resolves any open
-    /// `unreadable_scan_dirs:root:<root_id>` incident.
-    pub fn clear_unreadable_scan_dirs_for_root(
-        &self,
-        sync_root_id: i64,
-        now: DateTime<Utc>,
-    ) -> Result<(), DbError> {
-        let key = format!("unreadable_scan_streak:{sync_root_id}");
-        if self.get_meta(&key)?.is_some() {
-            let _ = self.delete_meta(&key)?;
-        }
-        let _ = self.resolve_alert_incident(
-            &AlertIncidentKind::UnreadableScanDirs.root_key(sync_root_id),
-            now,
-        )?;
-        Ok(())
-    }
-
-    /// Tracks consecutive transient live-file skips per `(sync_root_id, rel_path)` (`meta` key
-    /// `chronic_live_skip_streaks:<root_id>`, capped at 100 entries). Once any file is skipped
-    /// on `>= 3` consecutive passes, opens/updates `chronic_skipped_live_files:root:<root_id>`.
-    pub fn record_live_file_skip_pass(
-        &self,
-        sync_root_id: i64,
-        rel_path: &str,
-        now: DateTime<Utc>,
-    ) -> Result<(), DbError> {
-        let key = format!("chronic_live_skip_streaks:{sync_root_id}");
-        let mut map: std::collections::BTreeMap<String, u32> = self
-            .get_meta(&key)?
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        if map.len() >= 100 && !map.contains_key(rel_path) {
-            if let Some(min_k) = map.iter().min_by_key(|(_, v)| **v).map(|(k, _)| k.clone()) {
-                map.remove(&min_k);
-            }
-        }
-        let count = map.entry(rel_path.to_string()).or_insert(0);
-        *count = count.saturating_add(1);
-        let chronic: Vec<(&String, &u32)> = map.iter().filter(|(_, c)| **c >= 3).collect();
-        let chronic_count = chronic.len();
-        let samples: Vec<String> = chronic
-            .iter()
-            .take(5)
-            .map(|(p, c)| format!("{p} ({c}x)"))
-            .collect();
-        if let Ok(json) = serde_json::to_string(&map) {
-            self.set_meta(&key, &json)?;
-        }
-        if chronic_count > 0 {
-            let root_label = self
-                .get_sync_root(sync_root_id)?
-                .map(|r| r.name)
-                .unwrap_or_else(|| format!("Root #{sync_root_id}"));
-            let update = AlertIncidentUpdate::new(
-                AlertIncidentKind::ChronicSkippedLiveFiles.root_key(sync_root_id),
-                AlertIncidentKind::ChronicSkippedLiveFiles,
-                Some(sync_root_id),
-                format!(
-                    "{chronic_count} live file(s) on '{}' repeatedly changed during upload (>= 3 passes)",
-                    root_label
-                ),
-                format!(
-                    "These files were still being modified every time OpenBoxSync tried to upload them (consider adding active log/database files to .boxignore): {}",
-                    samples.join(", ")
-                ),
-            );
-            let _ = self.upsert_open_alert_incident(&update, now)?;
-        }
-        Ok(())
-    }
-
-    /// Clears a file from the chronic live-skip streak map once it uploads cleanly (or is removed),
-    /// resolving `chronic_skipped_live_files:root:<root_id>` when zero chronic files remain.
-    pub fn clear_live_file_skip_for_path(
-        &self,
-        sync_root_id: i64,
-        rel_path: &str,
-        now: DateTime<Utc>,
-    ) -> Result<(), DbError> {
-        let key = format!("chronic_live_skip_streaks:{sync_root_id}");
-        let Some(raw) = self.get_meta(&key)? else {
-            return Ok(());
-        };
-        let mut map: std::collections::BTreeMap<String, u32> =
-            serde_json::from_str(&raw).unwrap_or_default();
-        if map.remove(rel_path).is_none() {
-            return Ok(());
-        }
-        let still_chronic = map.values().any(|&c| c >= 3);
-        if map.is_empty() {
-            let _ = self.delete_meta(&key)?;
-        } else if let Ok(json) = serde_json::to_string(&map) {
-            self.set_meta(&key, &json)?;
-        }
-        if !still_chronic {
-            let _ = self.resolve_alert_incident(
-                &AlertIncidentKind::ChronicSkippedLiveFiles.root_key(sync_root_id),
-                now,
-            )?;
-        }
-        Ok(())
     }
 }
 

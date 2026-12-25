@@ -67,7 +67,7 @@ async fn test_watcher_in_q_overflow_rescan_and_max_settle_wait_anti_starvation()
     let sync_dir = base_root.join("ActiveBox");
     fs::create_dir_all(&sync_dir).unwrap();
 
-    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    let store = Arc::new(StateStore::open_in_app_paths(&paths).unwrap());
     store.set_initialized(true).unwrap();
     store.set_machine_id("m-watch").unwrap();
     let root = initialize_sync_root(
@@ -83,7 +83,8 @@ async fn test_watcher_in_q_overflow_rescan_and_max_settle_wait_anti_starvation()
 
     let (tx, mut rx) = mpsc::unbounded_channel::<WatchTrigger>();
     // Use a 120ms debounce (`max_settle_wait` = 4 * 120ms = 480ms, clamped to >= 2s in prod or Let's verify!).
-    let mut watcher = ActiveFolderWatcher::start(Duration::from_millis(120), tx).unwrap();
+    let mut watcher =
+        ActiveFolderWatcher::start(Duration::from_millis(120), tx, Arc::clone(&store)).unwrap();
     watcher.sync_roots(std::slice::from_ref(&root)).unwrap();
 
     // 1. Inject `IN_Q_OVERFLOW` (`EventKind::Other` + `Flag::Rescan` with empty paths) -> MUST NOT be

@@ -313,6 +313,19 @@ pub enum BoxApiError {
 }
 
 impl BoxApiError {
+    /// Box could not be reached or was too busy to answer; nothing is wrong with the request.
+    pub fn is_box_unreachable(&self) -> bool {
+        match self {
+            Self::Auth(err) => err.is_transient(),
+            Self::Http(_)
+            | Self::RateLimited { .. }
+            | Self::Api {
+                status: 500..=599, ..
+            } => true,
+            _ => false,
+        }
+    }
+
     /// Returns the captured Box `request_id` (from JSON body or `box-request-id` header), if any.
     pub fn request_id(&self) -> Option<&str> {
         match self {
@@ -1724,6 +1737,10 @@ impl BoxApiClient {
         &self.config.api_base_url
     }
 
+    pub fn upload_base_url(&self) -> &str {
+        &self.config.upload_base_url
+    }
+
     /// Fetches item-level shared-link state, permissions, and allowed access levels/roles
     /// (`GET /2.0/{files,folders}/{id}?fields=...`).
     pub async fn get_item_share_metadata(
@@ -1822,6 +1839,45 @@ impl BoxApiClient {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Returns the folder `name` in `parent_folder_id`, and whether it was created just now.
+    pub async fn find_or_create_folder(
+        &self,
+        parent_folder_id: &str,
+        name: &str,
+    ) -> Result<(BoxEntry, bool), BoxApiError> {
+        let refusal = match self.create_folder(parent_folder_id, name).await {
+            Err(err @ BoxApiError::Conflict { .. }) => err,
+            created => return created.map(|entry| (entry, true)),
+        };
+        if let BoxApiError::Conflict { conflicts, .. } = &refusal {
+            let existing = conflicts
+                .iter()
+                .find(|c| c.item_type == "folder" && !c.id.is_empty());
+            if let Some(existing) = existing {
+                return Ok((self.get_folder_info(&existing.id).await?, false));
+            }
+        }
+        let items = self.list_all_folder_items(parent_folder_id).await?;
+        items
+            .into_iter()
+            .find(|e| e.item_type == "folder" && e.name.eq_ignore_ascii_case(name))
+            .map(|e| (e, false))
+            .ok_or(refusal)
+    }
+
+    /// Returns the id of the folder at `rel_path` below `base_folder_id`, creating what is missing.
+    pub async fn ensure_folder_path(
+        &self,
+        base_folder_id: &str,
+        rel_path: &str,
+    ) -> Result<String, BoxApiError> {
+        let mut folder_id = base_folder_id.to_string();
+        for name in rel_path.split('/').filter(|s| !s.is_empty()) {
+            folder_id = self.find_or_create_folder(&folder_id, name).await?.0.id;
+        }
+        Ok(folder_id)
     }
 
     async fn reconcile_ambiguous_folder_create(
@@ -1937,6 +1993,21 @@ impl BoxApiClient {
         let headers = if_match_headers(if_match_etag)?;
         self.request_empty(Method::DELETE, &url, headers, None)
             .await
+    }
+
+    /// Takes a file out of the trash again, with its versions and shared link.
+    pub async fn restore_file(&self, file_id: &str) -> Result<BoxEntry, BoxApiError> {
+        let mut url = Url::parse(&self.api_url(&format!("2.0/files/{file_id}")))
+            .map_err(|e| BoxApiError::Http(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("fields", DEFAULT_FOLDER_ITEM_FIELDS);
+        self.request_json(
+            Method::POST,
+            url.as_str(),
+            None,
+            Some(serde_json::json!({})),
+        )
+        .await
     }
 
     /// Moves a folder to Box Cloud Trash (`DELETE /2.0/folders/{id}`).
@@ -2945,6 +3016,7 @@ impl BoxApiClient {
             if let Some(as_user) = self
                 .auth
                 .as_user_id()
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {

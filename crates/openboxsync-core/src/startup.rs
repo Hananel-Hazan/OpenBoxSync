@@ -1,24 +1,28 @@
 use crate::auth::AuthProvider;
 use crate::db::{
-    format_utc, DbError, ItemType, NewSyncRoot, StateStore, SyncMode, SyncRoot,
-    ACTIVITY_LOG_MAX_ROWS,
+    format_utc, root_volume_uuid_key, DbError, ItemType, NewSyncRoot, StateStore, SyncMode,
+    SyncRoot, SyncState, TrackedItem, ACTIVITY_LOG_MAX_ROWS,
 };
 #[cfg(unix)]
 use crate::paths::sanitize_host_command_env;
 use crate::paths::{ensure_dir_0700, write_file_atomic_preserve_dir, AppPaths, RealUserHome};
+#[cfg(target_os = "linux")]
+use crate::platform::FuseConnection;
 use crate::platform::{
     file_identity_for_path, metadata_device_id, read_host_machine_id_platform,
-    remove_file_with_lock_retry,
+    remove_file_with_lock_retry, rename_with_lock_retry, volume_uuid,
 };
+use crate::reconciler::clear_backup_scan_checkpoint;
 use crate::transfers::metadata_mtime_ns;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use uuid::Uuid;
@@ -69,6 +73,14 @@ impl RootMarker {
             uuid: Uuid::new_v4().to_string(),
             box_folder_id: box_folder_id.into(),
             created_at: format_utc(Utc::now()),
+        }
+    }
+
+    /// The marker of a folder that is synced already.
+    pub fn of(root: &SyncRoot) -> Self {
+        Self {
+            uuid: root.root_marker_uuid.clone(),
+            ..Self::new(root.box_folder_id.clone())
         }
     }
 }
@@ -246,6 +258,55 @@ pub fn read_root_marker_for_root(
     state_root: Option<&Path>,
 ) -> Result<RootMarker, MarkerError> {
     read_root_marker_for_root_with_source(root, root_dir, state_root).map(|(m, _)| m)
+}
+
+/// Whether the folder is certainly no longer there, or is another one now. A drive that cannot be
+/// read is no answer.
+pub fn is_folder_gone(root: &SyncRoot, state_root: Option<&Path>) -> bool {
+    let dir = effective_sync_root_path(root);
+    match fs::metadata(dir) {
+        Ok(found) if found.is_dir() => {}
+        Ok(_) => return true,
+        Err(err) => {
+            return matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            )
+        }
+    }
+    match read_root_marker_for_root(root, dir, state_root) {
+        Ok(marker) => marker.uuid != root.root_marker_uuid,
+        Err(MarkerError::Missing | MarkerError::Invalid(_)) => true,
+        Err(MarkerError::Io(_)) => false,
+    }
+}
+
+/// Call it before a backup becomes a folder that also receives changes. Nothing is written into the
+/// folder of a backup, so its marker is kept elsewhere, but all other modes need it in the folder.
+pub fn bring_marker_into_folder(
+    root: &SyncRoot,
+    new_mode: SyncMode,
+    state_root: &Path,
+    mounts: &MountTable,
+) -> io::Result<()> {
+    if root.sync_mode != SyncMode::BackupUploadOnly || new_mode == SyncMode::BackupUploadOnly {
+        return Ok(());
+    }
+    let dir = effective_sync_root_path(root);
+    if is_root_mount_missing(root, dir, mounts) || is_folder_gone(root, Some(state_root)) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{} is not there or its drive is not connected. Bring it back first, then change how it is synced.",
+                dir.display()
+            ),
+        ));
+    }
+    match read_root_marker(dir) {
+        Ok(_) => Ok(()),
+        Err(MarkerError::Missing) => write_root_marker(dir, &RootMarker::of(root)).map(|_| ()),
+        Err(err) => Err(io::Error::other(err)),
+    }
 }
 
 /// Returns the effective on-disk directory for a `SyncRoot` (`local_override_path` if set, else `local_path`).
@@ -631,56 +692,86 @@ pub fn validate_cache_path_not_in_sync_roots(
     Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        let meta = fs::symlink_metadata(&src_path)?;
-        if meta.file_type().is_symlink() {
-            let target = fs::read_link(&src_path)?;
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(&target, &dst_path)?;
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::FileTypeExt;
-                let is_dir_link = meta.file_type().is_symlink_dir()
-                    || fs::metadata(&src_path).is_ok_and(|m| m.is_dir());
-                if is_dir_link {
-                    std::os::windows::fs::symlink_dir(&target, &dst_path)?;
-                } else {
-                    std::os::windows::fs::symlink_file(&target, &dst_path)?;
-                }
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                let _ = (&target, &dst_path);
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!(
-                        "symlink preservation is unsupported on this platform for {}",
-                        src_path.display()
-                    ),
-                ));
-            }
-            continue;
+/// Copies a file, link or folder with everything in it. Before the originals are removed, call
+/// [`sync_tree`] for the copy.
+pub(crate) fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return copy_symlink(src, &meta, dst);
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
         }
-        if meta.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else if meta.is_file() {
-            fs::copy(&src_path, &dst_path)?;
-            if let Ok(mtime) = meta.modified() {
-                let _ = fs::OpenOptions::new()
-                    .write(true)
-                    .open(&dst_path)
-                    .and_then(|f| f.set_modified(mtime));
-            }
+    } else if meta.is_file() {
+        fs::copy(src, dst)?;
+        if let Ok(mtime) = meta.modified() {
+            let _ = open_for_attributes(dst).and_then(|f| f.set_modified(mtime));
         }
     }
     Ok(())
+}
+
+/// Also opens a file that is read-only, where the system allows it.
+fn open_for_attributes(path: &Path) -> io::Result<fs::File> {
+    let writable = fs::OpenOptions::new().write(true).open(path);
+    writable.or_else(|_| fs::File::open(path))
+}
+
+/// Returns once everything in `path` has reached the disk.
+pub(crate) fn sync_tree(path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let file = fs::File::open(path)?;
+        // SAFETY: the descriptor belongs to `file`, which lives until the call returns.
+        match unsafe { libc::syncfs(file.as_raw_fd()) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.is_dir() {
+            for entry in fs::read_dir(path)? {
+                sync_tree(&entry?.path())?;
+            }
+        } else if meta.is_file() {
+            open_for_attributes(path)?.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+fn copy_symlink(src: &Path, meta: &fs::Metadata, dst: &Path) -> io::Result<()> {
+    let target = fs::read_link(src)?;
+    #[cfg(unix)]
+    {
+        let _ = meta;
+        std::os::unix::fs::symlink(&target, dst)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        let is_dir_link =
+            meta.file_type().is_symlink_dir() || fs::metadata(src).is_ok_and(|m| m.is_dir());
+        if is_dir_link {
+            std::os::windows::fs::symlink_dir(&target, dst)
+        } else {
+            std::os::windows::fs::symlink_file(&target, dst)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (meta, &target, dst);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("cannot copy the link {}", src.display()),
+        ))
+    }
 }
 
 pub fn capture_mount_and_device(
@@ -865,6 +956,36 @@ pub fn unmount_fuse_mountpoint(mountpoint: &Path) -> io::Result<()> {
     }
 }
 
+/// The kernel connections of the `fuse.openboxsync` mounts at `mountpoint`, topmost last. Reads the
+/// mount list only, since touching a folder that nobody serves any more can hang.
+#[cfg(target_os = "linux")]
+pub fn fuse_connections_at(mountpoint: &Path) -> Vec<FuseConnection> {
+    let mounts = openboxsync_fuse_mounts();
+    let mount_points: Vec<PathBuf> = mounts.iter().map(|(_, at)| at.clone()).collect();
+    let lexical = normalize_lexical_path(mountpoint);
+    let resolved = resolve_existing_prefix_with_fuse_mounts(mountpoint, &mount_points);
+    mounts
+        .iter()
+        .filter(|(_, at)| *at == lexical || *at == resolved)
+        .filter_map(|(minor, _)| FuseConnection::open(*minor).ok())
+        .collect()
+}
+
+/// Frees everything that hangs in an online-only folder because the previous run was killed.
+///
+/// A run killed at the wrong moment cannot end: one of its threads waits for a folder that the
+/// kernel keeps locked for another program, and that program waits for an answer from the run.
+/// Until then the run also keeps its locks on the database, so this has to come before the database
+/// is opened. The caller must hold `run.sock`, which proves that no live run serves these folders.
+#[cfg(target_os = "linux")]
+pub fn release_online_folders_of_killed_run(paths: &AppPaths) {
+    // A database that cannot be read is dealt with when it is opened.
+    let dirs = StateStore::peek_online_only_dirs(&paths.db_path()).unwrap_or_default();
+    for connection in dirs.iter().flat_map(|dir| fuse_connections_at(dir)) {
+        let _ = connection.abort();
+    }
+}
+
 /// Sweeps orphaned (`ENOTCONN`) or leftover `fuse.openboxsync` mounts across `roots` **deepest-first**,
 /// returning the paths that were unmounted. When `force_unmount_openboxsync_fuse` is `true` (used at
 /// daemon startup after acquiring the exclusive `run.sock` lock, or on daemon shutdown), any active or
@@ -964,6 +1085,91 @@ pub fn refresh_root_tracked_inodes(
     Ok(updates.len())
 }
 
+/// Whether a backup source still is on the drive it was on before. Asked of the drive itself, since
+/// backup sources carry no marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriveIdentity {
+    Same,
+    Other,
+    Unknown,
+}
+
+fn drive_identity(
+    store: &StateStore,
+    root: &SyncRoot,
+    dir: &Path,
+) -> Result<DriveIdentity, StartupError> {
+    let known = store.get_meta(&root_volume_uuid_key(root.id))?;
+    Ok(match (known, volume_uuid(dir)) {
+        (Some(known), Some(found)) if known == found => DriveIdentity::Same,
+        (Some(_), Some(_)) => DriveIdentity::Other,
+        _ => DriveIdentity::Unknown,
+    })
+}
+
+/// Must run before `dir` takes the place of the folder `root` was synced with so far.
+///
+/// Unless `dir` proves to be that same folder, the files missing in it were not deleted by the
+/// user: the drive was replaced, or the root now points to an empty place. Taking the old record at
+/// its word would delete them on Box.
+fn forget_files_of_previous_dir(
+    store: &StateStore,
+    root: &SyncRoot,
+    dir: &Path,
+) -> Result<(), StartupError> {
+    match root.sync_mode {
+        SyncMode::OnlineOnly => {}
+        // A file that differs from the record may as well be an older copy, so it is compared with
+        // Box like any unknown file instead of replacing what is there.
+        SyncMode::ActiveTwoWay | SyncMode::LowFreqClone => {
+            if read_root_marker(dir).is_ok_and(|m| m.uuid == root.root_marker_uuid) {
+                return Ok(());
+            }
+            let unproven = store.tracked_box_ids_where(root.id, |item| {
+                !is_as_recorded(item, &dir.join(&item.rel_path))
+            })?;
+            store.forget_items_and_sync_anew(root.id, &unproven)?;
+        }
+        // Here the disk always wins. What is there stays recorded, which spares reading a large
+        // drive again.
+        SyncMode::BackupUploadOnly => {
+            if dir == effective_sync_root_path(root)
+                && drive_identity(store, root, dir)? == DriveIdentity::Same
+            {
+                return Ok(());
+            }
+            let missing = store.tracked_box_ids_where(root.id, |item| {
+                fs::symlink_metadata(dir.join(&item.rel_path)).is_err_and(|e| {
+                    matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    )
+                })
+            })?;
+            store.bulk_delete_tracked_items(&missing)?;
+            store.delete_meta(&root_volume_uuid_key(root.id))?;
+            clear_backup_scan_checkpoint(store, root.id);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` still holds what the program last recorded for `item`.
+pub fn is_as_recorded(item: &TrackedItem, path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if item.item_type == ItemType::Folder {
+        return meta.is_dir();
+    }
+    // The user is still to choose between the two versions, whichever they are.
+    let awaits_choice = item.sync_state == SyncState::ConflictPendingUser;
+    let unchanged = item.local_mtime_ns.is_some()
+        && item.local_mtime_ns == metadata_mtime_ns(&meta)
+        && item.size == meta.len() as i64;
+    meta.is_file() && (awaits_choice || unchanged)
+}
+
 /// Refreshes `expected_mount_point`, `expected_device_id`, and tracked `(local_dev, local_ino)`
 /// ONLY for enabled sync roots whose mount is present, directory exists, and `.openboxsync-root`
 /// (or legacy `.boxsync-root`) UUID matches SQLite — used during `AcceptNewMachineId` recovery so
@@ -992,6 +1198,7 @@ pub fn refresh_healthy_roots_for_new_machine(
             Ok(marker) if marker.uuid == root.root_marker_uuid => {}
             _ => continue,
         }
+        forget_files_of_previous_dir(store, &root, root_dir)?;
         let (expected_mount_point, expected_device_id) =
             capture_mount_and_device(mount_table, root_dir)?;
         store.update_sync_root_marker(
@@ -1029,7 +1236,7 @@ pub fn move_sync_root_local_dir(
         new_dir,
         as_override,
         move_existing_files,
-        |src, dst| fs::rename(src, dst),
+        rename_with_lock_retry,
     )
 }
 
@@ -1166,12 +1373,8 @@ where
                 ),
             )));
         }
-        let marker = RootMarker {
-            version: 1,
-            uuid: root.root_marker_uuid.clone(),
-            box_folder_id: root.box_folder_id.clone(),
-            created_at: format_utc(Utc::now()),
-        };
+        let marker = RootMarker::of(&root);
+        forget_files_of_previous_dir(store, &root, new_dir)?;
         write_detached_backup_marker(app_paths.root(), new_dir, &marker)?;
     } else {
         if normalize_lexical_path(&old_dir) != new_dir_lex {
@@ -1219,7 +1422,8 @@ where
                     Ok(()) => {}
                     Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
                         crossed_devices = true;
-                        if let Err(copy_err) = copy_dir_recursive(&old_dir, new_dir) {
+                        let copied = copy_tree(&old_dir, new_dir).and_then(|()| sync_tree(new_dir));
+                        if let Err(copy_err) = copied {
                             cleanup_copied_new_dir(new_dir, new_dir_existed_empty);
                             return Err(StartupError::Io(copy_err));
                         }
@@ -1256,15 +1460,11 @@ where
             fs::create_dir_all(new_dir)?;
         }
 
+        forget_files_of_previous_dir(store, &root, new_dir)?;
         match read_root_marker(new_dir) {
             Ok(m) if m.uuid == root.root_marker_uuid => {}
             _ => {
-                let marker = RootMarker {
-                    version: 1,
-                    uuid: root.root_marker_uuid.clone(),
-                    box_folder_id: root.box_folder_id.clone(),
-                    created_at: format_utc(Utc::now()),
-                };
+                let marker = RootMarker::of(&root);
                 if let Err(err) = write_root_marker(new_dir, &marker) {
                     if pending_old_dir_cleanup.is_some() {
                         cleanup_copied_new_dir(new_dir, new_dir_existed_empty);
@@ -1352,12 +1552,7 @@ where
         match read_root_marker(&new_child_dir) {
             Ok(m) if m.uuid == child.root_marker_uuid => {}
             _ => {
-                let marker = RootMarker {
-                    version: 1,
-                    uuid: child.root_marker_uuid.clone(),
-                    box_folder_id: child.box_folder_id.clone(),
-                    created_at: format_utc(Utc::now()),
-                };
+                let marker = RootMarker::of(&child);
                 write_root_marker(&new_child_dir, &marker)?;
             }
         }
@@ -1463,26 +1658,18 @@ pub fn relink_or_recreate_root_marker(
                 ),
             )));
         }
-        let marker = RootMarker {
-            version: 1,
-            uuid: root.root_marker_uuid.clone(),
-            box_folder_id: root.box_folder_id.clone(),
-            created_at: format_utc(Utc::now()),
-        };
+        let marker = RootMarker::of(&root);
+        forget_files_of_previous_dir(store, &root, &target_dir)?;
         write_detached_backup_marker(app_paths.root(), &target_dir, &marker)?;
         marker.uuid
     } else {
         fs::create_dir_all(&target_dir)?;
+        forget_files_of_previous_dir(store, &root, &target_dir)?;
 
         match read_root_marker(&target_dir) {
             Ok(existing) if existing.box_folder_id == root.box_folder_id => existing.uuid,
             _ => {
-                let marker = RootMarker {
-                    version: 1,
-                    uuid: root.root_marker_uuid.clone(),
-                    box_folder_id: root.box_folder_id.clone(),
-                    created_at: format_utc(Utc::now()),
-                };
+                let marker = RootMarker::of(&root);
                 write_root_marker(&target_dir, &marker)?;
                 marker.uuid
             }
@@ -1695,6 +1882,8 @@ pub fn fstype_has_reliable_file_ids(fstype: &str) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MountTable {
     entries: Vec<MountEntry>,
+    /// Position in `entries` by normalized mount point.
+    by_mount_point: HashMap<PathBuf, usize>,
 }
 
 impl MountTable {
@@ -1730,27 +1919,30 @@ impl MountTable {
         P: Into<PathBuf>,
         S: Into<String>,
     {
-        let mut entries: Vec<MountEntry> = Vec::new();
+        let mut by_mount_point: HashMap<PathBuf, MountEntry> = HashMap::new();
         for (raw_mp, raw_fs) in items {
-            let mp = raw_mp.into();
-            let norm_mp = normalize_lexical_path(&mp);
+            let mount_point = raw_mp.into();
             let fstype = raw_fs.map(Into::into).filter(|s| !s.trim().is_empty());
             // Later entries shadow earlier mounts at the exact same mount point (Linux stacked mounts).
-            if let Some(existing) = entries
-                .iter_mut()
-                .find(|e| normalize_lexical_path(&e.mount_point) == norm_mp)
-            {
-                existing.mount_point = mp;
-                existing.fstype = fstype;
-            } else {
-                entries.push(MountEntry {
-                    mount_point: mp,
+            by_mount_point.insert(
+                normalize_lexical_path(&mount_point),
+                MountEntry {
+                    mount_point,
                     fstype,
-                });
-            }
+                },
+            );
         }
-        entries.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
-        Self { entries }
+        let mut entries: Vec<(PathBuf, MountEntry)> = by_mount_point.into_iter().collect();
+        entries.sort_by(|(_, a), (_, b)| a.mount_point.cmp(&b.mount_point));
+        let (mount_points, entries): (Vec<PathBuf>, Vec<MountEntry>) = entries.into_iter().unzip();
+        Self {
+            entries,
+            by_mount_point: mount_points
+                .into_iter()
+                .enumerate()
+                .map(|(position, mount_point)| (mount_point, position))
+                .collect(),
+        }
     }
 
     pub fn parse(content: &str) -> Self {
@@ -1850,6 +2042,38 @@ impl MountTable {
             .is_none_or(fstype_has_reliable_file_ids)
     }
 
+    /// Paths, relative to `folder`, of the disks and network shares mounted somewhere below it.
+    pub fn disks_below(&self, folder: &Path) -> BTreeSet<String> {
+        // Their content is made up by a program, or is gone after a restart anyway.
+        const NO_DISKS: [&str; 7] = [
+            "autofs", "nsfs", "overlay", "proc", "squashfs", "sysfs", "tmpfs",
+        ];
+        let folders = [
+            normalize_lexical_path(folder),
+            normalize_lexical_path(&resolve_existing_prefix(folder)),
+        ];
+        let is_disk = |entry: &&MountEntry| {
+            let fstype = entry.fstype.as_deref().unwrap_or_default();
+            !NO_DISKS.contains(&fstype) && !fstype.eq_ignore_ascii_case(FUSE_OPENBOXSYNC_FSTYPE)
+        };
+        self.entries
+            .iter()
+            .filter(is_disk)
+            .filter_map(|entry| {
+                let below = folders.iter().find_map(|folder| {
+                    normalize_lexical_path(&entry.mount_point)
+                        .strip_prefix(folder)
+                        .ok()
+                        .map(Path::to_path_buf)
+                })?;
+                let rel_path = below
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                (!rel_path.is_empty()).then_some(rel_path)
+            })
+            .collect()
+    }
+
     /// Returns all normalized mount points whose `fstype` is a Linux FUSE filesystem (`fuse*`).
     pub fn fuse_mount_points(&self) -> Vec<PathBuf> {
         self.entries
@@ -1871,13 +2095,19 @@ impl MountTable {
 
     fn deepest_lexical_entry_for(&self, path: &Path) -> Option<&MountEntry> {
         let norm = normalize_lexical_path(path);
-        self.entries
+        // Upper and lower case are the same folder on Windows, so a look-up by name can miss there.
+        #[cfg(windows)]
+        let position = self
+            .by_mount_point
             .iter()
-            .filter(|e| {
-                let mp = normalize_lexical_path(&e.mount_point);
-                mount_point_matches_path(&norm, &mp)
-            })
-            .max_by_key(|e| normalize_lexical_path(&e.mount_point).as_os_str().len())
+            .filter(|(mount_point, _)| mount_point_matches_path(&norm, mount_point))
+            .max_by_key(|(mount_point, _)| mount_point.as_os_str().len())
+            .map(|(_, position)| position);
+        #[cfg(not(windows))]
+        let position = norm
+            .ancestors()
+            .find_map(|ancestor| self.by_mount_point.get(ancestor));
+        position.map(|&position| &self.entries[position])
     }
 
     /// Zero-syscall lexical check returning `true` when `path`'s deepest lexical mountpoint
@@ -1932,6 +2162,14 @@ fn unescape_mountinfo_field(raw: &str) -> PathBuf {
 }
 
 pub fn active_openboxsync_fuse_mounts() -> Vec<PathBuf> {
+    openboxsync_fuse_mounts()
+        .into_iter()
+        .map(|(_, mount_point)| mount_point)
+        .collect()
+}
+
+/// `(device minor, mount point)` of every `fuse.openboxsync` mount on this host.
+fn openboxsync_fuse_mounts() -> Vec<(u32, PathBuf)> {
     #[cfg(not(target_os = "linux"))]
     {
         Vec::new()
@@ -1952,7 +2190,10 @@ pub fn active_openboxsync_fuse_mounts() -> Vec<PathBuf> {
                 continue;
             }
             let mut fields = line.split_whitespace();
-            let Some(raw_mp) = fields.nth(4) else {
+            let (Some(device), Some(raw_mp)) = (fields.nth(2), fields.nth(1)) else {
+                continue;
+            };
+            let Some(minor) = device.split_once(':').and_then(|(_, m)| m.parse().ok()) else {
                 continue;
             };
             // After mount_point (index 4), skip index 5 (mount options) and scan to `-`,
@@ -1967,7 +2208,8 @@ pub fn active_openboxsync_fuse_mounts() -> Vec<PathBuf> {
                         .eq_ignore_ascii_case(FUSE_OPENBOXSYNC_FSTYPE)
                 });
             if fstype_matches {
-                mounts.push(normalize_lexical_path(&unescape_mountinfo_field(raw_mp)));
+                let mount_point = normalize_lexical_path(&unescape_mountinfo_field(raw_mp));
+                mounts.push((minor, mount_point));
             }
         }
         mounts
@@ -2745,6 +2987,9 @@ pub enum RecoveryIssue {
         root_id: i64,
         path: PathBuf,
         expected_mount_point: Option<PathBuf>,
+        /// Another drive is there in place of the one that is missing.
+        #[serde(default)]
+        other_drive: bool,
     },
     RootMarkerMissing {
         root_id: i64,
@@ -2774,21 +3019,26 @@ pub fn is_waiting_for_drive_only(issues: &[RecoveryIssue]) -> bool {
             .all(|issue| matches!(issue, RecoveryIssue::SyncRootUnmounted { .. }))
 }
 
-/// Returns `true` when `issues` is non-empty and consists strictly of missing-mount or
-/// missing-path/marker issues (`SyncRootUnmounted`, `SyncRootMissing`, `RootMarkerMissing`)
-/// without any `MachineIdChanged`, `DbIntegrityFailed`, `RootMarkerMismatch`, or
-/// `RootMarkerCorrupted` — allowing mount-table change events to re-verify slow-unlocking
-/// encrypted/removable volumes (e.g., VeraCrypt/LUKS taking `> 1s` after mount registration).
-pub fn is_recoverable_on_mount_change(issues: &[RecoveryIssue]) -> bool {
-    !issues.is_empty()
-        && issues.iter().all(|issue| {
-            matches!(
-                issue,
-                RecoveryIssue::SyncRootUnmounted { .. }
-                    | RecoveryIssue::SyncRootMissing { .. }
-                    | RecoveryIssue::RootMarkerMissing { .. }
-            )
-        })
+pub fn concerns_a_single_folder(issue: &RecoveryIssue) -> bool {
+    !recovery_issue_root_ids(std::slice::from_ref(issue)).is_empty()
+}
+
+/// Whether nothing is wrong but single folders, so that looking at them again may end the wait.
+pub fn concern_single_folders(issues: &[RecoveryIssue]) -> bool {
+    !issues.is_empty() && issues.iter().all(concerns_a_single_folder)
+}
+
+/// Whether a drive was replaced. Unlike a missing one it does not come back by itself.
+pub fn is_other_drive_connected(issues: &[RecoveryIssue]) -> bool {
+    issues.iter().any(|issue| {
+        matches!(
+            issue,
+            RecoveryIssue::SyncRootUnmounted {
+                other_drive: true,
+                ..
+            }
+        )
+    })
 }
 
 /// Returns the set of sync root IDs currently flagged in `issues` so `ActiveFolderWatcher`
@@ -2834,14 +3084,21 @@ pub fn format_waiting_mount_points(issues: &[RecoveryIssue]) -> Vec<String> {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RootValidationResult {
+    /// What nothing may be synced with.
     pub issues: Vec<RecoveryIssue>,
+    /// What concerns single folders, which wait while the healthy ones go on.
+    pub waiting_folders: Vec<RecoveryIssue>,
     pub healthy_roots: Vec<i64>,
     pub healthy_root_dirs: Vec<PathBuf>,
     pub skip_boxpart_dirs: Vec<PathBuf>,
     pub unmounted_stale_fuse_roots: Vec<PathBuf>,
 }
 
-fn is_root_mount_missing(root: &SyncRoot, effective_path: &Path, mount_table: &MountTable) -> bool {
+pub(crate) fn is_root_mount_missing(
+    root: &SyncRoot,
+    effective_path: &Path,
+    mount_table: &MountTable,
+) -> bool {
     root.expected_mount_point.as_deref().is_some_and(|mp| {
         let mp_path = Path::new(mp);
         if mount_table.is_mounted(mp_path) {
@@ -2862,6 +3119,9 @@ fn is_root_mount_missing(root: &SyncRoot, effective_path: &Path, mount_table: &M
     })
 }
 
+/// The mounts to go by instead of those of this computer. Shared, because they change.
+pub type SharedMounts = Arc<Mutex<MountTable>>;
+
 /// Fast, zero-disk-I/O check inspecting only `mount_table` for enabled sync roots whose expected
 /// underlying mount point has disappeared (e.g., VeraCrypt or removable drive unmounted).
 pub fn detect_unmounted_roots(
@@ -2879,6 +3139,7 @@ pub fn detect_unmounted_roots(
                 root_id: root.id,
                 path: effective_path,
                 expected_mount_point: root.expected_mount_point.map(PathBuf::from),
+                other_drive: false,
             });
         }
     }
@@ -2924,6 +3185,9 @@ pub struct StartupReport {
     pub desktop_shortcut: AutostartAction,
     pub auth_health: AuthHealth,
     pub healthy_roots: Vec<i64>,
+    /// See [`RootValidationResult::waiting_folders`].
+    #[serde(default)]
+    pub waiting_folders: Vec<RecoveryIssue>,
     pub sweep: SweepReport,
 }
 
@@ -2931,6 +3195,15 @@ pub struct StartupReport {
 /// markers, autostart/application `.desktop` paths, optional Box auth health, and performs
 /// self-cleaning sweeps before sync workers start.
 pub struct StartupValidator;
+
+/// Returns the numbers of removed log lines and freed database pages.
+fn tidy_up_records(store: &StateStore) -> Result<(usize, i64), DbError> {
+    let pruned = store.prune_activity_log(ACTIVITY_LOG_MAX_ROWS)?;
+    store.prune_unconfirmed_transfers()?;
+    store.prune_unconfirmed_moves()?;
+    store.prune_withdrawn_uploads()?;
+    Ok((pruned, store.reclaim_space_for_startup()?))
+}
 
 impl StartupValidator {
     /// Lightweight validation of `machine_id`, sync-root mounts, device IDs, and
@@ -3002,6 +3275,7 @@ impl StartupValidator {
                     root_id: root.id,
                     path: effective_path,
                     expected_mount_point: root.expected_mount_point.map(PathBuf::from),
+                    other_drive: false,
                 });
                 continue;
             }
@@ -3037,8 +3311,44 @@ impl StartupValidator {
                 &effective_path,
                 Some(env.app_paths.root()),
             );
+            let on_disk_marker = matches!(marker_res, Ok((_, RootMarkerSource::OnDisk)));
+            let drive = if root.sync_mode == SyncMode::BackupUploadOnly && !on_disk_marker {
+                drive_identity(store, &root, &effective_path)?
+            } else {
+                DriveIdentity::Unknown
+            };
+            if drive == DriveIdentity::Other {
+                // Another drive in the same place, possibly under the same device number. Its files
+                // are not the ones backed up so far, so none of those counts as deleted.
+                issues.push(RecoveryIssue::SyncRootUnmounted {
+                    root_id: root.id,
+                    path: effective_path,
+                    expected_mount_point: root.expected_mount_point.map(PathBuf::from),
+                    other_drive: true,
+                });
+                continue;
+            }
             if dev_mismatch {
                 match marker_res {
+                    Ok((ref marker, _))
+                        if marker.uuid == root.root_marker_uuid
+                            && machine_id_matched
+                            && drive == DriveIdentity::Same =>
+                    {
+                        // Drives are numbered in the order they are found, which may differ after
+                        // every reboot.
+                        let (mount_point, device) =
+                            capture_mount_and_device(&env.mount_table, &effective_path)?;
+                        if let (Some(old), Some(new)) = (root.expected_device_id, device) {
+                            store.renumber_tracked_device(root.id, old, new)?;
+                        }
+                        store.update_sync_root_marker(
+                            root.id,
+                            &root.root_marker_uuid,
+                            mount_point.as_deref(),
+                            device,
+                        )?;
+                    }
                     Ok((ref marker, RootMarkerSource::OnDisk))
                         if marker.uuid == root.root_marker_uuid && machine_id_matched =>
                     {
@@ -3073,6 +3383,7 @@ impl StartupValidator {
                             root_id: root.id,
                             path: effective_path,
                             expected_mount_point: root.expected_mount_point.map(PathBuf::from),
+                            other_drive: false,
                         });
                         continue;
                     }
@@ -3080,7 +3391,15 @@ impl StartupValidator {
             }
 
             match marker_res {
-                Ok((marker, _)) if marker.uuid == root.root_marker_uuid => {
+                Ok((marker, source)) if marker.uuid == root.root_marker_uuid => {
+                    if source == RootMarkerSource::Detached && drive == DriveIdentity::Unknown {
+                        let key = root_volume_uuid_key(root.id);
+                        if let (None, Some(uuid)) =
+                            (store.get_meta(&key)?, volume_uuid(&effective_path))
+                        {
+                            store.set_meta(&key, &uuid)?;
+                        }
+                    }
                     healthy_roots.push(root.id);
                     if !matches!(
                         root.sync_mode,
@@ -3121,8 +3440,17 @@ impl StartupValidator {
             }
         }
 
+        // A failed drive or a deleted folder is no reason to leave the others without a backup.
+        let waiting_folders =
+            if !healthy_roots.is_empty() && issues.iter().all(concerns_a_single_folder) {
+                std::mem::take(&mut issues)
+            } else {
+                Vec::new()
+            };
+
         Ok(RootValidationResult {
             issues,
+            waiting_folders,
             healthy_roots,
             healthy_root_dirs,
             skip_boxpart_dirs,
@@ -3153,10 +3481,12 @@ impl StartupValidator {
                 db_integrity_ok = false;
                 issues.push(RecoveryIssue::DbIntegrityFailed(lines));
             }
-            Err(other) => {
+            Err(damage) if damage.is_damage() => {
                 db_integrity_ok = false;
-                issues.push(RecoveryIssue::DbIntegrityFailed(vec![other.to_string()]));
+                issues.push(RecoveryIssue::DbIntegrityFailed(vec![damage.to_string()]));
             }
+            // For example a lock or too little memory: the records are fine, and it is tried again.
+            Err(other) => return Err(other.into()),
         }
         if !db_integrity_ok {
             return Ok(StartupReport {
@@ -3168,6 +3498,7 @@ impl StartupValidator {
                 desktop_shortcut: AutostartAction::DisabledNoOp,
                 auth_health: AuthHealth::NotChecked,
                 healthy_roots: Vec::new(),
+                waiting_folders: Vec::new(),
                 sweep: SweepReport::default(),
             });
         }
@@ -3182,12 +3513,14 @@ impl StartupValidator {
                 desktop_shortcut: AutostartAction::DisabledNoOp,
                 auth_health: AuthHealth::NotChecked,
                 healthy_roots: Vec::new(),
+                waiting_folders: Vec::new(),
                 sweep: SweepReport::default(),
             });
         }
 
         let root_val = Self::validate_roots_and_machine(store, env)?;
         issues.extend(root_val.issues);
+        let waiting_folders = root_val.waiting_folders;
         let healthy_roots = root_val.healthy_roots;
         let healthy_root_dirs = root_val.healthy_root_dirs;
         let skip_boxpart_dirs = root_val.skip_boxpart_dirs;
@@ -3195,18 +3528,25 @@ impl StartupValidator {
 
         // 3. Opt-in autostart & desktop shortcut .desktop path self-heal
         // (strictly touches real_user_home ONLY when enabled == true)
-        let autostart = heal_autostart_entry_with_state_root(
+        // A home that cannot be written to is no reason not to sync.
+        let or_leave_as_is = |healed: io::Result<AutostartAction>| {
+            healed.unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "could not repair the start menu or autostart entry");
+                AutostartAction::DisabledNoOp
+            })
+        };
+        let autostart = or_leave_as_is(heal_autostart_entry_with_state_root(
             &env.real_user_home,
             store.autostart_enabled()?,
             env.current_exec.as_deref(),
             Some(env.app_paths.root()),
-        )?;
-        let desktop_shortcut = heal_desktop_shortcut_entry_with_state_root(
+        ));
+        let desktop_shortcut = or_leave_as_is(heal_desktop_shortcut_entry_with_state_root(
             &env.real_user_home,
             store.desktop_shortcut_enabled()?,
             env.current_exec.as_deref(),
             Some(env.app_paths.root()),
-        )?;
+        ));
         let _ = crate::badges::heal_file_manager_badges(
             Some(store),
             &env.app_paths,
@@ -3240,8 +3580,11 @@ impl StartupValidator {
         };
 
         // 5. Self-cleaning sweep
-        let pruned_activity_rows = store.prune_activity_log(ACTIVITY_LOG_MAX_ROWS)?;
-        let reclaimed_db_pages = store.reclaim_space_for_startup()?;
+        let (pruned_activity_rows, reclaimed_db_pages) =
+            tidy_up_records(store).unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "could not tidy up the records, maybe the disk is full");
+                (0, 0)
+            });
 
         let active_temp_paths: HashSet<PathBuf> = store
             .list_active_temp_paths(env.now)?
@@ -3347,6 +3690,7 @@ impl StartupValidator {
             desktop_shortcut,
             auth_health,
             healthy_roots,
+            waiting_folders,
             sweep: SweepReport {
                 pruned_activity_rows,
                 reclaimed_db_pages,
@@ -3597,6 +3941,75 @@ mod tests {
                 .unwrap();
         assert_eq!(relinked.local_path, relocated.to_string_lossy());
         assert_eq!(relinked.root_marker_uuid, existing_marker.uuid);
+    }
+
+    #[test]
+    fn test_lost_marker_forgets_only_files_that_are_not_as_recorded() {
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join("app.home"));
+        app_paths.ensure_dirs().unwrap();
+        let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+        let mounts = MountTable::from_mount_points(["/"]);
+        let dir = tmp.path().join("Box");
+        let mode = SyncMode::ActiveTwoWay;
+        let root = initialize_sync_root(&store, &mounts, "1", "Box", mode, &dir, None).unwrap();
+
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let record = |rel_path: &str, item_type: ItemType, sync_state: SyncState| {
+            let path = dir.join(rel_path);
+            if item_type == ItemType::File {
+                fs::write(&path, b"synced").unwrap();
+            }
+            let meta = fs::metadata(&path).unwrap();
+            store
+                .upsert_tracked_item(&TrackedItem {
+                    box_id: rel_path.to_string(),
+                    sync_root_id: root.id,
+                    parent_box_id: Some("1".to_string()),
+                    item_type,
+                    rel_path: rel_path.to_string(),
+                    name: rel_path.rsplit('/').next().unwrap().to_string(),
+                    size: 6,
+                    sha1: None,
+                    etag: Some("1".to_string()),
+                    remote_modified_at: None,
+                    local_mtime_ns: metadata_mtime_ns(&meta),
+                    local_dev: None,
+                    local_ino: None,
+                    sync_state,
+                    last_synced_at: None,
+                    updated_at: format_utc(Utc::now()),
+                    remote_name: None,
+                })
+                .unwrap();
+        };
+        record("sub", ItemType::Folder, SyncState::Synced);
+        for name in ["sub/same.txt", "sub/other.txt", "sub/gone.txt"] {
+            record(name, ItemType::File, SyncState::Synced);
+        }
+        record("asked.bin", ItemType::File, SyncState::ConflictPendingUser);
+        fs::write(dir.join("sub/other.txt"), b"another version").unwrap();
+        fs::write(dir.join("asked.bin"), b"another version").unwrap();
+        fs::remove_file(dir.join("sub/gone.txt")).unwrap();
+        store
+            .update_sync_root_last_full_scan(root.id, Utc::now())
+            .unwrap();
+
+        // With its marker in place it is the same folder, so the changes are the user's.
+        relink_or_recreate_root_marker(&store, &mounts, &app_paths, root.id, None).unwrap();
+        assert_eq!(store.count_tracked_items_for_root(root.id).unwrap(), 5);
+
+        fs::remove_file(dir.join(ROOT_MARKER_FILENAME)).unwrap();
+        relink_or_recreate_root_marker(&store, &mounts, &app_paths, root.id, None).unwrap();
+        let known: Vec<String> = store
+            .list_tracked_items_for_root(root.id)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.rel_path)
+            .collect();
+        assert_eq!(known, ["asked.bin", "sub", "sub/same.txt"]);
+        let root = store.get_sync_root(root.id).unwrap().unwrap();
+        assert!(root.last_full_scan_at.is_none());
     }
 
     #[test]
@@ -3980,7 +4393,7 @@ mod tests {
         fs::remove_file(missing_marker_dir.join(ROOT_MARKER_FILENAME)).unwrap();
 
         // Accept new machine: `r_ok` refreshes its device_id + tracked `(local_dev, local_ino)`,
-        // while `r_bad` stays untouched so StartupValidator still flags `RootMarkerMissingOrInvalid`.
+        // while `r_bad` stays untouched so StartupValidator still flags it and lets only it wait.
         store.set_machine_id("new-machine").unwrap();
         let refreshed = refresh_healthy_roots_for_new_machine(&store, &ext4_mounts).unwrap();
         assert_eq!(refreshed, 1);
@@ -4004,10 +4417,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(report.healthy_roots, vec![r_ok.id]);
+        assert_eq!(report.mode, StartupMode::Ready);
         assert!(matches!(
-            report.mode,
-            StartupMode::PausedNeedsRecovery(ref issues)
-                if matches!(issues.as_slice(), [RecoveryIssue::RootMarkerMissing { root_id, .. }] if *root_id == r_bad.id)
+            report.waiting_folders.as_slice(),
+            [RecoveryIssue::RootMarkerMissing { root_id, .. }] if *root_id == r_bad.id
         ));
 
         // Moving `r_ok` onto an exFAT mount clears `local_dev`/`local_ino` to `(None, None)`:

@@ -1,5 +1,6 @@
 use super::planner::{coalesce_rel_prefixes, normalize_local_rel_path, parent_rel_of};
 use super::*;
+use crate::platform::is_lack_of_resources;
 use crate::safe_namemap::{
     encode_safe_box_name, is_reserved_namemap_filename, IncompatibleNamePolicy,
 };
@@ -413,18 +414,20 @@ where
         if start_ignore.matches_builtin_or_db_exclusion_local(&norm_start) {
             return Ok(LocalScanOutput::default());
         }
+        let out_of_sight = LocalScanOutput {
+            unreadable_prefixes: missing_disks_around(base_ignore, &norm_start),
+            ..Default::default()
+        };
+        if is_on_missing_disk(base_ignore, &norm_start) {
+            return Ok(out_of_sight);
+        }
         let full_start = rel_path_to_local_path(root_dir, &norm_start);
         let meta = match fs::symlink_metadata(&full_start) {
             Ok(m) => m,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(LocalScanOutput::default());
+            Err(e) if means_nothing_is_there(&e) => {
+                return Ok(out_of_sight);
             }
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(e) if !is_lack_of_resources(&e) => {
                 unreadable_prefixes.push(norm_start);
                 return Ok(LocalScanOutput {
                     entries,
@@ -704,10 +707,6 @@ where
     } else {
         rel_path_to_local_path(root_dir, norm_dir)
     };
-
-    if !to_os_fs_path(&dir_path).exists() {
-        return Ok((parent_ignore, LocalScanOutput::default()));
-    }
 
     let (eff_ignore, mut batch) = read_and_filter_dir_children_with_boxignore_policy_lookup(
         &dir_path,
@@ -998,18 +997,20 @@ where
     if start_ignore.matches_builtin_or_db_exclusion_local(norm_start) {
         return Ok(SubtreeProbeResult::Small(LocalScanOutput::default()));
     }
+    let out_of_sight = LocalScanOutput {
+        unreadable_prefixes: missing_disks_around(&start_ignore, norm_start),
+        ..Default::default()
+    };
+    if is_on_missing_disk(&start_ignore, norm_start) {
+        return Ok(SubtreeProbeResult::Small(out_of_sight));
+    }
     let full_start = rel_path_to_local_path(root_dir, norm_start);
     let meta = match fs::symlink_metadata(to_os_fs_path(&full_start)) {
         Ok(m) => m,
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(SubtreeProbeResult::Small(LocalScanOutput::default()));
+        Err(e) if means_nothing_is_there(&e) => {
+            return Ok(SubtreeProbeResult::Small(out_of_sight));
         }
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+        Err(e) if !is_lack_of_resources(&e) => {
             return Ok(SubtreeProbeResult::Small(LocalScanOutput {
                 unreadable_prefixes: vec![norm_start.to_string()],
                 ..Default::default()
@@ -1095,6 +1096,25 @@ pub(super) struct FilteredDirBatch {
     pub(super) unreadable: Vec<String>,
 }
 
+/// The disks missing at, above or below `dir_rel`: their files cannot be seen now, so nothing may be
+/// concluded about them.
+fn missing_disks_around(ignore: &IgnoreFilter, dir_rel: &str) -> Vec<String> {
+    let is_root = dir_rel.is_empty();
+    ignore
+        .missing_disks
+        .iter()
+        .filter(|disk| {
+            is_root || is_same_or_below(dir_rel, disk) || is_same_or_below(disk, dir_rel)
+        })
+        .cloned()
+        .collect()
+}
+
+fn is_on_missing_disk(ignore: &IgnoreFilter, rel_path: &str) -> bool {
+    let mut missing = ignore.missing_disks.iter();
+    missing.any(|disk| is_same_or_below(rel_path, disk))
+}
+
 /// Reads and filters a directory's immediate children while loading any nested `.boxignore`
 /// **only** when `.boxignore` actually appears in the `read_dir` entries (eliminating 188K+
 /// redundant `openat(ENOENT)` syscalls on directories without a `.boxignore` file).
@@ -1110,15 +1130,22 @@ where
 {
     let dir_os_path = to_os_fs_path(dir_path);
     let is_root = dir_rel.is_empty();
+    let out_of_sight = FilteredDirBatch {
+        unreadable: missing_disks_around(&dir_ignore, dir_rel),
+        ..Default::default()
+    };
+    if is_on_missing_disk(&dir_ignore, dir_rel) {
+        return Ok((dir_ignore, out_of_sight));
+    }
     let read_dir = match fs::read_dir(&dir_os_path) {
         Ok(rd) => rd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok((dir_ignore, FilteredDirBatch::default()));
+            return Ok((dir_ignore, out_of_sight));
         }
         Err(e) if !is_root && e.kind() == io::ErrorKind::NotADirectory => {
-            return Ok((dir_ignore, FilteredDirBatch::default()));
+            return Ok((dir_ignore, out_of_sight));
         }
-        Err(e) if !is_root && e.kind() == io::ErrorKind::PermissionDenied => {
+        Err(e) if !is_root && !is_lack_of_resources(&e) => {
             return Ok((
                 dir_ignore,
                 FilteredDirBatch {
@@ -1130,7 +1157,7 @@ where
         Err(e) => return Err(ReconcileError::Io(e)),
     };
     let mut children = Vec::new();
-    let mut unreadable = Vec::new();
+    let mut unreadable = out_of_sight.unreadable;
     let mut saw_boxignore = false;
     for entry_res in read_dir {
         match entry_res {
@@ -1140,15 +1167,8 @@ where
                 }
                 children.push(entry);
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                continue;
-            }
-            Err(e) if !is_root && e.kind() == io::ErrorKind::PermissionDenied => {
+            // Also when the folder is just being deleted: what was read is not all of it.
+            Err(e) if !is_root && !is_lack_of_resources(&e) => {
                 unreadable.push(dir_rel.to_string());
                 break;
             }
@@ -1163,6 +1183,9 @@ where
     }
     let mut batch =
         filter_read_dir_entries_with_lookup_and_policy(children, dir_rel, &dir_ignore, policy)?;
+    batch
+        .kept
+        .retain(|(_, snap)| !is_on_missing_disk(&dir_ignore, &snap.rel_path));
     if !unreadable.is_empty() {
         unreadable.extend(batch.unreadable);
         batch.unreadable = unreadable;
@@ -1220,15 +1243,10 @@ fn inspect_raw_dir_child(
 
     let meta = match fs::symlink_metadata(to_os_fs_path(&full_path)) {
         Ok(m) => m,
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
+        Err(e) if means_nothing_is_there(&e) => {
             return Ok(None);
         }
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+        Err(e) if !is_lack_of_resources(&e) => {
             unreadable.push(rel_path);
             return Ok(None);
         }
@@ -1305,9 +1323,8 @@ where
 
     for child in children {
         let file_name_os = child.file_name();
-        let Some(name) = file_name_os.to_str().map(str::to_string) else {
-            continue;
-        };
+        let readable_name = file_name_os.to_str().is_some();
+        let name = file_name_os.to_string_lossy().into_owned();
         let rel_path = if dir_rel.is_empty() {
             name.clone()
         } else {
@@ -1320,8 +1337,13 @@ where
         }
         let full_path = child.path();
 
-        if let Err(invalid_reason) = validate_box_item_name(&name) {
-            if name_cfg.policy.is_safe_map() {
+        let problem = if readable_name {
+            validate_box_item_name(&name).err().map(|e| e.to_string())
+        } else {
+            Some("it is not valid UTF-8 text, please rename it".to_string())
+        };
+        if let Some(problem) = problem {
+            if readable_name && name_cfg.policy.is_safe_map() {
                 if let Some(raw_child) = inspect_raw_dir_child(
                     &child,
                     full_path,
@@ -1335,7 +1357,7 @@ where
                 }
                 continue;
             }
-            if name_cfg.preserve_tracked_invalid_names && is_tracked(&rel_path) {
+            if readable_name && name_cfg.preserve_tracked_invalid_names && is_tracked(&rel_path) {
                 if let Some(mut raw_child) = inspect_raw_dir_child(
                     &child,
                     full_path,
@@ -1376,7 +1398,7 @@ where
                 invalid_names.push(InvalidNameWarning {
                     skipped_rel_path: rel_path,
                     skipped_name: name,
-                    reason: invalid_reason.to_string(),
+                    reason: problem,
                     item_type: if ft.is_dir() {
                         ItemType::Folder
                     } else {
@@ -2420,7 +2442,8 @@ pub(crate) fn compute_sha1_hex_sync(path: &Path) -> io::Result<String> {
     })
 }
 
-pub(crate) fn compute_sha1_hex_cancellable<C, F>(
+/// Returns `None` when `is_cancelled` ends the read early.
+pub fn compute_sha1_hex_cancellable<C, F>(
     path: &Path,
     is_cancelled: C,
     mut on_bytes: F,

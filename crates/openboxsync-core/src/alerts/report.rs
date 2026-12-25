@@ -1476,6 +1476,7 @@ where
         None => build_transport(&cfg.transport)?,
     };
 
+    store.prove_writable()?;
     match transport.send_email(&msg).await {
         Ok(()) => {
             save_weekly_report_baseline(store, &new_baseline)?;

@@ -1,12 +1,13 @@
 use async_trait::async_trait;
 use chrono::NaiveDate;
 use openboxsync_core::auth::{AuthError, AuthProvider};
-use openboxsync_core::box_api::{BoxApiClient, BoxApiConfig};
+use openboxsync_core::box_api::{BoxApiClient, BoxApiConfig, BoxEntry};
 use openboxsync_core::db::{
     DirtyStagingState, HydrationSettings, StateStore, SyncMode, SyncRoot, UploadRejectionReason,
 };
 use openboxsync_core::hydration::{
     DirtyFlushOutcome, HydrationCacheManager, HydrationConfig, HydrationError, RemoteFileSpec,
+    UploadObserver,
 };
 use openboxsync_core::paths::AppPaths;
 use openboxsync_core::startup::{initialize_sync_root, move_sync_root_local_dir, MountTable};
@@ -1721,4 +1722,90 @@ async fn test_pin_file_offline_drops_migration_lock_during_download_and_cleans_c
         leftovers.is_empty(),
         "cancelled pin download must not leak temp files, found: {leftovers:?}"
     );
+}
+
+/// Writes down for each announcement of an upload whether the unsent copy was still there.
+struct UnsentCopySeen {
+    store: Arc<StateStore>,
+    root_id: i64,
+    seen: std::sync::Mutex<Vec<(&'static str, String, bool)>>,
+}
+
+impl UnsentCopySeen {
+    fn announced(&self, what: &'static str, rel_path: &str, entry: &BoxEntry) {
+        let unsent = self
+            .store
+            .get_dirty_staging_by_rel_path(self.root_id, rel_path)
+            .unwrap();
+        let there = unsent.is_some_and(|row| fs::exists(row.staging_path).unwrap());
+        self.seen
+            .lock()
+            .unwrap()
+            .push((what, entry.id.clone(), there));
+    }
+}
+
+#[async_trait]
+impl UploadObserver for UnsentCopySeen {
+    async fn uploaded(&self, rel_path: &str, entry: &BoxEntry) {
+        self.announced("uploaded", rel_path, entry);
+    }
+
+    async fn upload_settled(&self, rel_path: &str, entry: &BoxEntry) {
+        self.announced("settled", rel_path, entry);
+    }
+
+    async fn hide_withdrawn(&self, entry: &BoxEntry) -> bool {
+        self.announced("withdrawn", &entry.name, entry);
+        true
+    }
+}
+
+#[tokio::test]
+async fn test_an_upload_is_announced_before_the_unsent_copy_goes_away() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "entries": [{
+                "id": "f-new", "type": "file", "name": "new.txt", "etag": "1", "size": 5,
+                "sha1": sha1_hex(b"first"), "parent": { "id": "1000", "type": "folder" },
+            }]
+        })))
+        .mount(&server)
+        .await;
+    let tmp = TempDir::new().unwrap();
+    let (app_paths, store, root, _) = setup_env(&tmp);
+    let config = HydrationConfig::default();
+    let mgr =
+        HydrationCacheManager::open(app_paths, Arc::clone(&store), make_client(&server), config)
+            .unwrap();
+    let observer = Arc::new(UnsentCopySeen {
+        store,
+        root_id: root.id,
+        seen: std::sync::Mutex::default(),
+    });
+    let listening: std::sync::Weak<UnsentCopySeen> = Arc::downgrade(&observer);
+    mgr.observe_uploads(root.id, listening);
+
+    let none_yet = mgr.open_writable_unsent(root.id, "new.txt", false).await;
+    assert!(none_yet.unwrap().is_none());
+    let new = mgr
+        .open_writable_new(root.id, &root.box_folder_id, "new.txt", true)
+        .await
+        .unwrap();
+    new.write_at(0, b"first").unwrap();
+    new.sync_and_close().unwrap();
+    let unsent = mgr.open_writable_unsent(root.id, "new.txt", false).await;
+    unsent.unwrap().unwrap().sync_and_close().unwrap();
+    mgr.flush_dirty_file(root.id, "new.txt").await.unwrap();
+
+    let id = "f-new".to_string();
+    let seen = observer.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        [("uploaded", id.clone(), true), ("settled", id, false)]
+    );
+    let none_left = mgr.open_writable_unsent(root.id, "new.txt", false).await;
+    assert!(none_left.unwrap().is_none());
 }

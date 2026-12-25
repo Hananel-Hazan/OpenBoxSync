@@ -1,5 +1,6 @@
 use super::lifecycle::compute_active_phase;
 use super::*;
+use openboxsync_core::startup::{concerns_a_single_folder, recovery_issue_root_ids};
 use std::collections::HashSet;
 
 impl DaemonController {
@@ -225,10 +226,10 @@ impl DaemonController {
             self.executor.resume();
             self.ensure_active_roots_watched_if_missing().await;
             let _ = self.sync_online_only_mounts().await;
-            self.ops.wake();
             self.pacing_wake.notify_one();
-        } else if !globally_paused {
-            // Unpaused a previously-isolated root while sibling roots were already syncing.
+        }
+        if !globally_paused {
+            self.queue_owed_comparisons().await;
             self.ops.wake();
         }
         self.reconcile_alert_incidents().await;
@@ -236,12 +237,14 @@ impl DaemonController {
         Some(cleared_reasons.join("; "))
     }
 
-    pub(super) async fn record_sync_error(&self, err_msg: String) {
+    /// Shows why the last sync did not finish. Syncing goes on and tries again by itself, so this
+    /// is not [`DaemonPhase::Error`], which means that it stopped until a person decides.
+    pub(super) async fn record_sync_error(&self, failure: &WorkFailure) {
         {
             let mut st = self.state.lock().await;
-            st.last_error = Some(err_msg);
-            if !st.paused && st.recovery_issues.is_empty() {
-                st.phase = DaemonPhase::Error;
+            st.last_error = Some(failure.for_display());
+            if !st.paused && st.recovery_issues.is_empty() && st.phase == DaemonPhase::Syncing {
+                st.phase = DaemonPhase::Idle;
             }
         }
         self.refresh_tray().await;
@@ -268,7 +271,7 @@ impl DaemonController {
                     || read_only_restored > 0
                 {
                     let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.suppress_root(root_id, Duration::from_secs(2));
+                    guard.expect_echoes(root_id, Duration::from_secs(2));
                 }
                 if read_only_restored > 0 {
                     self.notify_new_move_rejections().await;
@@ -559,7 +562,11 @@ impl DaemonController {
             (
                 st.phase,
                 st.auth_health.clone(),
-                st.recovery_issues.clone(),
+                if st.recovery_issues.is_empty() {
+                    self.waiting_folders()
+                } else {
+                    st.recovery_issues.clone()
+                },
                 st.last_error.clone(),
             )
         };
@@ -596,12 +603,17 @@ impl DaemonController {
     /// Checks backup/clone SLA overdue thresholds across enabled roots (called periodically).
     pub(super) async fn check_backup_sla_overdue(&self) {
         let store = Arc::clone(&self.store);
+        // Reported as a missing drive.
+        let waiting = self.waiting_folder_ids();
         let low_freq_secs = (self.low_freq_scan_interval_ms.load(Ordering::Relaxed) / 1000).max(60);
         let active_op_label = self.ops.status_snapshot().0.map(|o| o.label);
         let system_mode = self.system_mode;
         let changed = tokio::task::spawn_blocking(move || {
-            reconcile_backup_sla_overdue_sync(
+            let mut roots = store.list_sync_roots().unwrap_or_default();
+            roots.retain(|root| !waiting.contains(&root.id));
+            reconcile_backup_sla_overdue_with_roots(
                 &store,
+                &roots,
                 low_freq_secs,
                 active_op_label.as_deref(),
                 system_mode,
@@ -619,6 +631,29 @@ impl DaemonController {
         self.next_weekly_report_check_epoch
             .store(0, Ordering::Relaxed);
         self.wake_alert_dispatcher();
+    }
+
+    /// Mails the user when the program's own records cannot be written any more.
+    pub(super) async fn check_own_records(&self) {
+        let now = Utc::now();
+        let mut watch = self.own_records_watch.lock().await;
+        if !watch.is_due(now) {
+            return;
+        }
+        let paths = self.paths.clone();
+        let config =
+            tokio::task::spawn_blocking(move || load_alert_email_config(&paths).ok().flatten())
+                .await
+                .ok()
+                .flatten();
+        let host = local_hostname_label();
+        let transport = self.alert_transport_override.clone();
+        let outcome = watch
+            .check(&self.store, config, &host, self.system_mode, transport, now)
+            .await;
+        if let Err(err) = outcome {
+            tracing::warn!(error = %err.friendly_summary(), "alert email was not sent");
+        }
     }
 
     /// Runs one alert email + weekly backup report dispatch cycle. Fast-paths with `0` SQLite
@@ -680,7 +715,7 @@ impl DaemonController {
                         Err(err) => {
                             tracing::warn!(
                                 error = %err.friendly_summary(),
-                                "failed to initialize alert email transport"
+                                "alert email was not sent"
                             );
                         }
                     }
@@ -881,16 +916,31 @@ fn reconcile_alert_incidents_sync_with_holds(
     // 2. WaitingForDrive vs PausedNeedsRecovery
     let drive_key = AlertIncidentKind::WaitingForDrive.global_key();
     let rec_key = AlertIncidentKind::PausedNeedsRecovery.global_key();
-    if phase == DaemonPhase::WaitingForDrive {
-        let detail = format!(
-            "Waiting for disconnected/unmounted drive ({} issue(s)). Syncing will resume automatically once mounted.",
-            recovery_issues.len().max(1)
-        );
+    let only_some_wait = !matches!(
+        phase,
+        DaemonPhase::WaitingForDrive | DaemonPhase::PausedNeedsRecovery
+    ) && !recovery_issues.is_empty()
+        && recovery_issues.iter().all(concerns_a_single_folder);
+    if phase == DaemonPhase::WaitingForDrive || only_some_wait {
+        let detail = if only_some_wait {
+            tell_about_waiting(recovery_issues).text
+        } else if is_other_drive_connected(recovery_issues) {
+            "Another drive is connected in place of the one that was backed up. Nothing was changed on Box. Connect the old drive, or relink the folder to go on with the new one.".to_string()
+        } else {
+            format!(
+                "Waiting for disconnected/unmounted drive ({} issue(s)). Syncing will resume automatically once mounted.",
+                recovery_issues.len().max(1)
+            )
+        };
         let update = AlertIncidentUpdate::new(
             drive_key,
             AlertIncidentKind::WaitingForDrive,
             None,
-            "One or more sync folders are waiting for a missing or unmounted drive",
+            if only_some_wait {
+                "Some folders are not synced for now; the others are synced as usual"
+            } else {
+                "One or more sync folders are waiting for a missing or unmounted drive"
+            },
             detail,
         );
         if store.upsert_open_alert_incident(&update, now).is_ok() {
@@ -1252,9 +1302,12 @@ fn reconcile_alert_incidents_sync_with_holds(
         touched = true;
     }
 
+    let waiting = recovery_issue_root_ids(recovery_issues);
+    let mut connected = roots;
+    connected.retain(|root| !waiting.contains(&root.id));
     if reconcile_backup_sla_overdue_with_roots(
         store,
-        &roots,
+        &connected,
         low_freq_scan_interval_secs,
         active_op_label,
         system_mode,
@@ -1272,6 +1325,7 @@ fn parse_rfc3339_utc(ts: &str) -> Option<chrono::DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
+#[cfg(test)]
 fn reconcile_backup_sla_overdue_sync(
     store: &StateStore,
     low_freq_scan_interval_secs: u64,
@@ -1367,7 +1421,7 @@ fn reconcile_backup_sla_overdue_with_roots(
         // Don't falsely mark a queued sibling root overdue while another enabled backup root on
         // the same host is actively running or advancing its multi-day checkpoint.
         let queued_for_scan = store
-            .has_pending_operation_with_dedup_key(&format!("low_freq_scan:root={}", root.id))
+            .has_pending_operation_with_dedup_key(&crate::ops::low_freq_scan_key(root.id))
             .unwrap_or(false);
         let sibling_backup_busy = busy_backup_root_ids.iter().any(|&other| other != root.id);
         if queued_for_scan && sibling_backup_busy {

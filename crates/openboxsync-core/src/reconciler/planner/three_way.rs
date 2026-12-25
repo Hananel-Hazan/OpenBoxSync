@@ -2,13 +2,13 @@ use super::folder_moves::{detect_local_folder_subtree_moves, FolderMoveDetectPar
 use super::{circuit_breaker_folder_group_key, coalesce_rel_prefixes};
 use crate::reconciler::*;
 
-/// Computes a pure 3-way reconciliation plan between SQLite `baseline`, optional `local` disk snapshot,
+/// Computes a pure 3-way reconciliation plan between SQLite `baseline`, `local_entries` on disk,
 /// and `remote` Box snapshot. Enforces move detection, `<500 MB` vs `>=500 MB` conflict handling,
 /// and the `>50` local delete circuit breaker.
 pub fn reconcile_three_way<F>(
     sync_root_id: i64,
     baseline: &[TrackedItem],
-    local: Option<&[LocalSnapshotEntry]>,
+    local_entries: &[LocalSnapshotEntry],
     remote: &[RemoteSnapshotEntry],
     policy: &ReconcilePolicy,
     local_sha1_lookup: F,
@@ -19,7 +19,7 @@ where
     reconcile_three_way_with_inode_policy(
         sync_root_id,
         baseline,
-        local,
+        local_entries,
         remote,
         policy,
         true,
@@ -159,35 +159,15 @@ where
                 local: Box::new(l.clone()),
             });
         } else if r.item_type == ItemType::File && l.item_type == ItemType::File {
-            let same_content = r.size == l.size
-                && r.sha1.as_deref().is_some_and(|rs| {
-                    self.get_local_sha1(l)
-                        .as_deref()
-                        .is_some_and(|ls| ls.eq_ignore_ascii_case(rs))
-                });
+            let same_content = has_same_content(r, l, &mut |l| self.get_local_sha1(l));
             if same_content {
                 self.actions.push(SyncAction::AdoptExisting {
                     remote: Box::new(r.clone()),
                     local: Box::new(l.clone()),
                 });
-            } else if l.size.max(r.size) >= self.policy.large_conflict_threshold_bytes {
-                self.actions.push(SyncAction::FlagLargeConflict {
-                    box_id: r.box_id.clone(),
-                    rel_path: l.rel_path.clone(),
-                    remote: Box::new(r.clone()),
-                    local_size: l.size,
-                });
             } else {
-                self.actions.push(SyncAction::ResolveSmallConflict {
-                    box_id: r.box_id.clone(),
-                    rel_path: l.rel_path.clone(),
-                    conflict_rel_path: format_conflict_rel_path(
-                        &l.rel_path,
-                        self.today,
-                        &self.policy.hostname,
-                    ),
-                    remote: Box::new(r.clone()),
-                });
+                self.actions
+                    .push(conflict_action(r, l, self.policy, self.today));
             }
         } else {
             self.actions.push(SyncAction::FlagLargeConflict {
@@ -250,10 +230,7 @@ where
                         .get_or_insert_with(|| SortedLocalView::from_entries(self.local_entries));
                     view.has_non_moved_children(&b.rel_path, &moved_baseline_rels)
                 };
-                if l_occ.item_type == b.item_type
-                    && !folder_has_non_moved_children
-                    && (b.item_type != ItemType::File || !self.is_local_dirty(b, l_occ))
-                {
+                if l_occ.item_type == b.item_type && !folder_has_non_moved_children {
                     clean_move_edges.push((b.rel_path.as_str(), r.rel_path.as_str()));
                 }
             }
@@ -351,37 +328,33 @@ where
             } else if let Some(l_old) = l_old {
                 self.handled_local_rels.insert(b.rel_path.clone());
                 if l_old.item_type == b.item_type {
-                    let l_dirty = self.is_local_dirty(b, l_old);
-                    let r_dirty = remote_changed(b, r);
-                    if l_dirty && b.item_type == ItemType::File {
-                        let size_max = l_old.size.max(r.size);
-                        if size_max >= self.policy.large_conflict_threshold_bytes {
-                            self.actions.push(SyncAction::FlagLargeConflict {
-                                box_id: b.box_id.clone(),
-                                rel_path: b.rel_path.clone(),
-                                remote: Box::new(r.clone()),
-                                local_size: l_old.size,
-                            });
+                    // The file follows its new name on Box first. An edit made here then goes on
+                    // from there, as if the name had never changed.
+                    let r_dirty = r.item_type == ItemType::File && remote_changed(b, r);
+                    let l_edited = self.is_local_dirty(b, l_old)
+                        && !has_same_content(r, l_old, &mut |l| self.get_local_sha1(l));
+                    self.actions.push(SyncAction::LocalMoveRename {
+                        box_id: b.box_id.clone(),
+                        from_rel_path: b.rel_path.clone(),
+                        to_rel_path: r.rel_path.clone(),
+                        item_type: r.item_type,
+                        remote: Box::new(r.clone()),
+                        also_download: r_dirty && !l_edited,
+                    });
+                    if l_edited {
+                        let l_moved = LocalSnapshotEntry {
+                            rel_path: r.rel_path.clone(),
+                            name: r.name.clone(),
+                            ..l_old.clone()
+                        };
+                        self.actions.push(if r_dirty {
+                            conflict_action(r, &l_moved, self.policy, self.today)
                         } else {
-                            self.actions.push(SyncAction::ResolveSmallConflict {
+                            SyncAction::UploadFileVersion {
                                 box_id: b.box_id.clone(),
-                                rel_path: b.rel_path.clone(),
-                                conflict_rel_path: format_conflict_rel_path(
-                                    &b.rel_path,
-                                    self.today,
-                                    &self.policy.hostname,
-                                ),
-                                remote: Box::new(r.clone()),
-                            });
-                        }
-                    } else {
-                        self.actions.push(SyncAction::LocalMoveRename {
-                            box_id: b.box_id.clone(),
-                            from_rel_path: b.rel_path.clone(),
-                            to_rel_path: r.rel_path.clone(),
-                            item_type: r.item_type,
-                            remote: Box::new(r.clone()),
-                            also_download: r.item_type == ItemType::File && r_dirty,
+                                etag: r.etag.clone(),
+                                local: Box::new(l_moved),
+                            }
                         });
                     }
                 } else {
@@ -910,7 +883,15 @@ where
                     let l_dirty = self.is_local_dirty(b, l);
                     let r_dirty = remote_changed(b, r);
                     match (l_dirty, r_dirty) {
-                        (false, false) => {}
+                        (false, false) => {
+                            // Something beside the content changed on Box: only the record is old.
+                            if is_newer_revision(b, r) && b.remote_name.is_none() {
+                                self.actions.push(SyncAction::AdoptExisting {
+                                    remote: Box::new(r.clone()),
+                                    local: Box::new(l.clone()),
+                                });
+                            }
+                        }
                         (true, false) => {
                             self.actions.push(SyncAction::UploadFileVersion {
                                 box_id: b.box_id.clone(),
@@ -924,26 +905,17 @@ where
                             });
                         }
                         (true, true) => {
-                            let size_max = l.size.max(r.size);
-                            if size_max >= self.policy.large_conflict_threshold_bytes {
-                                self.actions.push(SyncAction::FlagLargeConflict {
-                                    box_id: b.box_id.clone(),
-                                    rel_path: l.rel_path.clone(),
-                                    remote: Box::new(r.clone()),
-                                    local_size: l.size,
+                            let same_content =
+                                has_same_content(r, l, &mut |l| self.get_local_sha1(l));
+                            self.actions
+                                .push(if same_content && b.remote_name.is_none() {
+                                    SyncAction::AdoptExisting {
+                                        remote: Box::new(r.clone()),
+                                        local: Box::new(l.clone()),
+                                    }
+                                } else {
+                                    conflict_action(r, l, self.policy, self.today)
                                 });
-                            } else {
-                                self.actions.push(SyncAction::ResolveSmallConflict {
-                                    box_id: b.box_id.clone(),
-                                    rel_path: l.rel_path.clone(),
-                                    conflict_rel_path: format_conflict_rel_path(
-                                        &l.rel_path,
-                                        self.today,
-                                        &self.policy.hostname,
-                                    ),
-                                    remote: Box::new(r.clone()),
-                                });
-                            }
                         }
                     }
                 }
@@ -1082,66 +1054,13 @@ where
     }
 }
 
-fn plan_remote_only_pass(
-    baseline: &[TrackedItem],
-    remote: &[RemoteSnapshotEntry],
-    base_by_box_id: &HashMap<&str, &TrackedItem>,
-    remote_by_box_id: &HashMap<&str, &RemoteSnapshotEntry>,
-) -> ReconcileOutcome {
-    let mut actions = Vec::new();
-    for b in baseline {
-        if b.sync_state == SyncState::ConflictPendingUser {
-            continue;
-        }
-        match remote_by_box_id.get(b.box_id.as_str()) {
-            None => {
-                actions.push(SyncAction::DeleteLocal {
-                    box_id: b.box_id.clone(),
-                    rel_path: b.rel_path.clone(),
-                    item_type: b.item_type,
-                });
-            }
-            Some(r) => {
-                if r.rel_path != b.rel_path {
-                    let also_download = r.item_type == ItemType::File && remote_changed(b, r);
-                    actions.push(SyncAction::LocalMoveRename {
-                        box_id: b.box_id.clone(),
-                        from_rel_path: b.rel_path.clone(),
-                        to_rel_path: r.rel_path.clone(),
-                        item_type: r.item_type,
-                        remote: Box::new((*r).clone()),
-                        also_download,
-                    });
-                } else if r.item_type == ItemType::File && remote_changed(b, r) {
-                    actions.push(SyncAction::DownloadFile {
-                        remote: Box::new((*r).clone()),
-                    });
-                }
-            }
-        }
-    }
-    for r in remote {
-        if !base_by_box_id.contains_key(r.box_id.as_str()) {
-            match r.item_type {
-                ItemType::Folder => actions.push(SyncAction::CreateLocalFolder {
-                    remote: Box::new(r.clone()),
-                }),
-                ItemType::File => actions.push(SyncAction::DownloadFile {
-                    remote: Box::new(r.clone()),
-                }),
-            }
-        }
-    }
-    ReconcileOutcome::Planned { actions }
-}
-
 /// Pure 3-way reconciliation variant allowing callers to disable `(dev, ino)` move inference
 /// (`trust_posix_inodes = false`) on non-POSIX-inode filesystems (`exFAT`, `NTFS`, `FUSE`, `CIFS`),
 /// where synthetic inode numbers may change or be recycled across files.
 pub fn reconcile_three_way_with_inode_policy<F>(
     sync_root_id: i64,
     baseline: &[TrackedItem],
-    local: Option<&[LocalSnapshotEntry]>,
+    local_entries: &[LocalSnapshotEntry],
     remote: &[RemoteSnapshotEntry],
     policy: &ReconcilePolicy,
     trust_posix_inodes: bool,
@@ -1154,11 +1073,6 @@ where
         baseline.iter().map(|b| (b.box_id.as_str(), b)).collect();
     let remote_by_box_id: HashMap<&str, &RemoteSnapshotEntry> =
         remote.iter().map(|r| (r.box_id.as_str(), r)).collect();
-
-    // Remote-only pass (used by LowFreqClone outside its 24h local scan).
-    let Some(local_entries) = local else {
-        return plan_remote_only_pass(baseline, remote, &base_by_box_id, &remote_by_box_id);
-    };
 
     let base_by_rel: HashMap<&str, &TrackedItem> =
         baseline.iter().map(|b| (b.rel_path.as_str(), b)).collect();
@@ -1226,27 +1140,6 @@ pub(in crate::reconciler) fn emit_local_move_actions<F>(
 ) where
     F: FnMut(&LocalSnapshotEntry) -> Option<String>,
 {
-    let l_dirty = is_local_dirty(b, l, get_local_sha1);
-    let r_dirty = remote_changed(b, r);
-    if l_dirty && r_dirty && b.item_type == ItemType::File {
-        if l.size.max(r.size) >= policy.large_conflict_threshold_bytes {
-            actions.push(SyncAction::FlagLargeConflict {
-                box_id: b.box_id.clone(),
-                rel_path: l.rel_path.clone(),
-                remote: Box::new(r.clone()),
-                local_size: l.size,
-            });
-        } else {
-            actions.push(SyncAction::ResolveSmallConflict {
-                box_id: b.box_id.clone(),
-                rel_path: l.rel_path.clone(),
-                conflict_rel_path: format_conflict_rel_path(&l.rel_path, today, &policy.hostname),
-                remote: Box::new(r.clone()),
-            });
-        }
-        return;
-    }
-
     actions.push(SyncAction::RemoteMoveRename {
         box_id: b.box_id.clone(),
         from_rel_path: b.rel_path.clone(),
@@ -1255,14 +1148,70 @@ pub(in crate::reconciler) fn emit_local_move_actions<F>(
         item_type: b.item_type,
         etag: r.etag.clone(),
     });
+    if b.item_type != ItemType::File {
+        return;
+    }
 
-    if l_dirty && b.item_type == ItemType::File {
-        actions.push(SyncAction::UploadFileVersion {
+    // Content goes its own way under the new name, as if the name had never changed.
+    let r_moved = || RemoteSnapshotEntry {
+        rel_path: l.rel_path.clone(),
+        name: l.name.clone(),
+        parent_box_id: None,
+        ..r.clone()
+    };
+    let l_edited = is_local_dirty(b, l, get_local_sha1) && !has_same_content(r, l, get_local_sha1);
+    match (l_edited, remote_changed(b, r)) {
+        (false, false) => {}
+        (true, false) => actions.push(SyncAction::UploadFileVersion {
             box_id: b.box_id.clone(),
             etag: r.etag.clone(),
             local: Box::new(l.clone()),
-        });
+        }),
+        (false, true) => actions.push(SyncAction::DownloadFile {
+            remote: Box::new(r_moved()),
+        }),
+        (true, true) => actions.push(conflict_action(&r_moved(), l, policy, today)),
     }
+}
+
+/// Both sides have a new content for the file at `l.rel_path`.
+fn conflict_action(
+    r: &RemoteSnapshotEntry,
+    l: &LocalSnapshotEntry,
+    policy: &ReconcilePolicy,
+    today: NaiveDate,
+) -> SyncAction {
+    if l.size.max(r.size) >= policy.large_conflict_threshold_bytes {
+        SyncAction::FlagLargeConflict {
+            box_id: r.box_id.clone(),
+            rel_path: l.rel_path.clone(),
+            remote: Box::new(r.clone()),
+            local_size: l.size,
+        }
+    } else {
+        SyncAction::ResolveSmallConflict {
+            box_id: r.box_id.clone(),
+            rel_path: l.rel_path.clone(),
+            conflict_rel_path: format_conflict_rel_path(&l.rel_path, today, &policy.hostname),
+            remote: Box::new(r.clone()),
+        }
+    }
+}
+
+fn has_same_content<F>(
+    r: &RemoteSnapshotEntry,
+    l: &LocalSnapshotEntry,
+    get_local_sha1: &mut F,
+) -> bool
+where
+    F: FnMut(&LocalSnapshotEntry) -> Option<String>,
+{
+    r.item_type == ItemType::File
+        && l.item_type == ItemType::File
+        && r.size == l.size
+        && r.sha1
+            .as_deref()
+            .is_some_and(|rs| get_local_sha1(l).is_some_and(|ls| ls.eq_ignore_ascii_case(rs)))
 }
 
 pub(in crate::reconciler) fn is_local_dirty<F>(
@@ -1288,6 +1237,8 @@ where
     true
 }
 
+/// Whether Box has another content than the last synced one. The etag also changes with a rename, a
+/// description or a shared link, so it decides only where a checksum is missing.
 pub(in crate::reconciler) fn remote_changed(b: &TrackedItem, r: &RemoteSnapshotEntry) -> bool {
     if b.item_type == ItemType::Folder {
         return b.rel_path != r.rel_path;
@@ -1295,17 +1246,15 @@ pub(in crate::reconciler) fn remote_changed(b: &TrackedItem, r: &RemoteSnapshotE
     if b.size != r.size as i64 {
         return true;
     }
-    if let (Some(be), Some(re)) = (b.etag.as_deref(), r.etag.as_deref()) {
-        if be != re {
-            return true;
-        }
+    match (b.sha1.as_deref(), r.sha1.as_deref()) {
+        (Some(bs), Some(rs)) => !bs.eq_ignore_ascii_case(rs),
+        _ => is_newer_revision(b, r),
     }
-    if let (Some(bs), Some(rs)) = (b.sha1.as_deref(), r.sha1.as_deref()) {
-        if !bs.eq_ignore_ascii_case(rs) {
-            return true;
-        }
-    }
-    false
+}
+
+/// Whether Box gave the item a new etag since the last sync.
+fn is_newer_revision(b: &TrackedItem, r: &RemoteSnapshotEntry) -> bool {
+    matches!((b.etag.as_deref(), r.etag.as_deref()), (Some(be), Some(re)) if be != re)
 }
 
 #[cfg(test)]

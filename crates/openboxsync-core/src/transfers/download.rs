@@ -1,6 +1,7 @@
 use crate::box_api::{BandwidthLimiter, BoxApiClient, BoxApiError};
 use crate::db::{
     format_utc, ActivityLevel, NewActivityEntry, StateStore, TransferDirection, TransferSession,
+    UnconfirmedTransfer,
 };
 use crate::platform::{file_identity_for_path, rename_with_lock_retry, to_os_fs_path};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -9,14 +10,15 @@ use reqwest::StatusCode;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 
 use super::pool::format_human_bytes;
 use super::small::compute_file_sha1;
 use super::{
-    DownloadOutcome, DownloadRequest, FastSha1, TransferError, ACTIVITY_CATEGORY_FILE_DOWNLOADED,
-    DEFAULT_HASH_BUFFER_BYTES,
+    keep_under_second_name, DownloadOutcome, DownloadRequest, FastSha1, ReplacePolicy,
+    SyncedVersions, TransferError, ACTIVITY_CATEGORY_FILE_DOWNLOADED, DEFAULT_HASH_BUFFER_BYTES,
 };
 
 /// Computes the sibling `.boxpart` temporary path in the target file's parent directory
@@ -42,7 +44,8 @@ pub fn boxpart_path_for(target_path: &Path) -> PathBuf {
 }
 
 /// Streams a Box file download into `<target>.boxpart` with HTTP `Range` + `If-Range` resume,
-/// verifies SHA-1 and size, and atomically `rename()`s into `target_path`.
+/// verifies SHA-1 and size, and atomically `rename()`s into `target_path`. What stands there is
+/// checked against `req.replace` before the download starts and again right before the rename.
 pub async fn download_file_resumable(
     client: &BoxApiClient,
     store: &StateStore,
@@ -54,6 +57,20 @@ pub async fn download_file_resumable(
             tokio::fs::create_dir_all(parent).await?;
         }
     }
+    let mut replaceable =
+        SyncedVersions::load(store, req.sync_root_id, req.rel_path, req.box_file_id)?;
+    if let (Some(size), Some(sha1)) = (req.expected_size, req.expected_sha1) {
+        replaceable.add_content(size, sha1);
+    }
+    let replace = req.replace.clone();
+    let must_keep_edit = {
+        let (path, rel_path) = (target_os_path.clone(), req.rel_path.to_string());
+        let (replaceable, policy) = (Arc::new(replaceable), replace.clone());
+        move || replaceable.must_keep_edit(&path, &rel_path, &policy)
+    };
+    tokio::task::spawn_blocking(must_keep_edit.clone())
+        .await
+        .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
 
     let boxpart_path = to_os_fs_path(&boxpart_path_for(req.target_path));
 
@@ -76,14 +93,163 @@ pub async fn download_file_resumable(
         updated_at: now_str,
     })?;
 
+    if req.expected_sha1.is_none() {
+        // Nobody could tell whether a part that was left here belongs to this version.
+        let _ = tokio::fs::remove_file(&boxpart_path).await;
+    }
+    let mut part = download_to_part(client, req, &boxpart_path).await?;
+    if part.resumed_from_bytes > 0 && part.check_against(req).is_err() {
+        // It was begun with an earlier version of the file, before the program was stopped.
+        let _ = tokio::fs::remove_file(&boxpart_path).await;
+        part = download_to_part(client, req, &boxpart_path).await?;
+    }
+    if let Err(err) = part.check_against(req) {
+        let _ = tokio::fs::remove_file(&boxpart_path).await;
+        let _ = store.delete_transfer_session(&session_id);
+        return Err(err);
+    }
+    let DownloadedPart {
+        sha1_hex: actual_sha1_hex,
+        size: actual_size,
+        resumed_from_bytes,
+    } = part;
+
+    let parsed_remote_mtime = if let Some(raw_ts) = req.content_modified_at {
+        let parsed = parse_rfc3339_to_system_time(raw_ts);
+        if parsed.is_none() {
+            tracing::warn!(
+                rel_path = req.rel_path,
+                timestamp = raw_ts,
+                "failed to parse remote content_modified_at RFC3339 timestamp"
+            );
+        }
+        parsed.map(|ts| (ts, raw_ts.to_string()))
+    } else {
+        None
+    };
+
+    let src_for_mtime = boxpart_path.clone();
+    let (mtime_ns, dev, ino) = tokio::task::spawn_blocking(move || {
+        if let Some((remote_mtime, raw_ts)) = parsed_remote_mtime {
+            if let Err(err) = fs::OpenOptions::new()
+                .write(true)
+                .open(&src_for_mtime)
+                .and_then(|f| f.set_modified(remote_mtime))
+            {
+                tracing::warn!(
+                    path = %src_for_mtime.display(),
+                    timestamp = %raw_ts,
+                    error = %err,
+                    "failed to apply remote content_modified_at mtime before rename"
+                );
+            }
+        }
+        mtime_and_identity(&src_for_mtime)
+    })
+    .await
+    .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
+
+    let unconfirmed = UnconfirmedTransfer {
+        direction: TransferDirection::Download,
+        sync_root_id: req.sync_root_id,
+        rel_path: req.rel_path.to_string(),
+        sha1: actual_sha1_hex.clone(),
+        box_id: Some(req.box_file_id.to_string()),
+        parent_box_id: None,
+        etag: req.expected_etag.map(str::to_string),
+        remote_modified_at: req.content_modified_at.map(str::to_string),
+        size: actual_size,
+        local_mtime_ns: mtime_ns,
+        local_dev: dev,
+        local_ino: ino,
+        noted_at: Utc::now(),
+    };
+    store.note_unconfirmed_transfer(&unconfirmed)?;
+    let placed = tokio::task::spawn_blocking(move || {
+        let kept_edit = must_keep_edit()?;
+        if let (true, ReplacePolicy::KeepEditAs(copy)) = (kept_edit, &replace) {
+            keep_under_second_name(&target_os_path, copy)?;
+        }
+        rename_with_lock_retry(&boxpart_path, &target_os_path)?;
+        let (mtime_ns, dev, ino) = mtime_and_identity(&target_os_path)?;
+        Ok((mtime_ns, dev, ino, kept_edit))
+    })
+    .await
+    .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))?;
+    if matches!(placed, Err(TransferError::LocalTargetChanged { .. })) {
+        // The downloaded part stays for a day, because the version on Box is still wanted.
+        store.forget_unconfirmed_transfer(&unconfirmed)?;
+    }
+    let (local_mtime_ns, local_dev, local_ino, kept_edit) = placed?;
+
+    let _ = store.delete_transfer_session(&session_id);
+    let _ = store.log_activity(&NewActivityEntry {
+        level: ActivityLevel::Info,
+        category: ACTIVITY_CATEGORY_FILE_DOWNLOADED.to_string(),
+        sync_root_id: Some(req.sync_root_id),
+        box_id: Some(req.box_file_id.to_string()),
+        rel_path: Some(req.rel_path.to_string()),
+        message: format!(
+            "Downloaded '{}' ({})",
+            req.rel_path,
+            format_human_bytes(actual_size)
+        ),
+        details_json: Some(serde_json::json!({ "size": actual_size }).to_string()),
+    });
+
+    Ok(DownloadOutcome {
+        size: actual_size,
+        sha1_hex: actual_sha1_hex,
+        resumed_from_bytes,
+        local_mtime_ns,
+        local_dev,
+        local_ino,
+        kept_edit,
+    })
+}
+
+struct DownloadedPart {
+    sha1_hex: String,
+    size: u64,
+    resumed_from_bytes: u64,
+}
+
+impl DownloadedPart {
+    fn check_against(&self, req: &DownloadRequest<'_>) -> Result<(), TransferError> {
+        if let Some(expected) = req.expected_size.filter(|size| *size != self.size) {
+            return Err(TransferError::SizeMismatch {
+                rel_path: req.rel_path.to_string(),
+                expected,
+                actual: self.size,
+            });
+        }
+        match req.expected_sha1 {
+            Some(expected) if !self.sha1_hex.eq_ignore_ascii_case(expected) => {
+                Err(TransferError::ChecksumMismatch {
+                    rel_path: req.rel_path.to_string(),
+                    expected: expected.to_string(),
+                    actual: self.sha1_hex.clone(),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Continues the part at `boxpart_path`, or begins it.
+async fn download_to_part(
+    client: &BoxApiClient,
+    req: &DownloadRequest<'_>,
+    boxpart_path: &Path,
+) -> Result<DownloadedPart, TransferError> {
     let mut resumed_from_bytes = 0u64;
     let max_stream_attempts = client.config().max_retries.saturating_add(1).clamp(1, 6);
     let mut attempt = 0usize;
     let inline_hash = loop {
-        let existing_len = match tokio::fs::symlink_metadata(&boxpart_path).await {
+        let existing_len = match tokio::fs::symlink_metadata(boxpart_path).await {
             Ok(m) if m.is_file() => m.len(),
             Ok(_) => {
-                let _ = tokio::fs::remove_file(&boxpart_path).await;
+                let _ = tokio::fs::remove_file(boxpart_path).await;
                 0
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
@@ -110,25 +276,22 @@ pub async fn download_file_resumable(
                 }
                 Ok(None)
             } else {
-                let _ = tokio::fs::remove_file(&boxpart_path).await;
+                let _ = tokio::fs::remove_file(boxpart_path).await;
+                resumed_from_bytes = 0;
                 let fresh_resp = client
                     .download_file_range(req.box_file_id, None, None)
                     .await?;
-                stream_response_to_file(
-                    fresh_resp,
-                    &boxpart_path,
-                    false,
-                    client.bandwidth_limiter(),
-                )
-                .await
+                stream_response_to_file(fresh_resp, boxpart_path, false, client.bandwidth_limiter())
+                    .await
             }
         } else if status == StatusCode::PARTIAL_CONTENT && existing_len > 0 {
             if resumed_from_bytes == 0 {
                 resumed_from_bytes = existing_len;
             }
-            stream_response_to_file(resp, &boxpart_path, true, client.bandwidth_limiter()).await
+            stream_response_to_file(resp, boxpart_path, true, client.bandwidth_limiter()).await
         } else {
-            stream_response_to_file(resp, &boxpart_path, false, client.bandwidth_limiter()).await
+            resumed_from_bytes = 0;
+            stream_response_to_file(resp, boxpart_path, false, client.bandwidth_limiter()).await
         };
 
         match stream_res {
@@ -158,104 +321,27 @@ pub async fn download_file_resumable(
         }
     };
 
-    let (actual_sha1_hex, actual_size) = match inline_hash {
+    let (sha1_hex, size) = match inline_hash {
         Some((sha1_hex, written)) => (sha1_hex, written),
         None => {
             let (sha1_hex, _, size) =
-                compute_file_sha1(&boxpart_path, DEFAULT_HASH_BUFFER_BYTES).await?;
+                compute_file_sha1(boxpart_path, DEFAULT_HASH_BUFFER_BYTES).await?;
             (sha1_hex, size)
         }
     };
-
-    if let Some(expected_size) = req.expected_size {
-        if actual_size != expected_size {
-            let _ = tokio::fs::remove_file(&boxpart_path).await;
-            let _ = store.delete_transfer_session(&session_id);
-            return Err(TransferError::SizeMismatch {
-                rel_path: req.rel_path.to_string(),
-                expected: expected_size,
-                actual: actual_size,
-            });
-        }
-    }
-
-    if let Some(expected_sha1) = req.expected_sha1 {
-        if !actual_sha1_hex.eq_ignore_ascii_case(expected_sha1) {
-            let _ = tokio::fs::remove_file(&boxpart_path).await;
-            let _ = store.delete_transfer_session(&session_id);
-            return Err(TransferError::ChecksumMismatch {
-                rel_path: req.rel_path.to_string(),
-                expected: expected_sha1.to_string(),
-                actual: actual_sha1_hex,
-            });
-        }
-    }
-
-    let parsed_remote_mtime = if let Some(raw_ts) = req.content_modified_at {
-        let parsed = parse_rfc3339_to_system_time(raw_ts);
-        if parsed.is_none() {
-            tracing::warn!(
-                rel_path = req.rel_path,
-                timestamp = raw_ts,
-                "failed to parse remote content_modified_at RFC3339 timestamp"
-            );
-        }
-        parsed.map(|ts| (ts, raw_ts.to_string()))
-    } else {
-        None
-    };
-
-    let src_for_finalize = boxpart_path.clone();
-    let dst_for_finalize = target_os_path.clone();
-    let (local_mtime_ns, local_dev, local_ino) = tokio::task::spawn_blocking(move || {
-        if let Some((remote_mtime, raw_ts)) = parsed_remote_mtime {
-            if let Err(err) = fs::OpenOptions::new()
-                .write(true)
-                .open(&src_for_finalize)
-                .and_then(|f| f.set_modified(remote_mtime))
-            {
-                tracing::warn!(
-                    path = %src_for_finalize.display(),
-                    timestamp = %raw_ts,
-                    error = %err,
-                    "failed to apply remote content_modified_at mtime before rename"
-                );
-            }
-        }
-        rename_with_lock_retry(&src_for_finalize, &dst_for_finalize)?;
-        let meta = fs::symlink_metadata(&dst_for_finalize)?;
-        let mtime_ns = metadata_mtime_ns(&meta);
-        let (dev, ino) = file_identity_for_path(&dst_for_finalize, Some(&meta))
-            .map(|id| (Some(id.dev), Some(id.ino)))
-            .unwrap_or((None, None));
-        Ok::<_, io::Error>((mtime_ns, dev, ino))
-    })
-    .await
-    .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))??;
-
-    let _ = store.delete_transfer_session(&session_id);
-    let _ = store.log_activity(&NewActivityEntry {
-        level: ActivityLevel::Info,
-        category: ACTIVITY_CATEGORY_FILE_DOWNLOADED.to_string(),
-        sync_root_id: Some(req.sync_root_id),
-        box_id: Some(req.box_file_id.to_string()),
-        rel_path: Some(req.rel_path.to_string()),
-        message: format!(
-            "Downloaded '{}' ({})",
-            req.rel_path,
-            format_human_bytes(actual_size)
-        ),
-        details_json: Some(serde_json::json!({ "size": actual_size }).to_string()),
-    });
-
-    Ok(DownloadOutcome {
-        size: actual_size,
-        sha1_hex: actual_sha1_hex,
+    Ok(DownloadedPart {
+        sha1_hex,
+        size,
         resumed_from_bytes,
-        local_mtime_ns,
-        local_dev,
-        local_ino,
     })
+}
+
+fn mtime_and_identity(path: &Path) -> io::Result<(Option<i64>, Option<i64>, Option<i64>)> {
+    let meta = fs::symlink_metadata(path)?;
+    let (dev, ino) = file_identity_for_path(path, Some(&meta))
+        .map(|id| (id.dev, id.ino))
+        .unzip();
+    Ok((metadata_mtime_ns(&meta), dev, ino))
 }
 
 /// Parses an RFC3339 timestamp (e.g. Box `content_modified_at` or `modified_at`) into a `SystemTime`.

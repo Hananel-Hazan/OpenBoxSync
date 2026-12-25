@@ -1,13 +1,13 @@
 use async_trait::async_trait;
 use openboxsync_core::auth::{AuthError, AuthProvider};
 use openboxsync_core::db::{
-    ItemType, NewRejectedUpload, StateStore, SyncMode, SyncState, TrackedItem, TransferDirection,
-    TransferSession, UploadRejectionReason,
+    ExclusionRuleType, ItemType, NewRejectedUpload, StateStore, SyncMode, SyncState, TrackedItem,
+    TransferDirection, TransferSession, UploadRejectionReason,
 };
 #[cfg(target_os = "linux")]
 use openboxsync_core::ipc::{BadgesStatusDto, XATTR_OPENBOXSYNC_PIN, XATTR_OPENBOXSYNC_STATUS};
 use openboxsync_core::ipc::{
-    IpcClient, IpcPayload, IpcRequest, IpcResponse, PathBadgeEntry, PathBadgeStatus,
+    DaemonPhase, IpcClient, IpcPayload, IpcRequest, IpcResponse, PathBadgeEntry, PathBadgeStatus,
 };
 use openboxsync_core::paths::{AppPaths, RealUserHome};
 use openboxsync_core::startup::{
@@ -1393,6 +1393,7 @@ async fn test_active_two_way_256_path_badge_batch_fast_and_tracks_debounced_edit
     let store = StateStore::open_in_app_paths(&paths).unwrap();
     store.set_initialized(true).unwrap();
     store.set_machine_id("machine-fast-badges").unwrap();
+    store.set_event_stream_position("cursor_badges_1").unwrap();
     let host_mt =
         MountTable::from_proc_mountinfo().unwrap_or_else(|_| MountTable::from_mount_points(["/"]));
     let root = initialize_sync_root(
@@ -1469,6 +1470,12 @@ async fn test_active_two_way_256_path_badge_batch_fast_and_tracks_debounced_edit
             });
         }
     }
+    seed_items.push(TrackedItem {
+        box_id: "fld_archive".to_string(),
+        rel_path: "Archive".to_string(),
+        name: "Archive".to_string(),
+        ..seed_items[0].clone()
+    });
     store.bulk_upsert_tracked_items(&seed_items).unwrap();
     for m in 0..20 {
         let oo_dir = disk_root.join(format!("Archive/Mount_{m:02}"));
@@ -1482,7 +1489,26 @@ async fn test_active_two_way_256_path_badge_batch_fast_and_tracks_debounced_edit
             None,
         )
         .unwrap();
+        // As the program does when it makes a subfolder online-only.
+        store
+            .add_exclusion_rule(
+                root.id,
+                ExclusionRuleType::BoxItemId,
+                &format!("oo_fld_{m}"),
+            )
+            .unwrap();
+        store
+            .add_exclusion_rule(
+                root.id,
+                ExclusionRuleType::RelPath,
+                &format!("Archive/Mount_{m:02}"),
+            )
+            .unwrap();
     }
+    // Synced completely before: only then is a start a comparison with the known state.
+    store
+        .update_sync_root_last_full_scan(root.id, chrono::Utc::now())
+        .unwrap();
     drop(store);
 
     let env = make_test_env(paths.clone(), real_home, "machine-fast-badges");
@@ -1514,7 +1540,31 @@ async fn test_active_two_way_256_path_badge_batch_fast_and_tracks_debounced_edit
         elapsed_ms < 450,
         "256-path ActiveTwoWay badge batch must finish well under Dolphin's timeout (took {elapsed_ms} ms)"
     );
-    assert!(b0.iter().all(|e| e.status == PathBadgeStatus::Offline));
+    // Folders count as unconfirmed until the comparison every start begins with is over.
+    let mut confirmed = b0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !confirmed
+        .iter()
+        .all(|e| e.status == PathBadgeStatus::Offline)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not all Offline: {confirmed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let IpcResponse::Ok(IpcPayload::PathBadges(again)) = IpcClient::send(
+            &sock,
+            &IpcRequest::QueryPathBadges {
+                paths: query_paths.clone(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected PathBadges");
+        };
+        assert_eq!(again.len(), 256);
+        confirmed = again;
+    }
 
     // Modify `Folder_00/file_0.txt` locally: within the 10s `inotify` settle window, both the
     // modified file's parent folder and root roll up to `Syncing` while `Folder_01` stays `Offline`!
@@ -1942,9 +1992,21 @@ async fn test_query_path_badges_p99_latency_budget_on_200k_tracked_items_under_a
     let state_root = tmp.path().join("OpenBoxSync.AppImage.home");
     let real_home = tmp.path().join("real-home");
     let disk_root = real_home.join("Box200k");
-    fs::create_dir_all(disk_root.join("Folder_000")).unwrap();
-    fs::create_dir_all(disk_root.join("Folder_100")).unwrap();
-    fs::create_dir_all(disk_root.join("Folder_199")).unwrap();
+    // The files really exist: the comparison every start begins with must find nothing missing.
+    std::thread::scope(|scope| {
+        for worker in 0..8usize {
+            let disk_root = &disk_root;
+            scope.spawn(move || {
+                for folder_idx in (worker..200).step_by(8) {
+                    let dir = disk_root.join(format!("Folder_{folder_idx:03}"));
+                    fs::create_dir_all(&dir).unwrap();
+                    for i in (folder_idx * 1_000)..((folder_idx + 1) * 1_000) {
+                        fs::File::create(dir.join(format!("file_{i:06}.dat"))).unwrap();
+                    }
+                }
+            });
+        }
+    });
     fs::write(disk_root.join("Folder_000/file_000000.dat"), b"seed").unwrap();
     fs::write(disk_root.join("Folder_100/file_100000.dat"), b"seed").unwrap();
     fs::write(disk_root.join("Folder_199/file_199999.dat"), b"seed").unwrap();
@@ -1957,6 +2019,7 @@ async fn test_query_path_badges_p99_latency_budget_on_200k_tracked_items_under_a
     let store = StateStore::open_in_app_paths(&paths).unwrap();
     store.set_initialized(true).unwrap();
     store.set_machine_id("machine-badge-200k").unwrap();
+    store.set_event_stream_position("cursor-200k").unwrap();
     let root = initialize_sync_root(
         &store,
         &host_mt,
@@ -2011,6 +2074,7 @@ async fn test_query_path_badges_p99_latency_budget_on_200k_tracked_items_under_a
                 let bid = format!("f_{i:06}");
                 let name = format!("file_{i:06}.dat");
                 let rel = format!("Folder_{folder_idx:03}/{name}");
+                let on_disk = fs::symlink_metadata(disk_root.join(&rel)).unwrap();
                 batch.push(TrackedItem {
                     box_id: bid,
                     sync_root_id: root.id,
@@ -2018,11 +2082,11 @@ async fn test_query_path_badges_p99_latency_budget_on_200k_tracked_items_under_a
                     item_type: ItemType::File,
                     rel_path: rel,
                     name,
-                    size: 4096,
+                    size: on_disk.len() as i64,
                     sha1: sha1_stub.clone(),
                     etag: etag_stub.clone(),
                     remote_modified_at: None,
-                    local_mtime_ns: None,
+                    local_mtime_ns: openboxsync_core::transfers::metadata_mtime_ns(&on_disk),
                     local_dev: None,
                     local_ino: None,
                     sync_state: SyncState::Synced,
@@ -2070,6 +2134,18 @@ async fn test_query_path_badges_p99_latency_budget_on_200k_tracked_items_under_a
 
     let daemon = start_daemon(cfg).await.unwrap();
     let sock = daemon.socket_path.clone();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let st = daemon.status().await;
+        if st.phase == DaemonPhase::Idle && st.queued_operations_total == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "start did not settle: {st:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     // Concurrently hammer the daemon's SQLite write connection with metadata writes while
     // measuring badge IPC round-trips to prove dedicated read-only WAL connections never stall.

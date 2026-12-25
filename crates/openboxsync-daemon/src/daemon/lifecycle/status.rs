@@ -86,6 +86,7 @@ impl DaemonController {
         let queue_dto = QueueMetricsDto::from(self.executor.metrics());
         let transfer_settings = Some(self.current_transfer_settings_dto().await);
 
+        let waiting_folders = self.waiting_folders();
         let store = Arc::clone(&self.store);
         let watcher = Arc::clone(&self.watcher);
         let paths = self.paths.clone();
@@ -219,6 +220,10 @@ impl DaemonController {
                 appimage_override.as_deref(),
                 allow_standalone,
             ));
+            if !waiting_folders.is_empty() {
+                let notice = tell_about_waiting(&waiting_folders);
+                warnings.push(format!("[Waiting] {}", notice.text));
+            }
             let circuit_breakers = load_circuit_breaker_reports(&store);
             let circuit_breaker = circuit_breakers.first().cloned();
 
@@ -289,6 +294,7 @@ impl DaemonController {
                 rejected_uploads_count,
                 warnings,
                 recovery_issues,
+                waiting_folders,
                 circuit_breaker,
                 circuit_breakers,
                 move_rejections,
@@ -371,6 +377,7 @@ impl DaemonController {
                 warnings: Vec::new(),
                 recovery_issues: Vec::new(),
                 circuit_breaker: None,
+                waiting_folders: Vec::new(),
                 circuit_breakers: Vec::new(),
                 move_rejections: Vec::new(),
                 update_status: None,

@@ -261,7 +261,7 @@ pub enum UiEvent {
         outcome: NativeDirPickOutcome,
         initial_dir: PathBuf,
     },
-    DaemonStartRequested(Result<u32, String>),
+    DaemonStartRequested(Result<(), String>),
     DaemonStopped(Result<String, String>),
     UpdateStatusRefreshed(Result<(UpdateStatusDto, bool), String>),
     SelfUpdateCompleted(Result<(String, String, String, bool), String>),
@@ -315,7 +315,6 @@ pub enum UiEvent {
     BoxWebUrlsResolved(Result<BoxWebUrlsResultDto, String>),
 }
 
-pub(super) const LONG_IPC_TIMEOUT: Duration = Duration::from_secs(600);
 pub(super) const ADOPTION_POLL_INTERVAL: Duration = Duration::from_millis(400);
 pub(super) const MAX_SYNC_BUSY_RETRIES: usize = 3;
 const DEFAULT_SYNC_BUSY_RETRY_DELAY: Duration = Duration::from_secs(2);

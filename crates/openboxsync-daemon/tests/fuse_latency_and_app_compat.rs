@@ -250,6 +250,8 @@ async fn test_negative_lookup_benchmark_zero_trash_api_calls_and_instant_event_i
         None,
     )
     .unwrap();
+    // Has followed the changes on Box before, so a start does not discard every listing.
+    store.set_event_stream_position("100").unwrap();
     drop(store);
 
     let mut cfg = DaemonConfig::new(
@@ -422,6 +424,8 @@ async fn test_1000_file_readdirplus_zero_db_bloat_and_sub_5ms_cached_open() {
         None,
     )
     .unwrap();
+    // Has followed the changes on Box before, so a start does not discard every listing.
+    store.set_event_stream_position("100").unwrap();
     drop(store);
 
     let mut cfg = DaemonConfig::new(
@@ -499,6 +503,133 @@ async fn test_1000_file_readdirplus_zero_db_bloat_and_sub_5ms_cached_open() {
 
     daemon.shutdown();
     daemon.wait().await;
+}
+
+/// A program that opens a file just after somebody saved a longer or shorter version on Box gets
+/// the whole new version or an error, never the new version cut to the old size.
+#[tokio::test]
+async fn test_a_file_that_changed_its_size_on_box_is_never_read_cut_off() {
+    if !require_or_probe_fuse_for_tests() {
+        return;
+    }
+    let old = b"the old text of this file".repeat(40);
+    let long = b"a new and much longer text".repeat(4000);
+    let short = b"short".to_vec();
+    let server = MockServer::start().await;
+    let switch_to_v2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let files = [("401", "longer.txt", long), ("402", "shorter.txt", short)];
+    for (id, _, new) in &files {
+        Mock::given(method("GET"))
+            .and(path(format!("/2.0/files/{id}/content")))
+            .respond_with(EtagSwitchingContentResponder {
+                v1_data: Arc::new(old.clone()),
+                v2_data: Arc::new(new.clone()),
+                switch_to_v2: Arc::clone(&switch_to_v2),
+                observed_if_range: Arc::new(Mutex::new(Vec::new())),
+            })
+            .mount(&server)
+            .await;
+    }
+    let (switched, old_for_list) = (Arc::clone(&switch_to_v2), old.clone());
+    let listed = files.clone();
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(move |_: &Request| {
+            let is_new = switched.load(Ordering::SeqCst);
+            let entries: Vec<_> = listed
+                .iter()
+                .map(|(id, name, new)| {
+                    let content = if is_new { new } else { &old_for_list };
+                    json!({
+                        "type": "file", "id": id, "name": name,
+                        "etag": if is_new { "etag-v2" } else { "etag-v1" },
+                        "sha1": sha1_hex(content), "size": content.len(),
+                        "content_modified_at": "2026-12-01T12:00:00Z"
+                    })
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "entries": entries, "offset": 0, "limit": 1000, "total_count": entries.len()
+            }))
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "next_stream_position": "100", "entries": []
+        })))
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("sizes.home"));
+    let mount_dir = tmp.path().join("SizesMount");
+    fs::create_dir_all(&mount_dir).unwrap();
+    let _mount_guard = MountCleanupGuard(mount_dir.clone());
+    let store = Arc::new(StateStore::open_in_app_paths(&paths).unwrap());
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("m-sizes").unwrap();
+    let root = initialize_sync_root(
+        &store,
+        &MountTable::from_mount_points(["/"]),
+        "0",
+        "SizesMount",
+        SyncMode::OnlineOnly,
+        &mount_dir,
+        None,
+    )
+    .unwrap();
+    let config = BoxApiConfig {
+        api_base_url: server.uri(),
+        upload_base_url: server.uri(),
+        ..BoxApiConfig::default()
+    };
+    let client = Arc::new(BoxApiClient::new(Arc::new(DummyAuth), config).unwrap());
+    let hydration = HydrationCacheManager::open(
+        paths.clone(),
+        Arc::clone(&store),
+        Arc::clone(&client),
+        HydrationConfig::default(),
+    )
+    .unwrap();
+    let manager = OnlineOnlyMountManager::new(
+        paths.clone(),
+        Arc::clone(&store),
+        Arc::new(NoopNotifier),
+        OnlineOnlyMountConfig::default(),
+    );
+    manager
+        .sync_mounts(std::slice::from_ref(&root), true, Some((client, hydration)))
+        .await
+        .unwrap();
+
+    tokio::task::spawn_blocking(move || {
+        for (_, name, _) in &files {
+            assert_eq!(fs::metadata(mount_dir.join(name)).unwrap().len(), 1000);
+        }
+        switch_to_v2.store(true, Ordering::SeqCst);
+        for (_, name, new) in &files {
+            let mut tries = 0;
+            let read = loop {
+                tries += 1;
+                match fs::read(mount_dir.join(name)) {
+                    Ok(read) => break read,
+                    Err(err) => assert!(tries < 20, "{name}: {err}"),
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            assert_eq!(read.len(), new.len(), "{name} arrived cut off");
+            assert_eq!(&read, new);
+            assert!(
+                tries <= 3,
+                "{name} was opened {tries} times before it could be read"
+            );
+        }
+    })
+    .await
+    .unwrap();
+    manager.unmount_all().await;
 }
 
 #[tokio::test]
@@ -892,6 +1023,7 @@ fn test_eval_dir_rollup_10k_inodes_100_subdirs_sub_10ms_budget() {
         CachedDirListing {
             child_inos: top_child_inos,
             fetched_at: Instant::now(),
+            ask_again_at: None,
         },
     );
     for d in 0..10usize {

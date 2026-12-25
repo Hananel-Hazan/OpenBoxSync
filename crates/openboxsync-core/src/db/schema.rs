@@ -210,6 +210,24 @@ pub(super) fn migrate_v5_tracked_remote_name_if_needed(
     Ok(())
 }
 
+/// Adds the mark of an edited online-only file whose new name or folder Box does not know yet.
+pub(super) fn add_unsent_move_mark_if_needed(conn: &Connection) -> Result<(), DbError> {
+    let has_mark: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM pragma_table_info('dirty_staging_files') WHERE name = 'unsent_move'
+         );",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_mark {
+        conn.execute(
+            "ALTER TABLE dirty_staging_files ADD COLUMN unsent_move INTEGER NOT NULL DEFAULT 0;",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 /// Drops redundant single-column `sync_root_id` indexes already covered by leading
 /// `(sync_root_id, rel_path)` composite or `UNIQUE` indexes, reclaiming freed pages via
 /// `PRAGMA incremental_vacuum`.
@@ -439,6 +457,74 @@ CREATE TABLE IF NOT EXISTS transfer_sessions (
 CREATE INDEX IF NOT EXISTS idx_transfer_sessions_root_rel ON transfer_sessions(sync_root_id, rel_path);
 CREATE INDEX IF NOT EXISTS idx_transfer_sessions_expires ON transfer_sessions(expires_at);
 
+CREATE TABLE IF NOT EXISTS unconfirmed_transfers (
+    sync_root_id       INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    rel_path           TEXT NOT NULL,
+    direction          TEXT NOT NULL CHECK (direction IN ('upload', 'download')),
+    sha1               TEXT NOT NULL,
+    box_id             TEXT,
+    parent_box_id      TEXT,
+    etag               TEXT,
+    remote_modified_at TEXT,
+    size               INTEGER NOT NULL,
+    local_mtime_ns     INTEGER,
+    local_dev          INTEGER,
+    local_ino          INTEGER,
+    noted_at           TEXT NOT NULL,
+    PRIMARY KEY (sync_root_id, rel_path, direction, sha1)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS unconfirmed_moves (
+    sync_root_id  INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    box_id        TEXT NOT NULL,
+    direction     TEXT NOT NULL CHECK (direction IN ('upload', 'download')),
+    item_type     TEXT NOT NULL CHECK (item_type IN ('file', 'folder')),
+    from_rel_path TEXT NOT NULL,
+    to_rel_path   TEXT NOT NULL,
+    parent_box_id TEXT NOT NULL,
+    noted_at      TEXT NOT NULL,
+    PRIMARY KEY (sync_root_id, box_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS withdrawn_uploads (
+    sync_root_id  INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    parent_box_id TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    withdrawn_at  TEXT NOT NULL,
+    PRIMARY KEY (sync_root_id, parent_box_id, name)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS kept_folders (
+    sync_root_id  INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    rel_path      TEXT NOT NULL,
+    kept_at       TEXT NOT NULL,
+    PRIMARY KEY (sync_root_id, rel_path)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS blocked_changes (
+    sync_root_id     INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    box_id           TEXT NOT NULL,
+    parent_box_id    TEXT NOT NULL,
+    item_type        TEXT NOT NULL CHECK (item_type IN ('file', 'folder')),
+    rel_path         TEXT NOT NULL,
+    is_deletion      INTEGER NOT NULL,
+    reason           TEXT NOT NULL,
+    last_tried_at    TEXT NOT NULL,
+    is_being_retried INTEGER NOT NULL,
+    PRIMARY KEY (sync_root_id, box_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS skipped_paths (
+    sync_root_id INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    rel_path     TEXT NOT NULL,
+    problem      TEXT NOT NULL CHECK (problem IN ('not_readable', 'disk_fault', 'changing')),
+    reason       TEXT NOT NULL,
+    times_seen   INTEGER NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    try_again_at TEXT NOT NULL,
+    PRIMARY KEY (sync_root_id, rel_path)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS rejected_uploads (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     sync_root_id INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
@@ -474,6 +560,20 @@ CREATE TABLE IF NOT EXISTS pinned_items (
 
 CREATE INDEX IF NOT EXISTS idx_pinned_items_root_rel ON pinned_items(sync_root_id, rel_path);
 
+CREATE TABLE IF NOT EXISTS disks_below_roots (
+    sync_root_id INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    rel_path     TEXT NOT NULL,
+    is_mounted   INTEGER NOT NULL,
+    PRIMARY KEY (sync_root_id, rel_path)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS folder_listings (
+    sync_root_id  INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+    box_folder_id TEXT NOT NULL,
+    listing       TEXT NOT NULL,
+    PRIMARY KEY (sync_root_id, box_folder_id)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS dirty_staging_files (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     sync_root_id        INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
@@ -492,6 +592,7 @@ CREATE TABLE IF NOT EXISTS dirty_staging_files (
     last_error          TEXT,
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
+    unsent_move         INTEGER NOT NULL DEFAULT 0,
     UNIQUE(sync_root_id, rel_path)
 );
 

@@ -7,11 +7,12 @@ use super::super::protocol::{
 };
 use super::super::VIRTUAL_NOINDEX_FILENAME;
 use super::{
-    DirEntrySnapshot, DirFetchGuard, DirFetchOutcome, OnlineOnlyFs, OpenDirHandle,
-    EVICTED_NODE_ERRNO, NEGATIVE_GENERAL_LOOKUP_TTL, NEGATIVE_TRASH_LOOKUP_TTL,
-    POSITIVE_DIR_ATTR_TTL, POSITIVE_ENTRY_CACHE_TTL, POSITIVE_UNHYDRATED_FILE_ATTR_TTL,
-    STALE_WHILE_REVALIDATE_MIN_TTL,
+    DirEntrySnapshot, DirFetchGuard, DirFetchOutcome, ListingInFlight, OnlineOnlyFs, OpenDirHandle,
+    BOX_OUT_OF_REACH_WAIT, EVICTED_NODE_ERRNO, NEGATIVE_GENERAL_LOOKUP_TTL,
+    NEGATIVE_TRASH_LOOKUP_TTL, POSITIVE_DIR_ATTR_TTL, POSITIVE_ENTRY_CACHE_TTL,
+    POSITIVE_UNHYDRATED_FILE_ATTR_TTL, STALE_WHILE_REVALIDATE_MIN_TTL,
 };
+use openboxsync_core::box_api::BoxEntry;
 use openboxsync_core::startup::{LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME};
 use openboxsync_core::transfers::parse_rfc3339_to_system_time;
 use openboxsync_core::virtual_fs::{
@@ -26,6 +27,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 type DiskStatCache = HashMap<PathBuf, Option<(u64, Option<i64>)>>;
+
+/// Box keeps whole seconds. If a file had a finer time until it is uploaded, editors would take the
+/// new time for a change by somebody else and warn about it.
+fn time_as_on_box(modified_ns: i64) -> (u64, u32) {
+    (split_ns(modified_ns).0, 0)
+}
 
 impl OnlineOnlyFs {
     // --- Kernel TTL & Attribute Construction (Zero SQLite Locks via `OnlineOverlayIndex`) ---
@@ -93,6 +100,9 @@ impl OnlineOnlyFs {
         }
     }
 
+    /// Call this while the metadata table is locked: the size of a file that is not on Box yet
+    /// comes from its unsent copy, and that copy goes away right after its node learns that the
+    /// upload finished. An outdated `rec` would then look like an empty file.
     pub(super) fn build_attr_for_record(&self, rec: &InodeRecord, subdir_count: u32) -> FuseAttr {
         self.build_attr_for_record_with_stats(rec, subdir_count, None)
     }
@@ -155,7 +165,7 @@ impl OnlineOnlyFs {
                         })
                         .unwrap_or((*size, *modified_ns)),
                 };
-                let (sec, nsec) = split_ns(actual_ns);
+                let (sec, nsec) = time_as_on_box(actual_ns);
                 FuseAttr {
                     ino: rec.ino,
                     size: actual_size,
@@ -194,7 +204,7 @@ impl OnlineOnlyFs {
                     }
                     None => (0, current_unix_ns()),
                 };
-                let (sec, nsec) = split_ns(mtime_ns);
+                let (sec, nsec) = time_as_on_box(mtime_ns);
                 FuseAttr {
                     ino: rec.ino,
                     size,
@@ -273,7 +283,7 @@ impl OnlineOnlyFs {
                 } else {
                     resident_bytes.div_ceil(512)
                 };
-                let (sec, nsec) = split_ns(effective_ns);
+                let (sec, nsec) = time_as_on_box(effective_ns);
                 FuseAttr {
                     ino: rec.ino,
                     size: effective_size,
@@ -338,7 +348,11 @@ impl OnlineOnlyFs {
                 return Ok((rec.rel_path, true));
             }
             if let Some(cached) = meta.dir_cache.get(&folder_ino) {
-                if cached.fetched_at.elapsed() < self.config.dir_cache_ttl {
+                if cached.is_waiting_for_box() {
+                    Some(rec.rel_path)
+                } else if !cached.is_current() {
+                    None
+                } else if cached.fetched_at.elapsed() < self.config.dir_cache_ttl {
                     Some(rec.rel_path)
                 } else if self.config.dir_cache_ttl >= STALE_WHILE_REVALIDATE_MIN_TTL {
                     stale_hit = true;
@@ -370,7 +384,19 @@ impl OnlineOnlyFs {
             return Ok((rel, false));
         }
 
-        self.fetch_folder_into_cache(folder_ino).await
+        match self.fetch_folder_into_cache(folder_ino).await {
+            Err(libc::EIO) => {
+                let mut meta = self.meta.lock().await;
+                let folder = meta.get(folder_ino).map(|r| r.rel_path.clone());
+                match folder {
+                    Some(rel) if meta.keep_old_listing_for(folder_ino, BOX_OUT_OF_REACH_WAIT) => {
+                        Ok((rel, false))
+                    }
+                    _ => Err(libc::EIO),
+                }
+            }
+            fetched => fetched,
+        }
     }
 
     pub(super) async fn fetch_folder_into_cache(
@@ -402,16 +428,17 @@ impl OnlineOnlyFs {
                 Follower(watch::Receiver<Option<DirFetchOutcome>>),
             }
             let flight = {
-                let mut inflight = self
-                    .dir_fetch_inflight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(existing) = inflight.get(&folder_box_id) {
-                    Flight::Follower(existing.subscribe())
+                let mut listings = self.lock_listings();
+                if let Some(existing) = listings.get(&folder_box_id) {
+                    Flight::Follower(existing.outcome.subscribe())
                 } else {
                     let (tx, _rx) = watch::channel(None);
                     let tx = Arc::new(tx);
-                    inflight.insert(folder_box_id.clone(), Arc::clone(&tx));
+                    let listing = ListingInFlight {
+                        outcome: Arc::clone(&tx),
+                        changed_meanwhile: HashMap::new(),
+                    };
+                    listings.insert(folder_box_id.clone(), listing);
                     Flight::Leader(tx)
                 }
             };
@@ -422,7 +449,7 @@ impl OnlineOnlyFs {
                     match outcome {
                         Some(DirFetchOutcome::Ready) => {
                             let meta = self.meta.lock().await;
-                            if meta.dir_cache.contains_key(&folder_ino) {
+                            if meta.has_current_listing(folder_ino) {
                                 return Ok((folder_rel_path, false));
                             }
                             continue;
@@ -441,15 +468,28 @@ impl OnlineOnlyFs {
                         completed: false,
                     };
 
-                    let remote_items = match self.client.list_all_folder_items(&folder_box_id).await
-                    {
-                        Ok(items) => items,
-                        Err(err) => {
-                            let errno = box_api_err_to_errno(err);
-                            dir_guard.finish(DirFetchOutcome::Failed(errno));
-                            return Err(errno);
-                        }
-                    };
+                    let mut from_box = true;
+                    let mut remote_items =
+                        match self.client.list_all_folder_items(&folder_box_id).await {
+                            Ok(items) => {
+                                self.remember_listing(&folder_box_id, &folder_rel_path, &items);
+                                items
+                            }
+                            Err(err) => {
+                                let errno = box_api_err_to_errno(err);
+                                let known = self.last_known_listing(folder_ino, &folder_box_id);
+                                match known.await.filter(|_| errno == libc::EIO) {
+                                    Some(items) => {
+                                        from_box = false;
+                                        items
+                                    }
+                                    None => {
+                                        dir_guard.finish(DirFetchOutcome::Failed(errno));
+                                        return Err(errno);
+                                    }
+                                }
+                            }
+                        };
                     let ignore = self.current_ignore_filter();
 
                     let mut stale_kernel_invals = Vec::new();
@@ -460,6 +500,13 @@ impl OnlineOnlyFs {
                             dir_guard.finish(DirFetchOutcome::Failed(EVICTED_NODE_ERRNO));
                             return Err(EVICTED_NODE_ERRNO);
                         }
+                        let changed_meanwhile = self
+                            .lock_listings()
+                            .get_mut(&folder_box_id)
+                            .map(|l| std::mem::take(&mut l.changed_meanwhile))
+                            .unwrap_or_default();
+                        remote_items.retain(|listed| !changed_meanwhile.contains_key(&listed.id));
+                        remote_items.extend(changed_meanwhile.into_values().flatten());
                         let mut remote_child_inos = Vec::new();
                         let mut seen_remote_ids = HashSet::new();
 
@@ -543,6 +590,9 @@ impl OnlineOnlyFs {
 
                         stale_kernel_invals
                             .extend(meta.commit_folder_listing(folder_ino, remote_child_inos));
+                        if !from_box {
+                            meta.keep_old_listing_for(folder_ino, BOX_OUT_OF_REACH_WAIT);
+                        }
                         stale_kernel_invals.extend(meta.take_pending_eviction_invals());
                     }
 
@@ -555,6 +605,30 @@ impl OnlineOnlyFs {
                 }
             }
         }
+    }
+
+    fn remember_listing(&self, folder_box_id: &str, folder_rel: &str, items: &[BoxEntry]) {
+        if self.overlay.leads_to_pinned(folder_rel) {
+            let saved = self
+                .store
+                .save_folder_listing(self.root.id, folder_box_id, items);
+            if let Err(err) = saved {
+                tracing::warn!(error = %err, "could not remember a folder that is kept offline");
+            }
+        }
+    }
+
+    /// The remembered contents of a folder that was not opened since the start.
+    async fn last_known_listing(
+        &self,
+        folder_ino: u64,
+        folder_box_id: &str,
+    ) -> Option<Vec<BoxEntry>> {
+        if self.meta.lock().await.dir_cache.contains_key(&folder_ino) {
+            return None;
+        }
+        let known = self.store.load_folder_listing(self.root.id, folder_box_id);
+        known.ok().flatten()
     }
 
     /// Loads `folder_ino` and returns all of its visible children. Callers that read those children
@@ -646,7 +720,7 @@ impl OnlineOnlyFs {
 
     // --- FUSE Lookup / Getattr / Directory Read Handlers ---
 
-    pub(super) async fn op_lookup(
+    pub(in crate::fuse_mount) async fn op_lookup(
         self: &Arc<Self>,
         parent_ino: u64,
         name: &str,
@@ -701,10 +775,9 @@ impl OnlineOnlyFs {
             }
             let child_rel = join_rel(&parent_rec.rel_path, name);
             if let Some(&ino) = meta.by_rel_path.get(&child_rel) {
-                let parent_dir_fresh = meta
-                    .dir_cache
-                    .get(&parent_ino)
-                    .is_some_and(|c| c.fetched_at.elapsed() < self.config.dir_cache_ttl);
+                let parent_dir_fresh = meta.dir_cache.get(&parent_ino).is_some_and(|c| {
+                    c.is_current() && c.fetched_at.elapsed() < self.config.dir_cache_ttl
+                });
                 let subdir_cnt = meta.count_direct_subdirs(ino);
                 let can_short_circuit = meta.get(ino).is_some_and(|rec| {
                     let is_local_only = matches!(
@@ -722,7 +795,6 @@ impl OnlineOnlyFs {
                     if let Some(rec) = meta.get_mut(ino) {
                         rec.nlookup = rec.nlookup.saturating_add(1);
                         let snap = rec.clone();
-                        drop(meta);
                         return Ok(self.make_positive_entry_out(
                             self.build_attr_for_record(&snap, subdir_cnt),
                         ));
@@ -747,7 +819,7 @@ impl OnlineOnlyFs {
         let _pin = self.pins.pin_listing(parent_ino);
         let (parent_rel, is_scratch) = self.ensure_folder_cached(parent_ino).await?;
         let child_rel = join_rel(&parent_rel, name);
-        let (snap, subdir_cnt, ev_invals) = {
+        let (attr, ev_invals) = {
             let mut meta = self.meta.lock().await;
             let mut ev_invals = Vec::new();
             let found_ino = if let Some(&ino) = meta.by_rel_path.get(&child_rel) {
@@ -799,12 +871,11 @@ impl OnlineOnlyFs {
             rec.nlookup = rec.nlookup.saturating_add(1);
             let snap = rec.clone();
             ev_invals.extend(meta.take_pending_eviction_invals());
-            (snap, sub_cnt, ev_invals)
+            (self.build_attr_for_record(&snap, sub_cnt), ev_invals)
         };
         if !ev_invals.is_empty() {
             self.push_kernel_entry_invalidations(ev_invals);
         }
-        let attr = self.build_attr_for_record(&snap, subdir_cnt);
         Ok(self.make_positive_entry_out(attr))
     }
 
@@ -831,13 +902,14 @@ impl OnlineOnlyFs {
             });
         }
 
-        let (rec, sub_cnt) = {
+        let (rec, mut attr) = {
             let mut meta = self.meta.lock().await;
-            let sub = meta.count_direct_subdirs(ino);
-            let r = meta.get_mut(ino).cloned().ok_or(EVICTED_NODE_ERRNO)?;
-            (r, sub)
+            let sub_cnt = meta.count_direct_subdirs(ino);
+            let rec = meta.get_mut(ino).cloned().ok_or(EVICTED_NODE_ERRNO)?;
+            meta.take_size_news(ino);
+            let attr = self.build_attr_for_record(&rec, sub_cnt);
+            (rec, attr)
         };
-        let mut attr = self.build_attr_for_record(&rec, sub_cnt);
         if rec.unlinked
             && matches!(
                 rec.backing,

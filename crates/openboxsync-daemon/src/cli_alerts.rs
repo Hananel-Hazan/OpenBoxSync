@@ -258,7 +258,7 @@ pub async fn probe_suggested_box_email(paths: &AppPaths, api_base_url: &str) -> 
     let provider = resolve_auth_provider(paths)?;
     let token = provider.access_token().await.ok()?;
     let (eff_api, _) = resolve_configured_api_urls(paths, api_base_url, api_base_url);
-    let rep = probe_box_api_with_as_user(&eff_api, &token, provider.as_user_id())
+    let rep = probe_box_api_with_as_user(&eff_api, &token, provider.as_user_id().as_deref())
         .await
         .ok()?;
     let login = rep.user.login.trim().to_string();

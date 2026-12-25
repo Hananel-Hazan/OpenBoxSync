@@ -18,6 +18,7 @@ use tokio::sync::Semaphore;
 
 #[cfg(target_os = "linux")]
 use super::advise_tokio_file_dontneed;
+use super::before_commit::{secure_upload_before_commit, UploadAboutToCommit};
 use super::pool::{
     chunk_memory_permits_for_bytes, decode_persisted_upload_state,
     effective_part_upload_concurrency, global_chunk_upload_mem_semaphore,
@@ -641,6 +642,20 @@ async fn commit_chunked_session_with_refresh(
         return Err(err);
     }
 
+    secure_upload_before_commit(
+        session.store,
+        session.store_arc,
+        UploadAboutToCommit {
+            sync_root_id: session.target.sync_root_id,
+            rel_path: session.target.session_rel_path,
+            parent_folder_id: session.target.parent_folder_id,
+            existing_file_id: session.target.existing_file_id,
+            local_path: session.target.local_path,
+            source: session.pre_snap,
+            sha1_hex: &manifest.file_sha1_hex,
+        },
+    )
+    .await?;
     let entry = match session
         .client
         .commit_upload_session(

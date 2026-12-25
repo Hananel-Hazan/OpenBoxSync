@@ -3,6 +3,10 @@
 mod events_inval;
 mod file_read;
 mod lookup_read;
+#[cfg(test)]
+mod offline_tests;
+mod replaced_files;
+mod uncovered_saves;
 mod write_io;
 mod write_rename;
 mod xattr_stat;
@@ -22,9 +26,11 @@ use super::protocol::{
     FUSE_RENAME, FUSE_RENAME2, FUSE_RMDIR, FUSE_SETATTR, FUSE_SETXATTR, FUSE_STATFS,
     FUSE_SUPPORTED_MINOR_VERSION, FUSE_SYNCFS, FUSE_UNLINK, FUSE_WRITE,
 };
+pub(super) use uncovered_saves::CoveredFolder;
+
 use super::{read_proc_caller_comm, OnlineOnlyMountConfig};
 use crate::notifications::Notifier;
-use openboxsync_core::box_api::BoxApiClient;
+use openboxsync_core::box_api::{BoxApiClient, BoxEntry};
 use openboxsync_core::db::{StateStore, SyncRoot};
 use openboxsync_core::hydration::{HydrationCacheManager, RemoteFileSpec, WritableStagingHandle};
 use openboxsync_core::ignore::IgnoreFilter;
@@ -38,7 +44,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::mem::size_of;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, RwLock as StdRwLock, Weak};
 use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{watch, Mutex, Semaphore};
@@ -81,6 +87,9 @@ pub(super) const POSITIVE_DIR_ATTR_TTL: Duration = Duration::from_secs(4);
 pub(super) const POSITIVE_UNHYDRATED_FILE_ATTR_TTL: Duration = Duration::from_secs(2);
 pub(super) const NEGATIVE_GENERAL_LOOKUP_TTL: Duration = Duration::from_secs(5);
 pub(super) const NEGATIVE_TRASH_LOOKUP_TTL: Duration = Duration::from_secs(30);
+/// How long a folder is shown as it was before Box is asked again after it could not be reached.
+pub(super) const BOX_OUT_OF_REACH_WAIT: Duration = Duration::from_secs(5);
+pub(super) const WRITER_WAIT: Duration = Duration::from_secs(1);
 pub(super) const STALE_WHILE_REVALIDATE_MIN_TTL: Duration = Duration::from_secs(10);
 pub(super) const FAST_INLINE_FLUSH_BUDGET: Duration = Duration::from_millis(250);
 pub(super) const HYDRATION_ACTIVE_BADGE_IDLE_GRACE: Duration = Duration::from_secs(3);
@@ -96,6 +105,8 @@ pub(crate) enum OpenFileHandle {
     ReadOnlyCloud {
         ino: u64,
         spec: RemoteFileSpec,
+        /// The `foreign_versions` of the node when it was opened.
+        opened_version: u32,
     },
     /// Opened with `O_RDWR` / `O_WRONLY` without `O_TRUNC` (e.g. LibreOffice view-only open,
     /// `flock`, `touch`): avoids eagerly downloading or re-uploading unmodified cloud files,
@@ -124,6 +135,19 @@ pub(crate) enum OpenFileHandle {
     },
 }
 
+impl OpenFileHandle {
+    fn ino(&self) -> Option<u64> {
+        match self {
+            Self::ReadOnlyVirtual { .. } => None,
+            Self::ReadOnlyCloud { ino, .. }
+            | Self::LazyReadWriteCloud { ino, .. }
+            | Self::ReadOnlyLocalDirty { ino, .. }
+            | Self::WritableStaging { ino, .. }
+            | Self::LocalScratch { ino, .. } => Some(*ino),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DirEntrySnapshot {
     pub ino: u64,
@@ -150,6 +174,14 @@ pub(crate) enum DirFetchOutcome {
     Cancelled,
 }
 
+/// A folder listing that was asked for and has not been taken over yet.
+pub(crate) struct ListingInFlight {
+    pub outcome: Arc<watch::Sender<Option<DirFetchOutcome>>>,
+    /// By Box id, what this mount changed on Box since then and the listing may not know: the
+    /// item as it is now, or `None` when it is not in this folder any more.
+    pub changed_meanwhile: HashMap<String, Option<BoxEntry>>,
+}
+
 pub(crate) struct DirFetchGuard<'a> {
     pub fs: &'a OnlineOnlyFs,
     pub folder_box_id: String,
@@ -161,14 +193,7 @@ impl DirFetchGuard<'_> {
     pub(crate) fn finish(&mut self, outcome: DirFetchOutcome) {
         if !self.completed {
             self.completed = true;
-            {
-                let mut inflight = self
-                    .fs
-                    .dir_fetch_inflight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                inflight.remove(&self.folder_box_id);
-            }
+            self.fs.lock_listings().remove(&self.folder_box_id);
             let _ = self.tx.send(Some(outcome));
         }
     }
@@ -212,8 +237,9 @@ pub(crate) struct OnlineOnlyFs {
     pub(crate) meta: Mutex<MetadataTable>,
     /// Shares the pin registry of `meta` so operations can protect nodes without holding its lock.
     pub(crate) pins: NodePins,
-    pub(crate) dir_fetch_inflight:
-        StdMutex<HashMap<String, Arc<watch::Sender<Option<DirFetchOutcome>>>>>,
+    /// By the Box id of the folder.
+    pub(crate) listings_in_flight: StdMutex<HashMap<String, ListingInFlight>>,
+    pub(crate) just_gone: replaced_files::JustGone,
     pub(crate) next_fh: AtomicU64,
     pub(crate) file_handles: Mutex<HashMap<u64, OpenFileHandle>>,
     pub(crate) dir_handles: Mutex<HashMap<u64, OpenDirHandle>>,
@@ -250,7 +276,8 @@ impl OnlineOnlyFs {
             shared_global_ignore,
         );
 
-        Arc::new(Self {
+        let root_id = root.id;
+        let mounted = Arc::new(Self {
             root,
             store,
             client,
@@ -266,7 +293,8 @@ impl OnlineOnlyFs {
             overlay,
             pins: meta.pins.clone(),
             meta: Mutex::new(meta),
-            dir_fetch_inflight: StdMutex::new(HashMap::new()),
+            listings_in_flight: StdMutex::new(HashMap::new()),
+            just_gone: Default::default(),
             next_fh: AtomicU64::new(1),
             file_handles: Mutex::new(HashMap::new()),
             dir_handles: Mutex::new(HashMap::new()),
@@ -276,7 +304,28 @@ impl OnlineOnlyFs {
             flush_seq: AtomicU64::new(1),
             shutdown_rx,
             background_flushes: StdMutex::new(Vec::new()),
-        })
+        });
+        let observer: Weak<Self> = Arc::downgrade(&mounted);
+        mounted.hydration.observe_uploads(root_id, observer);
+        mounted
+    }
+
+    /// Call this after every change that this mount makes on Box, before its own nodes follow:
+    /// a listing that is on the wire may have been made before the change and must not undo it.
+    /// `now` is the item as it is now, or `None` when it was deleted.
+    pub(super) fn tell_listings_in_flight(&self, box_id: &str, now: Option<&BoxEntry>) {
+        for (folder_box_id, listing) in self.lock_listings().iter_mut() {
+            let here = now.filter(|e| e.parent.as_ref().is_some_and(|p| p.id == *folder_box_id));
+            listing
+                .changed_meanwhile
+                .insert(box_id.to_string(), here.cloned());
+        }
+    }
+
+    pub(super) fn lock_listings(&self) -> MutexGuard<'_, HashMap<String, ListingInFlight>> {
+        self.listings_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn set_fuse_fd(&self, fd: Arc<AsyncFd<fs::File>>) {
@@ -369,34 +418,40 @@ impl OnlineOnlyFs {
         Ok(buf)
     }
 
-    pub(super) async fn open_fd_metadata_for_ino(&self, target_ino: u64) -> Option<(u64, i64)> {
+    /// The open files of `ino`. Whoever waits for a writer, which can take as long as a download,
+    /// must not hold the list of open files: every other request needs it.
+    pub(super) async fn open_handles(&self, wanted: impl Fn(u64) -> bool) -> Vec<OpenFileHandle> {
         let handles = self.file_handles.lock().await;
-        for handle in handles.values() {
-            match handle {
+        let matching = handles.values().filter(|h| h.ino().is_some_and(&wanted));
+        matching.cloned().collect()
+    }
+
+    pub(super) async fn open_fd_metadata_for_ino(&self, target_ino: u64) -> Option<(u64, i64)> {
+        for handle in self.open_handles(|ino| ino == target_ino).await {
+            let meta = match handle {
                 OpenFileHandle::ReadOnlyLocalDirty {
-                    ino,
                     staging_file: Some(f),
                     ..
-                } if *ino == target_ino => {
+                } => {
                     let guard = f.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Ok(meta) = guard.metadata() {
-                        return Some((meta.len(), metadata_mtime_ns(&meta).unwrap_or(0)));
-                    }
+                    guard.metadata().ok()
                 }
-                OpenFileHandle::WritableStaging { ino, writer, .. }
-                | OpenFileHandle::LazyReadWriteCloud {
-                    ino,
-                    promoted_writer: writer,
-                    ..
-                } if *ino == target_ino => {
-                    let w_guard = writer.lock().await;
-                    if let Some(ref w) = *w_guard {
-                        if let Ok(meta) = w.metadata() {
-                            return Some((meta.len(), metadata_mtime_ns(&meta).unwrap_or(0)));
-                        }
-                    }
+                OpenFileHandle::WritableStaging { writer, .. } => {
+                    let guard = writer.lock().await;
+                    guard.as_ref().and_then(|w| w.metadata().ok())
                 }
-                _ => {}
+                OpenFileHandle::LazyReadWriteCloud {
+                    promoted_writer, ..
+                } => {
+                    // Before its first change the whole file is fetched, which can take minutes.
+                    let guard = tokio::time::timeout(WRITER_WAIT, promoted_writer.lock()).await;
+                    let writer = guard.ok();
+                    writer.and_then(|w| w.as_ref().and_then(|w| w.metadata().ok()))
+                }
+                _ => None,
+            };
+            if let Some(meta) = meta {
+                return Some((meta.len(), metadata_mtime_ns(&meta).unwrap_or(0)));
             }
         }
         None

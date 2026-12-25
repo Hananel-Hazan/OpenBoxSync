@@ -8,6 +8,7 @@ use super::incidents::{
     AlertIncidentUpdate,
 };
 use super::local_hostname_label;
+use super::records::{open_standby_records, standby_records_path};
 use super::report::{
     load_weekly_report_baseline, load_weekly_report_last_sent_at, next_weekly_report_at,
 };
@@ -16,6 +17,7 @@ use crate::db::{format_utc, DbError, StateStore};
 use crate::paths::AppPaths;
 use crate::service::{HealthCheckVerdict, HEALTH_EXIT_DAEMON_UNREACHABLE};
 use chrono::{DateTime, Local, Utc};
+use std::path::Path;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -327,7 +329,8 @@ pub fn list_alert_incidents_dto(
 /// Reads `<state_root>/auth/alert_email.json` directly even when `run.sock` is unreachable,
 /// records/resolves `daemon_unreachable` (or non-daemon-down unhealthy verdicts when the daemon
 /// is not dispatching them itself) in SQLite `alert_incidents`, and runs the same consolidated
-/// daily-reminder dispatcher.
+/// daily-reminder dispatcher. While the database cannot be written, which also keeps the program
+/// from running, it uses records of its own.
 pub async fn run_watchdog_email_check(
     paths: &AppPaths,
     system_mode: bool,
@@ -335,41 +338,119 @@ pub async fn run_watchdog_email_check(
     transport_override: Option<Arc<dyn AlertEmailTransport>>,
     now: DateTime<Utc>,
 ) -> Option<AlertDispatchOutcome> {
+    let standby = standby_records_path();
+    run_watchdog_email_check_with_standby(
+        paths,
+        system_mode,
+        verdict,
+        transport_override,
+        now,
+        standby.as_deref(),
+    )
+    .await
+}
+
+async fn run_watchdog_email_check_with_standby(
+    paths: &AppPaths,
+    system_mode: bool,
+    verdict: &HealthCheckVerdict,
+    transport: Option<Arc<dyn AlertEmailTransport>>,
+    now: DateTime<Utc>,
+    standby: Option<&Path>,
+) -> Option<AlertDispatchOutcome> {
     let cfg: AlertEmailConfig = load_alert_email_config(paths).ok()??;
     if !cfg.is_verified_and_active() {
         return None;
     }
-
-    let store = StateStore::open_in_app_paths_for_mode(paths, system_mode).ok()?;
-    let host = local_hostname_label();
-    let unreachable_key = AlertIncidentKind::DaemonUnreachable.global_key();
-
-    if verdict.healthy {
-        let _ = store.resolve_alert_incident(&unreachable_key, now);
-    } else if verdict.exit_code == HEALTH_EXIT_DAEMON_UNREACHABLE {
-        let status_cmd = if system_mode {
-            "openboxsync --system status"
-        } else {
-            "openboxsync status"
-        };
-        let mut update = AlertIncidentUpdate::new(
-            unreachable_key,
-            AlertIncidentKind::DaemonUnreachable,
-            None,
-            format!("OpenBoxSync daemon is down or unreachable ({})", verdict.status_code),
-            format!(
-                "Health check failed: {}. Restart the service or run `{status_cmd}` to inspect logs.",
-                verdict.reason
-            ),
-        );
-        // Immediate alert on dead daemon when watchdog fires (zero extra coalesce delay needed).
-        update.coalesce_secs_override = Some(0);
-        let _ = store.upsert_open_alert_incident(&update, now);
+    let check = WatchdogCheck {
+        cfg: &cfg,
+        system_mode,
+        verdict,
+        transport,
+        now,
+    };
+    let store = StateStore::open_in_app_paths_for_mode(paths, system_mode).and_then(|store| {
+        if !verdict.healthy {
+            store.prove_writable()?;
+        }
+        Ok(store)
+    });
+    match store {
+        Ok(store) => {
+            let outcome = check.run(&store, "").await;
+            if let Some(path) = standby.filter(|p| verdict.healthy && p.exists()) {
+                if let Some(records) = open_standby_records(path) {
+                    let _ = check.run(&records, "").await;
+                    drop(records);
+                    remove_database_files(path);
+                }
+            }
+            outcome
+        }
+        Err(err) => {
+            let records = open_standby_records(standby?)?;
+            let why = format!(" Its records cannot be written: {err}.");
+            check.run(&records, &why).await
+        }
     }
+}
 
-    dispatch_due_alert_emails_with_mode(&store, &cfg, &host, system_mode, transport_override, now)
+struct WatchdogCheck<'a> {
+    cfg: &'a AlertEmailConfig,
+    system_mode: bool,
+    verdict: &'a HealthCheckVerdict,
+    transport: Option<Arc<dyn AlertEmailTransport>>,
+    now: DateTime<Utc>,
+}
+
+impl WatchdogCheck<'_> {
+    async fn run(&self, store: &StateStore, why: &str) -> Option<AlertDispatchOutcome> {
+        let verdict = self.verdict;
+        let unreachable_key = AlertIncidentKind::DaemonUnreachable.global_key();
+        if verdict.healthy {
+            let _ = store.resolve_alert_incident(&unreachable_key, self.now);
+        } else if verdict.exit_code == HEALTH_EXIT_DAEMON_UNREACHABLE {
+            let status_cmd = if self.system_mode {
+                "openboxsync --system status"
+            } else {
+                "openboxsync status"
+            };
+            let mut update = AlertIncidentUpdate::new(
+                unreachable_key,
+                AlertIncidentKind::DaemonUnreachable,
+                None,
+                format!(
+                    "OpenBoxSync daemon is down or unreachable ({}).{why}",
+                    verdict.status_code
+                ),
+                format!(
+                    "Health check failed: {}. Restart the service or run `{status_cmd}` to inspect logs.",
+                    verdict.reason
+                ),
+            );
+            // Immediate alert on dead daemon when watchdog fires (zero extra coalesce delay needed).
+            update.coalesce_secs_override = Some(0);
+            let _ = store.upsert_open_alert_incident(&update, self.now);
+        }
+        dispatch_due_alert_emails_with_mode(
+            store,
+            self.cfg,
+            &local_hostname_label(),
+            self.system_mode,
+            self.transport.clone(),
+            self.now,
+        )
         .await
         .ok()
+    }
+}
+
+fn remove_database_files(path: &Path) {
+    for end in ["", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(end);
+        let _ = std::fs::remove_file(name);
+    }
 }
 
 #[cfg(test)]
@@ -448,5 +529,182 @@ mod tests {
             !saved.pending_challenges.contains_key("second@example.com"),
             "failed recipient's unsent pending challenge must NOT be persisted"
         );
+    }
+
+    #[derive(Default)]
+    struct Mailbox(std::sync::Mutex<Vec<AlertEmailMessage>>);
+
+    #[async_trait]
+    impl AlertEmailTransport for Mailbox {
+        fn kind_label(&self) -> &'static str {
+            "mock"
+        }
+
+        async fn send_email(&self, msg: &AlertEmailMessage) -> Result<(), AlertDeliveryError> {
+            self.0.lock().unwrap().push(msg.clone());
+            Ok(())
+        }
+    }
+
+    impl Mailbox {
+        fn count(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+
+        fn last(&self) -> String {
+            let mails = self.0.lock().unwrap();
+            let last = mails.last().unwrap();
+            format!("{}\n{}", last.subject, last.body_text)
+        }
+    }
+
+    fn verified_config() -> AlertEmailConfig {
+        let now = Utc::now();
+        let request = AlertEmailConfigureRequest {
+            enabled: true,
+            recipients: vec!["admin@example.com".to_string()],
+            from_address: "alerts@example.com".to_string(),
+            from_name: None,
+            transport: AlertTransportConfig::Sendmail(SendmailConfig::default()),
+            reminder_interval_secs: DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+            preferred_digest_hour_local: None,
+            send_resolved_emails: true,
+            weekly_report: None,
+        };
+        let mut cfg = request.into_merged_config(None).unwrap();
+        let code = cfg
+            .issue_verification_challenge("admin@example.com", now)
+            .unwrap();
+        cfg.verify_code(Some("admin@example.com"), &code, now)
+            .unwrap();
+        cfg
+    }
+
+    /// Makes the database at `db` refuse the write that proves it can be written.
+    fn refuse_writes(db: &Path, refuse: bool) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let sql = if refuse {
+            "CREATE TRIGGER refuse_insert BEFORE INSERT ON meta
+             BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;"
+        } else {
+            "DROP TRIGGER refuse_insert;"
+        };
+        conn.execute_batch(sql).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_the_user_is_told_once_when_the_records_cannot_be_written() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("state.db");
+        let store = StateStore::open(&db).unwrap();
+        let mails = Arc::new(Mailbox::default());
+        let mut watch = super::super::OwnRecordsWatch::default();
+        let mut now = Utc::now();
+        let mut check = async |config, minutes| {
+            now += chrono::Duration::minutes(minutes);
+            assert!(watch.is_due(now));
+            let transport: Arc<dyn AlertEmailTransport> = mails.clone();
+            watch
+                .check(&store, config, "server", true, Some(transport), now)
+                .await
+                .unwrap();
+        };
+        check(Some(verified_config()), 0).await;
+        assert_eq!(mails.count(), 0);
+
+        refuse_writes(&db, true);
+        // The mail settings are on the same disk.
+        for _ in 0..5 {
+            check(None, 60).await;
+        }
+        assert_eq!(mails.count(), 1);
+        assert!(mails.last().contains("cannot write its own records"));
+
+        refuse_writes(&db, false);
+        check(None, 60).await;
+        assert_eq!(mails.count(), 2, "all clear");
+        check(None, 60).await;
+        assert_eq!(mails.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_the_health_check_mails_once_without_a_usable_database() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("state"));
+        paths.ensure_dirs().unwrap();
+        save_alert_email_config(&paths, &verified_config()).unwrap();
+        std::fs::create_dir(paths.db_path()).unwrap();
+        let standby = tmp.path().join("shm/watchdog.db");
+        let mails = Arc::new(Mailbox::default());
+        let verdict = |healthy| HealthCheckVerdict {
+            healthy,
+            exit_code: if healthy {
+                0
+            } else {
+                HEALTH_EXIT_DAEMON_UNREACHABLE
+            },
+            status_code: "daemon_unreachable".to_string(),
+            reason: "not running".to_string(),
+        };
+        let mut now = Utc::now();
+        for (healthy, expected) in [(false, 1), (false, 1), (false, 1), (true, 2), (true, 2)] {
+            if healthy && paths.db_path().is_dir() {
+                std::fs::remove_dir(paths.db_path()).unwrap();
+            }
+            now += chrono::Duration::minutes(15);
+            let transport: Arc<dyn AlertEmailTransport> = mails.clone();
+            run_watchdog_email_check_with_standby(
+                &paths,
+                true,
+                &verdict(healthy),
+                Some(transport),
+                now,
+                Some(&standby),
+            )
+            .await;
+            assert_eq!(mails.count(), expected, "{}", mails.last());
+        }
+        assert!(!standby.exists());
+    }
+
+    #[tokio::test]
+    async fn test_no_mail_that_cannot_be_noted_is_repeated() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("state.db");
+        let store = StateStore::open(&db).unwrap();
+        let now = Utc::now();
+        let mut cfg = verified_config();
+        cfg.weekly_report.enabled = true;
+        let mut update =
+            AlertIncidentUpdate::new("k", AlertIncidentKind::DaemonError, None, "s", "d");
+        update.coalesce_secs_override = Some(0);
+        store.upsert_open_alert_incident(&update, now).unwrap();
+        crate::alerts::ensure_weekly_report_baseline_seeded(&store, now).unwrap();
+        refuse_writes(&db, true);
+
+        let mails = Arc::new(Mailbox::default());
+        for week in 1..4 {
+            let now = now + chrono::Duration::weeks(week);
+            let transport: Arc<dyn AlertEmailTransport> = mails.clone();
+            let alert = dispatch_due_alert_emails_with_mode(
+                &store,
+                &cfg,
+                "server",
+                true,
+                Some(transport.clone()),
+                now,
+            );
+            assert!(alert.await.is_err());
+            let report = crate::alerts::dispatch_due_weekly_report(
+                &store,
+                &cfg,
+                "server",
+                true,
+                Some(transport),
+                &now,
+            );
+            assert!(report.await.is_err());
+        }
+        assert_eq!(mails.count(), 0);
     }
 }

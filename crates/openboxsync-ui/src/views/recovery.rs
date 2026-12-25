@@ -30,7 +30,7 @@ pub fn render_safety_and_log(ui: &mut egui::Ui, state: &mut UiAppState, bridge: 
             } else {
                 usize::from(s.circuit_breaker.is_some())
             };
-            s.recovery_issues.len() + cb_count + s.move_rejections.len()
+            s.recovery_issues.len() + s.waiting_folders.len() + cb_count + s.move_rejections.len()
         })
         .unwrap_or(0);
 
@@ -101,7 +101,7 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
         muted_text(
             ui,
             palette,
-            "OpenBoxSync automatically pauses syncing if a drive disconnects or an unusual bulk deletion is detected.",
+            "OpenBoxSync automatically holds a folder if its drive disconnects or an unusual bulk deletion is detected in it. Your other folders keep syncing.",
         );
         ui.add_space(density.row_gap());
 
@@ -145,13 +145,14 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
             ui.add_space(density.row_gap());
         }
 
-        if status.recovery_issues.is_empty() && active_cbs.is_empty() {
+        let issues = [&status.recovery_issues[..], &status.waiting_folders].concat();
+        if issues.is_empty() && active_cbs.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 status_pill(ui, palette, Tone::Success, "✔ Healthy");
                 ui.label("All drives, folders, and safety checks look good.");
             });
         } else {
-            for (idx, issue) in status.recovery_issues.iter().enumerate() {
+            for (idx, issue) in issues.iter().enumerate() {
                 if idx > 0 {
                     ui.add_space(density.row_gap());
                 }

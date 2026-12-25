@@ -527,42 +527,20 @@ impl DaemonController {
                 }
             }
 
-            let created_or_found = match engine.client.create_folder(&cur_parent_id, seg).await {
-                Ok(entry) => {
-                    created_any = true;
-                    entry
-                }
-                Err(BoxApiError::Conflict { conflicts, .. }) => {
-                    if let Some(c) = conflicts
-                        .into_iter()
-                        .find(|c| c.item_type == "folder" && !c.id.is_empty())
-                    {
-                        engine
-                            .client
-                            .get_folder_info(&c.id)
-                            .await
-                            .map_err(|e| map_box_share_error(e, seg))?
-                    } else {
-                        let items = engine
-                            .client
-                            .list_all_folder_items(&cur_parent_id)
-                            .await
-                            .map_err(|e| map_box_share_error(e, seg))?;
-                        items
-                            .into_iter()
-                            .find(|e| {
-                                e.item_type == "folder" && e.name.eq_ignore_ascii_case(seg)
-                            })
-                            .ok_or((
-                                "box_conflict",
-                                format!(
-                                    "A different item named '{seg}' already exists in this Box folder."
-                                ),
-                            ))?
-                    }
-                }
-                Err(err) => return Err(map_box_share_error(err, seg)),
-            };
+            let (created_or_found, is_new) = engine
+                .client
+                .find_or_create_folder(&cur_parent_id, seg)
+                .await
+                .map_err(|err| match err {
+                    BoxApiError::Conflict { .. } => (
+                        "box_conflict",
+                        format!(
+                            "A different item named '{seg}' already exists in this Box folder."
+                        ),
+                    ),
+                    err => map_box_share_error(err, seg),
+                })?;
+            created_any |= is_new;
 
             let local_dir = root_dir.join(&cur_rel);
             let (local_meta, ident) = tokio::task::spawn_blocking(move || {

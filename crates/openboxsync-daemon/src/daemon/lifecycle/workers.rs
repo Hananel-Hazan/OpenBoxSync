@@ -3,6 +3,13 @@ use super::{compute_active_phase, load_exclusions_by_root};
 use crate::daemon::ipc_handlers::ADOPTION_PREVIEW_CACHE_TTL;
 use crate::daemon::*;
 
+/// The folders are looked at once a minute.
+const TICKS_BETWEEN_FOLDER_CHECKS: u32 = 12;
+
+/// Not in the busy first minutes.
+const FIRST_SAFE_COPY_CHECK: Duration = Duration::from_secs(5 * 60);
+const SAFE_COPY_CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
 pub(super) struct WorkerSpawnInputs {
     pub(super) shutdown_rx: watch::Receiver<bool>,
     pub(super) trigger_rx: mpsc::UnboundedReceiver<WatchTrigger>,
@@ -206,6 +213,13 @@ async fn spawn_alert_dispatcher_worker(
                         })
                         .await
                         .unwrap_or_default();
+                        let to_retry = ctrl_for_alerts
+                            .store
+                            .take_skipped_paths_to_retry(Utc::now())
+                            .unwrap_or_default();
+                        ctrl_for_alerts
+                            .schedule_cleared_rejection_retries(to_retry, "could_not_be_read", false)
+                            .await;
                         let swept_rejected = sweep_report.total_cleared();
                         if !sweep_report.cleared_modified_by_root.is_empty() {
                             ctrl_for_alerts
@@ -245,6 +259,7 @@ async fn spawn_alert_dispatcher_worker(
                         // per hour in-memory; `ensure_user_limits_cached` makes 0 API calls
                         // while fresh) so long-running or initially-offline daemons stay current.
                         ctrl_for_alerts.maybe_periodic_user_limits_refresh();
+                        ctrl_for_alerts.check_own_records().await;
                     }
                     ctrl_for_alerts.run_alert_dispatch_tick().await;
                 }
@@ -349,6 +364,28 @@ pub(super) async fn spawn_background_workers(
                 }
                 _ = interval.tick() => {
                     ctrl_for_hydration.run_hydration_maintenance_tick().await;
+                    #[cfg(target_os = "linux")]
+                    ctrl_for_hydration.refresh_kept_offline().await;
+                }
+            }
+        }
+    }));
+
+    let ctrl_for_folders = Arc::clone(controller);
+    let mut folders_shutdown = shutdown_rx.clone();
+    tasks.push(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(hyd_tick * TICKS_BETWEEN_FOLDER_CHECKS);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        while !*folders_shutdown.borrow() {
+            tokio::select! {
+                _ = folders_shutdown.changed() => {}
+                _ = interval.tick() => {
+                    let mut stopping = folders_shutdown.clone();
+                    tokio::select! {
+                        _ = stopping.wait_for(|stop| *stop) => {}
+                        () = ctrl_for_folders.look_after_folders(&mut folders_shutdown) => {}
+                    }
                 }
             }
         }
@@ -443,6 +480,15 @@ pub(super) async fn spawn_background_workers(
         ));
     }
 
+    let ctrl_for_sign_in = Arc::clone(controller);
+    let sign_in_shutdown = shutdown_rx.clone();
+    let sign_in_check_interval = config.sign_in_check_interval;
+    tasks.push(tokio::spawn(async move {
+        ctrl_for_sign_in
+            .follow_sign_in(sign_in_shutdown, sign_in_check_interval)
+            .await;
+    }));
+
     // 10. Verified Alert Email & Daily Error Reminder Dispatcher (`0.0%` idle CPU via lock-free
     //     `store.may_have_pending_alert_work()` fast-path).
     tasks.push(spawn_alert_dispatcher_worker(controller, config, shutdown_rx.clone()).await);
@@ -459,6 +505,32 @@ pub(super) async fn spawn_background_workers(
                 .await;
         }));
     }
+
+    // A good copy of the records, in case a power cut or a failing disk damages them.
+    let store = Arc::clone(&controller.store);
+    let mut copy_shutdown = shutdown_rx.clone();
+    tasks.push(tokio::spawn(async move {
+        let mut wait = FIRST_SAFE_COPY_CHECK;
+        let mut last_problem = String::new();
+        loop {
+            tokio::select! {
+                _ = copy_shutdown.wait_for(|stop| *stop) => return,
+                () = tokio::time::sleep(wait) => wait = SAFE_COPY_CHECK_INTERVAL,
+            }
+            let store = Arc::clone(&store);
+            match tokio::task::spawn_blocking(move || store.refresh_safe_copy()).await {
+                Ok(Ok(true)) => tracing::debug!("made a safe copy of the records"),
+                Ok(Err(err)) => {
+                    let problem = err.to_string();
+                    if problem != last_problem {
+                        tracing::warn!(error = %err, "could not make a safe copy of the records");
+                        last_problem = problem;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }));
 
     (tasks, mount_event_tx, mount_monitor)
 }
@@ -496,6 +568,7 @@ impl DaemonController {
             let Some(engine) = ctrl.current_engine().await else {
                 return;
             };
+            ctrl.retry_refusals_that_fit(&engine).await;
             if let Some(limits) = engine.client.ensure_user_limits_cached(&ctrl.store).await {
                 tracing::debug!(
                     max_upload_size_bytes = ?limits.max_upload_size_bytes,
@@ -503,6 +576,35 @@ impl DaemonController {
                 );
             }
         });
+    }
+
+    /// Sends what Box refused because the account was full or the file too large, once there is
+    /// room. Called about once an hour.
+    async fn retry_refusals_that_fit(&self, engine: &SyncEngine) {
+        /// Another account may own the folder, and ours cannot tell whether that one has room.
+        const LONGEST_WAIT_HOURS: u32 = 23;
+
+        let mut wait = *self.refusal_retry_wait.lock().unwrap();
+        if !self.store.has_refusals_by_account_limits().unwrap_or(false) {
+            wait = RefusalRetryWait::default();
+        } else if wait.hours_left > 0 {
+            wait.hours_left -= 1;
+        } else if let Ok(limits) = engine.client.get_current_user_limits().await {
+            let _ =
+                openboxsync_core::box_api::save_cached_user_account_limits(&self.store, &limits);
+            let to_send = self
+                .store
+                .take_refusals_that_fit(&limits)
+                .unwrap_or_default();
+            if !to_send.is_empty() {
+                wait.hours = (wait.hours * 2 + 1).min(LONGEST_WAIT_HOURS);
+                wait.hours_left = wait.hours;
+                let _ = self.ops.enqueue_flush_online_dirty();
+                self.schedule_cleared_rejection_retries(to_send, "account_has_room", false)
+                    .await;
+            }
+        }
+        *self.refusal_retry_wait.lock().unwrap() = wait;
     }
 
     pub(in crate::daemon) async fn current_engine(&self) -> Option<Arc<SyncEngine>> {
@@ -532,7 +634,9 @@ impl DaemonController {
             let st = self.state.lock().await;
             st.recovery_issues.is_empty() && st.phase != DaemonPhase::NeedsFirstRunSetup
         };
-        let roots = self.store.list_sync_roots()?;
+        let waiting = self.waiting_folder_ids();
+        let mut roots = self.store.list_sync_roots()?;
+        roots.retain(|root| !waiting.contains(&root.id));
         if allow_mounts
             && roots
                 .iter()
@@ -555,6 +659,13 @@ impl DaemonController {
     }
 
     pub(in crate::daemon) async fn run_hydration_maintenance_tick(&self) {
+        #[cfg(target_os = "linux")]
+        if self.mount_manager.has_ended_mounts().await {
+            tracing::warn!("an online-only folder was unmounted; mounting it again");
+            if let Err(err) = self.sync_online_only_mounts().await {
+                tracing::warn!(error = %err, "could not mount the online-only folder again");
+            }
+        }
         // Sweep any stale cached adoption preview or completed adoption job so multi-MB dry-run
         // tables never pin daemon RAM indefinitely.
         {
@@ -576,6 +687,12 @@ impl DaemonController {
             }
         }
         self.persist_upload_write_pacing_state(false).await;
+        let was_open = self.current_hydration().await.is_some();
+        if !was_open && self.ensure_online_cache().await {
+            if let Err(err) = self.sync_online_only_mounts().await {
+                tracing::warn!(error = %err, "failed to connect the online-only folders");
+            }
+        }
         let Some(hyd) = self.current_hydration().await else {
             return;
         };
@@ -643,53 +760,67 @@ impl DaemonController {
     }
 
     pub(in crate::daemon) async fn current_auth(&self) -> Option<Arc<dyn AuthProvider>> {
-        self.auth.lock().await.clone()
+        let auth = self.auth.lock().await.clone();
+        auth.map(|a| a as _)
     }
 
     pub(in crate::daemon) fn current_mount_table(&self) -> MountTable {
         if self.use_live_mount_table {
             MountTable::from_proc_mountinfo().unwrap_or_else(|_| self.env.mount_table.clone())
-        } else if let Some(overridden) = self
-            .mount_table_override
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            overridden
         } else {
-            self.env.mount_table.clone()
+            let given = self.given_mounts.lock();
+            given.unwrap_or_else(|e| e.into_inner()).clone()
         }
     }
 
+    /// Brings the folder watches in line with the configured roots. A root that was not watched
+    /// until now (program start, drive reconnected, folder enabled again) is then compared with
+    /// disk once: nobody reported what changed in it meanwhile.
     pub(in crate::daemon) async fn sync_watcher_from_store_async(&self) {
-        let excluded_recovery_roots = {
+        let mut excluded_recovery_roots = {
             let st = self.state.lock().await;
             openboxsync_core::startup::recovery_issue_root_ids(&st.recovery_issues)
         };
+        excluded_recovery_roots.extend(self.waiting_folder_ids());
         let store = Arc::clone(&self.store);
         let watcher = Arc::clone(&self.watcher);
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(mut roots) = store.list_sync_roots() {
-                if !excluded_recovery_roots.is_empty() {
-                    for root in &mut roots {
-                        if excluded_recovery_roots.contains(&root.id) {
-                            root.enabled = false;
-                        }
-                    }
-                }
-                let global_ignore = store.load_global_ignore_config().unwrap_or_default();
-                let exclusions_by_root = load_exclusions_by_root(&store, &roots);
-                let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(err) = guard.sync_roots_with_global_and_exclusions(
-                    &roots,
-                    &global_ignore,
-                    &exclusions_by_root,
-                ) {
-                    tracing::warn!(error = %err, "failed to update inotify folder watches");
+        let newly_watched = tokio::task::spawn_blocking(move || {
+            let Ok(mut roots) = store.list_sync_roots() else {
+                return Vec::new();
+            };
+            for root in &mut roots {
+                if excluded_recovery_roots.contains(&root.id) {
+                    root.enabled = false;
                 }
             }
+            let global_ignore = store.load_global_ignore_config().unwrap_or_default();
+            let exclusions_by_root = load_exclusions_by_root(&store, &roots);
+            let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+            let before = guard.watched_root_dirs();
+            if let Err(err) = guard.sync_roots_with_global_and_exclusions(
+                &roots,
+                &global_ignore,
+                &exclusions_by_root,
+            ) {
+                tracing::warn!(error = %err, "failed to update inotify folder watches");
+            }
+            let after = guard.watched_root_dirs();
+            roots.retain(|r| after.contains_key(&r.id) && after.get(&r.id) != before.get(&r.id));
+            roots
         })
-        .await;
+        .await
+        .unwrap_or_default();
+        for root in newly_watched {
+            if let Err(err) = self.ops.enqueue_local_watch_sync(
+                root.id,
+                Vec::new(),
+                false,
+                true,
+                Some(&root.name),
+            ) {
+                tracing::warn!(root_id = root.id, error = %err, "failed to queue the first comparison of a watched folder");
+            }
+        }
     }
 
     pub(in crate::daemon) async fn sync_watcher_root_unwatch_async(&self, root_id: i64) {
@@ -786,35 +917,27 @@ impl DaemonController {
             if *shutdown_rx.borrow() {
                 break;
             }
-            self.handle_mount_table_changed(latest, shutdown_rx).await;
+            self.check_folders(latest, false, shutdown_rx).await;
         }
     }
 
-    async fn handle_waiting_for_drive_mount_event(
+    /// Looks at the drives of all folders again after one came or went.
+    async fn check_drives_again(
         &self,
         current_mt: MountTable,
-        user_paused: bool,
+        everything_waited: bool,
         shutdown_rx: &mut watch::Receiver<bool>,
     ) {
-        let mut fresh_env = self.env.clone();
-        fresh_env.mount_table = current_mt;
-        fresh_env.now = Utc::now();
-        fresh_env.now_system = std::time::SystemTime::now();
-
-        let mut val = match StartupValidator::validate_roots_and_machine(&self.store, &fresh_env) {
-            Ok(v) => v,
-            Err(err) => {
-                tracing::warn!(error = %err, "mount re-validation failed while waiting for drive");
-                return;
-            }
+        let _one_at_a_time = self.folder_check.lock().await;
+        let mut mounts = current_mt;
+        let Some(mut val) = self.look_at_folders(&mounts).await else {
+            return;
         };
 
         // Guard against a brief FUSE/VeraCrypt race where `/proc/self/mountinfo` lists the
         // new mount a fraction of a second before the directory tree becomes readable.
-        if !val.issues.is_empty()
-            && !is_waiting_for_drive_only(&val.issues)
-            && self.use_live_mount_table
-        {
+        let found = [&val.issues[..], &val.waiting_folders].concat();
+        if !found.is_empty() && !is_waiting_for_drive_only(&found) && self.use_live_mount_table {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
@@ -823,15 +946,19 @@ impl DaemonController {
                 }
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
-            fresh_env.mount_table = self.current_mount_table();
-            if let Ok(recheck) =
-                StartupValidator::validate_roots_and_machine(&self.store, &fresh_env)
-            {
+            mounts = self.current_mount_table();
+            if let Some(recheck) = self.look_at_folders(&mounts).await {
                 val = recheck;
             }
         }
 
-        if val.issues.is_empty() {
+        let waiting = val.waiting_folders;
+        if val.issues.is_empty() && !everything_waited {
+            self.go_on_without_waiting_folders(waiting, &mounts).await;
+        } else if val.issues.is_empty() {
+            let still_waiting = tell_about_waiting(&waiting).text;
+            let all_connected = waiting.is_empty();
+            self.hold_folders(waiting, &mounts).await;
             let (active_cbs, _) = self
                 .sweep_and_partition_circuit_breakers("drive reconnect")
                 .await;
@@ -843,8 +970,9 @@ impl DaemonController {
                 &self.store,
                 &active_ids,
             );
-            let next_phase = {
+            let (next_phase, user_paused) = {
                 let mut st = self.state.lock().await;
+                let user_paused = st.user_paused;
                 st.recovery_issues.clear();
                 if global_cb_pause {
                     if let Some((cb, _, eff_limit)) = active_cbs.first() {
@@ -864,7 +992,7 @@ impl DaemonController {
                         compute_active_phase(&st.auth_health, true, false)
                     };
                 }
-                st.phase
+                (st.phase, user_paused)
             };
             if !global_cb_pause && !user_paused {
                 self.executor.resume();
@@ -877,51 +1005,67 @@ impl DaemonController {
             tracing::info!(
                 phase = ?next_phase,
                 healthy_roots = val.healthy_roots.len(),
-                "sync drive mounted and verified"
+                "the synced folders are there again"
             );
             self.notifier
                 .notify(
-                    "OpenBoxSync — Drive Connected",
+                    "OpenBoxSync — Folders Connected",
                     if global_cb_pause {
-                        "Sync drive connected, but syncing remains paused for pending mass-deletion review."
+                        "The synced folders are there again, but syncing remains paused for pending mass-deletion review."
                     } else if !active_cbs.is_empty() {
-                        "Sync drive connected; healthy folders resumed while affected folder(s) remain paused for mass-deletion review."
+                        "The synced folders are there again; healthy folders resumed while affected folder(s) remain paused for mass-deletion review."
                     } else if user_paused {
-                        "Sync drive connected and verified. Syncing remains paused at your request."
+                        "The synced folders are there again. Syncing remains paused at your request."
+                    } else if all_connected {
+                        "The synced folders are there again. Syncing has resumed automatically."
                     } else {
-                        "Sync drive connected and verified. Syncing has resumed automatically."
+                        &still_waiting
                     },
                     NotificationUrgency::Normal,
                 )
                 .await;
-        } else if is_waiting_for_drive_only(&val.issues) {
-            let changed = {
-                let mut st = self.state.lock().await;
-                let diff = st.recovery_issues != val.issues;
-                st.recovery_issues = val.issues;
-                diff
-            };
-            if changed {
-                self.refresh_tray().await;
-            }
+        } else if is_waiting_for_drive_only(&val.issues) && !everything_waited {
+            self.wait_for_drives(val.issues, &mounts).await;
         } else {
+            let is_drive_only = is_waiting_for_drive_only(&val.issues);
             let issue_count = val.issues.len();
-            {
+            if !everything_waited {
+                self.executor.pause();
+                self.mount_manager.unmount_all_temporary().await;
+                self.hold_folders(Vec::new(), &mounts).await;
+            }
+            let phase = if is_drive_only {
+                DaemonPhase::WaitingForDrive
+            } else {
+                DaemonPhase::PausedNeedsRecovery
+            };
+            let (is_news, is_worse) = {
                 let mut st = self.state.lock().await;
+                let is_news = st.recovery_issues != val.issues;
+                let is_worse = st.phase != phase && !is_drive_only;
                 st.recovery_issues = val.issues;
                 st.paused = true;
-                st.phase = DaemonPhase::PausedNeedsRecovery;
+                st.phase = phase;
+                (is_news, is_worse)
+            };
+            if !everything_waited {
+                self.sync_watcher_from_store_async().await;
             }
-            self.refresh_tray().await;
+            if is_news || is_worse {
+                self.refresh_tray().await;
+            }
+            if !is_worse {
+                return;
+            }
             tracing::warn!(
                 issue_count,
-                "drive mounted but safety verification failed; escalated to PausedNeedsRecovery"
+                "safety verification of the folders failed; escalated to PausedNeedsRecovery"
             );
             self.notifier
                 .notify(
                     "OpenBoxSync Paused — Recovery Needed",
                     &format!(
-                        "Drive mounted, but {issue_count} safety check(s) failed (e.g., missing or mismatched folder marker). Syncing remains paused to protect Box data."
+                        "{issue_count} safety check(s) failed, for example because a folder is missing or is not the one that was synced. Syncing is paused to protect Box data, and goes on by itself when they are in order again."
                     ),
                     NotificationUrgency::Critical,
                 )
@@ -929,9 +1073,103 @@ impl DaemonController {
         }
     }
 
-    pub(in crate::daemon) async fn handle_mount_table_changed(
+    /// Only these folders wait. What is paused for another reason stays paused.
+    pub(in crate::daemon) async fn go_on_without_waiting_folders(
+        &self,
+        waiting: Vec<RecoveryIssue>,
+        mounts: &MountTable,
+    ) {
+        let before = self.waiting_folder_ids();
+        if !self.hold_folders(waiting, mounts).await {
+            return;
+        }
+        let now = self.waiting_folder_ids();
+        let mut back = Vec::new();
+        for root_id in before.difference(&now) {
+            if let Ok(Some(root)) = self.store.get_sync_root(*root_id) {
+                back.extend(root.enabled.then_some(root.name));
+            }
+        }
+        if !back.is_empty() {
+            // Files that were only out of sight with their drive may count as deleted.
+            self.reconcile_circuit_breaker_state().await;
+        }
+        self.sync_watcher_from_store_async().await;
+        let _ = self.sync_online_only_mounts().await;
+        self.queue_owed_comparisons().await;
+        self.ops.wake();
+        self.reconcile_alert_incidents().await;
+        self.refresh_tray().await;
+        tracing::info!(
+            waiting = now.len(),
+            "a synced folder or its drive came or went"
+        );
+        if before == now || now.difference(&before).next().is_some() {
+            self.notify_about_waiting_folders().await;
+        } else if !back.is_empty() {
+            let user_paused = self.state.lock().await.user_paused;
+            let names = back.join(", ");
+            self.notifier
+                .notify(
+                    "OpenBoxSync — Folder Connected",
+                    &if user_paused {
+                        format!("{names}: there again. Syncing stays paused at your request.")
+                    } else {
+                        format!("{names}: there again, and synced as before.")
+                    },
+                    NotificationUrgency::Normal,
+                )
+                .await;
+        }
+    }
+
+    pub(in crate::daemon) async fn notify_about_waiting_folders(&self) {
+        let notice = tell_about_waiting(&self.waiting_folders());
+        let urgency = if notice.needs_a_person {
+            NotificationUrgency::Critical
+        } else {
+            NotificationUrgency::Low
+        };
+        self.notifier
+            .notify(notice.title, &notice.text, urgency)
+            .await;
+    }
+
+    /// No folder is left that could be synced.
+    async fn wait_for_drives(&self, issues: Vec<RecoveryIssue>, mounts: &MountTable) {
+        let missing = name_missing_drives(&issues);
+        self.executor.pause();
+        self.mount_manager.unmount_all_temporary().await;
+        self.hold_folders(Vec::new(), mounts).await;
+        {
+            let mut st = self.state.lock().await;
+            st.recovery_issues = issues;
+            st.paused = true;
+            st.phase = DaemonPhase::WaitingForDrive;
+        }
+        self.sync_watcher_from_store_async().await;
+        self.refresh_tray().await;
+        tracing::info!(
+            drives = %missing,
+            "sync drive unmounted; paused cleanly until drive reconnects"
+        );
+        self.notifier
+            .notify(
+                "OpenBoxSync — Drive Disconnected",
+                &format!(
+                    "Drive {missing} was unmounted. Syncing is paused and will resume automatically when mounted."
+                ),
+                NotificationUrgency::Low,
+            )
+            .await;
+    }
+
+    /// Finds out which folders can be synced now. `a_folder_is_gone`: also when the drives are the
+    /// same as before.
+    pub(in crate::daemon) async fn check_folders(
         &self,
         observed_mt: MountTable,
+        a_folder_is_gone: bool,
         shutdown_rx: &mut watch::Receiver<bool>,
     ) {
         let initial_mt = if self.use_live_mount_table {
@@ -939,26 +1177,27 @@ impl DaemonController {
         } else {
             observed_mt.clone()
         };
+        if let Err(err) = self.store.note_mounted_disks(&initial_mt) {
+            tracing::warn!(error = %err, "could not record which disks are mounted");
+        }
 
-        let (initial_phase, initial_recoverable_on_mount) = {
+        let (initial_phase, initial_folders_only) = {
             let st = self.state.lock().await;
-            (
-                st.phase,
-                openboxsync_core::startup::is_recoverable_on_mount_change(&st.recovery_issues),
-            )
+            (st.phase, concern_single_folders(&st.recovery_issues))
         };
 
         // Fast non-preempting filter: `/proc/self/mountinfo` fires POLLPRI whenever ANY mount on
         // the system changes — including our own `fuse.openboxsync` mounts/unmounts, AppImages,
         // Flatpaks, or unrelated USB drives. Only preempt active sync and acquire `sync_lock`
-        // when we are actually `WaitingForDrive` (or transiently in `PausedNeedsRecovery` after a
-        // slow encrypted volume mount) OR a real sync root's underlying drive vanished!
+        // when everything waits for a folder or its drive, OR a real sync root's underlying drive
+        // vanished!
         match initial_phase {
             DaemonPhase::WaitingForDrive => {}
-            DaemonPhase::PausedNeedsRecovery if initial_recoverable_on_mount => {}
+            DaemonPhase::PausedNeedsRecovery if initial_folders_only => {}
             DaemonPhase::Idle
             | DaemonPhase::Syncing
             | DaemonPhase::Paused
+            | DaemonPhase::Error
             | DaemonPhase::AuthRequired => {
                 let unmounted_probe = match detect_unmounted_roots(&self.store, &initial_mt) {
                     Ok(u) => u,
@@ -967,13 +1206,16 @@ impl DaemonController {
                         return;
                     }
                 };
-                if unmounted_probe.is_empty() {
+                if !a_folder_is_gone && self.drives_are_as_before(&unmounted_probe) {
                     return;
                 }
             }
             _ => return,
         }
 
+        if self.is_a_drive_hanging().await {
+            return;
+        }
         self.ops.preempt_if_lower_priority_active(
             OP_PRIORITY_INTERACTIVE,
             PreemptReason::HigherPriority,
@@ -988,122 +1230,39 @@ impl DaemonController {
             observed_mt
         };
 
-        let (phase, user_paused, recoverable_on_mount) = {
+        let (phase, folders_only) = {
             let st = self.state.lock().await;
-            (
-                st.phase,
-                st.user_paused,
-                openboxsync_core::startup::is_recoverable_on_mount_change(&st.recovery_issues),
-            )
+            (st.phase, concern_single_folders(&st.recovery_issues))
         };
 
         match phase {
-            DaemonPhase::WaitingForDrive => {
-                self.handle_waiting_for_drive_mount_event(current_mt, user_paused, shutdown_rx)
-                    .await;
+            DaemonPhase::WaitingForDrive | DaemonPhase::PausedNeedsRecovery
+                if folders_only || phase == DaemonPhase::WaitingForDrive =>
+            {
+                self.check_drives_again(current_mt, true, shutdown_rx).await;
             }
             DaemonPhase::Idle
             | DaemonPhase::Syncing
             | DaemonPhase::Paused
+            | DaemonPhase::Error
             | DaemonPhase::AuthRequired => {
-                let unmounted = match detect_unmounted_roots(&self.store, &current_mt) {
-                    Ok(u) => u,
+                match detect_unmounted_roots(&self.store, &current_mt) {
+                    Ok(unmounted) if !a_folder_is_gone && self.drives_are_as_before(&unmounted) => {
+                        return;
+                    }
+                    Ok(_) => {}
                     Err(err) => {
                         tracing::warn!(error = %err, "failed to inspect mount table for unmounted roots");
                         return;
                     }
-                };
-                if unmounted.is_empty() {
-                    return;
                 }
-                let mounts = format_waiting_mount_points(&unmounted);
-                let mount_list = if mounts.is_empty() {
-                    "sync drive".to_string()
-                } else {
-                    mounts.join(", ")
-                };
-                self.executor.pause();
-                self.mount_manager.unmount_all_temporary().await;
-                {
-                    let mut st = self.state.lock().await;
-                    st.recovery_issues = unmounted;
-                    st.paused = true;
-                    st.phase = DaemonPhase::WaitingForDrive;
-                }
-                self.sync_watcher_from_store_async().await;
-                self.refresh_tray().await;
-                tracing::info!(
-                    mounts = ?mounts,
-                    "sync drive unmounted; paused cleanly until drive reconnects"
-                );
-                self.notifier
-                    .notify(
-                        "OpenBoxSync — Drive Disconnected",
-                        &format!(
-                            "Drive {mount_list} was unmounted. Syncing is paused and will resume automatically when mounted."
-                        ),
-                        NotificationUrgency::Low,
-                    )
+                self.check_drives_again(current_mt, false, shutdown_rx)
                     .await;
-            }
-            DaemonPhase::PausedNeedsRecovery if recoverable_on_mount => {
-                let mut fresh_env = self.env.clone();
-                fresh_env.mount_table = current_mt;
-                fresh_env.now = Utc::now();
-                fresh_env.now_system = std::time::SystemTime::now();
-                let Ok(val) = StartupValidator::validate_roots_and_machine(&self.store, &fresh_env)
-                else {
-                    return;
-                };
-                if val.issues.is_empty() {
-                    let (active_cbs, _) = self
-                        .sweep_and_partition_circuit_breakers("mount recovery")
-                        .await;
-                    let active_ids: Vec<i64> = active_cbs
-                        .iter()
-                        .map(|(cb, _, _)| cb.sync_root_id)
-                        .collect();
-                    let global_cb_pause =
-                        crate::daemon::alerts::should_globally_pause_for_circuit_breakers(
-                            &self.store,
-                            &active_ids,
-                        );
-                    {
-                        let mut st = self.state.lock().await;
-                        st.recovery_issues.clear();
-                        if global_cb_pause {
-                            if let Some((cb, _, eff_limit)) = active_cbs.first() {
-                                st.paused = true;
-                                st.phase = DaemonPhase::Error;
-                                st.last_error = Some(format!(
-                                    "Mass deletion circuit breaker tripped ({} deletes > limit {})",
-                                    cb.detected_file_deletes, eff_limit
-                                ));
-                            }
-                        } else {
-                            st.last_error = None;
-                            st.paused = user_paused;
-                            st.phase = if user_paused {
-                                DaemonPhase::Paused
-                            } else {
-                                compute_active_phase(&st.auth_health, true, false)
-                            };
-                        }
-                    }
-                    if !global_cb_pause && !user_paused {
-                        self.executor.resume();
-                        self.ops.wake();
-                    }
-                    self.sync_watcher_from_store_async().await;
-                    let _ = self.sync_online_only_mounts().await;
-                    let _ = self.evaluate_and_apply_pacing().await;
-                    self.refresh_tray().await;
-                }
             }
             DaemonPhase::Starting
             | DaemonPhase::NeedsFirstRunSetup
-            | DaemonPhase::PausedNeedsRecovery
-            | DaemonPhase::Error => {}
+            | DaemonPhase::WaitingForDrive
+            | DaemonPhase::PausedNeedsRecovery => {}
         }
     }
 

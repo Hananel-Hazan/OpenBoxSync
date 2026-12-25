@@ -198,7 +198,7 @@ impl DaemonController {
                     by_root.entry(rid).or_default().push(rel.clone());
                 }
             } else {
-                let rejected = store.list_recent_rejected_uploads(500).map_err(db_err)?;
+                let rejected = store.list_all_rejected_uploads().map_err(db_err)?;
                 for r in rejected {
                     if root_id.is_some_and(|want| want != r.sync_root_id) {
                         continue;
@@ -209,10 +209,12 @@ impl DaemonController {
                     if r.is_non_retryable_permanent_skip() {
                         continue;
                     }
-                    let _ = store
-                        .delete_rejected_upload(r.sync_root_id, &r.rel_path)
-                        .map_err(db_err)?;
                     by_root.entry(r.sync_root_id).or_default().push(r.rel_path);
+                }
+                for (&rid, paths) in &by_root {
+                    store
+                        .bulk_delete_rejected_uploads(rid, paths)
+                        .map_err(db_err)?;
                 }
 
                 for root in &roots {

@@ -1,5 +1,7 @@
 use super::schema::normalize_db_path;
 use super::tracked::rel_path_prefix_bounds;
+use super::unconfirmed_transfers::confirm_transfers_conn;
+use super::withdrawn_uploads::{forget_withdrawn_upload_conn, leaf_name, withdraw_upload_conn};
 use super::{
     format_utc, DbError, ItemType, StateStore, UploadRejectionReason,
     DEFAULT_HYDRATION_IDLE_EVICT_SECS, DEFAULT_HYDRATION_MAX_CACHE_BYTES,
@@ -470,6 +472,52 @@ impl StateStore {
         )?
     }
 
+    /// Notes that Box may have news for the folders kept offline with these ids (`None`: all).
+    pub fn mark_kept_folders_outdated(&self, box_ids: Option<&[&str]>) -> Result<(), DbError> {
+        if !self.may_have_pinned_items.may_have() {
+            return Ok(());
+        }
+        const MARK: &str = "UPDATE pinned_items SET hydrated = 0, updated_at = ?1
+                            WHERE item_type = 'folder'";
+        let now = format_utc(Utc::now());
+        let conn = self.lock_conn();
+        let Some(box_ids) = box_ids else {
+            conn.execute(MARK, [now])?;
+            return Ok(());
+        };
+        let mut stmt = conn.prepare_cached(&format!("{MARK} AND box_id = ?2"))?;
+        for box_id in box_ids {
+            stmt.execute([now.as_str(), box_id])?;
+        }
+        Ok(())
+    }
+
+    pub fn list_outdated_kept_folders(&self, root_id: i64) -> Result<Vec<PinnedItem>, DbError> {
+        let conn = self.lock_read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, sync_root_id, box_id, item_type, rel_path, pinned_path,
+                    expected_size, expected_sha1, expected_etag, hydrated, created_at, updated_at
+             FROM pinned_items
+             WHERE sync_root_id = ?1 AND item_type = 'folder' AND hydrated = 0
+             ORDER BY rel_path ASC;",
+        )?;
+        let mut rows = stmt.query([root_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_pinned_item(row)?);
+        }
+        Ok(out)
+    }
+
+    /// `folder` as it was before it was listed: later news still counts.
+    pub fn mark_kept_folder_current(&self, folder: &PinnedItem) -> Result<(), DbError> {
+        self.lock_conn().execute(
+            "UPDATE pinned_items SET hydrated = 1 WHERE id = ?1 AND updated_at = ?2;",
+            params![folder.id, folder.updated_at],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_pinned_item_by_box_id(
         &self,
         sync_root_id: i64,
@@ -622,7 +670,7 @@ impl StateStore {
         &self,
         entry: &NewDirtyStagingFile,
     ) -> Result<DirtyStagingFile, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_conn_durable()?;
         let _any_hint = self.may_have_any_dirty_staging.begin_write_guard();
         let _act_hint = matches!(
             entry.dirty_state,
@@ -1017,7 +1065,7 @@ impl StateStore {
         id: i64,
         staging_path: &str,
     ) -> Result<DirtyStagingFile, DbError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_conn_durable()?;
         let now = format_utc(Utc::now());
         let changed = conn.execute(
             "UPDATE dirty_staging_files
@@ -1051,7 +1099,7 @@ impl StateStore {
         last_error: Option<&str>,
     ) -> Result<DirtyStagingFile, DbError> {
         let norm_rel = new_rel_path.trim_matches('/');
-        let conn = self.lock_conn();
+        let conn = self.lock_conn_durable()?;
         let _act_hint = matches!(
             dirty_state,
             DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
@@ -1092,12 +1140,42 @@ impl StateStore {
         )?
     }
 
+    /// Removes the record of a staged file whose content has reached Box, or was refused by it.
     pub fn delete_dirty_staging_file(&self, id: i64) -> Result<bool, DbError> {
+        self.remove_dirty_staging_row(id, false)
+    }
+
+    /// Removes the record of a staged file that is not wanted any more.
+    pub fn discard_dirty_staging_file(&self, id: i64) -> Result<bool, DbError> {
+        self.remove_dirty_staging_row(id, true)
+    }
+
+    fn remove_dirty_staging_row(&self, id: i64, is_unwanted: bool) -> Result<bool, DbError> {
         if !self.may_have_any_dirty_staging.may_have() {
             return Ok(false);
         }
-        let conn = self.lock_conn();
-        let changed = conn.execute("DELETE FROM dirty_staging_files WHERE id = ?1;", [id])?;
+        let conn = self.lock_conn_durable()?;
+        let changed = {
+            let tx = conn.unchecked_transaction()?;
+            let is_withdrawn = is_unwanted && withdraw_upload_conn(&tx, id)?;
+            let removed: Option<(i64, String, String)> = tx
+                .query_row(
+                    "DELETE FROM dirty_staging_files WHERE id = ?1
+                     RETURNING sync_root_id, rel_path, parent_box_id;",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((sync_root_id, rel_path, parent_box_id)) = &removed {
+                if !is_withdrawn {
+                    confirm_transfers_conn(&tx, *sync_root_id, rel_path)?;
+                    let name = leaf_name(rel_path);
+                    forget_withdrawn_upload_conn(&tx, *sync_root_id, parent_box_id, name)?;
+                }
+            }
+            tx.commit()?;
+            usize::from(removed.is_some())
+        };
         if changed > 0 {
             self.refresh_dirty_staging_hints_under_writer_lock(&conn);
         }
@@ -1113,12 +1191,13 @@ impl StateStore {
             return Ok(false);
         }
         let norm_rel = rel_path.trim_matches('/');
-        let conn = self.lock_conn();
+        let conn = self.lock_conn_durable()?;
         let changed = conn.execute(
             "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1 AND rel_path = ?2;",
             params![sync_root_id, norm_rel],
         )?;
         if changed > 0 {
+            confirm_transfers_conn(&conn, sync_root_id, norm_rel)?;
             self.refresh_dirty_staging_hints_under_writer_lock(&conn);
         }
         Ok(changed > 0)
@@ -1201,6 +1280,52 @@ impl StateStore {
         Ok(out)
     }
 
+    /// The file was given another name or folder here, and Box has not confirmed that yet.
+    pub fn has_unsent_move(&self, dirty_id: i64) -> Result<bool, DbError> {
+        let mark = self
+            .lock_read_conn()
+            .query_row(
+                "SELECT unsent_move FROM dirty_staging_files WHERE id = ?1;",
+                [dirty_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(mark.unwrap_or(false))
+    }
+
+    /// Box has the file under the name and in the folder of `sent`, unless it was moved once more
+    /// since then.
+    pub fn note_move_sent(&self, sent: &DirtyStagingFile) -> Result<(), DbError> {
+        self.lock_conn().execute(
+            "UPDATE dirty_staging_files SET unsent_move = 0, base_etag = ?1
+             WHERE id = ?2 AND rel_path = ?3 AND parent_box_id = ?4;",
+            params![sent.base_etag, sent.id, sent.rel_path, sent.parent_box_id],
+        )?;
+        Ok(())
+    }
+
+    /// Records where the edit in `edit` goes now that its file or folder is no longer on Box.
+    /// Returns `false` if the edit has been moved, replaced or discarded meanwhile.
+    pub fn retarget_edit(&self, edit: &DirtyStagingFile) -> Result<bool, DbError> {
+        let changed = self.lock_conn_durable()?.execute(
+            "UPDATE dirty_staging_files
+             SET parent_box_id = ?1, box_file_id = ?2, base_etag = ?3, base_sha1 = ?4,
+                 updated_at = ?5
+             WHERE id = ?6 AND rel_path = ?7 AND staging_path = ?8;",
+            params![
+                edit.parent_box_id,
+                edit.box_file_id,
+                edit.base_etag,
+                edit.base_sha1,
+                format_utc(Utc::now()),
+                edit.id,
+                edit.rel_path,
+                edit.staging_path,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Atomically rebinds an existing `dirty_staging_files` row (`id`) to `new_rel_path`,
     /// `new_parent_box_id`, and optional target `(box_file_id, base_etag, base_sha1)`.
     /// Returns `(updated_row, superseded_staging_path_at_target)`.
@@ -1216,7 +1341,7 @@ impl StateStore {
         dirty_state: DirtyStagingState,
     ) -> Result<(DirtyStagingFile, Option<String>), DbError> {
         let norm_rel = new_rel_path.trim_matches('/');
-        let mut conn = self.lock_conn();
+        let mut conn = self.lock_conn_durable()?;
         let _act_hint = matches!(
             dirty_state,
             DirtyStagingState::PendingUpload | DirtyStagingState::Uploading
@@ -1243,6 +1368,10 @@ impl StateStore {
             )
             .optional()?;
 
+        withdraw_upload_conn(&tx, id)?;
+        let new_name = leaf_name(norm_rel);
+        forget_withdrawn_upload_conn(&tx, sync_root_id, new_parent_box_id, new_name)?;
+
         let mut superseded_staging_path = None;
         if let Some((other_id, other_stg, other_state)) = existing_at_dst {
             tx.execute("DELETE FROM dirty_staging_files WHERE id = ?1;", [other_id])?;
@@ -1262,7 +1391,8 @@ impl StateStore {
                  dirty_state = ?6,
                  rejection_reason = NULL,
                  last_error = NULL,
-                 updated_at = ?7
+                 updated_at = ?7,
+                 unsent_move = ?3 IS NOT NULL AND ?3 IS box_file_id
              WHERE id = ?8;",
             params![
                 norm_rel,
@@ -1325,7 +1455,7 @@ impl StateStore {
             return Ok(Vec::new());
         }
 
-        let mut conn = self.lock_conn();
+        let mut conn = self.lock_conn_durable()?;
         let check_dirty = self.may_have_any_dirty_staging.may_have();
         let check_rejected = self.may_have_rejected_uploads.may_have();
         if !check_dirty && !check_rejected {

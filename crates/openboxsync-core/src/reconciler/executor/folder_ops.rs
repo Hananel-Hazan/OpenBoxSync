@@ -1,7 +1,9 @@
+use super::blocked_changes::problem_of_one_item;
 use super::context::{
     tracked_from_box_entry, tracked_from_remote_and_path, ParentBoxResolution, ReconcileExecCtx,
 };
 use super::error_policy::{is_equal_or_under_any_prefix_ci, record_upload_rejection};
+use super::gone_folders::SendingInto;
 use super::namemap_ops::{
     collect_parent_sibling_box_names_lower, reserved_namemap_conflict_message,
     resolve_backup_target_remote_name, BackupRemoteNameLookup,
@@ -725,18 +727,24 @@ impl SyncEngine {
                 &remote.box_id,
                 &remote.rel_path,
                 self.enforce_windows_filename_rules,
-            ) {
+            ) || is_equal_or_under_any_prefix(&remote.rel_path, &ctx.missing_local_folders)
+            {
                 continue;
             }
             self.notify_local_write_path(ctx.root.id, &remote.rel_path, Duration::from_millis(800));
             let local_path = rel_path_to_local_path(ctx.root_dir, &remote.rel_path);
             if let Err(err) = fs::create_dir_all(&local_path) {
+                let err = ReconcileError::Io(err);
+                if let Some(reason) = problem_of_one_item(&err) {
+                    self.set_remote_item_aside(ctx, &remote, &remote.rel_path, reason)?;
+                    continue;
+                }
                 if !pending_local_folder_batch.is_empty() {
                     let _ = self
                         .store
                         .bulk_upsert_tracked_items(&pending_local_folder_batch);
                 }
-                return Err(ReconcileError::Io(err));
+                return Err(err);
             }
             ctx.folder_id_map
                 .insert(remote.rel_path.clone(), remote.box_id.clone());
@@ -1207,7 +1215,14 @@ impl SyncEngine {
                         self.store
                             .bulk_upsert_tracked_items(&pending_tracked_batch)?;
                     }
-                    return Err(ReconcileError::Api(err));
+                    let sending = SendingInto {
+                        client: &self.client,
+                        store: &self.store,
+                        root_id: ctx.root.id,
+                        sync_mode: ctx.root.sync_mode,
+                        rel_path: &rel_path,
+                    };
+                    return Err(sending.heal(ReconcileError::Api(err)).await);
                 }
             }
         }

@@ -114,6 +114,18 @@ fn make_tracked_item(
     }
 }
 
+/// Box has nothing new to tell: every start asks for the changes it may have missed.
+async fn mock_no_box_changes(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "next_stream_position": "777",
+            "entries": []
+        })))
+        .mount(server)
+        .await;
+}
+
 async fn wait_for_daemon_idle(sock: &Path) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     loop {
@@ -159,6 +171,7 @@ impl Drop for FuseUnmountGuard {
 async fn test_adding_global_and_root_ignore_rules_untracks_with_zero_box_deletes_and_zero_folder_crawls(
 ) {
     let server = MockServer::start().await;
+    mock_no_box_changes(&server).await;
 
     // Strictly forbid any Box DELETE calls or folder crawls when tightening ignore rules!
     Mock::given(method("DELETE"))
@@ -455,6 +468,7 @@ async fn test_adding_global_and_root_ignore_rules_untracks_with_zero_box_deletes
 async fn test_editing_boxignore_to_tighten_rules_performs_zero_folder_listings_and_uploads_boxignore(
 ) {
     let server = MockServer::start().await;
+    mock_no_box_changes(&server).await;
 
     // ZERO `GET /2.0/folders/*/items` calls and ZERO `DELETE` calls allowed!
     Mock::given(method("GET"))
@@ -630,6 +644,7 @@ async fn test_editing_boxignore_to_tighten_rules_performs_zero_folder_listings_a
 #[tokio::test]
 async fn test_relaxing_ignore_rule_reconciles_only_affected_subtree_without_crawling_siblings() {
     let server = MockServer::start().await;
+    mock_no_box_changes(&server).await;
 
     // Root "0" and sibling "UntouchedDept" ("d-untouched") must NEVER be listed!
     Mock::given(method("GET"))

@@ -1,3 +1,4 @@
+use super::blocked_changes::{blocked_remote_item, problem_of_one_item, set_change_aside};
 use super::context::{
     DeferredHeavySliceSink, DeferredHeavyUploadTask, FolderMapScope, ParentBoxResolution,
     ReconcileExecCtx, TransferActionContext, TransferOutcomeKind, UploadDbFlushBatch,
@@ -5,7 +6,9 @@ use super::context::{
     UPLOAD_HEARTBEAT_LOG_ITEMS, UPLOAD_LAST_SYNC_REFRESH_INTERVAL,
 };
 use super::error_policy::{is_equal_or_under_any_prefix_ci, record_upload_rejection};
+use super::gone_folders::SendingInto;
 use super::namemap_ops::reserved_namemap_conflict_message;
+use super::own_upload::settle_own_earlier_upload;
 use super::transfer_download::{execute_download_file, resolve_small_conflict_transfer};
 use super::transfer_upload::{execute_upload_file_version, execute_upload_new_file};
 use crate::reconciler::planner::{
@@ -77,26 +80,88 @@ pub(in crate::reconciler) async fn execute_single_transfer_action(
     action: SyncAction,
 ) -> Result<TransferOutcomeKind, ReconcileError> {
     match action {
-        SyncAction::UploadNewFile { local } => execute_upload_new_file(ctx, *local).await,
+        SyncAction::UploadNewFile { local } => {
+            let rel_path = local.rel_path.clone();
+            let result = execute_upload_new_file(ctx, *local).await;
+            heal_missing_parent(ctx, &rel_path, result).await
+        }
         SyncAction::UploadFileVersion {
             box_id,
             etag,
             local,
-        } => execute_upload_file_version(ctx, box_id, etag, *local).await,
-        SyncAction::DownloadFile { remote } => execute_download_file(ctx, remote).await,
+        } => {
+            let rel_path = local.rel_path.clone();
+            let result = execute_upload_file_version(ctx, box_id, etag, *local).await;
+            heal_missing_parent(ctx, &rel_path, result).await
+        }
+        SyncAction::DownloadFile { remote } => {
+            let result = execute_download_file(ctx, &remote).await;
+            set_aside_if_only_this_file_failed(ctx, &remote, result)
+        }
         SyncAction::ResolveSmallConflict {
             rel_path,
             conflict_rel_path,
             remote,
             ..
         } => {
-            let uploaded_copy =
-                resolve_small_conflict_transfer(ctx, &rel_path, &conflict_rel_path, &remote)
-                    .await?;
-            Ok(TransferOutcomeKind::SmallConflictResolved { uploaded_copy })
+            if let Some(outcome) = settle_own_earlier_upload(ctx, &rel_path, &remote).await? {
+                return Ok(outcome);
+            }
+            let result =
+                resolve_small_conflict_transfer(ctx, &rel_path, &conflict_rel_path, &remote).await;
+            set_aside_if_only_this_file_failed(ctx, &remote, result)
         }
         _ => unreachable!("non-transfer action dispatched to transfer lane"),
     }
+}
+
+async fn heal_missing_parent(
+    ctx: &TransferActionContext<'_>,
+    rel_path: &str,
+    result: Result<TransferOutcomeKind, ReconcileError>,
+) -> Result<TransferOutcomeKind, ReconcileError> {
+    let Err(err) = result else {
+        return result;
+    };
+    let sending = SendingInto {
+        client: ctx.client,
+        store: ctx.store,
+        root_id: ctx.root_id,
+        sync_mode: ctx.root_sync_mode,
+        rel_path,
+    };
+    Err(sending.heal(err).await)
+}
+
+/// One file that Box does not hand out or that this disk does not take must not fail the batch.
+fn set_aside_if_only_this_file_failed(
+    ctx: &TransferActionContext<'_>,
+    remote: &RemoteSnapshotEntry,
+    result: Result<TransferOutcomeKind, ReconcileError>,
+) -> Result<TransferOutcomeKind, ReconcileError> {
+    let Err(err) = result else {
+        return result;
+    };
+    if matches!(
+        err,
+        ReconcileError::Transfer(TransferError::Api(BoxApiError::NotFound(_)))
+    ) {
+        // It was just deleted on Box, which Box is about to report.
+        tracing::info!(rel_path = %remote.rel_path, "file left Box before it was downloaded");
+        return Ok(TransferOutcomeKind::SkippedTransientLocal);
+    }
+    let Some(reason) = problem_of_one_item(&err) else {
+        return Err(err);
+    };
+    let change = blocked_remote_item(
+        ctx.root_id,
+        ctx.root_box_folder_id,
+        remote,
+        &remote.rel_path,
+        reason,
+    );
+    set_change_aside(ctx.store, &change)?;
+    Ok(TransferOutcomeKind::SetAside)
 }
 
 fn spawn_upload_db_writer(
@@ -250,6 +315,7 @@ impl SyncEngine {
         &self,
         ctx: &mut ReconcileExecCtx<'_>,
         transfers: Vec<SyncAction>,
+        moved_on_box: &HashSet<String>,
     ) -> Result<Vec<SyncAction>, ReconcileError> {
         let mut runnable_transfers = Vec::with_capacity(transfers.len());
         let mut skipped_transfer_rejections: Vec<NewRejectedUpload> = Vec::new();
@@ -278,15 +344,25 @@ impl SyncEngine {
                     .await?
                 }
                 SyncAction::DownloadFile { ref remote }
-                    if check_windows_incompatible_remote_path(
-                        &self.store,
-                        ctx.root.id,
-                        &remote.box_id,
-                        &remote.rel_path,
-                        self.enforce_windows_filename_rules,
-                    ) =>
-                {
-                    false
+                | SyncAction::ResolveSmallConflict { ref remote, .. } => {
+                    // Box refused the new name, so its content does not belong there either.
+                    let is_name_refused = moved_on_box.contains(&remote.box_id)
+                        && self
+                            .store
+                            .get_tracked_item_by_box_id(&remote.box_id)?
+                            .is_none_or(|item| item.rel_path != remote.rel_path);
+                    !is_name_refused
+                        && !is_equal_or_under_any_prefix(
+                            &remote.rel_path,
+                            &ctx.missing_local_folders,
+                        )
+                        && !check_windows_incompatible_remote_path(
+                            &self.store,
+                            ctx.root.id,
+                            &remote.box_id,
+                            &remote.rel_path,
+                            self.enforce_windows_filename_rules,
+                        )
                 }
                 _ => true,
             };
@@ -610,7 +686,7 @@ impl SyncEngine {
                                 );
                                 batch_cancel.cancel();
                                 schedule_cancel.cancel();
-                            } else if is_outage_streak_error(&err) {
+                            } else if err.is_box_unreachable() {
                                 consecutive_outage_errors += 1;
                                 if consecutive_outage_errors
                                     >= CONSECUTIVE_OUTAGE_ERRORS_ABORT_THRESHOLD
@@ -773,6 +849,7 @@ impl SyncEngine {
                                     }
                                 }
                                 TransferOutcomeKind::SkippedTransientLocal => {}
+                                TransferOutcomeKind::SetAside => ctx.changes_set_aside += 1,
                                 TransferOutcomeKind::YieldedSplitBackup => {
                                     saw_split_yield = true;
                                     if let Some(p) = yield_probe {

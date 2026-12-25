@@ -713,6 +713,10 @@ async fn test_inotify_subfolder_edit_uses_scoped_reconcile_without_listing_sibli
             })
             .unwrap();
     }
+    // Synced completely before: only then is a start a comparison with the known state.
+    store
+        .update_sync_root_last_full_scan(active_root.id, Utc::now())
+        .unwrap();
     drop(store);
 
     let env = make_test_env(paths.clone(), real_home, "machine-scoped");
@@ -1094,6 +1098,7 @@ async fn test_top_level_cross_folder_moves_use_shallow_scan_and_pair_without_cra
     let store = StateStore::open_in_app_paths(&paths).unwrap();
     store.set_initialized(true).unwrap();
     store.set_machine_id("machine-shallow-moves").unwrap();
+    store.set_event_stream_position("10").unwrap();
 
     let sync_dir = tmp.path().join("BoxRoot");
     let mounts = MountTable::from_mount_points(["/"]);
@@ -1214,6 +1219,10 @@ async fn test_top_level_cross_folder_moves_use_shallow_scan_and_pair_without_cra
         });
     }
     store.bulk_upsert_tracked_items(&tracked).unwrap();
+    // Synced completely before: only then is a start a comparison with the known state.
+    store
+        .update_sync_root_last_full_scan(root.id, Utc::now())
+        .unwrap();
     drop(store);
 
     Mock::given(method("GET"))
@@ -1456,6 +1465,10 @@ async fn test_collaborated_403_move_rollback_notifies_suppresses_echo_and_copies
                 remote_name: None,
             },
         ])
+        .unwrap();
+    // Synced completely before: only then is a start a comparison with the known state.
+    store
+        .update_sync_root_last_full_scan(root.id, Utc::now())
         .unwrap();
     drop(store);
 

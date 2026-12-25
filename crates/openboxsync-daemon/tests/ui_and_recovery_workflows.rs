@@ -525,7 +525,8 @@ async fn test_circuit_breaker_clear_and_ui_smoke_dispatch() {
         &mounts,
         "0",
         "Box",
-        SyncMode::ActiveTwoWay,
+        // Not watched, so nothing but the scan requested below looks for missing files.
+        SyncMode::LowFreqClone,
         &sync_dir,
         None,
     )
@@ -654,22 +655,28 @@ async fn test_circuit_breaker_clear_and_ui_smoke_dispatch() {
 #[tokio::test]
 async fn test_paused_daemon_blocks_inotify_and_keeps_ipc_responsive() {
     let server = MockServer::start().await;
+    let on_box = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let listed = Arc::clone(&on_box);
     Mock::given(method("GET"))
         .and(path("/2.0/folders/900/items"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "entries": [] })))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(200).set_body_json(json!({ "entries": *listed.lock().unwrap() }))
+        })
         .mount(&server)
         .await;
     Mock::given(method("POST"))
         .and(path("/api/2.0/files/content"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-            "entries": [{
+        .respond_with(move |_: &wiremock::Request| {
+            let file = json!({
                 "id": "f-resumed-1",
                 "type": "file",
                 "name": "queued.txt",
                 "size": 11,
                 "etag": "e1"
-            }]
-        })))
+            });
+            on_box.lock().unwrap().push(file.clone());
+            ResponseTemplate::new(201).set_body_json(json!({ "entries": [file] }))
+        })
         .expect(1)
         .mount(&server)
         .await;

@@ -140,10 +140,13 @@ impl DaemonController {
                 ),
             ));
         }
+        // Mount points are real paths already. Looking them up again would touch every mount of
+        // every program, and wait for a network drive that does not answer.
+        let real_target_dir = openboxsync_core::startup::resolve_existing_prefix(target_dir);
         if let Some(mp) = mount_table
             .virtual_fuse_mount_points()
             .into_iter()
-            .find(|mp| is_path_inside(mp, target_dir))
+            .find(|mp| mp.starts_with(&real_target_dir))
         {
             return Err((
                 "invalid_path",

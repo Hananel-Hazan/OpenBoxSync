@@ -1789,3 +1789,37 @@ async fn test_rejected_uploads_alert_includes_all_reasons_and_manual_sync_clears
     handle.shutdown();
     handle.wait().await;
 }
+
+/// A failed or full disk stops every backup, and the alarm must not depend on that disk.
+#[tokio::test]
+async fn test_records_that_cannot_be_written_are_reported_by_mail_once() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("state.home"));
+    paths.ensure_dirs().unwrap();
+    let db = paths.db_path();
+    drop(StateStore::open(&db).unwrap());
+    let mail_cfg = make_verified_alert_cfg(Utc::now(), true);
+    save_alert_email_config(&paths, &mail_cfg).unwrap();
+    execute_sqlite_sql_for_legacy_fixture(
+        &db,
+        "CREATE TRIGGER refuse_insert BEFORE INSERT ON meta WHEN NEW.key = 'last_write_check'
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;",
+    );
+    let mails = RecordingTransport::default();
+    let transport = Some(Arc::new(mails.clone()) as Arc<dyn AlertEmailTransport>);
+    let mut cfg = make_isolated_daemon_cfg(paths, "unwritable", "http://127.0.0.1:9", transport);
+    cfg.alert_dispatch_interval = StdDuration::from_millis(50);
+    let handle = start_daemon(cfg).await.unwrap();
+    for _ in 0..100 {
+        if !mails.messages().is_empty() {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
+    }
+    tokio::time::sleep(StdDuration::from_millis(300)).await;
+    let sent = mails.messages();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].body_text.contains("cannot write its own records"));
+    handle.shutdown();
+    handle.wait().await;
+}

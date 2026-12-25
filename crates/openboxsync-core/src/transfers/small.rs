@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+use super::before_commit::{secure_upload_before_commit, UploadAboutToCommit};
 use super::chunked::{upload_target_chunked_delta, ChunkedDeltaRequest};
 use super::pool::{
     fast_medium_memory_permits_for_bytes, format_human_bytes,
@@ -439,6 +440,7 @@ pub(crate) async fn upload_file_smart_with_box_name_and_activity_mode(
             return finish_small_or_medium_upload(
                 client,
                 store,
+                store_arc,
                 req,
                 file_name,
                 log_activity_inline,
@@ -463,6 +465,7 @@ pub(crate) async fn upload_file_smart_with_box_name_and_activity_mode(
             return finish_small_or_medium_upload(
                 client,
                 store,
+                store_arc,
                 req,
                 file_name,
                 log_activity_inline,
@@ -548,6 +551,7 @@ pub(crate) async fn upload_file_smart_with_box_name_and_activity_mode(
 async fn finish_small_or_medium_upload(
     client: &BoxApiClient,
     store: &StateStore,
+    store_arc: Option<&Arc<StateStore>>,
     req: &UploadRequest<'_>,
     file_name: &str,
     log_activity_inline: bool,
@@ -557,6 +561,20 @@ async fn finish_small_or_medium_upload(
 ) -> Result<(UploadOutcome, NewActivityEntry), TransferError> {
     let actual_size = bytes.len() as u64;
     let recycle_handle = (bytes.len() >= MIN_POOLED_CHUNK_BUFFER_BYTES).then(|| bytes.clone());
+    secure_upload_before_commit(
+        store,
+        store_arc,
+        UploadAboutToCommit {
+            sync_root_id: req.sync_root_id,
+            rel_path: req.rel_path,
+            parent_folder_id: req.parent_folder_id,
+            existing_file_id: req.existing_file_id,
+            local_path: req.local_path,
+            source: pre_snap,
+            sha1_hex: &file_sha1_hex,
+        },
+    )
+    .await?;
     let upload_res = match req.existing_file_id {
         Some(file_id) => {
             client

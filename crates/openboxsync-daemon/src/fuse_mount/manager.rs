@@ -1,6 +1,6 @@
 //! Mount handle, `fusermount3` `/dev/fuse` descriptor handoff, and multi-root lifecycle manager.
 
-use super::ops::{OnlineOnlyFs, OnlineOnlyFsInit};
+use super::ops::{CoveredFolder, OnlineOnlyFs, OnlineOnlyFsInit};
 use super::protocol::{
     read_one_fuse_packet, read_pod_unaligned, FuseInHeader, FUSE_INIT, FUSE_READ_BUF_BYTES,
 };
@@ -12,9 +12,10 @@ use openboxsync_core::hydration::HydrationCacheManager;
 use openboxsync_core::ignore::{IgnoreFilter, BOXIGNORE_FILENAME};
 use openboxsync_core::ipc::PathBadgeStatus;
 use openboxsync_core::paths::{sanitize_host_command_env, AppPaths, RealUserHome};
+use openboxsync_core::platform::FuseConnection;
 use openboxsync_core::startup::{
-    effective_sync_root_path, find_fusermount_binary, probe_fuse_available, read_root_marker,
-    unmount_fuse_mountpoint, RootMarker,
+    effective_sync_root_path, find_fusermount_binary, fuse_connections_at, probe_fuse_available,
+    read_root_marker, unmount_fuse_mountpoint, RootMarker,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -25,18 +26,22 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
-use tokio::io::unix::AsyncFd;
+use tokio::io::{unix::AsyncFd, Interest};
 use tokio::sync::{oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 
 const MAX_POOLED_FUSE_READ_BUFFERS: usize = 4;
+/// How long requests that are being answered may still take when their mount goes away.
+const LAST_ANSWERS_TIMEOUT: Duration = Duration::from_secs(2);
 /// Daemon-wide total metadata entry budget shared across all active `OnlineOnly` FUSE mounts when
 /// using the default per-mount limit so 50+ mounts stay well under steady-state RSS targets.
 pub const DEFAULT_TOTAL_METADATA_ENTRIES_BUDGET: usize = 100_000;
 /// Minimum per-mount metadata entries floor when sharing [`DEFAULT_TOTAL_METADATA_ENTRIES_BUDGET`].
 pub const MIN_PER_MOUNT_METADATA_ENTRIES: usize = 2_000;
+
+const MOUNT_KIND: &str = "openboxsync";
 
 /// Computes the effective per-mount metadata cap. Custom (non-default) configs are preserved
 /// verbatim, while default configs scale smoothly across many concurrent mounts (`<= 100K` total
@@ -83,12 +88,29 @@ fn checkin_fuse_read_buffer(buf: Vec<u8>) {
     }
 }
 
+/// When somebody unmounts the folder, the kernel reports an error and nothing to read.
+const NEWS_OR_END: Interest = Interest::READABLE.add(Interest::ERROR);
+
 pub struct OnlineOnlyMountHandle {
     root_id: i64,
     mountpoint: PathBuf,
     pub(crate) fs: Arc<OnlineOnlyFs>,
     shutdown_tx: watch::Sender<bool>,
     loop_task: JoinHandle<()>,
+    device: Weak<AsyncFd<fs::File>>,
+    _cut_on_drop: CutOnDrop,
+}
+
+/// A notice to the kernel can wait for a folder that is locked by a program which waits for our
+/// answer. Neither goes on after the last answer was given, and then this process could not end.
+struct CutOnDrop(Option<FuseConnection>);
+
+impl Drop for CutOnDrop {
+    fn drop(&mut self) {
+        if let Some(connection) = &self.0 {
+            let _ = connection.abort();
+        }
+    }
 }
 
 impl OnlineOnlyMountHandle {
@@ -136,18 +158,21 @@ impl OnlineOnlyMountHandle {
         let root_marker_bytes = serde_json::to_vec_pretty(&marker).unwrap_or_default();
         let initial_root_boxignore = fs::read_to_string(mountpoint.join(BOXIGNORE_FILENAME)).ok();
 
+        let covered_folder = CoveredFolder::open(&mountpoint)?;
         let mp_for_mount = mountpoint.clone();
         let app_paths_for_mount = app_paths.clone();
         let fuse_fd = tokio::task::spawn_blocking(move || {
-            mount_via_fusermount(&mp_for_mount, &app_paths_for_mount)
+            mount_via_fusermount(&mp_for_mount, MOUNT_KIND, &app_paths_for_mount)
         })
         .await
         .map_err(|e| FuseMountError::Io(io::Error::other(e.to_string())))??;
+        let cut_on_drop = CutOnDrop(fuse_connections_at(&mountpoint).pop());
         let fuse_file = fs::File::from(fuse_fd);
         // SAFETY: `fuse_file` owns the `/dev/fuse` descriptor exclusively for the entire
         // lifetime of `AsyncFd` and is never closed before `AsyncFd` is dropped.
         let async_fd = Arc::new(
-            unsafe { AsyncFd::register(fuse_file) }.map_err(|e| FuseMountError::Io(e.into()))?,
+            unsafe { AsyncFd::register_with_interest(fuse_file, NEWS_OR_END) }
+                .map_err(|e| FuseMountError::Io(e.into()))?,
         );
 
         let root_id = root.id;
@@ -165,6 +190,7 @@ impl OnlineOnlyMountHandle {
             shutdown_rx: shutdown_rx.clone(),
         });
         fs.set_fuse_fd(Arc::clone(&async_fd));
+        let device = Arc::downgrade(&async_fd);
         let (init_tx, init_rx) = oneshot::channel::<()>();
 
         let fs_for_loop = Arc::clone(&fs);
@@ -186,7 +212,7 @@ impl OnlineOnlyMountHandle {
                             break;
                         }
                     }
-                    ready = fd_for_loop.readable() => {
+                    ready = fd_for_loop.ready(NEWS_OR_END) => {
                         let Ok(mut guard) = ready else {
                             break;
                         };
@@ -237,6 +263,8 @@ impl OnlineOnlyMountHandle {
             mountpoint = %mountpoint.display(),
             "mounted pure-Rust OnlineOnly FUSE filesystem"
         );
+        covered_folder.spawn_rescue(&fs);
+        fs.spawn_withdrawn_uploads_check();
 
         Ok(Self {
             root_id,
@@ -244,6 +272,8 @@ impl OnlineOnlyMountHandle {
             fs,
             shutdown_tx,
             loop_task,
+            device,
+            _cut_on_drop: cut_on_drop,
         })
     }
 
@@ -309,6 +339,10 @@ impl OnlineOnlyMountHandle {
         self.fs.set_inode_pinned(ino, pinned).await
     }
 
+    fn has_ended(&self) -> bool {
+        self.loop_task.is_finished()
+    }
+
     /// Cleanly unmounts this `OnlineOnly` mount via `fusermount3 -uz` and waits for the
     /// `/dev/fuse` loop task to exit (preventing any orphaned `ENOTCONN` mountpoint).
     pub async fn unmount(self) -> io::Result<()> {
@@ -341,6 +375,11 @@ impl OnlineOnlyMountHandle {
         for handle in flushes {
             handle.abort();
             let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
+        }
+        // Whoever still answers a request or sends a notice holds the device open.
+        let deadline = tokio::time::Instant::now() + LAST_ANSWERS_TIMEOUT;
+        while self.device.strong_count() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         unmount_res
     }
@@ -392,6 +431,11 @@ impl OnlineOnlyMountManager {
         ids
     }
 
+    /// Whether a folder was unmounted by someone else, such as with "Eject" in the file manager.
+    pub async fn has_ended_mounts(&self) -> bool {
+        self.mounts.lock().await.values().any(|h| h.has_ended())
+    }
+
     pub async fn is_mounted(&self, root_id: i64) -> bool {
         self.mounts.lock().await.contains_key(&root_id)
     }
@@ -435,7 +479,9 @@ impl OnlineOnlyMountManager {
                 .iter()
                 .filter(|(rid, handle)| match desired.get(rid) {
                     None => true,
-                    Some(want) => effective_sync_root_path(want) != handle.mountpoint(),
+                    Some(want) => {
+                        handle.has_ended() || effective_sync_root_path(want) != handle.mountpoint()
+                    }
                 })
                 .map(|(&rid, _)| rid)
                 .collect();
@@ -787,8 +833,10 @@ async fn unmount_handles_parallel_deepest_first(handles: Vec<OnlineOnlyMountHand
     }
 }
 
-fn mount_via_fusermount(
+/// `kind` is the name of the file system in the system's list of mounts.
+pub(super) fn mount_via_fusermount(
     mountpoint: &Path,
+    kind: &str,
     app_paths: &AppPaths,
 ) -> Result<OwnedFd, FuseMountError> {
     let (fusermount_bin, is_fuse3) =
@@ -825,11 +873,8 @@ fn mount_via_fusermount(
     };
 
     let child_raw_fd = child_sock.as_raw_fd();
-    let mount_opts = if is_fuse3 {
-        "rw,nosuid,nodev,fsname=openboxsync,subtype=openboxsync"
-    } else {
-        "rw,nosuid,nodev,nonempty,fsname=openboxsync,subtype=openboxsync"
-    };
+    let nonempty = if is_fuse3 { "" } else { ",nonempty" };
+    let mount_opts = format!("rw,nosuid,nodev{nonempty},fsname={kind},subtype={kind}");
 
     let mut cmd = std::process::Command::new(&fusermount_bin);
     sanitize_host_command_env(&mut cmd, &real_home, Some(app_paths.root()));
@@ -968,4 +1013,58 @@ fn recv_fd_from_socket(sock_fd: RawFd) -> io::Result<OwnedFd> {
         return Err(io::Error::other("invalid negative /dev/fuse descriptor"));
     }
     Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::protocol::{write_fuse_notify_inval_entry, FUSE_ROOT_ID};
+    use super::super::test_support::OnlineFolderParts;
+    use super::*;
+    use crate::notifications::NoopNotifier;
+    use openboxsync_core::startup::require_or_probe_fuse_for_tests;
+
+    /// A request that comes in after the last one was read gets no answer. The folder it locks may
+    /// be the one that a notice waits for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_unmount_frees_an_unanswered_request_and_the_notice_that_waits_for_it() {
+        if !require_or_probe_fuse_for_tests() {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("Online");
+        let box_is_away = "http://127.0.0.1:9";
+        let parts = OnlineFolderParts::new(tmp.path(), box_is_away);
+        let handle = OnlineOnlyMountHandle::mount(
+            parts.root,
+            parts.paths,
+            parts.store,
+            parts.client,
+            parts.hydration,
+            Arc::new(NoopNotifier),
+            OnlineOnlyMountConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        let device = handle.device.upgrade().unwrap();
+        handle.shutdown_tx.send(true).unwrap();
+        while !handle.loop_task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let request = std::thread::spawn(move || fs::create_dir(dir.join("new")));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let notice = std::thread::spawn(move || {
+            write_fuse_notify_inval_entry(device.get_ref().as_raw_fd(), FUSE_ROOT_ID, "news");
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!request.is_finished() && !notice.is_finished());
+
+        handle.unmount().await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !request.is_finished() || !notice.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "still waiting");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(request.join().unwrap().is_err());
+    }
 }

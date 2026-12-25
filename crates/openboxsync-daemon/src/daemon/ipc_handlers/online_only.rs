@@ -290,6 +290,7 @@ impl DaemonController {
             ));
         };
 
+        self.ensure_folder_not_waiting(parent_root.id)?;
         let rel_path = normalize_rel_path(&rel_raw);
         if parent_root.sync_mode == SyncMode::BackupUploadOnly {
             return Err((
@@ -630,6 +631,7 @@ impl DaemonController {
             ));
         };
 
+        self.ensure_folder_not_waiting(child_root.id)?;
         if child_root.sync_mode != SyncMode::OnlineOnly {
             return Err((
                 "unsupported_mode",
@@ -797,6 +799,7 @@ impl DaemonController {
             .list_sync_roots()
             .map_err(|e| ("db_error", e.to_string()))?;
         let root = resolve_sync_root_by_id_or_path(&all_roots, root_or_path)?;
+        self.ensure_folder_not_waiting(root.id)?;
 
         if root.sync_mode != SyncMode::OnlineOnly {
             return Err((

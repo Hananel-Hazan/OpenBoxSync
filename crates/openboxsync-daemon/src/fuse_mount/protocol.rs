@@ -167,7 +167,7 @@ pub(crate) struct FuseForgetOne {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct FuseSetattrIn {
     pub valid: u32,
     pub padding: u32,

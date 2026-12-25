@@ -303,6 +303,27 @@ async fn mount_default_events(mock: &MockServer) {
         .await;
 }
 
+/// Every start begins with a comparison of the watched folders, which runs in the background.
+async fn wait_for_daemon_idle(sock: &Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let latest = IpcClient::send(sock, &IpcRequest::Status).await;
+        if let Ok(IpcResponse::Ok(IpcPayload::Status(st))) = &latest {
+            if st.phase == DaemonPhase::Idle
+                && st.active_operation.is_none()
+                && st.queued_operations_total == 0
+            {
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the daemon to settle: {latest:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
 async fn wait_for_mount(mountpoint: &Path, expect_mounted: bool) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
@@ -462,6 +483,8 @@ async fn test_make_online_only_dirty_block_0b_dehydration_native_sibling_offline
         *archive_sub
     );
 
+    wait_for_daemon_idle(&sock).await;
+
     let archive_dir = box_dir.join("Archive");
 
     // Dirty pre-check A: unsynced local edit inside Archive MUST block MakeSubtreeOnlineOnly!
@@ -569,20 +592,28 @@ async fn test_make_online_only_dirty_block_0b_dehydration_native_sibling_offline
         .is_empty());
 
     // Verify QueryPathBadges BEFORE hydrating: Work/notes.txt = Offline, Archive = OnlineOnly, Box = PartialOffline.
-    let IpcResponse::Ok(IpcPayload::PathBadges(badges)) = IpcClient::send(
-        &sock,
-        &IpcRequest::QueryPathBadges {
-            paths: vec![
-                box_dir.display().to_string(),
-                box_dir.join("Work/notes.txt").display().to_string(),
-                archive_dir.display().to_string(),
-                archive_dir.join("large_dataset.bin").display().to_string(),
-            ],
-        },
-    )
-    .await
-    .unwrap() else {
-        panic!("expected PathBadges");
+    // Box counts as syncing until the edits made above have been looked at (5 s debounce).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let badges = loop {
+        let IpcResponse::Ok(IpcPayload::PathBadges(badges)) = IpcClient::send(
+            &sock,
+            &IpcRequest::QueryPathBadges {
+                paths: vec![
+                    box_dir.display().to_string(),
+                    box_dir.join("Work/notes.txt").display().to_string(),
+                    archive_dir.display().to_string(),
+                    archive_dir.join("large_dataset.bin").display().to_string(),
+                ],
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected PathBadges");
+        };
+        if badges[0].status != PathBadgeStatus::Syncing || tokio::time::Instant::now() >= deadline {
+            break badges;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(badges[0].status, PathBadgeStatus::PartialOffline);
     assert_eq!(badges[1].status, PathBadgeStatus::Offline);
@@ -624,6 +655,7 @@ async fn test_make_online_only_dirty_block_0b_dehydration_native_sibling_offline
     let daemon2 = start_daemon(make_daemon_config(app_paths, env2, &mock.uri(), 5000))
         .await
         .unwrap();
+    wait_for_daemon_idle(&daemon2.socket_path).await;
     let st2 = daemon2.status().await;
     assert_eq!(st2.phase, DaemonPhase::Idle);
     assert!(st2.recovery_issues.is_empty());

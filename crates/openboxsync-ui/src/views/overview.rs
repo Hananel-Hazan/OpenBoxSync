@@ -25,7 +25,11 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
             };
 
             let (headline, subtitle, tone) =
-                friendly_status_summary(status.phase, status.active_transfers.len());
+                friendly_status_summary(
+                    status.phase,
+                    status.active_transfers.len(),
+                    status.last_error.is_some(),
+                );
 
             // 1. Hero status card
             card_frame(palette, density).show(ui, |ui| {
@@ -47,6 +51,13 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                                 .strong(),
                         );
                         ui.label(egui::RichText::new(subtitle).color(palette.text_muted));
+                        if let (DaemonPhase::Idle, Some(err)) = (status.phase, &status.last_error) {
+                            ui.label(
+                                egui::RichText::new(bidi_display(err).as_ref())
+                                    .color(palette.text_muted)
+                                    .small(),
+                            );
+                        }
                         if let Some(ref last_sync) = status.last_sync_at {
                             ui.add_space(2.0);
                             ui.label(

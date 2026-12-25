@@ -1,0 +1,160 @@
+//! Keeps the background program running when its AppImage is unmounted underneath it.
+//!
+//! An AppImage serves its files from a small mount process that lives next to the program. At
+//! shutdown or logout systemd stops both at once. The mount usually goes first, and the program is
+//! then killed (`SIGBUS`) as soon as it touches a page of its own executable that is not in memory,
+//! before it can finish the work in progress and close its database. Running from an ordinary copy
+//! of the executable removes that dependency.
+
+use openboxsync_core::paths::{ensure_dir_0700, AppPaths};
+use openboxsync_core::platform::rename_with_lock_retry;
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const RUNTIME_DIR: &str = "runtime";
+
+/// When running from inside an AppImage mount, continues as the same process (same id, arguments,
+/// and environment) from a copy of the executable in the state folder. Returns in every other case,
+/// and when the copy cannot be made or started, so the program then simply runs as before.
+pub fn leave_package_mount(paths: &AppPaths) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+    if !is_inside_package(&exe, appdir.as_deref()) {
+        return;
+    }
+    let copy = match install_copy(&exe, &paths.root().join(RUNTIME_DIR)) {
+        Ok(copy) => copy,
+        Err(err) => {
+            eprintln!("Warning: could not copy the program out of its package: {err}");
+            return;
+        }
+    };
+    let mut args = std::env::args_os();
+    let arg0 = args.next().unwrap_or_else(|| OsString::from("openboxsync"));
+    let err = Command::new(&copy).arg0(arg0).args(args).exec();
+    eprintln!(
+        "Warning: could not start the program from {}: {err}",
+        copy.display()
+    );
+}
+
+fn is_inside_package(exe: &Path, appdir: Option<&Path>) -> bool {
+    appdir.is_some_and(|dir| !dir.as_os_str().is_empty() && exe.starts_with(dir))
+}
+
+/// Makes `dir` hold an identical, executable copy of `exe` and returns its path. An existing copy is
+/// compared in full, so an older version or a copy damaged by a power cut is replaced.
+fn install_copy(exe: &Path, dir: &Path) -> io::Result<PathBuf> {
+    let name = exe
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "executable has no name"))?;
+    let target = dir.join(name);
+    if same_contents(exe, &target)? {
+        return Ok(target);
+    }
+    ensure_dir_0700(dir)?;
+    // One fixed name, so a copy interrupted by a crash is overwritten instead of left behind.
+    let partial = dir.join("copying");
+    match fs::remove_file(&partial) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&partial)?;
+    io::copy(&mut File::open(exe)?, &mut out)?;
+    out.sync_all()?;
+    drop(out);
+    rename_with_lock_retry(&partial, &target)?;
+    Ok(target)
+}
+
+fn same_contents(a: &Path, b: &Path) -> io::Result<bool> {
+    let mut b = match File::open(b) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let mut a = File::open(a)?;
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut buf_a, mut buf_b) = (vec![0u8; 256 * 1024], vec![0u8; 256 * 1024]);
+    loop {
+        let n = a.read(&mut buf_a)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        match b.read_exact(&mut buf_b[..n]) {
+            Ok(()) if buf_a[..n] == buf_b[..n] => {}
+            Ok(()) => return Ok(false),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn test_only_an_executable_inside_the_package_is_copied_out() {
+        let exe = Path::new("/tmp/.mount_OpenBoAbC/usr/bin/openboxsync");
+        assert!(is_inside_package(
+            exe,
+            Some(Path::new("/tmp/.mount_OpenBoAbC"))
+        ));
+        // An unrelated AppImage (for example a terminal) can leave its own APPDIR behind.
+        assert!(!is_inside_package(
+            Path::new("/usr/local/bin/openboxsync"),
+            Some(Path::new("/tmp/.mount_TermXyZ"))
+        ));
+        assert!(!is_inside_package(exe, Some(Path::new(""))));
+        assert!(!is_inside_package(exe, None));
+    }
+
+    #[test]
+    fn test_copy_is_reused_and_replaced_when_old_damaged_or_interrupted() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let exe = tmp.path().join("openboxsync");
+        let dir = tmp.path().join("state/runtime");
+        fs::create_dir(tmp.path().join("state")).unwrap();
+        fs::write(&exe, vec![7u8; 600_000]).unwrap();
+
+        let copy = install_copy(&exe, &dir).unwrap();
+        assert_eq!(copy, dir.join("openboxsync"));
+        assert_eq!(fs::read(&copy).unwrap(), fs::read(&exe).unwrap());
+        assert_eq!(
+            fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let first = fs::metadata(&copy).unwrap().modified().unwrap();
+        install_copy(&exe, &dir).unwrap();
+        assert_eq!(fs::metadata(&copy).unwrap().modified().unwrap(), first);
+
+        // Same length, zero-filled tail: what a power cut can leave behind.
+        let mut damaged = vec![7u8; 600_000];
+        damaged[500_000..].fill(0);
+        fs::write(&copy, &damaged).unwrap();
+        fs::write(dir.join("copying"), b"half").unwrap();
+        install_copy(&exe, &dir).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), fs::read(&exe).unwrap());
+
+        fs::write(&exe, vec![9u8; 700_000]).unwrap();
+        install_copy(&exe, &dir).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), vec![9u8; 700_000]);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+}

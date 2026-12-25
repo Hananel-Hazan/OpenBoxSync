@@ -344,14 +344,19 @@ mod tests {
 
     #[test]
     fn test_mount_table_monitor_starts_idle_and_shuts_down_cleanly() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut monitor = MountTableMonitor::start(tx).unwrap();
-        // Give the poll thread a brief moment to verify it blocks idly without spurious events.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Other programs, and the tests next to this one, may mount something at any time.
+        let stayed_idle = (0..40).any(|_| {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut monitor = MountTableMonitor::start(tx).unwrap();
+            // Give the poll thread a brief moment to verify it blocks idly without spurious events.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let idle = rx.try_recv().is_err();
+            monitor.shutdown();
+            idle
+        });
         assert!(
-            rx.try_recv().is_err(),
+            stayed_idle,
             "mount monitor should stay idle without mount table changes"
         );
-        monitor.shutdown();
     }
 }

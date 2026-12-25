@@ -2,7 +2,8 @@ use crate::watcher::{coalesce_dirty_and_shallow_prefixes, PendingWatchSummary};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use openboxsync_core::db::{
     NewPendingOperation, PendingOpStatus, PendingOperation, StateStore, SyncMode,
-    OP_PRIORITY_HEAVY_BACKGROUND, OP_PRIORITY_INCREMENTAL_SYNC, OP_PRIORITY_INTERACTIVE,
+    LONGEST_OPERATION_WAIT_SECS, OP_PRIORITY_HEAVY_BACKGROUND, OP_PRIORITY_INCREMENTAL_SYNC,
+    OP_PRIORITY_INTERACTIVE,
 };
 use openboxsync_core::ipc::{
     ConflictResolutionDto, DaemonOperationSummary, DeselectDirtyPolicyDto, IgnoreRuleMutation,
@@ -20,8 +21,9 @@ use tokio::sync::{oneshot, Notify};
 pub const MAX_STATUS_QUEUED_OPS: usize = 25;
 /// Maximum dirty prefixes merged into a single `LocalWatchSync` before promoting to full local diff.
 const MAX_MERGED_WATCH_PREFIXES: usize = 64;
-/// Maximum consecutive transient retries for a background operation before logging and clearing.
-pub const MAX_BACKGROUND_OP_ATTEMPTS: i64 = 8;
+/// Tries of a failing background operation that follow each other within a minute. It is never
+/// given up, since nothing would report its change again; later tries only wait longer.
+pub const QUICK_BACKGROUND_OP_TRIES: i64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreemptReason {
@@ -607,7 +609,7 @@ impl OperationCoordinator {
         let clamped_priority = priority.max(OP_PRIORITY_HEAVY_BACKGROUND);
         let payload = DurableOpPayload::LowFreqScan { root_id };
         let label = format!("Scheduled local scan of '{root_name}'");
-        let dedup_key = format!("low_freq_scan:root={root_id}");
+        let dedup_key = low_freq_scan_key(root_id);
         let _ = self
             .store
             .update_queued_pending_operation_priority(&dedup_key, clamped_priority);
@@ -730,14 +732,40 @@ impl OperationCoordinator {
         }
     }
 
-    /// Returns `true` if a scheduled `LowFreqScan` for `root_id` is currently active so the
-    /// periodic scheduler does not enqueue a duplicate row while that root's scan is still running.
+    /// Returns `true` if a scheduled `LowFreqScan` for `root_id` is currently active, or waits
+    /// after a failure for its next try, so the periodic scheduler neither enqueues a duplicate
+    /// row nor cuts that wait short.
     pub fn is_low_freq_scan_active(&self, root_id: i64) -> bool {
-        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(
-            guard.as_ref().and_then(|act| act.payload.as_ref()),
-            Some(DurableOpPayload::LowFreqScan { root_id: rid }) if *rid == root_id
-        )
+        let active = {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(
+                guard.as_ref().and_then(|act| act.payload.as_ref()),
+                Some(DurableOpPayload::LowFreqScan { root_id: rid }) if *rid == root_id
+            )
+        };
+        active
+            || self
+                .store
+                .is_operation_waiting_after_failure(&low_freq_scan_key(root_id))
+                .unwrap_or(false)
+    }
+
+    /// Queues a comparison of the whole folder unless one is already queued or running, so that a
+    /// failing one keeps its growing waits. Returns `true` when it was queued now.
+    pub fn enqueue_whole_folder_pass_once(
+        &self,
+        root_id: i64,
+        root_name: &str,
+    ) -> Result<bool, String> {
+        if self
+            .store
+            .has_pending_operation_with_dedup_key(&local_watch_key(root_id))
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(false);
+        }
+        self.enqueue_local_watch_sync_deferred(root_id, Vec::new(), true, Some(root_name))
+            .map(|_| true)
     }
 
     /// Returns `true` when a `RemoteEventsSync` operation is already active in-memory or queued in
@@ -874,6 +902,31 @@ impl OperationCoordinator {
         }
     }
 
+    /// Answers callers whose request may not run now, because syncing was paused after they asked.
+    /// They would otherwise wait until their own timeout.
+    pub fn refuse_waiting_requests(&self, max_priority: i32, code: &str, message: &str) {
+        let waiting: Vec<String> = {
+            let w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            w.keys().cloned().collect()
+        };
+        if waiting.is_empty() {
+            return;
+        }
+        let queued = self.store.list_pending_operations(10_000);
+        for op in queued.unwrap_or_default() {
+            if op.priority > max_priority && waiting.contains(&op.dedup_key) {
+                let _ = self.store.complete_pending_operation(op.id);
+                self.resolve_waiter(
+                    &op.dedup_key,
+                    IpcResponse::Error {
+                        code: code.to_string(),
+                        message: message.to_string(),
+                    },
+                );
+            }
+        }
+    }
+
     /// Returns whether an IPC caller is currently awaiting `dedup_key`.
     pub fn has_live_waiter(&self, dedup_key: &str) -> bool {
         let w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
@@ -956,12 +1009,28 @@ impl OperationCoordinator {
         out
     }
 
-    /// Computes exponential retry backoff for transient background operation failures.
-    pub fn compute_retry_not_before(attempts: i64) -> DateTime<Utc> {
-        let exp = (attempts.saturating_sub(1)).clamp(0, 4) as u32;
-        let secs = (5i64 * (1i64 << exp)).min(60);
+    /// When to try a background operation again after its `attempts`-th failure: 5 seconds to one
+    /// minute for the first tries, then 5 minutes to one hour. Work for all folders together
+    /// (changes from Box, unsent online-only files) is cheap to try and never waits longer than a
+    /// minute.
+    pub fn compute_retry_not_before(attempts: i64, one_folder: bool) -> DateTime<Utc> {
+        let doubled = |first: i64, times: i64| first << times.clamp(0, 10);
+        let secs = if attempts <= QUICK_BACKGROUND_OP_TRIES || !one_folder {
+            doubled(5, attempts - 1).min(60)
+        } else {
+            doubled(5 * 60, attempts - QUICK_BACKGROUND_OP_TRIES - 1)
+                .min(LONGEST_OPERATION_WAIT_SECS)
+        };
         Utc::now() + ChronoDuration::seconds(secs)
     }
+}
+
+fn local_watch_key(root_id: i64) -> String {
+    format!("local_watch:root={root_id}")
+}
+
+pub fn low_freq_scan_key(root_id: i64) -> String {
+    format!("low_freq_scan:root={root_id}")
 }
 
 /// Persists (or coalesces) a durable `LocalWatchSync` operation directly in SQLite
@@ -1010,7 +1079,7 @@ pub fn enqueue_local_watch_sync_in_store(
     let new_op = NewPendingOperation {
         priority: OP_PRIORITY_INCREMENTAL_SYNC,
         op_kind: payload.op_kind().to_string(),
-        dedup_key: format!("local_watch:root={root_id}"),
+        dedup_key: local_watch_key(root_id),
         sync_root_id: Some(root_id),
         label: label.clone(),
         payload_json: payload.to_json(),

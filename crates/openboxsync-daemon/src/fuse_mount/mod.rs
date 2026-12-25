@@ -8,9 +8,13 @@
 //! - [`ops`]: `OnlineOnlyFs` FUSE request dispatcher and POSIX filesystem operations.
 //! - [`manager`]: `OnlineOnlyMountHandle`, `fusermount3` descriptor handoff, and multi-root lifecycle.
 
+#[cfg(test)]
+mod broken_disk;
 mod manager;
 mod ops;
 mod protocol;
+#[cfg(test)]
+mod test_support;
 
 pub use manager::{OnlineOnlyMountHandle, OnlineOnlyMountManager};
 pub use openboxsync_core::virtual_fs::{

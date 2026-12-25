@@ -1,6 +1,6 @@
-use notify::event::{CreateKind, ModifyKind, RemoveKind};
+use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use openboxsync_core::db::{ExclusionRule, SyncRoot};
+use openboxsync_core::db::{ExclusionRule, StateStore, SyncRoot};
 use openboxsync_core::ignore::{
     classify_boxignore_diff, is_builtin_local_ignored_name, BoxignoreDiffKind, GlobalIgnoreConfig,
     IgnoreFilter, BOXIGNORE_FILENAME,
@@ -11,6 +11,7 @@ use openboxsync_core::startup::{
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,9 @@ use tokio::time::{sleep_until, Instant};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+
+mod own_writes;
+use own_writes::{run_held_changes_loop, ChangeSink};
 
 pub const DEFAULT_SETTLE_DEBOUNCE: Duration = Duration::from_millis(1500);
 pub const MAX_DIRTY_PREFIXES_PER_TRIGGER: usize = 32;
@@ -59,7 +63,7 @@ pub struct BoxignoreWatchOutcome {
     pub newly_watched_dirs: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct RawWatchChange {
     root_id: i64,
     path: PathBuf,
@@ -71,14 +75,59 @@ struct RawWatchChange {
     force_full: bool,
 }
 
-#[derive(Debug)]
-enum DynamicWatchCmd {
-    EnsureDirTree { root_id: i64, path: PathBuf },
-    RefreshAfterRenameOrRemove { root_id: i64, path: PathBuf },
-    ResyncRootDirs { root_id: i64 },
+impl RawWatchChange {
+    fn whole_root(root_id: i64, path: PathBuf) -> Self {
+        Self {
+            root_id,
+            path,
+            dirty_prefix: None,
+            boxignore_dir: None,
+            shallow_dir: false,
+            top_leaf: false,
+            shallow_root: false,
+            force_full: true,
+        }
+    }
+
+    /// Everything below `path`, which can be a folder.
+    fn whole_subtree(root_id: i64, root_dir: &Path, path: PathBuf) -> Self {
+        let dirty_prefix = relative_subpath_str(root_dir, &path);
+        Self {
+            force_full: dirty_prefix.is_none(),
+            dirty_prefix,
+            ..Self::whole_root(root_id, path)
+        }
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, PartialEq)]
+enum DynamicWatchCmd {
+    EnsureDirTree {
+        root_id: i64,
+        path: PathBuf,
+    },
+    RefreshAfterRenameOrRemove {
+        root_id: i64,
+        path: PathBuf,
+        /// The watches went away with what was here, whatever may be here by now.
+        gone: bool,
+    },
+    ResyncRootDirs {
+        root_id: i64,
+    },
+}
+
+impl DynamicWatchCmd {
+    fn target(&self) -> (i64, Option<&Path>) {
+        match self {
+            Self::EnsureDirTree { root_id, path }
+            | Self::RefreshAfterRenameOrRemove { root_id, path, .. } => (*root_id, Some(path)),
+            Self::ResyncRootDirs { root_id } => (*root_id, None),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct WatchedRootState {
     root_dir: PathBuf,
     root_dev: Option<u64>,
@@ -99,6 +148,27 @@ struct WatchedRootState {
 }
 
 impl WatchedRootState {
+    /// The watched folders at and below `path`, in order.
+    fn watched_below<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a PathBuf> {
+        self.watched_dirs
+            .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
+            .take_while(move |dir| dir.starts_with(path))
+    }
+
+    /// A copy that knows only the watched folders at and below `path`. A copy of them all for
+    /// each saved file would take longer than the save in a root with many folders.
+    fn part_below(&self, path: &Path) -> Self {
+        Self {
+            root_dir: self.root_dir.clone(),
+            root_dev: self.root_dev,
+            base_ignore: self.base_ignore.clone(),
+            ignore_filter: self.ignore_filter.clone(),
+            boxignore_cache: self.boxignore_cache.clone(),
+            skip_paths: self.skip_paths.clone(),
+            watched_dirs: self.watched_below(path).cloned().collect(),
+        }
+    }
+
     fn is_under_skip_path(&self, path: &Path) -> bool {
         let norm = normalize_lexical_path(path);
         self.skip_paths
@@ -227,19 +297,41 @@ struct WatcherState {
     roots: HashMap<i64, WatchedRootState>,
 }
 
+/// When the program writes in a watched folder itself.
 #[derive(Debug, Default)]
 struct SuppressionState {
     roots_until: HashMap<i64, Instant>,
     paths_until: HashMap<i64, HashMap<String, Instant>>,
+    /// Late reports of writes that are over.
+    echoes_until: HashMap<i64, Instant>,
 }
 
 impl SuppressionState {
-    fn suppress_root(&mut self, root_id: i64, duration: Duration) {
+    fn extend(windows: &mut HashMap<i64, Instant>, root_id: i64, duration: Duration) {
         let deadline = Instant::now() + duration;
-        let entry = self.roots_until.entry(root_id).or_insert(deadline);
-        if deadline > *entry {
-            *entry = deadline;
+        let entry = windows.entry(root_id).or_insert(deadline);
+        *entry = (*entry).max(deadline);
+    }
+
+    fn still_open(
+        windows: &mut HashMap<i64, Instant>,
+        root_id: i64,
+        now: Instant,
+    ) -> Option<Instant> {
+        let until = *windows.get(&root_id)?;
+        if until <= now {
+            windows.remove(&root_id);
+            return None;
         }
+        Some(until)
+    }
+
+    fn suppress_root(&mut self, root_id: i64, duration: Duration) {
+        Self::extend(&mut self.roots_until, root_id, duration);
+    }
+
+    fn expect_echoes(&mut self, root_id: i64, duration: Duration) {
+        Self::extend(&mut self.echoes_until, root_id, duration);
     }
 
     fn suppress_rel_path(&mut self, root_id: i64, rel_path: &str, duration: Duration) {
@@ -255,53 +347,38 @@ impl SuppressionState {
         map.insert(norm, deadline);
     }
 
-    fn is_root_suppressed(&mut self, root_id: i64, now: Instant) -> bool {
-        if let Some(&until) = self.roots_until.get(&root_id) {
-            if now < until {
-                return true;
-            }
-            self.roots_until.remove(&root_id);
-        }
-        false
-    }
-
-    fn is_path_suppressed(
+    /// The earliest moment to tell who made a change of `path`, if that has to wait at all.
+    fn hold_until(
         &mut self,
         root_id: i64,
         root_dir: &Path,
         path: &Path,
         now: Instant,
-    ) -> bool {
-        if self.is_root_suppressed(root_id, now) {
+    ) -> Option<Instant> {
+        let is_busy = self.is_busy(root_id, root_dir, path, now);
+        Self::still_open(&mut self.echoes_until, root_id, now).or(is_busy.then_some(now))
+    }
+
+    /// Whether the program itself is at work on `path`. It can be done sooner than announced, so
+    /// this has to be asked again rather than remembered.
+    fn is_busy(&mut self, root_id: i64, root_dir: &Path, path: &Path, now: Instant) -> bool {
+        if Self::still_open(&mut self.roots_until, root_id, now).is_some() {
             return true;
         }
-        let Some(rel) = relative_subpath_str(root_dir, path) else {
+        let Some(paths) = self.paths_until.get_mut(&root_id) else {
             return false;
         };
-        let norm = rel.trim_matches('/');
-        if norm.is_empty() {
+        paths.retain(|_, until| *until > now);
+        if paths.is_empty() {
+            self.paths_until.remove(&root_id);
             return false;
         }
-        let mut matched = false;
-        let mut empty_after_prune = false;
-        if let Some(map) = self.paths_until.get_mut(&root_id) {
-            map.retain(|_, until| *until > now);
-            for sup_rel in map.keys() {
-                if sup_rel == norm
-                    || norm
-                        .strip_prefix(sup_rel.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-                {
-                    matched = true;
-                    break;
-                }
-            }
-            empty_after_prune = map.is_empty();
-        }
-        if empty_after_prune {
-            self.paths_until.remove(&root_id);
-        }
-        matched
+        relative_subpath_str(root_dir, path).is_some_and(|rel| {
+            paths.keys().any(|busy| {
+                rel.strip_prefix(busy.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        })
     }
 }
 
@@ -341,9 +418,8 @@ fn note_watch_error_if_limit(err: &notify::Error, path: &Path, flag: &AtomicBool
 #[derive(Clone)]
 struct WatcherCallbackCtx {
     state: Arc<Mutex<WatcherState>>,
-    suppression: Arc<Mutex<SuppressionState>>,
     dyn_tx: mpsc::UnboundedSender<DynamicWatchCmd>,
-    raw_tx: mpsc::UnboundedSender<RawWatchChange>,
+    sink: ChangeSink,
 }
 
 impl WatcherCallbackCtx {
@@ -356,9 +432,7 @@ impl WatcherCallbackCtx {
 
     fn handle_notify_event(&self, res: notify::Result<Event>) {
         let state_for_cb = &self.state;
-        let suppress_for_cb = &self.suppression;
         let dyn_tx_for_cb = &self.dyn_tx;
-        let raw_tx_for_cb = &self.raw_tx;
 
         let event = match res {
             Ok(ev) => ev,
@@ -375,8 +449,6 @@ impl WatcherCallbackCtx {
             return;
         }
 
-        let now = Instant::now();
-
         if need_rescan && event.paths.is_empty() {
             let root_pairs: Vec<(i64, PathBuf)> = {
                 let guard = state_for_cb.lock().unwrap_or_else(|e| e.into_inner());
@@ -388,22 +460,10 @@ impl WatcherCallbackCtx {
             };
             for (root_id, root_dir) in &root_pairs {
                 let _ = dyn_tx_for_cb.send(DynamicWatchCmd::ResyncRootDirs { root_id: *root_id });
-                let suppressed = {
-                    let mut guard = suppress_for_cb.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.is_root_suppressed(*root_id, now)
-                };
-                if !suppressed {
-                    let _ = raw_tx_for_cb.send(RawWatchChange {
-                        root_id: *root_id,
-                        path: root_dir.clone(),
-                        dirty_prefix: None,
-                        boxignore_dir: None,
-                        shallow_dir: false,
-                        top_leaf: false,
-                        shallow_root: false,
-                        force_full: true,
-                    });
-                }
+                self.sink.report(
+                    root_dir,
+                    RawWatchChange::whole_root(*root_id, root_dir.clone()),
+                );
             }
             return;
         }
@@ -444,8 +504,7 @@ impl WatcherCallbackCtx {
                 continue;
             }
 
-            // Maintain per-directory `NonRecursive` watches even during `suppress_until`
-            // so remote sync downloads creating new subdirectories are immediately watched.
+            // Watch new subdirectories at once, also those made by the program itself.
             if need_rescan {
                 let _ = dyn_tx_for_cb.send(DynamicWatchCmd::ResyncRootDirs { root_id });
             } else {
@@ -459,21 +518,19 @@ impl WatcherCallbackCtx {
                     EventKind::Modify(ModifyKind::Name(_))
                     | EventKind::Remove(RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other) =>
                     {
+                        let gone = matches!(
+                            event.kind,
+                            EventKind::Remove(_)
+                                | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+                        );
                         let _ = dyn_tx_for_cb.send(DynamicWatchCmd::RefreshAfterRenameOrRemove {
                             root_id,
                             path: path.clone(),
+                            gone,
                         });
                     }
                     _ => {}
                 }
-            }
-
-            let suppressed = {
-                let mut guard = suppress_for_cb.lock().unwrap_or_else(|e| e.into_inner());
-                guard.is_path_suppressed(root_id, &root_dir, &path, now)
-            };
-            if suppressed {
-                continue;
             }
 
             let is_known_or_folder_event = is_watched_dir
@@ -489,16 +546,19 @@ impl WatcherCallbackCtx {
                     is_known_or_folder_event,
                     need_rescan,
                 );
-            let _ = raw_tx_for_cb.send(RawWatchChange {
-                root_id,
-                path,
-                dirty_prefix,
-                boxignore_dir,
-                shallow_dir,
-                top_leaf,
-                shallow_root,
-                force_full,
-            });
+            self.sink.report(
+                &root_dir,
+                RawWatchChange {
+                    root_id,
+                    path,
+                    dirty_prefix,
+                    boxignore_dir,
+                    shallow_dir,
+                    top_leaf,
+                    shallow_root,
+                    force_full,
+                },
+            );
         }
     }
 }
@@ -517,12 +577,14 @@ pub struct ActiveFolderWatcher {
     pending_dirty: Arc<Mutex<HashMap<i64, PendingWatchSummary>>>,
     debouncer_task: JoinHandle<()>,
     dynamic_watch_task: JoinHandle<()>,
+    held_changes_task: JoinHandle<()>,
 }
 
 impl ActiveFolderWatcher {
     pub fn start(
         settle_debounce: Duration,
         trigger_tx: mpsc::UnboundedSender<WatchTrigger>,
+        store: Arc<StateStore>,
     ) -> Result<Self, notify::Error> {
         let state: Arc<Mutex<WatcherState>> = Arc::new(Mutex::new(WatcherState::default()));
         let suppression: Arc<Mutex<SuppressionState>> =
@@ -534,12 +596,17 @@ impl ActiveFolderWatcher {
 
         let (raw_tx, raw_rx) = mpsc::unbounded_channel::<RawWatchChange>();
         let (dyn_tx, dyn_rx) = mpsc::unbounded_channel::<DynamicWatchCmd>();
+        let (held_tx, held_rx) = mpsc::unbounded_channel();
 
+        let sink = ChangeSink {
+            suppression: Arc::clone(&suppression),
+            changes: raw_tx.clone(),
+            held: held_tx,
+        };
         let cb_ctx = WatcherCallbackCtx {
             state: Arc::clone(&state),
-            suppression: Arc::clone(&suppression),
             dyn_tx,
-            raw_tx: raw_tx.clone(),
+            sink: sink.clone(),
         };
 
         let watcher = Arc::new(Mutex::new(None));
@@ -554,9 +621,15 @@ impl ActiveFolderWatcher {
             Arc::clone(&watcher),
             Arc::clone(&watch_ops_lock),
             Arc::clone(&state),
-            raw_tx,
-            Arc::clone(&suppression),
+            sink,
             Arc::clone(&watch_limit_exhausted),
+        ));
+        let held_changes_task = tokio::spawn(run_held_changes_loop(
+            held_rx,
+            Arc::clone(&state),
+            Arc::clone(&suppression),
+            raw_tx,
+            store,
         ));
 
         Ok(Self {
@@ -569,6 +642,7 @@ impl ActiveFolderWatcher {
             pending_dirty,
             debouncer_task,
             dynamic_watch_task,
+            held_changes_task,
         })
     }
 
@@ -712,11 +786,11 @@ impl ActiveFolderWatcher {
                 .collect()
         };
 
-        let mut all_desired_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut all_desired_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         for st in desired.values() {
             all_desired_dirs.extend(st.watched_dirs.iter().cloned());
         }
-        let mut all_current_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut all_current_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         for dirs in current_dirs_by_root.values() {
             all_current_dirs.extend(dirs.iter().cloned());
         }
@@ -726,13 +800,10 @@ impl ActiveFolderWatcher {
             .difference(&all_desired_dirs)
             .cloned()
             .collect();
-        let to_watch: Vec<PathBuf> = all_desired_dirs
-            .difference(&all_current_dirs)
-            .cloned()
-            .collect();
-
-        let mut successfully_watched: HashSet<PathBuf> = all_current_dirs
-            .intersection(&all_desired_dirs)
+        let to_watch = dirs_to_watch(&all_desired_dirs, &all_current_dirs);
+        let mut successfully_watched: BTreeSet<PathBuf> = all_desired_dirs
+            .iter()
+            .filter(|dir| !to_watch.contains(*dir))
             .cloned()
             .collect();
 
@@ -1334,6 +1405,16 @@ impl ActiveFolderWatcher {
         }
     }
 
+    /// Watched roots with the directory each one is watched at.
+    pub fn watched_root_dirs(&self) -> HashMap<i64, PathBuf> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .roots
+            .iter()
+            .map(|(&id, st)| (id, st.root_dir.clone()))
+            .collect()
+    }
+
     pub fn watched_root_ids(&self) -> Vec<i64> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut ids: Vec<i64> = guard.roots.keys().copied().collect();
@@ -1367,16 +1448,20 @@ impl ActiveFolderWatcher {
         paths
     }
 
-    /// Suppresses `inotify` triggers for `root_id` during `duration` so whole-root mount/carve-out
-    /// transitions do not trigger a redundant follow-up reconcile pass.
+    /// The program is about to change `root_id` itself for up to `duration`. Changes reported
+    /// meanwhile are held back, and later synced unless they are what the program recorded.
     pub fn suppress_root(&self, root_id: i64, duration: Duration) {
         let mut guard = self.suppression.lock().unwrap_or_else(|e| e.into_inner());
         guard.suppress_root(root_id, duration);
     }
 
-    /// Suppresses `inotify` triggers strictly for `rel_path` (and its descendants) inside `root_id`
-    /// during `duration` so downloading or rolling back one file never blinds sibling files in the
-    /// same `ActiveTwoWay` root.
+    /// The program has just changed `root_id` itself and the reports of that may still arrive.
+    pub fn expect_echoes(&self, root_id: i64, duration: Duration) {
+        let mut guard = self.suppression.lock().unwrap_or_else(|e| e.into_inner());
+        guard.expect_echoes(root_id, duration);
+    }
+
+    /// The same as [`Self::suppress_root`] for `rel_path` and everything below it only.
     pub fn suppress_rel_path(&self, root_id: i64, rel_path: &str, duration: Duration) {
         let mut guard = self.suppression.lock().unwrap_or_else(|e| e.into_inner());
         guard.suppress_rel_path(root_id, rel_path, duration);
@@ -1406,6 +1491,7 @@ impl ActiveFolderWatcher {
     pub fn shutdown(self) {
         self.debouncer_task.abort();
         self.dynamic_watch_task.abort();
+        self.held_changes_task.abort();
     }
 }
 
@@ -1413,6 +1499,7 @@ impl Drop for ActiveFolderWatcher {
     fn drop(&mut self) {
         self.debouncer_task.abort();
         self.dynamic_watch_task.abort();
+        self.held_changes_task.abort();
     }
 }
 
@@ -1480,8 +1567,18 @@ fn is_dir_watchable(
     if live_mounts.is_some_and(|mt| mt.is_under_virtual_fuse_mount_lexical(&norm_dir)) {
         return false;
     }
+    is_dir_watchable_on_disk(&norm_dir, &norm_root, root_dev, ignore_filter, live_mounts)
+}
 
-    let Ok(meta) = fs::symlink_metadata(&norm_dir) else {
+/// The part of [`is_dir_watchable`] that has to look at the disk.
+fn is_dir_watchable_on_disk(
+    norm_dir: &Path,
+    norm_root: &Path,
+    root_dev: Option<u64>,
+    ignore_filter: &IgnoreFilter,
+    live_mounts: Option<&MountTable>,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(norm_dir) else {
         return false;
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -1489,7 +1586,7 @@ fn is_dir_watchable(
     }
 
     #[cfg(not(unix))]
-    let _ = root_dev;
+    let _ = (root_dev, live_mounts);
     #[cfg(unix)]
     if let Some(expected_dev) = root_dev {
         if meta.dev() != expected_dev {
@@ -1499,8 +1596,8 @@ fn is_dir_watchable(
             let mt_ref = fresh_mt.as_ref().or(live_mounts);
             let is_fuse_or_unknown = match mt_ref {
                 Some(mt) => {
-                    mt.is_under_virtual_fuse_mount_lexical(&norm_dir)
-                        || mt.fstype_for(&norm_dir).is_none_or(is_virtual_fuse_fstype)
+                    mt.is_under_virtual_fuse_mount_lexical(norm_dir)
+                        || mt.fstype_for(norm_dir).is_none_or(is_virtual_fuse_fstype)
                 }
                 None => true,
             };
@@ -1516,15 +1613,9 @@ fn is_dir_watchable(
         }
     }
 
-    if norm_dir != norm_root {
-        if let Some(rel) = relative_subpath_str(&norm_root, &norm_dir) {
-            if ignore_filter.should_ignore_local_dir_on_disk(&rel, &norm_dir) {
-                return false;
-            }
-        }
-    }
-
-    true
+    norm_dir == norm_root
+        || relative_subpath_str(norm_root, norm_dir)
+            .is_none_or(|rel| !ignore_filter.is_skipped_env_on_disk(&rel, norm_dir))
 }
 
 fn build_effective_ignore_with_cache(
@@ -1602,39 +1693,30 @@ fn collect_watchable_dirs_with_boxignores(
             if dirs.contains(&child_path) {
                 continue;
             }
-            // Zero-syscall lexical checks BEFORE `entry.file_type()` so we never even risk a
-            // fallback `lstat` into excluded/`.boxignore`d prefixes, nested OnlineOnly carve-outs,
-            // or FUSE mounts.
-            if let Some(rel) = relative_subpath_str(&norm_root, &child_path) {
-                if cur_ignore.should_ignore_local(&rel, true) {
-                    continue;
-                }
-            } else {
-                continue;
-            }
+            // Lexical checks BEFORE `entry.file_type()`, which has to ask the disk on some drives:
+            // never look into nested OnlineOnly carve-outs or FUSE mounts.
             if skip_paths
                 .iter()
                 .any(|sk| child_path == *sk || child_path.starts_with(sk))
+                || live_mounts.is_some_and(|mt| mt.is_under_virtual_fuse_mount_lexical(&child_path))
             {
                 continue;
             }
-            if live_mounts.is_some_and(|mt| mt.is_under_virtual_fuse_mount_lexical(&child_path)) {
+            if entry.file_type().is_ok_and(|ft| !ft.is_dir()) {
                 continue;
             }
-            // Fast `d_type` filter: skip regular files and symlinks without calling `symlink_metadata`.
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_symlink() || !ft.is_dir() {
-                    continue;
-                }
-            }
-            if is_dir_watchable(
-                &child_path,
-                root_dir,
-                root_dev,
-                &cur_ignore,
-                skip_paths,
-                live_mounts,
-            ) {
+            let Some(rel) = relative_subpath_str(&norm_root, &child_path) else {
+                continue;
+            };
+            if !cur_ignore.should_ignore_local(&rel, true)
+                && is_dir_watchable_on_disk(
+                    &child_path,
+                    &norm_root,
+                    root_dev,
+                    &cur_ignore,
+                    live_mounts,
+                )
+            {
                 dirs.insert(child_path.clone());
                 stack.push((child_path, Arc::clone(&cur_ignore)));
             }
@@ -1669,8 +1751,7 @@ async fn run_dynamic_watch_loop(
     watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
     watch_ops_lock: Arc<Mutex<()>>,
     state: Arc<Mutex<WatcherState>>,
-    raw_tx: mpsc::UnboundedSender<RawWatchChange>,
-    suppression: Arc<Mutex<SuppressionState>>,
+    sink: ChangeSink,
     watch_limit_exhausted: Arc<AtomicBool>,
 ) {
     const MAX_DYN_CMD_BATCH: usize = 256;
@@ -1686,8 +1767,7 @@ async fn run_dynamic_watch_loop(
         let watcher_c = Arc::clone(&watcher);
         let ops_c = Arc::clone(&watch_ops_lock);
         let state_c = Arc::clone(&state);
-        let raw_tx_c = raw_tx.clone();
-        let suppress_c = Arc::clone(&suppression);
+        let sink_c = sink.clone();
         let limit_c = Arc::clone(&watch_limit_exhausted);
 
         // Run batched directory walks & `inotify` watch updates off Tokio async worker threads,
@@ -1695,14 +1775,17 @@ async fn run_dynamic_watch_loop(
         let _ = tokio::task::spawn_blocking(move || {
             let _ops_guard = ops_c.lock().unwrap_or_else(|e| e.into_inner());
             let live_mounts = MountTable::from_proc_mountinfo().ok();
-            for cmd in batch {
+            for (at, cmd) in batch.iter().enumerate() {
+                // One rename or removal is reported several times.
+                if batch[at + 1..].contains(cmd) {
+                    continue;
+                }
                 process_dynamic_watch_cmd(
                     cmd,
                     live_mounts.as_ref(),
                     &watcher_c,
                     &state_c,
-                    &raw_tx_c,
-                    &suppress_c,
+                    &sink_c,
                     &limit_c,
                 );
             }
@@ -1727,28 +1810,44 @@ fn dir_has_non_ignored_entry(dir: &Path) -> bool {
     false
 }
 
+/// The folders to put a watch on. A folder that was watched before is watched again: another one
+/// can have taken its place unseen (a drive unplugged and back, reports lost by the system).
+/// For a folder that is still the same this changes nothing.
+#[cfg(not(windows))]
+fn dirs_to_watch(desired: &BTreeSet<PathBuf>, _watched: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    desired.clone()
+}
+
+/// The folders to put a watch on. Only whole roots are watched here, and watching one again
+/// would lose what happens in between.
+#[cfg(windows)]
+fn dirs_to_watch(desired: &BTreeSet<PathBuf>, watched: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    desired.difference(watched).cloned().collect()
+}
+
 fn process_dynamic_watch_cmd(
-    cmd: DynamicWatchCmd,
+    cmd: &DynamicWatchCmd,
     live_mounts: Option<&MountTable>,
     watcher: &Arc<Mutex<Option<RecommendedWatcher>>>,
     state: &Arc<Mutex<WatcherState>>,
-    raw_tx: &mpsc::UnboundedSender<RawWatchChange>,
-    suppression: &Arc<Mutex<SuppressionState>>,
+    sink: &ChangeSink,
     watch_limit_exhausted: &AtomicBool,
 ) {
     #[cfg(windows)]
     let _ = watch_limit_exhausted;
+    let (root_id, path) = cmd.target();
+    let snapshot = {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let root = guard.roots.get(&root_id);
+        root.map(|root| root.part_below(&normalize_lexical_path(path.unwrap_or(&root.root_dir))))
+    };
+    let Some(root_st) = snapshot else {
+        return;
+    };
     match cmd {
-        DynamicWatchCmd::EnsureDirTree { root_id, path } => {
-            let snapshot = {
-                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.roots.get(&root_id).cloned()
-            };
-            let Some(root_st) = snapshot else {
-                return;
-            };
+        DynamicWatchCmd::EnsureDirTree { path, .. } => {
             let (discovered, new_sub_bis) = collect_watchable_dirs_with_boxignores(
-                &path,
+                path,
                 &root_st.root_dir,
                 root_st.root_dev,
                 &root_st.ignore_filter,
@@ -1806,48 +1905,24 @@ fn process_dynamic_watch_cmd(
                     .iter()
                     .any(|dir| dir_has_non_ignored_entry(dir));
                 if any_populated {
-                    let suppressed = {
-                        let mut guard = suppression.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.is_path_suppressed(root_id, &root_st.root_dir, &path, Instant::now())
-                    };
-                    if !suppressed {
-                        let dirty_prefix = relative_subpath_str(&root_st.root_dir, &path);
-                        let force_full = dirty_prefix.is_none();
-                        let _ = raw_tx.send(RawWatchChange {
-                            root_id,
-                            path,
-                            dirty_prefix,
-                            boxignore_dir: None,
-                            shallow_dir: false,
-                            top_leaf: false,
-                            shallow_root: false,
-                            force_full,
-                        });
-                    }
+                    sink.report(
+                        &root_st.root_dir,
+                        RawWatchChange::whole_subtree(root_id, &root_st.root_dir, path.clone()),
+                    );
                 }
             }
         }
-        DynamicWatchCmd::RefreshAfterRenameOrRemove { root_id, path } => {
-            let snapshot = {
-                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.roots.get(&root_id).cloned()
-            };
-            let Some(root_st) = snapshot else {
-                return;
-            };
-            let norm_path = normalize_lexical_path(&path);
+        DynamicWatchCmd::RefreshAfterRenameOrRemove { path, gone, .. } => {
+            let norm_path = normalize_lexical_path(path);
 
-            // 1. O(log D) `BTreeSet::range` prefix lookup: on atomic file saves (`vim`, `QSaveFile`,
-            //    LibreOffice), `norm_path` is not a watched directory and has zero watched children,
-            //    so `.take_while(...)` terminates immediately in O(log D) instead of scanning all
-            //    D watched directories.
+            // 1. Watches of folders that are gone or excluded by now.
             let stale: Vec<PathBuf> = root_st
                 .watched_dirs
-                .range(norm_path.clone()..)
-                .take_while(|d| **d == norm_path || d.starts_with(&norm_path))
+                .iter()
                 .filter(|d| {
                     **d != root_st.root_dir
-                        && (root_st.is_path_excluded_lexical(d)
+                        && (*gone
+                            || root_st.is_path_excluded_lexical(d)
                             || !fs::symlink_metadata(d)
                                 .map(|m| !m.file_type().is_symlink() && m.is_dir())
                                 .unwrap_or(false))
@@ -1895,7 +1970,7 @@ fn process_dynamic_watch_cmd(
             //    and all watchable subdirectories underneath it, and emit a deep dirty prefix so
             //    renaming a populated directory over an existing folder scans its subtree.
             let (discovered, new_sub_bis) = collect_watchable_dirs_with_boxignores(
-                &path,
+                path,
                 &root_st.root_dir,
                 root_st.root_dev,
                 scan_ignore,
@@ -1964,34 +2039,13 @@ fn process_dynamic_watch_cmd(
             }
 
             if is_live_dir {
-                let suppressed = {
-                    let mut guard = suppression.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.is_path_suppressed(root_id, &root_st.root_dir, &path, Instant::now())
-                };
-                if !suppressed {
-                    let dirty_prefix = relative_subpath_str(&root_st.root_dir, &path);
-                    let force_full = dirty_prefix.is_none();
-                    let _ = raw_tx.send(RawWatchChange {
-                        root_id,
-                        path,
-                        dirty_prefix,
-                        boxignore_dir: None,
-                        shallow_dir: false,
-                        top_leaf: false,
-                        shallow_root: false,
-                        force_full,
-                    });
-                }
+                sink.report(
+                    &root_st.root_dir,
+                    RawWatchChange::whole_subtree(root_id, &root_st.root_dir, path.clone()),
+                );
             }
         }
-        DynamicWatchCmd::ResyncRootDirs { root_id } => {
-            let snapshot = {
-                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.roots.get(&root_id).cloned()
-            };
-            let Some(root_st) = snapshot else {
-                return;
-            };
+        DynamicWatchCmd::ResyncRootDirs { .. } => {
             let (mut desired, new_sub_bis) = collect_watchable_dirs_with_boxignores(
                 &root_st.root_dir,
                 &root_st.root_dir,
@@ -2009,8 +2063,7 @@ fn process_dynamic_watch_cmd(
             let _ = &mut desired;
             let to_unwatch: Vec<PathBuf> =
                 root_st.watched_dirs.difference(&desired).cloned().collect();
-            let to_watch: Vec<PathBuf> =
-                desired.difference(&root_st.watched_dirs).cloned().collect();
+            let to_watch = dirs_to_watch(&desired, &root_st.watched_dirs);
             let mut added = Vec::new();
             {
                 let mut w_guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
@@ -2431,6 +2484,7 @@ async fn run_debouncer_loop(
 
 #[cfg(test)]
 mod tests {
+    use super::own_writes::tests::record_as_synced;
     use super::*;
     use openboxsync_core::db::{ExclusionRuleType, StateStore, SyncMode};
     use openboxsync_core::startup::{initialize_sync_root, MountTable};
@@ -2439,7 +2493,7 @@ mod tests {
     #[tokio::test]
     async fn test_watcher_only_watches_active_two_way_and_debounces_burst_writes() {
         let tmp = TempDir::new().unwrap();
-        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
         let mount_table = MountTable::from_mount_points(["/"]);
 
         let active_dir = tmp.path().join("ActiveRoot");
@@ -2467,7 +2521,8 @@ mod tests {
         .unwrap();
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut watcher = ActiveFolderWatcher::start(Duration::from_millis(120), tx).unwrap();
+        let mut watcher =
+            ActiveFolderWatcher::start(Duration::from_millis(120), tx, Arc::clone(&store)).unwrap();
         let roots = store.list_sync_roots().unwrap();
         watcher.sync_roots(&roots).unwrap();
 
@@ -2508,6 +2563,7 @@ mod tests {
         // Self-echo suppression prevents triggers during the suppression window.
         watcher.suppress_root(active_root.id, Duration::from_millis(400));
         fs::write(active_dir.join("self_echo.txt"), b"from daemon").unwrap();
+        record_as_synced(&store, active_root.id, &active_dir, "self_echo.txt");
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(rx.try_recv().is_err());
 
@@ -2544,7 +2600,7 @@ mod tests {
     #[tokio::test]
     async fn test_non_recursive_watcher_dynamically_watches_new_subdirs_and_skips_exclusions() {
         let tmp = TempDir::new().unwrap();
-        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
         let mount_table = MountTable::from_mount_points(["/"]);
 
         let active_dir = tmp.path().join("ActiveRoot");
@@ -2585,7 +2641,8 @@ mod tests {
             .unwrap();
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut watcher = ActiveFolderWatcher::start(Duration::from_millis(100), tx).unwrap();
+        let mut watcher =
+            ActiveFolderWatcher::start(Duration::from_millis(100), tx, Arc::clone(&store)).unwrap();
         let roots = store.list_sync_roots().unwrap();
         let mut ex_map = HashMap::new();
         ex_map.insert(
@@ -2801,8 +2858,10 @@ mod tests {
         fs::write(root_dir.join("top.txt"), b"hello").unwrap();
         fs::write(arch_sub.join("old.bin"), b"data").unwrap();
 
+        let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut watcher = ActiveFolderWatcher::start(Duration::from_millis(50), tx).unwrap();
+        let mut watcher =
+            ActiveFolderWatcher::start(Duration::from_millis(50), tx, Arc::clone(&store)).unwrap();
 
         let root = SyncRoot {
             id: 1,
@@ -2879,7 +2938,7 @@ mod tests {
     #[tokio::test]
     async fn test_watcher_skips_boxignore_directories_and_emits_shallow_dirs() {
         let tmp = TempDir::new().unwrap();
-        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
         let mounts = MountTable::from_mount_points(["/"]);
         let root_dir = tmp.path().join("BoxIgnored");
         fs::create_dir_all(root_dir.join("src/nested")).unwrap();
@@ -2900,7 +2959,8 @@ mod tests {
         .unwrap();
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut watcher = ActiveFolderWatcher::start(Duration::from_millis(80), tx).unwrap();
+        let mut watcher =
+            ActiveFolderWatcher::start(Duration::from_millis(80), tx, Arc::clone(&store)).unwrap();
         watcher
             .sync_roots_with_exclusions(std::slice::from_ref(&root), &HashMap::new())
             .unwrap();
@@ -2995,7 +3055,7 @@ mod tests {
         //    exclusion updates, and 40+ top-level file bursts fold into `shallow_root_scan`
         //    without dropping deep `"Projects/sub"` edits!
         let tmp = TempDir::new().unwrap();
-        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
         let mounts = MountTable::from_mount_points(["/"]);
         let root_dir = tmp.path().join("BoxSubIgnore");
         fs::create_dir_all(root_dir.join("Projects/sub")).unwrap();
@@ -3014,7 +3074,8 @@ mod tests {
         .unwrap();
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut watcher = ActiveFolderWatcher::start(Duration::from_millis(120), tx).unwrap();
+        let mut watcher =
+            ActiveFolderWatcher::start(Duration::from_millis(120), tx, Arc::clone(&store)).unwrap();
         let roots = vec![root.clone()];
         watcher
             .sync_roots_with_exclusions(&roots, &HashMap::new())
@@ -3077,7 +3138,7 @@ mod tests {
 
         let paths = openboxsync_core::paths::AppPaths::from_root(tmp.path().join("state"));
         paths.ensure_dirs().unwrap();
-        let store = openboxsync_core::db::StateStore::open_in_app_paths(&paths).unwrap();
+        let store = Arc::new(openboxsync_core::db::StateStore::open_in_app_paths(&paths).unwrap());
         let mounts = MountTable::from_mount_points(["/"]);
         let backup_root = openboxsync_core::startup::initialize_sync_root(
             &store,
@@ -3101,7 +3162,8 @@ mod tests {
         .unwrap();
 
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut watcher = ActiveFolderWatcher::start(Duration::from_millis(80), tx).unwrap();
+        let mut watcher =
+            ActiveFolderWatcher::start(Duration::from_millis(80), tx, Arc::clone(&store)).unwrap();
         assert!(
             !watcher.has_live_inotify_instance(),
             "startup before watching ActiveTwoWay roots must hold 0 kernel inotify instances"
@@ -3136,7 +3198,7 @@ mod tests {
 
         let paths = openboxsync_core::paths::AppPaths::from_root(tmp.path().join("state"));
         paths.ensure_dirs().unwrap();
-        let store = openboxsync_core::db::StateStore::open_in_app_paths(&paths).unwrap();
+        let store = Arc::new(openboxsync_core::db::StateStore::open_in_app_paths(&paths).unwrap());
         let mounts = MountTable::from_mount_points(["/"]);
         let root = openboxsync_core::startup::initialize_sync_root(
             &store,
@@ -3150,7 +3212,8 @@ mod tests {
         .unwrap();
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut watcher = ActiveFolderWatcher::start(Duration::from_millis(80), tx).unwrap();
+        let mut watcher =
+            ActiveFolderWatcher::start(Duration::from_millis(80), tx, Arc::clone(&store)).unwrap();
         watcher
             .sync_roots_with_exclusions(std::slice::from_ref(&root), &HashMap::new())
             .unwrap();
@@ -3193,5 +3256,100 @@ mod tests {
         );
 
         watcher.shutdown();
+    }
+
+    /// A watched two-way folder with `Docs/Work/plan.txt`.
+    struct Watched {
+        tmp: TempDir,
+        root: SyncRoot,
+        watcher: ActiveFolderWatcher,
+        triggers: mpsc::UnboundedReceiver<WatchTrigger>,
+    }
+
+    impl Watched {
+        fn new() -> Self {
+            let tmp = TempDir::new().unwrap();
+            let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+            let mounts = MountTable::from_mount_points(["/"]);
+            let dir = tmp.path().join("Box");
+            fs::create_dir_all(dir.join("Docs/Work")).unwrap();
+            fs::write(dir.join("Docs/Work/plan.txt"), b"plan").unwrap();
+            let mode = SyncMode::ActiveTwoWay;
+            let root =
+                initialize_sync_root(&store, &mounts, "100", "Box", mode, &dir, None).unwrap();
+            let (tx, triggers) = mpsc::unbounded_channel();
+            let mut watcher =
+                ActiveFolderWatcher::start(Duration::from_millis(50), tx, store).unwrap();
+            watcher.sync_roots(std::slice::from_ref(&root)).unwrap();
+            Self {
+                tmp,
+                root,
+                watcher,
+                triggers,
+            }
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.tmp.path().join("Box").join(rel)
+        }
+
+        async fn is_noticed(&mut self, rel: &str) -> bool {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            while self.triggers.try_recv().is_ok() {}
+            fs::write(self.path(rel), b"new").unwrap();
+            tokio::time::timeout(Duration::from_secs(1), self.triggers.recv())
+                .await
+                .is_ok()
+        }
+    }
+
+    /// `change` is finished before the program gets to look at the first part of it.
+    fn at_once(watched: &Watched, change: impl FnOnce()) {
+        let lock = Arc::clone(&watched.watcher.watch_ops_lock);
+        let _busy = lock.lock().unwrap();
+        change();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_a_folder_replaced_at_once_is_still_watched() {
+        let mut watched = Watched::new();
+        let (docs, work) = (watched.path("Docs"), watched.path("Docs/Work"));
+        at_once(&watched, || {
+            fs::remove_dir_all(&docs).unwrap();
+            fs::create_dir_all(&work).unwrap();
+        });
+        assert!(
+            watched.is_noticed("Docs/new.txt").await,
+            "deleted, made again"
+        );
+        assert!(watched.is_noticed("Docs/Work/new.txt").await, "one below");
+
+        let old = watched.path("Old");
+        at_once(&watched, || {
+            fs::rename(&docs, &old).unwrap();
+            fs::create_dir_all(&work).unwrap();
+        });
+        for rel in [
+            "Docs/a.txt",
+            "Docs/Work/a.txt",
+            "Old/a.txt",
+            "Old/Work/a.txt",
+        ] {
+            assert!(watched.is_noticed(rel).await, "{rel} after a rename");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_a_root_that_was_away_for_a_moment_is_watched_again() {
+        let mut watched = Watched::new();
+        let (root, away) = (watched.path(""), watched.tmp.path().join("away"));
+        fs::rename(&root, &away).unwrap();
+        fs::create_dir_all(watched.path("Docs/Work")).unwrap();
+        let roots = std::slice::from_ref(&watched.root);
+        watched.watcher.sync_roots(roots).unwrap();
+        for rel in ["a.txt", "Docs/a.txt", "Docs/Work/a.txt"] {
+            assert!(watched.is_noticed(rel).await, "{rel}");
+        }
     }
 }

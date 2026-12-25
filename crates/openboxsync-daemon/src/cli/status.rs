@@ -805,6 +805,9 @@ pub async fn run_health_check(paths: &AppPaths) -> Result<()> {
     let store = StateStore::open_in_app_paths(paths)?;
     let pragmas = store.pragma_status()?;
     let env = StartupEnvironment::from_host(paths.clone())?;
+    if openboxsync_core::ipc::is_socket_alive(&paths.socket_path()).await {
+        store.note_run_goes_on();
+    }
     let report = StartupValidator::validate(&store, &env, None, None).await?;
 
     println!("OpenBoxSync Health Check ({UNOFFICIAL_NOTICE})");
@@ -849,6 +852,12 @@ pub async fn run_health_check(paths: &AppPaths) -> Result<()> {
     if let StartupMode::PausedNeedsRecovery(issues) = &report.mode {
         println!("Recovery Issues:");
         for issue in issues {
+            println!("  - {issue:?}");
+        }
+    }
+    if !report.waiting_folders.is_empty() {
+        println!("Folders that wait (the others are synced):");
+        for issue in &report.waiting_folders {
             println!("  - {issue:?}");
         }
     }

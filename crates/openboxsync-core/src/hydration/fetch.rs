@@ -1,11 +1,12 @@
 use crate::box_api::{BoxApiClient, BoxApiError};
 use crate::db::{DirtyStagingFile, PinnedItem};
 use crate::paths::ensure_dir_0700_with_policy;
+use crate::platform::rename_with_lock_retry;
 use crate::startup::is_path_inside;
 use crate::transfers::{parse_rfc3339_to_system_time, FastSha1, TransferError};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
-use reqwest::header::ETAG;
+use reqwest::header::{CONTENT_RANGE, ETAG};
 use reqwest::StatusCode;
 use std::fs::{self, OpenOptions};
 use std::io::{self, SeekFrom};
@@ -521,6 +522,10 @@ impl HydrationCacheManager {
                 .await?;
 
             let status = resp.status();
+            if status == StatusCode::RANGE_NOT_SATISFIABLE && block_start < spec.size {
+                self.invalidate_file_blocks_except_etag(&spec.box_file_id, None);
+                return Err(changed_while_reading(spec, block_start));
+            }
             if status == StatusCode::RANGE_NOT_SATISFIABLE {
                 return Ok(Bytes::new());
             }
@@ -546,16 +551,11 @@ impl HydrationCacheManager {
 
             if etag_changed_mid_read {
                 self.invalidate_file_blocks_except_etag(&spec.box_file_id, resp_etag.as_deref());
-                if block_start > 0 {
-                    // Never stitch block N of v2 onto blocks 0..N-1 of v1, and never re-download
-                    // O(N^2) bytes from offset 0 on every chunk when a remote file changed mid-stream.
-                    return Err(HydrationError::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "remote Box file '{}' changed version mid-read at offset {block_start}; reopen to read consistent version",
-                            spec.rel_path
-                        ),
-                    )));
+                // Never stitch block N of v2 onto blocks 0..N-1 of v1, and never re-download
+                // O(N^2) bytes from offset 0 on every chunk when a remote file changed mid-stream.
+                // The reader was told the old size, so a version of another size would arrive cut.
+                if block_start > 0 || size_of_whole_file(&resp) != Some(spec.size) {
+                    return Err(changed_while_reading(spec, block_start));
                 }
                 if let Some(ref actual) = resp_etag {
                     effective_etag_tag = sanitize_etag_tag(Some(actual));
@@ -745,6 +745,25 @@ impl HydrationCacheManager {
     }
 }
 
+fn changed_while_reading(spec: &RemoteFileSpec, offset: u64) -> HydrationError {
+    HydrationError::Io(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "remote Box file '{}' changed version mid-read at offset {offset}; reopen to read consistent version",
+            spec.rel_path
+        ),
+    ))
+}
+
+/// Size of the file behind an answer that may hold only a part of it, when the answer tells.
+fn size_of_whole_file(resp: &reqwest::Response) -> Option<u64> {
+    if resp.status() != StatusCode::PARTIAL_CONTENT {
+        return resp.content_length();
+    }
+    let range = resp.headers().get(CONTENT_RANGE)?.to_str().ok()?;
+    range.rsplit_once('/')?.1.trim().parse().ok()
+}
+
 async fn extract_window_from_stream(
     resp: reqwest::Response,
     window_start: u64,
@@ -932,7 +951,10 @@ pub(super) async fn download_remote_to_local_verified(
         }
     }
     apply_staging_perms(&tmp_path, req.strict_perms)?;
-    tokio::fs::rename(&tmp_path, req.target_path).await?;
+    let target_path = req.target_path.to_path_buf();
+    tokio::task::spawn_blocking(move || rename_with_lock_retry(&tmp_path, &target_path))
+        .await
+        .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
     let _ = tmp_cleanup_guard.take();
     Ok(())
 }

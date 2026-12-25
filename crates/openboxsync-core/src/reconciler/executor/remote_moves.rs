@@ -1,6 +1,6 @@
 use super::context::{
-    remote_snapshot_from_entry, tracked_from_box_entry, tracked_from_download, ParentBoxResolution,
-    ReconcileExecCtx,
+    relocated_file_record, remote_snapshot_from_entry, tracked_from_box_entry,
+    tracked_from_download, ParentBoxResolution, ReconcileExecCtx,
 };
 use super::error_policy::{
     is_equal_or_under_any_prefix_ci, record_upload_rejection, split_backup_error_to_reconcile_error,
@@ -12,6 +12,7 @@ use super::namemap_ops::{
     resolve_backup_target_remote_name, BackupRemoteNameLookup,
 };
 use super::transfer_ops::has_local_sibling_ci_async;
+use crate::db::{TransferDirection, UnconfirmedMove};
 use crate::reconciler::planner::{is_equal_or_under_any_prefix, parent_rel_of};
 use crate::reconciler::*;
 use crate::safe_namemap::{encode_safe_box_name, is_reserved_namemap_filename};
@@ -585,18 +586,22 @@ impl SyncEngine {
                 tracked.name = new_name;
                 tracked.remote_name = target_remote_name.clone();
             }
-            if ctx.root.sync_mode == SyncMode::BackupUploadOnly
+            let is_wrapped = ctx.root.sync_mode == SyncMode::BackupUploadOnly
                 && self
                     .store
                     .has_wrapped_backups_for_root(ctx.root.id)
                     .unwrap_or(false)
-            {
-                if let Some(wrapped) = self.store.get_wrapped_backup_by_box_id(&tracked.box_id)? {
-                    tracked.size = wrapped.original_size as i64;
-                    tracked.sha1 = wrapped
-                        .original_sha1
-                        .or_else(|| existing_tracked_before_move.and_then(|t| t.sha1.clone()));
+                && self
+                    .store
+                    .get_wrapped_backup_by_box_id(&tracked.box_id)?
+                    .is_some();
+            if let Some(last_synced) = self.store.get_tracked_item_by_box_id(&tracked.box_id)? {
+                if is_wrapped {
+                    // Box holds the compressed file; the record is about the original one.
+                    tracked.size = last_synced.size;
+                    tracked.sha1 = last_synced.sha1.clone();
                 }
+                (tracked, _) = relocated_file_record(&last_synced, tracked);
             }
             self.store.upsert_tracked_item(&tracked)?;
             if old_remote_name.is_some() && target_remote_name.is_none() {
@@ -756,36 +761,13 @@ impl SyncEngine {
                     });
                 }
             }
-            if src.exists() {
-                let ro_rel = unique_readonly_copy_rel_path(
-                    ctx.root_dir,
-                    &from_rel_path,
-                    self.policy.effective_date(),
-                    &self.policy.hostname,
-                );
-                let ro_path = rel_path_to_local_path(ctx.root_dir, &ro_rel);
-                if let Some(p) = ro_path.parent() {
-                    tokio::fs::create_dir_all(p).await?;
-                }
-                rename_with_lock_retry_async(&src, &ro_path).await?;
-                if let Ok(ro_snap) =
-                    snapshot_single_local_with_inodes(&ro_path, &ro_rel, ctx.trust_inodes)
-                {
-                    let _ = self.store.upsert_rejected_upload(&NewRejectedUpload {
-                        sync_root_id: ctx.root.id,
-                        rel_path: ro_rel,
-                        item_type: ItemType::File,
-                        size: ro_snap.size,
-                        mtime_ns: ro_snap.mtime_ns,
-                        reason: UploadRejectionReason::Forbidden,
-                        message: format!(
-                            "Preserved local copy inside read-only Box folder for '{from_rel_path}'"
-                        ),
-                    });
-                }
-                ctx.read_only_preserved += 1;
-            }
-
+            let ro_rel = unique_readonly_copy_rel_path(
+                ctx.root_dir,
+                &from_rel_path,
+                self.policy.effective_date(),
+                &self.policy.hostname,
+            );
+            let ro_path = rel_path_to_local_path(ctx.root_dir, &ro_rel);
             let dl = download_file_resumable(
                 &self.client,
                 &self.store,
@@ -798,9 +780,20 @@ impl SyncEngine {
                     expected_sha1: remote_entry.sha1.as_deref(),
                     expected_size: remote_entry.size,
                     content_modified_at: remote_entry.effective_modified_at(),
+                    replace: ReplacePolicy::KeepEditAs(ro_path.clone()),
                 },
             )
             .await?;
+            if dl.kept_edit {
+                self.record_read_only_copy(
+                    ctx,
+                    &ro_path,
+                    ro_rel,
+                    format!(
+                        "Preserved local copy inside read-only Box folder for '{from_rel_path}'"
+                    ),
+                );
+            }
             let remote_snap = remote_snapshot_from_entry(
                 &remote_entry,
                 &from_rel_path,
@@ -1139,6 +1132,19 @@ impl SyncEngine {
             snap.remote_name = target_remote_name.clone();
         }
 
+        if let Some(new_parent_id) = new_parent_opt.as_deref() {
+            self.store.note_unconfirmed_move(&UnconfirmedMove {
+                direction: TransferDirection::Upload,
+                sync_root_id: ctx.root.id,
+                box_id: box_id.clone(),
+                item_type,
+                from_rel_path: from_rel_path.clone(),
+                to_rel_path: to_rel_path.clone(),
+                parent_box_id: new_parent_id.to_string(),
+                noted_at: Utc::now(),
+            })?;
+        }
+        let noted_box_id = box_id.clone();
         let mut move_res = match new_parent_opt.as_deref() {
             Some(new_parent_id) => match item_type {
                 ItemType::File => {
@@ -1427,6 +1433,8 @@ impl SyncEngine {
             }
             Err(err) => return Err(ReconcileError::Api(err)),
         }
+        self.store
+            .forget_unconfirmed_move(ctx.root.id, &noted_box_id)?;
         Ok(())
     }
 }

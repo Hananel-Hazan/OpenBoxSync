@@ -1,7 +1,9 @@
 use super::alerts::NewActivityEntry;
 use super::schema::reclaim_space_conn;
+use super::unconfirmed_transfers::confirm_transfers_conn;
 use super::{
-    format_utc, DbError, DeselectReport, ItemType, StateStore, SyncState, TransferDirection,
+    format_utc, root_volume_uuid_key, DbError, DeselectReport, ItemType, StateStore, SyncState,
+    TransferDirection,
 };
 use crate::ignore::{IgnoreFilter, BOXIGNORE_FILENAME};
 use crate::platform::to_os_fs_path;
@@ -280,6 +282,46 @@ impl StateStore {
             out.push(row_to_tracked_item(row)?);
         }
         Ok(out)
+    }
+
+    /// Box ids of the items that satisfy `matches`. Only those are held in memory, so this is fit for
+    /// roots with millions of items.
+    pub fn tracked_box_ids_where(
+        &self,
+        sync_root_id: i64,
+        matches: impl Fn(&TrackedItem) -> bool,
+    ) -> Result<Vec<String>, DbError> {
+        let conn = self.lock_read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at, remote_name
+             FROM tracked_items
+             WHERE sync_root_id = ?1;",
+        )?;
+        let mut rows = stmt.query([sync_root_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let item = row_to_tracked_item(row)?;
+            if matches(&item) {
+                out.push(item.box_id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Follows a drive that the kernel numbers differently than before. The files on it kept their
+    /// inode numbers.
+    pub fn renumber_tracked_device(
+        &self,
+        sync_root_id: i64,
+        old_dev: i64,
+        new_dev: i64,
+    ) -> Result<usize, DbError> {
+        Ok(self.lock_conn().execute(
+            "UPDATE tracked_items SET local_dev = ?3 WHERE sync_root_id = ?1 AND local_dev = ?2;",
+            params![sync_root_id, old_dev, new_dev],
+        )?)
     }
 
     pub fn list_tracked_items_under_prefix(
@@ -2246,8 +2288,9 @@ impl StateStore {
                 return Err(DbError::NotFound(format!("sync_root {sync_root_id}")));
             }
             tx.execute(
-                "DELETE FROM meta WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6);",
+                "DELETE FROM meta WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
                 params![
+                    root_volume_uuid_key(sync_root_id),
                     format!("root_scan_priority:{sync_root_id}"),
                     format!("backup_scan_checkpoint:{sync_root_id}"),
                     format!("backup_delete_policy:{sync_root_id}"),
@@ -2490,18 +2533,49 @@ impl StateStore {
 
     /// Clears all `tracked_items`, `transfer_sessions`, and `rejected_uploads` for `sync_root_id`
     /// while keeping the `sync_roots` row and `exclusion_rules` intact, then runs
-    /// `PRAGMA incremental_vacuum` + `wal_checkpoint(TRUNCATE)`.
+    /// `PRAGMA incremental_vacuum` + `wal_checkpoint(TRUNCATE)`. Nothing is known about the folder
+    /// afterwards, so its next sync is a first sync. Survives a power cut once it returns.
     pub fn clear_tracked_and_sessions_for_root(
         &self,
         sync_root_id: i64,
     ) -> Result<DeselectReport, DbError> {
-        let mut conn = self.lock_conn();
+        self.begin_first_sync_again(sync_root_id, None)
+    }
+
+    /// Like [`Self::clear_tracked_and_sessions_for_root`], but forgets only the items in `box_ids`.
+    /// The next sync still is a first sync, which merges both sides, and knows about the rest which
+    /// side changed.
+    pub fn forget_items_and_sync_anew(
+        &self,
+        sync_root_id: i64,
+        box_ids: &[String],
+    ) -> Result<DeselectReport, DbError> {
+        self.begin_first_sync_again(sync_root_id, Some(box_ids))
+    }
+
+    fn begin_first_sync_again(
+        &self,
+        sync_root_id: i64,
+        only_forget: Option<&[String]>,
+    ) -> Result<DeselectReport, DbError> {
+        let mut conn = self.lock_conn_durable()?;
         let (deleted_items, deleted_sessions, del_rej) = {
             let tx = conn.transaction()?;
-            let deleted_items = tx.execute(
-                "DELETE FROM tracked_items WHERE sync_root_id = ?1;",
-                [sync_root_id],
-            )?;
+            let deleted_items = if let Some(box_ids) = only_forget {
+                let mut stmt = tx.prepare_cached(
+                    "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
+                )?;
+                let mut deleted = 0;
+                for box_id in box_ids {
+                    deleted += stmt.execute(params![box_id, sync_root_id])?;
+                }
+                deleted
+            } else {
+                tx.execute(
+                    "DELETE FROM tracked_items WHERE sync_root_id = ?1;",
+                    [sync_root_id],
+                )?
+            };
             let deleted_sessions = if self.may_have_transfer_sessions.may_have() {
                 tx.execute(
                     "DELETE FROM transfer_sessions WHERE sync_root_id = ?1;",
@@ -2527,6 +2601,21 @@ impl StateStore {
             tx.execute(
                 "DELETE FROM meta WHERE key = ?1;",
                 [format!("pending_namemap_parents:{sync_root_id}")],
+            )?;
+            for notes in [
+                "unconfirmed_transfers",
+                "unconfirmed_moves",
+                "withdrawn_uploads",
+                "kept_folders",
+            ] {
+                tx.execute(
+                    &format!("DELETE FROM {notes} WHERE sync_root_id = ?1;"),
+                    [sync_root_id],
+                )?;
+            }
+            tx.execute(
+                "UPDATE sync_roots SET last_full_scan_at = NULL WHERE id = ?1;",
+                [sync_root_id],
             )?;
             tx.commit()?;
             (deleted_items, deleted_sessions, del_rej)
@@ -2832,6 +2921,9 @@ pub(super) fn upsert_tracked_item_conn(
         item.updated_at,
         item.remote_name,
     ])?;
+    if item.item_type == ItemType::File {
+        confirm_transfers_conn(conn, item.sync_root_id, &item.rel_path)?;
+    }
     Ok(())
 }
 

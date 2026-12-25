@@ -36,7 +36,7 @@ use openboxsync_core::reconciler::{
 use openboxsync_core::startup::{initialize_sync_root, MountTable};
 use openboxsync_core::transfers::{
     compute_file_sha1, download_file_resumable, parse_rfc3339_to_system_time, upload_file_smart,
-    DownloadRequest, TransferConfig, UploadRequest,
+    DownloadRequest, ReplacePolicy, TransferConfig, UploadRequest,
 };
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
@@ -394,6 +394,7 @@ async fn live_box_sandbox_e2e() {
                 expected_sha1: remote_small_info.sha1.as_deref(),
                 expected_size: remote_small_info.size,
                 content_modified_at: remote_small_info.effective_modified_at(),
+                replace: ReplacePolicy::AnyFile,
             },
         )
         .await

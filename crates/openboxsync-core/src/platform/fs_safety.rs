@@ -334,6 +334,54 @@ pub fn is_transient_lock_error(err: &io::Error) -> bool {
     false
 }
 
+/// Whether the error means that no file or folder stands at the path that was looked at. Any other
+/// error says nothing about that: a folder that cannot be read is not a deleted folder.
+pub fn means_nothing_is_there(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// Whether this program or the whole computer ran out of something, so that the next file would
+/// fail in the same way.
+pub fn is_lack_of_resources(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    let codes = [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::ENOBUFS];
+    // Too many open files; not enough memory; insufficient system resources.
+    #[cfg(windows)]
+    let codes = [4, 8, 14, 1450];
+    err.kind() == io::ErrorKind::OutOfMemory
+        || err.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
+/// Whether the disk, or the connection to a network disk, reports a fault at this place. Other
+/// places on it may still be readable.
+pub fn is_disk_fault(err: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    let codes = [
+        libc::EIO,
+        libc::ENXIO,
+        libc::ENODEV,
+        libc::EUCLEAN,
+        libc::EBADMSG,
+        libc::ESTALE,
+        libc::ENOTCONN,
+        libc::ECONNABORTED,
+        libc::EHOSTDOWN,
+        libc::EHOSTUNREACH,
+        libc::ETIMEDOUT,
+        libc::EREMOTEIO,
+    ];
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let codes = [libc::EIO, libc::ENXIO, libc::ENODEV, libc::ESTALE];
+    // Data error; sector not found; general failure; device or network name gone; device error;
+    // file or disk structure damaged.
+    #[cfg(windows)]
+    let codes = [23, 27, 31, 55, 64, 1117, 1392, 1393];
+    err.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
 /// Pure helper testing whether a Windows raw Win32 error code is a transient sharing/lock error.
 pub fn is_windows_sharing_or_lock_code(code: i32) -> bool {
     matches!(code, 32 | 33 | 5)
@@ -374,12 +422,114 @@ where
     retry_on_lock_io_with(op, is_transient_lock_error, LOCK_RETRY_DELAYS_MS)
 }
 
-/// Atomically renames `from` -> `to`, applying Windows `\\?\` extended-path prefixing and
-/// bounded retry around Windows mandatory file locks (Office / antivirus handles).
+/// Makes names already created, replaced, or removed inside `dir` survive a power cut.
+///
+/// Syncing a file protects only its contents: until the directory itself is synced, a power cut
+/// can bring back the old name (or the old file behind it) even though the database already
+/// records the new state. Call this after the change and before recording it.
+///
+/// Best effort: the change is already in place, and some filesystems refuse to sync directories,
+/// so a failure is logged rather than reported. No-op on Windows, which cannot sync a directory
+/// through the standard file API.
+pub fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        match fs::File::open(dir).and_then(|d| d.sync_all()) {
+            Ok(()) => {
+                #[cfg(test)]
+                synced_dirs::record(dir);
+            }
+            // The directory itself was removed; syncing its parent covers that change.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::debug!(dir = %dir.display(), error = %err, "could not sync directory");
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// The kernel writes changed data to disk by itself within about 30 seconds.
+#[cfg(unix)]
+const WRITTEN_BACK_BY_KERNEL_AFTER: Duration = Duration::from_secs(60);
+
+/// Makes a file that was changed moments ago survive a power cut, together with its name.
+///
+/// Best effort, like [`sync_dir`]. Older files are already on disk and cost only a `stat`. No-op on
+/// Windows, where syncing needs write access to the user's file.
+pub fn sync_if_recently_changed(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // The change time, because tools such as `cp -p` and `tar` write new files with an old
+        // modification time.
+        let is_recent = |meta: &fs::Metadata| {
+            let changed = Duration::new(meta.ctime().max(0) as u64, meta.ctime_nsec() as u32);
+            std::time::UNIX_EPOCH
+                .checked_add(changed)
+                .and_then(|changed| changed.elapsed().ok())
+                .is_none_or(|age| age < WRITTEN_BACK_BY_KERNEL_AFTER)
+        };
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && is_recent(&meta) => {}
+            _ => return,
+        }
+        if let Err(err) = fs::File::open(path).and_then(|file| file.sync_all()) {
+            tracing::debug!(path = %path.display(), error = %err, "could not sync file");
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            sync_dir(parent);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Records which directories [`sync_dir`] synced, so tests can assert the ordering guarantee that
+/// only a real power cut would otherwise reveal.
+#[cfg(all(test, unix))]
+pub(crate) mod synced_dirs {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static SYNCED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(dir: &Path) {
+        SYNCED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.to_path_buf());
+    }
+
+    /// Number of times `dir` was synced. Use a directory unique to the test.
+    pub(crate) fn count(dir: &Path) -> usize {
+        SYNCED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|d| d.as_path() == dir)
+            .count()
+    }
+}
+
+/// Atomically renames `from` -> `to` and makes the new name survive a power cut ([`sync_dir`]),
+/// applying Windows `\\?\` extended-path prefixing and bounded retry around Windows mandatory
+/// file locks (Office / antivirus handles).
 pub fn rename_with_lock_retry(from: &Path, to: &Path) -> io::Result<()> {
     let src = to_os_fs_path(from);
     let dst = to_os_fs_path(to);
-    retry_on_lock_io(|| fs::rename(&src, &dst))
+    retry_on_lock_io(|| fs::rename(&src, &dst))?;
+    if let Some(parent) = dst.parent() {
+        sync_dir(parent);
+    }
+    Ok(())
 }
 
 /// Removes a file, applying Windows `\\?\` extended-path prefixing and bounded retry around
@@ -932,5 +1082,40 @@ mod tests {
         fs::create_dir_all(&portable).unwrap();
         assert_eq!(detect_portable_exe_home_dir(&exe), Some(portable.clone()));
         assert_eq!(detect_portable_exe_home_dir(&ui_exe), Some(portable));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_makes_the_new_name_survive_a_power_cut() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        fs::write(from.join("a.bin"), b"a").unwrap();
+        rename_with_lock_retry(&from.join("a.bin"), &to.join("b.bin")).unwrap();
+        assert_eq!(fs::read(to.join("b.bin")).unwrap(), b"a");
+        assert_eq!(synced_dirs::count(&to), 1);
+        assert!(rename_with_lock_retry(&from.join("gone"), &to.join("c.bin")).is_err());
+        assert_eq!(synced_dirs::count(&to), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_sync_if_recently_changed_goes_by_the_real_write_time() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("copied.bin");
+        fs::write(&file, b"new content").unwrap();
+        // `cp -p` and `tar` give a file they have just written an old modification time.
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        sync_if_recently_changed(&file);
+        assert_eq!(synced_dirs::count(tmp.path()), 1);
+        sync_if_recently_changed(&tmp.path().join("missing"));
+        sync_if_recently_changed(tmp.path());
+        assert_eq!(synced_dirs::count(tmp.path()), 1);
     }
 }

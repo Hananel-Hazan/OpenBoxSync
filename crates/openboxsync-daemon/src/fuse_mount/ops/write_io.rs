@@ -6,6 +6,7 @@ use super::super::protocol::{
     FATTR_SIZE, FUSE_ROOT_ID, VIRTUAL_NOINDEX_INO, VIRTUAL_ROOT_MARKER_INO,
 };
 use super::super::VIRTUAL_NOINDEX_FILENAME;
+use super::replaced_files::{GoneFile, OldFileOnBox};
 use super::{
     OnlineOnlyFs, OpenFileHandle, EVICTED_NODE_ERRNO, FAST_INLINE_FLUSH_BUDGET,
     NEGATIVE_GENERAL_LOOKUP_TTL,
@@ -16,7 +17,7 @@ use openboxsync_core::startup::{LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAM
 use openboxsync_core::transfers::{
     format_mtime_ns_rfc3339, metadata_mtime_ns, parse_rfc3339_to_system_time,
 };
-use openboxsync_core::virtual_fs::{current_unix_ns, join_rel, NodeBacking};
+use openboxsync_core::virtual_fs::{current_unix_ns, join_rel, InodeRecord, NodeBacking};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
 impl OnlineOnlyFs {
-    pub(super) async fn op_create(
+    pub(in crate::fuse_mount) async fn op_create(
         self: &Arc<Self>,
         parent_ino: u64,
         name: &str,
@@ -140,27 +141,41 @@ impl OnlineOnlyFs {
 
         self.cancel_pending_new_flush(&child_rel);
 
-        let (writer_handle, is_new_unlinked, backing) = if let Some(spec) = existing_rec
-            .as_ref()
-            .and_then(|r| r.remote_file_spec(self.root.id))
-        {
+        let reopened = existing_rec.filter(|r| {
+            matches!(
+                r.backing,
+                NodeBacking::LocalDirtyOnlyFile { .. } | NodeBacking::RemoteFile { .. }
+            )
+        });
+        let is_reopened = reopened.is_some();
+        let (writer_handle, is_new_unlinked, backing) = if let Some(rec) = reopened {
+            let backing = rec.backing.clone();
+            let (w, is_new) = self.open_local_copy(rec, truncate).await?;
+            (w, is_new, backing)
+        } else if let Some(replaced) = self.take_back_replaced(&child_rel, &parent_box_id).await {
             let w = self
                 .hydration
-                .open_writable_existing(&spec, truncate)
+                .open_writable_existing(&replaced, true)
                 .await
                 .map_err(hydration_err_to_errno)?;
-            (w, false, existing_rec.unwrap().backing)
+            self.refresh_overlay();
+            let backing = NodeBacking::RemoteFile {
+                box_id: replaced.box_file_id,
+                parent_box_id: replaced.parent_box_id,
+                size: 0,
+                sha1: replaced.sha1,
+                etag: replaced.etag,
+                content_modified_at: replaced.content_modified_at,
+                modified_ns: current_unix_ns(),
+            };
+            (w, false, backing)
         } else {
             let w = self
                 .hydration
-                .open_writable_new(
-                    self.root.id,
-                    &parent_box_id,
-                    &child_rel,
-                    truncate || existing_rec.is_none(),
-                )
+                .open_writable_new(self.root.id, &parent_box_id, &child_rel, truncate)
                 .await
                 .map_err(hydration_err_to_errno)?;
+            self.refresh_overlay_at(&child_rel);
             (
                 w,
                 true,
@@ -169,10 +184,14 @@ impl OnlineOnlyFs {
                 },
             )
         };
-        self.refresh_overlay();
 
         let (ino, attr, ev_invals) = {
             let mut meta = self.meta.lock().await;
+            // An upload that finished since then has already told the node which file it is on Box.
+            let backing = match meta.by_rel_path.get(&child_rel).and_then(|&i| meta.get(i)) {
+                Some(rec) if is_reopened => rec.backing.clone(),
+                _ => backing,
+            };
             let (ino, mut ev_invals) =
                 meta.upsert_node_with_invals(parent_ino, name.to_string(), child_rel, backing);
             let rec = meta.get_mut(ino).ok_or(libc::EIO)?;
@@ -206,6 +225,46 @@ impl OnlineOnlyFs {
         })
     }
 
+    /// Opens the local copy of the file `rec` for writing. Also returns whether the file is still
+    /// new, that is, not on Box yet.
+    pub(super) async fn open_local_copy(
+        &self,
+        mut rec: InodeRecord,
+        truncate: bool,
+    ) -> Result<(WritableStagingHandle, bool), i32> {
+        if matches!(rec.backing, NodeBacking::LocalDirtyOnlyFile { .. }) {
+            let unsent = self
+                .hydration
+                .open_writable_unsent(self.root.id, &rec.rel_path, truncate)
+                .await
+                .map_err(hydration_err_to_errno)?;
+            if let Some(w) = unsent {
+                self.refresh_overlay_at(&rec.rel_path);
+                return Ok((w, true));
+            }
+            // Its upload finished after `rec` was read, and the node knew the file on Box before
+            // the unsent copy went away. Starting a new file here would clash with that one.
+            let meta = self.meta.lock().await;
+            rec = meta.get(rec.ino).cloned().ok_or(EVICTED_NODE_ERRNO)?;
+        }
+        let (opened, is_new) = match &rec.backing {
+            NodeBacking::LocalDirtyOnlyFile { parent_box_id } => (
+                self.hydration
+                    .open_writable_new(self.root.id, parent_box_id, &rec.rel_path, truncate)
+                    .await,
+                true,
+            ),
+            _ => {
+                let spec = rec.remote_file_spec(self.root.id).ok_or(libc::EBADF)?;
+                let opened = self.hydration.open_writable_existing(&spec, truncate).await;
+                (opened, false)
+            }
+        };
+        let writer = opened.map_err(hydration_err_to_errno)?;
+        self.refresh_overlay_at(&rec.rel_path);
+        Ok((writer, is_new))
+    }
+
     pub(super) async fn reopen_writable_staging_for_ino(
         &self,
         ino: u64,
@@ -214,30 +273,12 @@ impl OnlineOnlyFs {
             let meta = self.meta.lock().await;
             meta.get(ino).cloned().ok_or(libc::EBADF)?
         };
-        let res = match &rec.backing {
-            NodeBacking::LocalDirtyOnlyFile { parent_box_id } => {
-                self.cancel_pending_new_flush(&rec.rel_path);
-                self.hydration
-                    .open_writable_new(self.root.id, parent_box_id, &rec.rel_path, false)
-                    .await
-                    .map_err(hydration_err_to_errno)
-            }
-            NodeBacking::RemoteFile { .. } => {
-                let spec = rec.remote_file_spec(self.root.id).ok_or(libc::EBADF)?;
-                self.hydration
-                    .open_writable_existing(&spec, false)
-                    .await
-                    .map_err(hydration_err_to_errno)
-            }
-            _ => Err(libc::EBADF),
-        };
-        if res.is_ok() {
-            self.refresh_overlay();
-        }
-        res
+        self.cancel_pending_new_flush(&rec.rel_path);
+        let (writer, _) = self.open_local_copy(rec, false).await?;
+        Ok(writer)
     }
 
-    pub(super) async fn op_write(
+    pub(in crate::fuse_mount) async fn op_write(
         &self,
         fh: u64,
         offset: u64,
@@ -409,38 +450,21 @@ impl OnlineOnlyFs {
                             .map_err(io_err_to_errno)?;
                         f.set_len(new_size).map_err(io_err_to_errno)?;
                     }
-                    NodeBacking::LocalDirtyOnlyFile { parent_box_id } => {
-                        let w = self
-                            .hydration
-                            .open_writable_new(
-                                self.root.id,
-                                parent_box_id,
-                                &rec.rel_path,
-                                new_size == 0,
-                            )
-                            .await
-                            .map_err(hydration_err_to_errno)?;
+                    NodeBacking::LocalDirtyOnlyFile { .. } | NodeBacking::RemoteFile { .. } => {
+                        let (w, is_new) = self.open_local_copy(rec, new_size == 0).await?;
                         if new_size > 0 {
                             w.set_len(new_size).map_err(hydration_err_to_errno)?;
                         }
-                        let _ = w.sync_and_close().map_err(hydration_err_to_errno)?;
+                        let closed = w.sync_and_close().map_err(hydration_err_to_errno)?;
                         self.refresh_overlay();
-                    }
-                    NodeBacking::RemoteFile { .. } => {
-                        let spec = rec.remote_file_spec(self.root.id).ok_or(libc::ENOENT)?;
-                        let w = self
-                            .hydration
-                            .open_writable_existing(&spec, new_size == 0)
-                            .await
-                            .map_err(hydration_err_to_errno)?;
-                        if new_size > 0 {
-                            w.set_len(new_size).map_err(hydration_err_to_errno)?;
+                        if !is_new {
+                            let _ = self
+                                .run_flush_with_fast_budget(
+                                    &closed.rel_path,
+                                    FAST_INLINE_FLUSH_BUDGET,
+                                )
+                                .await;
                         }
-                        let _ = w.sync_and_close().map_err(hydration_err_to_errno)?;
-                        self.refresh_overlay();
-                        let _ = self
-                            .run_flush_with_fast_budget(&rec.rel_path, FAST_INLINE_FLUSH_BUDGET)
-                            .await;
                     }
                     _ => return Err(libc::EISDIR),
                 }
@@ -498,7 +522,7 @@ impl OnlineOnlyFs {
                     mtime_rfc.as_deref(),
                     dirty.dirty_state,
                 );
-                self.refresh_overlay();
+                self.refresh_overlay_at(&dirty.rel_path);
             }
         }
 
@@ -574,7 +598,7 @@ impl OnlineOnlyFs {
                         }
                     };
                     if let Some(rel) = closed_rel {
-                        self.refresh_overlay();
+                        self.refresh_overlay_at(&rel);
                         if is_new_unlinked_box_id {
                             self.schedule_coalesced_new_file_flush(rel);
                         } else {
@@ -611,7 +635,7 @@ impl OnlineOnlyFs {
                         }
                     };
                     if let Some(rel) = closed_rel {
-                        self.refresh_overlay();
+                        self.refresh_overlay_at(&rel);
                         let _ = self
                             .run_flush_with_fast_budget(&rel, FAST_INLINE_FLUSH_BUDGET)
                             .await;
@@ -643,7 +667,9 @@ impl OnlineOnlyFs {
             let rel = rec.rel_path.clone();
             let nlookup = rec.nlookup;
             meta.clear_unlinked_ino_rel(ino, &rel);
-            let rel_recreated = meta.by_rel_path.get(&rel).is_some_and(|&cur| cur != ino);
+            // A new file of this name may be on its way: its writer comes before its node.
+            let rel_recreated = meta.by_rel_path.get(&rel).is_some_and(|&cur| cur != ino)
+                || self.hydration.writer_count_for_path(self.root.id, &rel) > 0;
             let box_id_rebound = match &backing {
                 NodeBacking::RemoteFile { box_id, .. } => {
                     meta.by_box_id.get(box_id).is_some_and(|&cur| cur != ino)
@@ -686,14 +712,14 @@ impl OnlineOnlyFs {
         remaining_open
     }
 
-    pub(super) async fn op_release(self: &Arc<Self>, fh: u64) -> Result<(), i32> {
+    pub(in crate::fuse_mount) async fn op_release(self: &Arc<Self>, fh: u64) -> Result<(), i32> {
         let Some(handle) = self.file_handles.lock().await.remove(&fh) else {
             return Ok(());
         };
 
         match handle {
             OpenFileHandle::ReadOnlyVirtual { .. } => {}
-            OpenFileHandle::ReadOnlyCloud { ino, spec } => {
+            OpenFileHandle::ReadOnlyCloud { ino, spec, .. } => {
                 self.hydration
                     .unregister_open_cloud_reader(&spec.box_file_id);
                 let remaining_open = self.finalize_closed_inode_if_unlinked(ino).await;
@@ -737,7 +763,7 @@ impl OnlineOnlyFs {
                 }
                 if let Some(rel) = closed_rel {
                     if !is_unlinked {
-                        self.refresh_overlay();
+                        self.refresh_overlay_at(&rel);
                         let _ = self
                             .run_flush_with_fast_budget(&rel, FAST_INLINE_FLUSH_BUDGET)
                             .await;
@@ -779,7 +805,7 @@ impl OnlineOnlyFs {
                 let _ = self.finalize_closed_inode_if_unlinked(ino).await;
                 if let Some(rel) = closed_rel {
                     if !is_unlinked {
-                        self.refresh_overlay();
+                        self.refresh_overlay_at(&rel);
                         if is_new_unlinked_box_id {
                             self.schedule_coalesced_new_file_flush(rel);
                         } else {
@@ -861,6 +887,7 @@ impl OnlineOnlyFs {
             .create_folder(&parent_box_id, name)
             .await
             .map_err(box_api_err_to_errno)?;
+        self.tell_listings_in_flight(&created.id, Some(&created));
         let mod_ns = created
             .effective_modified_at()
             .and_then(parse_rfc3339_to_system_time)
@@ -933,9 +960,20 @@ impl OnlineOnlyFs {
         } = target_rec.backing
         {
             match self.client.delete_file(box_id, etag.as_deref()).await {
-                Ok(()) | Err(BoxApiError::NotFound(_)) => {}
+                Ok(()) => {
+                    if let Some(spec) = target_rec.remote_file_spec(self.root.id) {
+                        let gone = GoneFile {
+                            parent_box_id: spec.parent_box_id.clone(),
+                            on_box: OldFileOnBox::InTrash(spec),
+                            scratch_copy: None,
+                        };
+                        self.just_gone.note(&target_rec.rel_path, gone);
+                    }
+                }
+                Err(BoxApiError::NotFound(_)) => {}
                 Err(err) => return Err(box_api_err_to_errno(err)),
             }
+            self.tell_listings_in_flight(box_id, None);
             let _ = self.hydration.unpin_item(self.root.id, box_id).await;
             self.refresh_overlay();
         }
@@ -1064,6 +1102,7 @@ impl OnlineOnlyFs {
                     Ok(()) | Err(BoxApiError::NotFound(_)) => {}
                     Err(err) => return Err(box_api_err_to_errno(err)),
                 }
+                self.tell_listings_in_flight(box_id, None);
                 let _ = self
                     .store
                     .delete_pinned_items_by_prefix(self.root.id, &target_rec.rel_path);
@@ -1077,5 +1116,200 @@ impl OnlineOnlyFs {
         meta.remove_inode_completely(target_rec.ino);
         meta.record_negative_lookup(parent_ino, name, neg_ttl);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::test_support::{
+        mock_box, save_new, unmounted_folder, OnlineFolderParts,
+    };
+    use super::*;
+    use openboxsync_core::hydration::UploadObserver;
+
+    /// Between reading what a file is and opening it, its upload may finish.
+    #[tokio::test]
+    async fn test_opening_a_new_file_whose_upload_just_finished_opens_the_one_on_box() {
+        let (server, on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (folder, _running) = unmounted_folder(parts);
+        save_new(&folder, "new.txt", b"first").await;
+        let before = {
+            let meta = folder.meta.lock().await;
+            meta.get(meta.by_rel_path["new.txt"]).cloned().unwrap()
+        };
+        assert!(folder.flush_and_sync_inode_metadata("new.txt").await);
+        let (opened, is_new) = folder.open_local_copy(before, false).await.unwrap();
+
+        assert!(!is_new);
+        let mut content = [0; 5];
+        opened.read_at(0, &mut content).unwrap();
+        assert_eq!(&content, b"first");
+        let closed = opened.sync_and_close().unwrap();
+        let on_box = on_box.lock().unwrap();
+        assert_eq!(on_box.files.keys().next(), closed.box_file_id.as_ref());
+    }
+
+    /// Applications save under a temporary name first, and the user may change their mind. Either
+    /// can come at any moment of the upload.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_a_new_file_renamed_or_deleted_during_its_upload_leaves_nothing_behind() {
+        let (server, on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (store, root_id) = (Arc::clone(&parts.store), parts.root.id);
+        let (folder, _running) = unmounted_folder(parts);
+        let mut expected = Vec::new();
+        for i in 0..240u64 {
+            let (temp, name) = (format!("{i:03}.new"), format!("{i:03}.txt"));
+            let how = ["renamed", "replaces another", "deleted"][i as usize % 3];
+            if how == "replaces another" {
+                save_new(&folder, &name, b"before").await;
+                assert!(folder.flush_and_sync_inode_metadata(&name).await);
+            }
+            save_new(&folder, &temp, b"newest").await;
+            let change = async {
+                tokio::time::sleep(Duration::from_micros(i * 25)).await;
+                if how == "deleted" {
+                    folder.op_unlink(FUSE_ROOT_ID, &temp).await
+                } else {
+                    folder
+                        .op_rename(FUSE_ROOT_ID, &temp, FUSE_ROOT_ID, &name, 0)
+                        .await
+                }
+            };
+            let (_, changed) = tokio::join!(folder.flush_and_sync_inode_metadata(&temp), change);
+            assert_eq!(changed, Ok(()), "{how} {i}");
+            if how != "deleted" {
+                expected.push((name, b"newest".to_vec()));
+            }
+        }
+        let unsent = || store.list_dirty_staging_for_root(root_id).unwrap();
+        while let Some(row) = unsent().first() {
+            folder.flush_and_sync_inode_metadata(&row.rel_path).await;
+        }
+
+        let on_box = on_box.lock().unwrap();
+        let mut left: Vec<_> = on_box
+            .files
+            .values()
+            .map(|file| (file.name.clone(), file.bytes.to_vec()))
+            .collect();
+        left.sort();
+        let names = |files: &[(String, Vec<u8>)]| -> Vec<String> {
+            files.iter().map(|(name, _)| name.clone()).collect()
+        };
+        assert_eq!(names(&left), names(&expected));
+        assert!(left == expected);
+    }
+
+    /// Only the user's own rename or delete makes the uploaded copy unwanted. Its record is also
+    /// gone when the folder is disconnected, and a copy that is in use has to stay.
+    #[tokio::test]
+    async fn test_an_uploaded_file_that_nobody_withdrew_or_that_is_in_use_stays_on_box() {
+        let (server, on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (store, root) = (Arc::clone(&parts.store), parts.root.clone());
+        let (folder, _running) = unmounted_folder(parts);
+        save_new(&folder, "in use.txt", b"first").await;
+        assert!(folder.flush_and_sync_inode_metadata("in use.txt").await);
+        let ino = folder.meta.lock().await.by_rel_path["in use.txt"];
+        let fh = folder.op_open(ino, libc::O_RDONLY as u32, 0).await;
+        let on_box_now = on_box.lock().unwrap().files.values().next().cloned();
+        let entry = folder.client.get_file_info(&on_box_now.unwrap().id).await;
+        let entry = entry.unwrap();
+        assert!(!folder.hide_withdrawn(&entry).await);
+        folder.op_release(fh.unwrap().fh).await.unwrap();
+        assert!(folder.hide_withdrawn(&entry).await);
+
+        on_box.lock().unwrap().upload_delay = Duration::from_millis(300);
+        save_new(&folder, "sent.txt", b"first").await;
+        let disconnect = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(store.list_dirty_staging_for_root(root.id).unwrap().len(), 1);
+            store.deselect_sync_root(root.id).unwrap();
+        };
+        tokio::join!(folder.flush_and_sync_inode_metadata("sent.txt"), disconnect);
+        let on_box = on_box.lock().unwrap();
+        let mut left: Vec<_> = on_box.files.values().map(|f| f.name.as_str()).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["in use.txt", "sent.txt"]);
+    }
+
+    /// The list of a folder may have been made just before this mount changes something in it.
+    #[tokio::test]
+    async fn test_a_listing_on_its_way_undoes_no_change_made_meanwhile() {
+        let (server, on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (folder, _running) = unmounted_folder(parts);
+        for name in ["deleted", "edited", "renamed", "saved, then renamed"] {
+            save_new(&folder, name, b"first").await;
+            if name != "saved, then renamed" {
+                assert!(folder.flush_and_sync_inode_metadata(name).await);
+            }
+        }
+        for name in ["deleted folder", "renamed folder"] {
+            folder.op_mkdir(FUSE_ROOT_ID, name).await.unwrap();
+        }
+        let edited = folder.meta.lock().await.by_rel_path["edited"];
+        let flags = (libc::O_WRONLY | libc::O_TRUNC) as u32;
+        let edited = folder.op_open(edited, flags, 0).await.unwrap().fh;
+        folder
+            .op_write(edited, 0, b"first and second")
+            .await
+            .unwrap();
+
+        on_box.lock().unwrap().list_folder_delay = Duration::from_millis(500);
+        let changes = async {
+            while folder.lock_listings().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let rename = async |from: &str, to: &str| {
+                let renamed = folder.op_rename(FUSE_ROOT_ID, from, FUSE_ROOT_ID, to, 0);
+                renamed.await.unwrap();
+            };
+            folder.op_release(edited).await.unwrap();
+            folder.op_unlink(FUSE_ROOT_ID, "deleted").await.unwrap();
+            folder
+                .op_rmdir(FUSE_ROOT_ID, "deleted folder")
+                .await
+                .unwrap();
+            folder.op_mkdir(FUSE_ROOT_ID, "new folder").await.unwrap();
+            rename("renamed", "renamed 2").await;
+            let uploaded = folder.flush_and_sync_inode_metadata("saved, then renamed");
+            assert!(uploaded.await);
+            rename("saved, then renamed", "saved, then renamed 2").await;
+            // Last, because it makes the mount forget every list: the next step would wait for one.
+            rename("renamed folder", "renamed folder 2").await;
+            assert!(!folder.lock_listings().is_empty(), "the listing was faster");
+        };
+        let (listed, ()) = tokio::join!(folder.fetch_folder_into_cache(FUSE_ROOT_ID), changes);
+        listed.unwrap();
+
+        let meta = folder.meta.lock().await;
+        let mut shown: Vec<(&str, u64)> = meta.children_by_parent[&FUSE_ROOT_ID]
+            .iter()
+            .filter_map(|&ino| meta.get(ino))
+            .filter(|r| !r.unlinked)
+            .map(|r| match r.backing {
+                NodeBacking::RemoteFile { size, .. } => (r.name.as_str(), size),
+                _ => (r.name.as_str(), 0),
+            })
+            .collect();
+        shown.sort_unstable();
+        assert_eq!(
+            shown,
+            [
+                ("edited", 16),
+                ("new folder", 0),
+                ("renamed 2", 5),
+                ("renamed folder 2", 0),
+                ("saved, then renamed 2", 5),
+            ]
+        );
     }
 }

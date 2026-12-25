@@ -4,6 +4,7 @@ use base64::Engine;
 use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
 use openboxsync_core::auth::{AuthError, AuthProvider};
 use openboxsync_core::box_api::{BoxApiClient, BoxApiConfig};
+use openboxsync_core::db::skipped_paths::SkipProblem;
 use openboxsync_core::db::{
     format_utc, ExclusionRuleType, ItemType, StateStore, SyncMode, SyncRoot, SyncState,
     TrackedItem, TransferDirection, TransferSession,
@@ -16,8 +17,8 @@ use openboxsync_core::reconciler::{
 };
 use openboxsync_core::startup::{initialize_sync_root, MountTable, ROOT_MARKER_FILENAME};
 use openboxsync_core::transfers::{
-    boxpart_path_for, download_file_resumable, upload_file_smart, DownloadRequest, TransferConfig,
-    TransferError, UploadRequest,
+    boxpart_path_for, download_file_resumable, upload_file_smart, DownloadRequest, ReplacePolicy,
+    TransferConfig, TransferError, UploadRequest,
 };
 use sha1::{Digest as _, Sha1};
 use sha2::Sha512;
@@ -504,6 +505,7 @@ async fn test_resumable_boxpart_download_range_if_range_and_sha1_mismatch() {
             expected_sha1: Some(&expected_sha1),
             expected_size: Some(256),
             content_modified_at: Some("2025-01-02T03:04:05Z"),
+            replace: ReplacePolicy::AnyFile,
         },
     )
     .await
@@ -543,6 +545,7 @@ async fn test_resumable_boxpart_download_range_if_range_and_sha1_mismatch() {
             expected_sha1: Some("0000000000000000000000000000000000000000"),
             expected_size: Some(11),
             content_modified_at: None,
+            replace: ReplacePolicy::AnyFile,
         },
     )
     .await
@@ -1593,7 +1596,7 @@ async fn test_download_preserves_content_modified_at_and_avoids_false_dirty_hash
     let outcome = openboxsync_core::reconciler::reconcile_three_way(
         root.id,
         &baseline,
-        Some(&local),
+        &local,
         &remote,
         &test_policy(),
         |_rel| {
@@ -6034,7 +6037,7 @@ async fn test_remote_rename_same_local_rename_local_delete_and_destination_colli
         },
     ];
     let ReconcileOutcome::Planned { actions: acts_a1 } =
-        reconcile_three_way(1, &base_a1, Some(&local_a1), &remote_a1, &policy, |_| None)
+        reconcile_three_way(1, &base_a1, &local_a1, &remote_a1, &policy, |_| None)
     else {
         panic!("expected Planned");
     };
@@ -6048,7 +6051,7 @@ async fn test_remote_rename_same_local_rename_local_delete_and_destination_colli
 
     // --- Trigger A2: Remote renamed `dirA -> dirB` + `dirA/note.txt -> dirB/note.txt`, while local deleted `dirA` ---
     let ReconcileOutcome::Planned { actions: acts_a2 } =
-        reconcile_three_way(1, &base_a1, Some(&[]), &remote_a1, &policy, |_| None)
+        reconcile_three_way(1, &base_a1, &[], &remote_a1, &policy, |_| None)
     else {
         panic!("expected Planned");
     };
@@ -6111,7 +6114,7 @@ async fn test_remote_rename_same_local_rename_local_delete_and_destination_colli
         content_modified_at: None,
     }];
     let ReconcileOutcome::Planned { actions: acts_b } =
-        reconcile_three_way(1, &base_b, Some(&local_b), &remote_b, &policy, |_| None)
+        reconcile_three_way(1, &base_b, &local_b, &remote_b, &policy, |_| None)
     else {
         panic!("expected Planned");
     };
@@ -6370,11 +6373,13 @@ async fn test_scoped_remote_events_fallback_downloads_remote_changes_and_preserv
 
     // Verify `reconcile_subtree_from_box` on a readable subtree does NOT wipe a root-wide
     // `unreadable_scan_dirs` alert incident belonging to a sibling folder!
-    // (`record_unreadable_scan_dirs_pass` opens the alert on >= 2 consecutive scan passes.)
-    let _ =
-        store.record_unreadable_scan_dirs_pass(root.id, &["LockedSibling".to_string()], Utc::now());
-    let _ =
-        store.record_unreadable_scan_dirs_pass(root.id, &["LockedSibling".to_string()], Utc::now());
+    // (The alert opens when the same folder cannot be read for the second time.)
+    for _ in 0..2 {
+        let problem = SkipProblem::NotReadable;
+        store
+            .note_skipped_path(root.id, "LockedSibling", problem, "locked", Utc::now())
+            .unwrap();
+    }
     let incidents_before = store.list_open_alert_incidents().unwrap();
     assert!(
         incidents_before.iter().any(|i| {

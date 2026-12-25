@@ -584,7 +584,9 @@ impl SyncEngine {
                     };
                     ctx.stream_state.totals.actions_executed +=
                         rep.untracked_files + rep.untracked_folders;
-                } else if !local_subdir_set.contains(sub.rel_path.as_str()) {
+                } else if !local_subdir_set.contains(sub.rel_path.as_str())
+                    && !direct_scan.unreadable_prefixes.contains(&sub.rel_path)
+                {
                     ctx.pipeline
                         .drain_all(self, ctx.ckpt_key, ctx.pass.cancel, ctx.pass.progress)
                         .await?;
@@ -1224,7 +1226,6 @@ impl SyncEngine {
             } else {
                 FolderMapScope::AncestorsOnly(dir_rel)
             };
-            let rejected_scope = RejectedScope::DirectChildrenOf(dir_rel);
 
             let mut totals = SyncRunTotals::default();
             let mut first_window = true;
@@ -1297,7 +1298,11 @@ impl SyncEngine {
                             unit_local: window_local,
                             unreadable_prefixes,
                             folder_scope,
-                            rejected_scope,
+                            rejected_scope: RejectedScope::FilesInWindow {
+                                dir_rel,
+                                after: prev_name_bound.as_deref(),
+                                up_to: actual_upper.as_deref(),
+                            },
                             case_collisions_skipped: window_case_collisions,
                             remaining_delete_budget,
                             deferred_heavy_sink: Some(&mut heavy_sink),

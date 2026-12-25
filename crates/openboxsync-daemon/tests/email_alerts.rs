@@ -11,7 +11,8 @@ use openboxsync_core::alerts::{
     MAX_ALERT_EMAILS_PER_HOUR,
 };
 use openboxsync_core::auth::AuthProvider;
-use openboxsync_core::db::{NewSyncRoot, StateStore, SyncMode};
+use openboxsync_core::db::skipped_paths::SkipProblem;
+use openboxsync_core::db::{format_utc, NewSyncRoot, StateStore, SyncMode};
 use openboxsync_core::ipc::{IpcClient, IpcPayload, IpcRequest, IpcResponse};
 use openboxsync_core::paths::AppPaths;
 use openboxsync_core::service::{
@@ -914,24 +915,26 @@ async fn test_500_error_burst_coalescing_24h_reminders_restarts_outages_snooze_a
     assert!(store.alert_delivery_log_count().unwrap() <= 100);
 
     // 8. Verify unreadable scan dirs (>= 2 passes) & chronic skipped live files (>= 3 passes).
-    store
-        .record_unreadable_scan_dirs_pass(root_id, &["secret_dir".to_string()], t_cap)
-        .unwrap();
+    let skip = |path: &str, problem: SkipProblem| {
+        store
+            .note_skipped_path(root_id, path, problem, "reason", t_cap)
+            .unwrap()
+    };
+    let later = format_utc(t_cap + Duration::seconds(1));
+    skip("secret_dir", SkipProblem::NotReadable);
     assert!(!store
         .list_open_alert_incidents()
         .unwrap()
         .iter()
         .any(|i| i.kind == AlertIncidentKind::UnreadableScanDirs));
-    store
-        .record_unreadable_scan_dirs_pass(root_id, &["secret_dir".to_string()], t_cap)
-        .unwrap();
+    skip("secret_dir", SkipProblem::NotReadable);
     assert!(store
         .list_open_alert_incidents()
         .unwrap()
         .iter()
         .any(|i| i.kind == AlertIncidentKind::UnreadableScanDirs));
     store
-        .clear_unreadable_scan_dirs_for_root(root_id, t_cap)
+        .forget_solved_skipped_paths(root_id, &[], &later)
         .unwrap();
     assert!(!store
         .list_open_alert_incidents()
@@ -940,25 +943,21 @@ async fn test_500_error_burst_coalescing_24h_reminders_restarts_outages_snooze_a
         .any(|i| i.kind == AlertIncidentKind::UnreadableScanDirs));
 
     for _ in 0..2 {
-        store
-            .record_live_file_skip_pass(root_id, "logs/app.log", t_cap)
-            .unwrap();
+        skip("logs/app.log", SkipProblem::Changing);
     }
     assert!(!store
         .list_open_alert_incidents()
         .unwrap()
         .iter()
         .any(|i| i.kind == AlertIncidentKind::ChronicSkippedLiveFiles));
-    store
-        .record_live_file_skip_pass(root_id, "logs/app.log", t_cap)
-        .unwrap();
+    skip("logs/app.log", SkipProblem::Changing);
     assert!(store
         .list_open_alert_incidents()
         .unwrap()
         .iter()
         .any(|i| i.kind == AlertIncidentKind::ChronicSkippedLiveFiles));
     store
-        .clear_live_file_skip_for_path(root_id, "logs/app.log", t_cap)
+        .forget_solved_skipped_paths(root_id, &["logs".to_string()], &later)
         .unwrap();
     assert!(!store
         .list_open_alert_incidents()

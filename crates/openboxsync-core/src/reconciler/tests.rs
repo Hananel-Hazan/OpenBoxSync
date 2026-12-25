@@ -86,7 +86,7 @@ fn test_conflict_threshold_500mb_split() {
     let out_small = reconcile_three_way(
         1,
         &[small_base],
-        Some(&[small_local]),
+        &[small_local],
         &[small_remote],
         &policy,
         |_| None,
@@ -125,7 +125,7 @@ fn test_conflict_threshold_500mb_split() {
     let out_large = reconcile_three_way(
         1,
         &[large_base],
-        Some(&[large_local]),
+        &[large_local],
         &[large_remote],
         &policy,
         |_| None,
@@ -170,11 +170,11 @@ fn test_mass_delete_circuit_breaker_at_50_vs_51() {
     };
 
     let (base50, remote50) = make_pair(50);
-    let ok50 = reconcile_three_way(1, &base50, Some(&[]), &remote50, &policy, |_| None);
+    let ok50 = reconcile_three_way(1, &base50, &[], &remote50, &policy, |_| None);
     assert!(matches!(ok50, ReconcileOutcome::Planned { ref actions } if actions.len() == 50));
 
     let (base51, remote51) = make_pair(51);
-    let tripped = reconcile_three_way(1, &base51, Some(&[]), &remote51, &policy, |_| None);
+    let tripped = reconcile_three_way(1, &base51, &[], &remote51, &policy, |_| None);
     assert!(matches!(
         tripped,
         ReconcileOutcome::CircuitBreakerTripped {
@@ -308,7 +308,7 @@ fn test_reconcile_three_way_disables_dev_ino_move_on_non_posix_fs_but_keeps_sha1
     let outcome = reconcile_three_way_with_inode_policy(
         1,
         &[base_arch, base_alpha, base_gamma],
-        Some(&locals),
+        &locals,
         &remotes,
         &policy,
         false, // trust_local_inodes = false (exFAT/NTFS/FUSE)
@@ -384,4 +384,32 @@ fn test_coalesce_rel_prefixes_handles_dash_slash_ordering_and_scales_linearly() 
         elapsed < Duration::from_secs(3),
         "coalesce_rel_prefixes regressed to O(N^2): took {elapsed:?} for 100k paths"
     );
+}
+
+#[test]
+fn test_daily_scan_is_due_after_a_day_and_when_the_last_one_lies_in_the_future() {
+    let now = Utc::now();
+    let is_due = |last_scan: Option<DateTime<Utc>>| {
+        let root = SyncRoot {
+            id: 1,
+            box_folder_id: "10".to_string(),
+            name: "Archive".to_string(),
+            sync_mode: SyncMode::LowFreqClone,
+            local_path: "/archive".to_string(),
+            local_override_path: None,
+            root_marker_uuid: "uuid".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+            last_full_scan_at: last_scan.map(|t| t.to_rfc3339()),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        is_low_freq_scan_due(&root, now, &sample_policy())
+    };
+    assert!(is_due(None));
+    assert!(!is_due(Some(now - ChronoDuration::hours(1))));
+    assert!(is_due(Some(now - ChronoDuration::hours(25))));
+    assert!(!is_due(Some(now + ChronoDuration::minutes(5))));
+    assert!(is_due(Some(now + ChronoDuration::days(365))));
 }

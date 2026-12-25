@@ -66,9 +66,29 @@ pub struct InodeRecord {
     pub open_handles: usize,
     pub unlinked: bool,
     pub last_used_seq: u64,
+    /// The size changed on Box, and the system may still go by the old one. It would then cut the
+    /// new version off, or fill it up with zeros.
+    pub size_is_news: bool,
+    /// How often someone else gave the file new content on Box while it was known here.
+    pub foreign_versions: u32,
 }
 
 impl InodeRecord {
+    /// The size of a file as Box has it.
+    fn size_on_box(&self) -> Option<u64> {
+        match self.backing {
+            NodeBacking::RemoteFile { size, .. } => Some(size),
+            _ => None,
+        }
+    }
+
+    fn sha1_on_box(&self) -> Option<&str> {
+        match &self.backing {
+            NodeBacking::RemoteFile { sha1, .. } => sha1.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn is_dir(&self) -> bool {
         matches!(
             self.backing,
@@ -105,6 +125,20 @@ impl InodeRecord {
 pub struct CachedDirListing {
     pub child_inos: Vec<u64>,
     pub fetched_at: Instant,
+    /// Set once the folder may have changed on Box: when to ask again. The old listing is still
+    /// what the user sees for as long as Box cannot be reached.
+    pub ask_again_at: Option<Instant>,
+}
+
+impl CachedDirListing {
+    pub fn is_current(&self) -> bool {
+        self.ask_again_at.is_none()
+    }
+
+    /// Box could not be reached a moment ago, so the old listing has to do.
+    pub fn is_waiting_for_box(&self) -> bool {
+        self.ask_again_at.is_some_and(|at| at > Instant::now())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +190,8 @@ impl MetadataTable {
                 open_handles: 0,
                 unlinked: false,
                 last_used_seq: 1,
+                size_is_news: false,
+                foreign_versions: 0,
             },
         );
         by_rel_path.insert(String::new(), VIRTUAL_ROOT_NODE_ID);
@@ -198,6 +234,12 @@ impl MetadataTable {
         } else {
             None
         }
+    }
+
+    /// Whether the size changed on Box since the last call.
+    pub fn take_size_news(&mut self, ino: u64) -> bool {
+        let rec = self.inodes.get_mut(&ino);
+        rec.is_some_and(|rec| std::mem::take(&mut rec.size_is_news))
     }
 
     pub fn record_negative_lookup(&mut self, parent_ino: u64, name: &str, ttl: Duration) {
@@ -324,7 +366,15 @@ impl MetadataTable {
                 rec.parent_ino = parent_ino;
                 rec.name = name;
                 rec.rel_path = norm_rel;
+                let size_before = rec.size_on_box();
+                let sha1_before = rec.sha1_on_box().map(str::to_string);
                 rec.backing = backing;
+                let is_new_size = size_before.is_some() && size_before != rec.size_on_box();
+                rec.size_is_news |= is_new_size;
+                let sha1_now = rec.sha1_on_box();
+                if is_new_size || (sha1_before.is_some() && sha1_now != sha1_before.as_deref()) {
+                    rec.foreign_versions = rec.foreign_versions.wrapping_add(1);
+                }
                 rec.last_used_seq = seq;
             }
             return ino;
@@ -353,6 +403,8 @@ impl MetadataTable {
                 open_handles: 0,
                 unlinked: false,
                 last_used_seq: seq,
+                size_is_news: false,
+                foreign_versions: 0,
             },
         );
 
@@ -372,6 +424,7 @@ impl MetadataTable {
             CachedDirListing {
                 child_inos,
                 fetched_at: Instant::now(),
+                ask_again_at: None,
             },
         );
         self.evict_excess_except(|r| r.ino == folder_ino || r.parent_ino == folder_ino)
@@ -739,8 +792,25 @@ impl MetadataTable {
         kernel_invals
     }
 
+    pub fn has_current_listing(&self, folder_ino: u64) -> bool {
+        self.dir_cache
+            .get(&folder_ino)
+            .is_some_and(CachedDirListing::is_current)
+    }
+
+    /// Keeps showing the old listing, if there is one, and asks Box again after `wait`.
+    pub fn keep_old_listing_for(&mut self, folder_ino: u64, wait: Duration) -> bool {
+        let Some(listing) = self.dir_cache.get_mut(&folder_ino) else {
+            return false;
+        };
+        listing.ask_again_at = Some(Instant::now() + wait);
+        true
+    }
+
     pub fn invalidate_folder_by_ino(&mut self, folder_ino: u64) -> Vec<(u64, String)> {
-        self.dir_cache.remove(&folder_ino);
+        if let Some(listing) = self.dir_cache.get_mut(&folder_ino) {
+            listing.ask_again_at = Some(Instant::now());
+        }
         let mut evicted_neg = Vec::new();
         self.negative_cache.retain(|(p_ino, name), _| {
             if *p_ino == folder_ino {
@@ -762,7 +832,10 @@ impl MetadataTable {
     }
 
     pub fn invalidate_all_dirs(&mut self) -> Vec<(u64, String)> {
-        self.dir_cache.clear();
+        let now = Instant::now();
+        for listing in self.dir_cache.values_mut() {
+            listing.ask_again_at = Some(now);
+        }
         self.negative_cache.drain().map(|(k, _)| k).collect()
     }
 
@@ -1425,6 +1498,7 @@ mod tests {
             CachedDirListing {
                 child_inos: vec![dir_cached, dir_cold, dir_pinned],
                 fetched_at: Instant::now(),
+                ask_again_at: None,
             },
         );
 

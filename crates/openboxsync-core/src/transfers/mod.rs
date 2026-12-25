@@ -1,5 +1,7 @@
+mod before_commit;
 mod chunked;
 mod download;
+mod local_target;
 mod pool;
 mod range_stream;
 mod recovery;
@@ -13,6 +15,8 @@ pub use download::{
     boxpart_path_for, download_file_resumable, format_mtime_ns_rfc3339, metadata_mtime_ns,
     parse_rfc3339_to_system_time,
 };
+pub use local_target::ReplacePolicy;
+pub(crate) use local_target::{keep_under_second_name, LocalTarget, SyncedVersions};
 pub use pool::{
     chunk_buffer_pool_stats, clear_chunk_buffer_pool, effective_transfer_memory_budgets,
     evict_idle_chunk_buffer_pool, format_human_bytes, summarize_persisted_upload_parts,
@@ -32,7 +36,7 @@ pub(crate) use small::{
 
 use crate::box_api::{BoxApiError, BoxEntry};
 use crate::db::DbError;
-use crate::platform::file_identity_for_path;
+use crate::platform::{file_identity_for_path, is_disk_fault, is_transient_lock_error};
 use ring::digest::{self as ring_digest, Context as RingDigestContext};
 use std::fs;
 use std::io;
@@ -75,6 +79,9 @@ pub enum TransferError {
 
     #[error("local source file changed while uploading {rel_path}: {detail}")]
     LocalFileChangedDuringTransfer { rel_path: String, detail: String },
+
+    #[error("local file '{rel_path}' was edited meanwhile, so it was not replaced")]
+    LocalTargetChanged { rel_path: String },
 }
 
 impl TransferError {
@@ -84,17 +91,39 @@ impl TransferError {
     pub fn is_skippable_local_source_error(&self) -> bool {
         match self {
             Self::LocalFileChangedDuringTransfer { .. } => true,
-            Self::Io(err) => matches!(
-                err.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::PermissionDenied
-                    | io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::InvalidInput
-                    | io::ErrorKind::IsADirectory
-                    | io::ErrorKind::NotADirectory
-            ),
+            Self::Io(err) => {
+                Self::is_unreadable_file(err)
+                    || matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::InvalidInput
+                            | io::ErrorKind::IsADirectory
+                            | io::ErrorKind::NotADirectory
+                    )
+            }
             _ => false,
         }
+    }
+
+    /// The file is there, but its content cannot be read now.
+    pub(crate) fn is_unreadable_file(err: &io::Error) -> bool {
+        err.kind() == io::ErrorKind::PermissionDenied
+            || is_transient_lock_error(err)
+            || is_disk_fault(err)
+    }
+}
+
+impl TransferError {
+    /// See [`BoxApiError::is_box_unreachable`].
+    pub fn is_box_unreachable(&self) -> bool {
+        matches!(self, Self::Api(err) if err.is_box_unreachable())
+    }
+
+    /// Whether only this one local file stands in the way: it was edited, removed, is locked, or a
+    /// folder has its name. Everything else can go on.
+    pub fn is_single_local_file_problem(&self) -> bool {
+        matches!(self, Self::LocalTargetChanged { .. }) || self.is_skippable_local_source_error()
     }
 }
 
@@ -225,6 +254,7 @@ pub struct DownloadRequest<'a> {
     pub expected_size: Option<u64>,
     /// Remote Box `content_modified_at` (fallback `modified_at`) RFC3339 timestamp to preserve on disk.
     pub content_modified_at: Option<&'a str>,
+    pub replace: ReplacePolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,6 +265,8 @@ pub struct DownloadOutcome {
     pub local_mtime_ns: Option<i64>,
     pub local_dev: Option<i64>,
     pub local_ino: Option<i64>,
+    /// The file that was in its place is kept as asked with [`ReplacePolicy::KeepEditAs`].
+    pub kept_edit: bool,
 }
 
 #[derive(Debug, Clone, Copy)]

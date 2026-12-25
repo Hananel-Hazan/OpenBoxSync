@@ -112,6 +112,8 @@ async fn build_native_provider(
     args: &AuthTestCommandArgs,
 ) -> Result<Box<dyn AuthProvider>> {
     let client_path = paths.oauth_client_path();
+    // Kept only after a successful sign-in, so that giving up leaves the working one as it is.
+    let mut new_settings = None;
     let mut config = match (args.client_id.clone(), args.client_secret.clone()) {
         (Some(id), Some(secret)) => {
             let preset = explicit_preset.unwrap_or(BoxCloudPreset::Standard);
@@ -123,8 +125,7 @@ async fn build_native_provider(
             if args.api_base_url != DEFAULT_BOX_API_BASE_URL {
                 cfg.api_base_url = args.api_base_url.clone();
             }
-            cfg.save(&client_path)?;
-            AuthModeConfig::native(preset, &cfg.endpoints()).save(&paths.auth_mode_path())?;
+            new_settings = Some((cfg.clone(), preset));
             cfg
         }
         (None, None) => {
@@ -153,9 +154,7 @@ async fn build_native_provider(
                 || args.token_url.is_some()
                 || args.api_base_url != DEFAULT_BOX_API_BASE_URL
             {
-                cfg.save(&client_path)?;
-                AuthModeConfig::native(cfg.cloud_preset, &cfg.endpoints())
-                    .save(&paths.auth_mode_path())?;
+                new_settings = Some((cfg.clone(), cfg.cloud_preset));
             }
             cfg
         }
@@ -176,6 +175,10 @@ async fn build_native_provider(
             native.interactive_login(has_display).await?;
         }
     }
+    if let Some((settings, preset)) = new_settings {
+        settings.save(&client_path)?;
+        AuthModeConfig::native(preset, &settings.endpoints()).save(&paths.auth_mode_path())?;
+    }
     Ok(Box::new(native))
 }
 
@@ -186,10 +189,6 @@ async fn build_cli_provider(
     args: &AuthTestCommandArgs,
 ) -> Result<Box<dyn AuthProvider>> {
     let preset = explicit_preset.unwrap_or(BoxCloudPreset::Standard);
-    if explicit_preset.is_some() || args.login {
-        AuthModeConfig::cli(args.box_bin.clone(), preset, &preset.endpoints())
-            .save(&paths.auth_mode_path())?;
-    }
     let mut cfg = BoxCliConfig::new(paths.root());
     cfg.bin_path = args.box_bin.clone();
     let cli_provider = BoxCliBridgeProvider::new(cfg);
@@ -225,6 +224,10 @@ async fn build_cli_provider(
         } else {
             cli_provider.interactive_login().await?;
         }
+    }
+    if explicit_preset.is_some() || args.login {
+        AuthModeConfig::cli(args.box_bin.clone(), preset, &preset.endpoints())
+            .save(&paths.auth_mode_path())?;
     }
     Ok(Box::new(cli_provider))
 }
@@ -371,7 +374,8 @@ pub async fn run_auth_test_command(
     let (effective_api_url, _) =
         resolve_configured_api_urls(paths, &args.api_base_url, DEFAULT_BOX_UPLOAD_BASE_URL);
     let report =
-        probe_box_api_with_as_user(&effective_api_url, &token, provider.as_user_id()).await?;
+        probe_box_api_with_as_user(&effective_api_url, &token, provider.as_user_id().as_deref())
+            .await?;
 
     // If the background daemon is running, notify it to reload credentials immediately.
     let sock = paths.socket_path();

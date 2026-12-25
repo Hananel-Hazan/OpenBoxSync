@@ -5,6 +5,7 @@ mod flush;
 mod migration;
 mod pin;
 mod types;
+mod withdrawn;
 
 #[cfg(test)]
 mod tests;
@@ -17,7 +18,7 @@ pub use types::{
     THUMBNAILER_AND_INDEXER_COMMS,
 };
 
-use crate::box_api::BoxApiClient;
+use crate::box_api::{BoxApiClient, BoxEntry};
 use crate::db::{HydrationSettings, StateStore};
 use crate::paths::AppPaths;
 use crate::startup::is_path_inside;
@@ -26,11 +27,26 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use cache::{ensure_cache_subdirs, normalize_lex, normalize_rel};
 use types::{ActiveUploadPathGuard, ActiveUploads, BlockPoolState};
+
+/// Whoever shows an online-only folder to the user, and so has to know which files are on Box.
+#[async_trait::async_trait]
+pub trait UploadObserver: Send + Sync {
+    /// Box has stored `rel_path` as `entry`. The unsent copy is still there, so that nobody finds
+    /// the file missing in both places.
+    async fn uploaded(&self, rel_path: &str, entry: &BoxEntry);
+
+    /// Follows on [`Self::uploaded`] when the unsent copy is gone, or is now an edit of `entry`.
+    async fn upload_settled(&self, rel_path: &str, entry: &BoxEntry);
+
+    /// `entry` is about to be removed from Box: the user renamed or deleted the file here while
+    /// it was being sent. Returns `false`, and leaves it, while someone has it open.
+    async fn hide_withdrawn(&self, entry: &BoxEntry) -> bool;
+}
 
 /// Configurable zero-at-rest `OnlineOnly` hydration cache manager.
 ///
@@ -55,6 +71,7 @@ pub struct HydrationCacheManager {
     pub(super) next_dirty_seq: AtomicU64,
     pub(super) write_staging_lock: AsyncMutex<()>,
     pub(super) migration_lock: Arc<RwLock<()>>,
+    upload_observers: Mutex<HashMap<i64, Weak<dyn UploadObserver>>>,
 }
 
 impl HydrationCacheManager {
@@ -100,10 +117,27 @@ impl HydrationCacheManager {
             next_dirty_seq: AtomicU64::new(1),
             write_staging_lock: AsyncMutex::new(()),
             migration_lock: Arc::new(RwLock::new(())),
+            upload_observers: Mutex::new(HashMap::new()),
         });
 
         mgr.reconcile_disk_state_on_startup()?;
         Ok(mgr)
+    }
+
+    /// From now on `observer` hears about every upload of `sync_root_id`, whoever started it.
+    pub fn observe_uploads(&self, sync_root_id: i64, observer: Weak<dyn UploadObserver>) {
+        self.upload_observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sync_root_id, observer);
+    }
+
+    pub(super) fn upload_observer(&self, sync_root_id: i64) -> Option<Arc<dyn UploadObserver>> {
+        self.upload_observers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&sync_root_id)
+            .and_then(Weak::upgrade)
     }
 
     pub fn config(&self) -> &HydrationConfig {

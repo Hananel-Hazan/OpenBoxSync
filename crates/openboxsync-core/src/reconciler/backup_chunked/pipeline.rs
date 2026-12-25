@@ -1107,7 +1107,7 @@ impl PipelineWorkerState {
                         "aborting heavy backup pipeline after non-recoverable auth/database/safety error"
                     );
                     self.pipeline_cancel.cancel();
-                } else if is_outage_streak_error(&err) {
+                } else if err.is_box_unreachable() {
                     self.consecutive_outage_errors += 1;
                     if self.consecutive_outage_errors >= CONSECUTIVE_OUTAGE_ERRORS_ABORT_THRESHOLD {
                         tracing::warn!(
@@ -1196,7 +1196,7 @@ impl PipelineWorkerState {
                             self.dirty_namemap_parents.mark(&handles.store, pid, prel);
                         }
                     }
-                    TransferOutcomeKind::SkippedTransientLocal => {}
+                    TransferOutcomeKind::SkippedTransientLocal | TransferOutcomeKind::SetAside => {}
                     TransferOutcomeKind::YieldedSplitBackup => {
                         self.clear_unstarted_queued_heavy();
                         if let Some(ref p) = self.yield_probe {

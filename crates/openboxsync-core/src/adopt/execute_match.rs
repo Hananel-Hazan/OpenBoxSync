@@ -2,10 +2,11 @@ use crate::box_api::BoxApiError;
 use crate::db::{
     ExclusionRuleType, ItemType, NewRejectedUpload, TrackedItem, UploadRejectionReason,
 };
+use crate::platform::rename_with_lock_retry;
 use crate::reconciler::{
-    path_depth, record_upload_rejection, resolve_parent_box_id, snapshot_single_local_with_inodes,
-    tracked_from_box_entry, tracked_from_remote_and_local, tracked_from_remote_and_path,
-    unique_conflict_rel_path,
+    path_depth, problem_of_one_path, record_upload_rejection, resolve_parent_box_id,
+    snapshot_single_local_with_inodes, tracked_from_box_entry, tracked_from_remote_and_local,
+    tracked_from_remote_and_path, unique_conflict_rel_path,
 };
 use std::fs;
 use std::io;
@@ -144,7 +145,13 @@ impl AdoptionExecutor {
                     let eff_remote_rel =
                         remap_rel_after_folder_renames(&r.rel_path, &state.remote_folder_renames);
                     let dir_path = state.effective_dir.join(&eff_remote_rel);
-                    fs::create_dir_all(&dir_path)?;
+                    if let Err(err) = fs::create_dir_all(&dir_path) {
+                        if problem_of_one_path(&err).is_none() {
+                            return Err(err.into());
+                        }
+                        state.has_files_left = true;
+                        continue;
+                    }
                     let mut r_snap = r.to_snapshot();
                     r_snap.rel_path = eff_remote_rel.clone();
                     r_snap.name = leaf_name(&eff_remote_rel).to_string();
@@ -390,9 +397,9 @@ impl AdoptionExecutor {
                         self.policy.effective_date(),
                         &self.policy.hostname,
                     );
-                    fs::rename(
-                        state.effective_dir.join(&cur_local),
-                        state.effective_dir.join(&conflict_rel),
+                    rename_with_lock_retry(
+                        &state.effective_dir.join(&cur_local),
+                        &state.effective_dir.join(&conflict_rel),
                     )?;
                     let dir_path = state.effective_dir.join(&eff_remote_rel);
                     fs::create_dir_all(&dir_path)?;
@@ -419,9 +426,9 @@ impl AdoptionExecutor {
                         self.policy.effective_date(),
                         &self.policy.hostname,
                     );
-                    fs::rename(
-                        state.effective_dir.join(&cur_local),
-                        state.effective_dir.join(&conflict_dir_rel),
+                    rename_with_lock_retry(
+                        &state.effective_dir.join(&cur_local),
+                        &state.effective_dir.join(&conflict_dir_rel),
                     )?;
                     record_folder_rename(&mut state.folder_renames, &l.rel_path, &conflict_dir_rel);
                     let mut r_snap = r.to_snapshot();
@@ -790,7 +797,7 @@ impl AdoptionExecutor {
                         if let Some(parent) = dst.parent() {
                             fs::create_dir_all(parent)?;
                         }
-                        fs::rename(&src, &dst)?;
+                        rename_with_lock_retry(&src, &dst)?;
                         state.report.local_moves_applied += 1;
                     }
                     let mut fresh_snap = snapshot_single_local_with_inodes(

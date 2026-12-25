@@ -41,11 +41,17 @@ pub async fn connect_ipc_stream(endpoint_path: &Path) -> io::Result<IpcClientStr
 }
 
 /// Returns `true` if a live daemon is currently accepting connections at `endpoint_path`.
+///
+/// The connection alone does not prove that: a killed daemon keeps its socket open for as long as
+/// one of its threads waits in the kernel.
 pub async fn probe_ipc_endpoint_alive(endpoint_path: &Path, timeout: Duration) -> bool {
-    matches!(
-        tokio::time::timeout(timeout, UnixStream::connect(endpoint_path)).await,
-        Ok(Ok(_))
-    )
+    let Ok(Ok(stream)) = tokio::time::timeout(timeout, UnixStream::connect(endpoint_path)).await
+    else {
+        return false;
+    };
+    let listener = stream.peer_cred().ok().and_then(|cred| cred.pid());
+    // Zero stands for a process outside of this PID namespace.
+    !listener.is_some_and(|pid| pid > 0 && !is_process_pid_alive(pid as u32))
 }
 
 /// Cross-platform IPC listener backed by a `0600` Unix domain socket on Unix.
@@ -212,6 +218,18 @@ pub fn file_identity_for_path(path: &Path, meta: Option<&fs::Metadata>) -> Optio
 
 pub fn metadata_device_id(_path: &Path, meta: &fs::Metadata) -> Option<i64> {
     Some(meta.dev() as i64)
+}
+
+/// The permanent id of the file system that holds `dir`. Unlike the device id, which numbers drives
+/// in the order the kernel found them, it survives reboots and belongs to one drive only. `None`
+/// where the file system has none, or is not directly on a block device (network, btrfs, tmpfs).
+pub fn volume_uuid(dir: &Path) -> Option<String> {
+    let device = fs::metadata(dir).ok()?.dev();
+    fs::read_dir("/dev/disk/by-uuid")
+        .ok()?
+        .flatten()
+        .find(|link| fs::metadata(link.path()).is_ok_and(|m| m.rdev() == device))
+        .and_then(|link| link.file_name().into_string().ok())
 }
 
 pub fn open_url_on_host_platform(
@@ -388,4 +406,29 @@ pub fn is_process_pid_alive(pid: u32) -> bool {
         return true;
     }
     io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Asks a process that this one has started to stop.
+pub fn ask_process_to_end(pid: u32) {
+    if is_process_pid_alive(pid) {
+        // SAFETY: plain syscall; `is_process_pid_alive` refuses 0 and numbers that turn negative.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
+}
+
+/// Room for more files on the disk that holds `path`.
+pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` ends with NUL, and the buffer is only read after the call has filled it.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    // The width of these fields differs between systems.
+    #[allow(clippy::unnecessary_cast)]
+    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
 }

@@ -1113,6 +1113,7 @@ fn test_format_public_root_scan_status_distinguishes_active_partial_and_queued_r
         circuit_breaker_deletes: Some(60),
         circuit_breaker_limit: Some(50),
         circuit_breaker_paused_roots: vec!["home".to_string()],
+        waiting_folders: 0,
         max_upload_size_bytes: None,
         last_sync_at: None,
         updated_at: "2026-12-17T17:20:00Z".to_string(),

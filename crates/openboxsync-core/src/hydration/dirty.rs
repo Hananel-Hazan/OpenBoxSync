@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 use super::cache::{
-    copy_file_atomic, ensure_cache_subdirs, move_file_with_fallback, normalize_rel, scratch_subdir,
-    staging_subdir, write_cache_file_atomic,
+    copy_file_atomic, ensure_cache_subdirs, move_file_durable, move_file_with_fallback,
+    normalize_rel, scratch_origin_note, scratch_subdir, staging_subdir, write_cache_file_atomic,
+    write_cache_file_atomic_with_sync,
 };
 use super::fetch::{download_remote_to_local_verified, VerifiedRemoteDownloadRequest};
 use super::types::{HydrationError, RemoteFileSpec, TempFileCleanupGuard};
@@ -42,9 +43,13 @@ impl HydrationCacheManager {
                 ensure_cache_subdirs(&settings.cache_dir, strict_perms)?;
                 let stg_dir = staging_subdir(&settings.cache_dir);
 
+                // An edit whose saved copy is gone from disk cannot be continued. Reads already fall
+                // back to the version on Box; start from that version here too, never from an empty
+                // file that would then be uploaded over it.
                 let existing_dirty = self
                     .store
-                    .get_dirty_staging_by_rel_path(spec.sync_root_id, &norm_rel)?;
+                    .get_dirty_staging_by_rel_path(spec.sync_root_id, &norm_rel)?
+                    .filter(|row| truncate || Path::new(&row.staging_path).exists());
 
                 if let Some(existing) = existing_dirty {
                     // Another writer already materialized a staging file; drop any speculative
@@ -175,7 +180,7 @@ impl HydrationCacheManager {
                     if let Some(dl_path) = dl_guard.take() {
                         let stg_path_io = stg_path.clone();
                         tokio::task::spawn_blocking(move || {
-                            move_file_with_fallback(&dl_path, &stg_path_io, strict_perms)
+                            move_file_durable(&dl_path, &stg_path_io, strict_perms)
                         })
                         .await
                         .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
@@ -310,6 +315,32 @@ impl HydrationCacheManager {
         rel_path: &str,
         truncate: bool,
     ) -> Result<WritableStagingHandle, HydrationError> {
+        self.open_staging(sync_root_id, Some(parent_box_id), rel_path, truncate)
+            .await?
+            .ok_or_else(|| HydrationError::Io(io::ErrorKind::NotFound.into()))
+    }
+
+    /// Opens the copy of `rel_path` that still waits to be uploaded, or returns `None` when there
+    /// is none (any more). Unlike [`Self::open_writable_new`] it never starts a new file.
+    pub async fn open_writable_unsent(
+        self: &Arc<Self>,
+        sync_root_id: i64,
+        rel_path: &str,
+        truncate: bool,
+    ) -> Result<Option<WritableStagingHandle>, HydrationError> {
+        self.open_staging(sync_root_id, None, rel_path, truncate)
+            .await
+    }
+
+    /// Opens the staging file of `rel_path`; when there is none, starts an empty one in the Box
+    /// folder `create_in`, if given.
+    async fn open_staging(
+        self: &Arc<Self>,
+        sync_root_id: i64,
+        create_in: Option<&str>,
+        rel_path: &str,
+        truncate: bool,
+    ) -> Result<Option<WritableStagingHandle>, HydrationError> {
         let _mig_guard = self.migration_lock.read().await;
         let _stg_guard = self.write_staging_lock.lock().await;
 
@@ -393,6 +424,9 @@ impl HydrationCacheManager {
                 )?
             }
         } else {
+            let Some(parent_box_id) = create_in else {
+                return Ok(None);
+            };
             let stg_path = stg_dir.join(format!("{sync_root_id}_{}.stg", Uuid::new_v4()));
             let mut stg_cleanup_guard = TempFileCleanupGuard::new(stg_path.clone());
             let stg_dir_io = stg_dir.clone();
@@ -431,7 +465,7 @@ impl HydrationCacheManager {
             .open(&dirty_row.staging_path)?;
         self.increment_writer(sync_root_id, &norm_rel);
 
-        Ok(WritableStagingHandle {
+        Ok(Some(WritableStagingHandle {
             manager: Arc::clone(self),
             dirty_id: dirty_row.id,
             sync_root_id,
@@ -439,7 +473,7 @@ impl HydrationCacheManager {
             staging_path: PathBuf::from(&dirty_row.staging_path),
             file: Mutex::new(file),
             closed: false,
-        })
+        }))
     }
 
     /// Allocates and creates an empty `0600` local scratch file inside `<cache_dir>/scratch/`
@@ -454,12 +488,34 @@ impl HydrationCacheManager {
             ensure_cache_subdirs(&cache_dir, strict_perms)?;
             let scr_dir = scratch_subdir(&cache_dir);
             let scr_path = scr_dir.join(format!("{sync_root_id}_{}.scr", Uuid::new_v4()));
-            write_cache_file_atomic(&scr_dir, &scr_path, &[], strict_perms)?;
+            // Scratch files do not outlive the program, so there is nothing to make durable. For
+            // the exception see `note_scratch_origin`.
+            write_cache_file_atomic_with_sync(&scr_dir, &scr_path, &[], strict_perms, false)?;
             Ok(scr_path)
         })
         .await
         .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
         Ok(scr_path)
+    }
+
+    /// The scratch file took over the content of `rel_path` and may be the only copy of it. Should
+    /// it still be there at the next start, the user gets it back.
+    pub async fn note_scratch_origin(&self, scratch_path: &Path, rel_path: &str) {
+        let (note, rel_path) = (scratch_origin_note(scratch_path), rel_path.to_string());
+        let written = tokio::task::spawn_blocking(move || fs::write(&note, rel_path)).await;
+        if !matches!(written, Ok(Ok(()))) {
+            tracing::warn!(?written, "could not note where a scratch file comes from");
+        }
+    }
+
+    pub async fn forget_scratch_origin(&self, scratch_path: &Path) {
+        let note = scratch_origin_note(scratch_path);
+        let _ = tokio::fs::remove_file(note).await;
+    }
+
+    pub async fn remove_scratch_file(&self, scratch_path: &Path) {
+        self.forget_scratch_origin(scratch_path).await;
+        let _ = tokio::fs::remove_file(scratch_path).await;
     }
 
     /// Promotes a local-only editor scratch file (`scratch_path`) into `<cache_dir>/staging/` and
@@ -493,7 +549,7 @@ impl HydrationCacheManager {
         let new_stg_io = new_stg_path.clone();
         let (file_len, mtime_ns) =
             tokio::task::spawn_blocking(move || -> io::Result<(u64, i64)> {
-                move_file_with_fallback(&scratch_io, &new_stg_io, strict_perms)?;
+                move_file_durable(&scratch_io, &new_stg_io, strict_perms)?;
                 let meta = match fs::metadata(&new_stg_io) {
                     Ok(m) => m,
                     Err(err) => {
@@ -601,6 +657,19 @@ impl HydrationCacheManager {
             ),
         };
 
+        // The record is about to say that this file replaces the one at `to_rel_path`, so its
+        // contents must be on disk first; otherwise a power cut could leave an empty replacement.
+        let src_stg = PathBuf::from(&src_dirty.staging_path);
+        tokio::task::spawn_blocking(
+            move || match OpenOptions::new().write(true).open(&src_stg) {
+                Ok(f) => f.sync_all(),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            },
+        )
+        .await
+        .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+
         let (updated, superseded_stg_path) = self.store.rebind_dirty_staging_row(
             src_dirty.id,
             &norm_to,
@@ -697,7 +766,7 @@ impl HydrationCacheManager {
                 return Ok(None);
             };
 
-            self.store.delete_dirty_staging_file(dirty.id)?;
+            self.store.discard_dirty_staging_file(dirty.id)?;
             let _ = self
                 .store
                 .delete_rejected_upload(sync_root_id, &dirty.rel_path);

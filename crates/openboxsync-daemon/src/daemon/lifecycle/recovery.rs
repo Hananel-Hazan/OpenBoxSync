@@ -18,6 +18,7 @@ impl DaemonController {
             }
             st.last_error = None;
             st.paused = false;
+            st.user_paused = false;
             st.phase = compute_active_phase(
                 &st.auth_health,
                 self.store.is_initialized().unwrap_or(false),
@@ -28,6 +29,7 @@ impl DaemonController {
         self.executor.resume();
         self.ensure_active_roots_watched_if_missing().await;
         let _ = self.sync_online_only_mounts().await;
+        self.queue_owed_comparisons().await;
         self.ops.wake();
         self.refresh_tray().await;
         Ok("Cleared circuit breaker and resumed syncing".to_string())
@@ -51,6 +53,7 @@ impl DaemonController {
                 ));
             }
         }
+        self.ensure_folder_not_waiting(sync_root_id)?;
         let root = self
             .store
             .get_sync_root(sync_root_id)
@@ -69,6 +72,7 @@ impl DaemonController {
             let mut st = self.state.lock().await;
             st.last_error = None;
             st.paused = false;
+            st.user_paused = false;
             st.phase = DaemonPhase::Syncing;
         }
         self.executor.resume();
@@ -87,8 +91,9 @@ impl DaemonController {
                 .await
         } else {
             approved_engine
-                .reconcile_local_full_disk_diff_with_hooks(&root, Some(cancel), Some(progress))
+                .reconcile_whole_root_with_hooks(&root, None, Some(cancel), Some(progress))
                 .await
+                .map(|pass| pass.report)
         };
 
         match run_res {
@@ -132,6 +137,7 @@ impl DaemonController {
                 self.ensure_active_roots_watched_if_missing().await;
                 let _ = self.sync_online_only_mounts().await;
                 self.reconcile_alert_incidents().await;
+                self.queue_owed_comparisons().await;
                 self.ops.wake();
                 self.refresh_tray().await;
                 Ok(format!(
@@ -211,6 +217,7 @@ impl DaemonController {
                 ));
             }
         }
+        self.ensure_folder_not_waiting(sync_root_id)?;
         let root = self
             .store
             .get_sync_root(sync_root_id)
@@ -257,6 +264,7 @@ impl DaemonController {
             let mut st = self.state.lock().await;
             st.last_error = None;
             st.paused = false;
+            st.user_paused = false;
             st.phase = DaemonPhase::Syncing;
         }
         self.executor.resume();
@@ -459,6 +467,7 @@ impl DaemonController {
         let _ = self.sync_online_only_mounts().await;
         self.reconcile_alert_incidents().await;
         if !still_global_pause {
+            self.queue_owed_comparisons().await;
             self.ops.wake();
         }
         self.refresh_tray().await;
@@ -483,6 +492,7 @@ impl DaemonController {
                 ));
             }
         }
+        self.ensure_folder_not_waiting(sync_root_id)?;
         let root = self
             .store
             .get_sync_root(sync_root_id)
@@ -534,6 +544,7 @@ impl DaemonController {
             if !still_global_pause {
                 st.last_error = None;
                 st.paused = false;
+                st.user_paused = false;
                 st.phase = compute_active_phase(
                     &st.auth_health,
                     self.store.is_initialized().unwrap_or(false),
@@ -560,6 +571,7 @@ impl DaemonController {
         self.sync_watcher_root_unwatch_async(sync_root_id).await;
         let _ = self.sync_online_only_mounts().await;
         self.reconcile_alert_incidents().await;
+        self.queue_owed_comparisons().await;
         self.ops.wake();
         self.refresh_tray().await;
         Ok(format!(
@@ -572,6 +584,7 @@ impl DaemonController {
         &self,
         mount_table: MountTable,
     ) -> Result<String, (&'static str, String)> {
+        let _one_at_a_time = self.folder_check.lock().await;
         let mut fresh_env = self.env.clone();
         fresh_env.mount_table = mount_table;
         fresh_env.now = Utc::now();
@@ -587,6 +600,12 @@ impl DaemonController {
                 .await
                 .map_err(|e| ("validation_failed", e.to_string()))?;
 
+        // Empty unless the others can go on.
+        let still_waiting = tell_about_waiting(&report.waiting_folders).text;
+        let all_connected = report.waiting_folders.is_empty();
+        self.hold_folders(report.waiting_folders, &fresh_env.mount_table)
+            .await;
+
         let msg = match report.mode {
             StartupMode::Ready => {
                 let (active_cbs, _) = self
@@ -601,7 +620,7 @@ impl DaemonController {
                         &self.store,
                         &active_ids,
                     );
-                {
+                let user_paused = {
                     let mut st = self.state.lock().await;
                     st.recovery_issues.clear();
                     st.auth_health = report.auth_health.clone();
@@ -615,13 +634,13 @@ impl DaemonController {
                             ));
                         }
                     } else {
-                        st.paused = false;
-                        st.user_paused = false;
+                        st.paused = st.user_paused;
                         st.last_error = None;
-                        st.phase = compute_active_phase(&report.auth_health, true, false);
+                        st.phase = compute_active_phase(&report.auth_health, true, st.paused);
                     }
-                }
-                if !global_cb_pause {
+                    st.user_paused
+                };
+                if !global_cb_pause && !user_paused {
                     self.executor.resume();
                 } else {
                     self.executor.pause();
@@ -630,8 +649,14 @@ impl DaemonController {
                 let _ = self.sync_online_only_mounts().await;
                 self.reconcile_alert_incidents().await;
                 if !global_cb_pause {
+                    self.queue_owed_comparisons().await;
                     self.ops.wake();
-                    if active_cbs.is_empty() {
+                    if user_paused {
+                        "All recovery checks passed; syncing stays paused until you resume it"
+                            .to_string()
+                    } else if !all_connected {
+                        still_waiting
+                    } else if active_cbs.is_empty() {
                         "All recovery checks passed; syncing resumed".to_string()
                     } else {
                         format!(

@@ -1,9 +1,11 @@
 use crate::db::{ExclusionRule, ExclusionRuleType};
-use globset::{Glob, GlobBuilder, GlobMatcher};
+use globset::{Candidate, Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 pub const BOXIGNORE_FILENAME: &str = ".boxignore";
@@ -716,7 +718,7 @@ struct CompiledRuleSig {
 
 #[derive(Debug, Clone)]
 struct CompiledPatternRule {
-    matcher: GlobMatcher,
+    glob: Glob,
     basename_only: bool,
     dir_only: bool,
     negated: bool,
@@ -724,15 +726,150 @@ struct CompiledPatternRule {
     raw_pattern: String,
 }
 
+/// Globs compiled together, with the position of each one's rule in its [`RuleLayer`].
+#[derive(Debug)]
+struct RuleSet {
+    globs: GlobSet,
+    rule_positions: Vec<usize>,
+}
+
+impl RuleSet {
+    fn compile(globs: &[(usize, &Glob)]) -> Vec<Self> {
+        if globs.is_empty() {
+            return Vec::new();
+        }
+        let mut builder = GlobSetBuilder::new();
+        for (_, glob) in globs {
+            builder.add((*glob).clone());
+        }
+        match builder.build() {
+            Ok(set) => vec![Self {
+                globs: set,
+                rule_positions: globs.iter().map(|(position, _)| *position).collect(),
+            }],
+            // Too many rules for one set: split them.
+            Err(_) if globs.len() > 1 => {
+                let (first, second) = globs.split_at(globs.len() / 2);
+                let mut sets = Self::compile(first);
+                sets.extend(Self::compile(second));
+                sets
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "skipping an ignore rule that cannot be compiled");
+                Vec::new()
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RuleLayerIndex {
+    by_name: Vec<RuleSet>,
+    by_path: Vec<RuleSet>,
+}
+
+/// Rules added together, in order. They are matched all at once: a scan asks about every folder
+/// and file, and testing hundreds of rules one by one took most of its time.
+#[derive(Debug)]
+struct RuleLayer {
+    /// Folder whose `.boxignore` holds these rules. They match nothing outside it.
+    dir_rel: String,
+    rules: Vec<CompiledPatternRule>,
+    index: OnceLock<RuleLayerIndex>,
+}
+
+impl RuleLayer {
+    fn index(&self) -> &RuleLayerIndex {
+        self.index.get_or_init(|| {
+            let (by_name, by_path): (Vec<_>, Vec<_>) = self
+                .rules
+                .iter()
+                .enumerate()
+                .partition(|(_, rule)| rule.basename_only);
+            let compile = |rules: Vec<(usize, &CompiledPatternRule)>| {
+                let globs: Vec<(usize, &Glob)> =
+                    rules.into_iter().map(|(i, rule)| (i, &rule.glob)).collect();
+                RuleSet::compile(&globs)
+            };
+            RuleLayerIndex {
+                by_name: compile(by_name),
+                by_path: compile(by_path),
+            }
+        })
+    }
+
+    fn covers(&self, norm_rel: &str) -> bool {
+        self.dir_rel.is_empty()
+            || norm_rel
+                .strip_prefix(self.dir_rel.as_str())
+                .is_some_and(|tail| tail.starts_with('/'))
+    }
+}
+
+/// One path as the rules see it.
+struct RuleTarget<'a> {
+    norm_rel: &'a str,
+    path: Candidate<'a>,
+    name: Candidate<'a>,
+    is_dir: bool,
+}
+
+impl<'a> RuleTarget<'a> {
+    fn new(norm_rel: &'a str, name: &'a str, is_dir: bool) -> Self {
+        Self {
+            norm_rel,
+            path: Candidate::new(norm_rel),
+            name: Candidate::new(name),
+            is_dir,
+        }
+    }
+
+    fn matching_rules<'r>(
+        &'r self,
+        layer: &'r RuleLayer,
+    ) -> impl Iterator<Item = (usize, &'r CompiledPatternRule)> + 'r {
+        let index = layer.covers(self.norm_rel).then(|| layer.index());
+        index
+            .into_iter()
+            .flat_map(|index| {
+                let names = index.by_name.iter().map(|set| (set, &self.name));
+                names.chain(index.by_path.iter().map(|set| (set, &self.path)))
+            })
+            .flat_map(|(set, candidate)| {
+                let matched = set.globs.matches_candidate(candidate);
+                matched.into_iter().map(|i| set.rule_positions[i])
+            })
+            .map(|position| (position, &layer.rules[position]))
+            .filter(|(_, rule)| self.is_dir || !rule.dir_only)
+    }
+
+    /// The rule that decides: the last one that matches.
+    fn deciding_rule<'r>(&self, layers: &'r [Arc<RuleLayer>]) -> Option<&'r CompiledPatternRule> {
+        layers.iter().rev().find_map(|layer| {
+            let position = self.matching_rules(layer).map(|(p, _)| p).max()?;
+            Some(&layer.rules[position])
+        })
+    }
+
+    fn is_matched_by_ignore_rule(&self, layers: &[Arc<RuleLayer>]) -> bool {
+        layers
+            .iter()
+            .any(|layer| self.matching_rules(layer).any(|(_, rule)| !rule.negated))
+    }
+}
+
 /// Evaluates built-in safety/editor/virtual ignores, toggleable preset packs, global SQLite rules,
 /// per-root SQLite `exclusion_rules` (`BoxItemId` / `RelPath` / `Glob`), and `.boxignore` files.
 /// Intentionally keeps `.git` synced unless explicitly enabled via preset, rule, or `.boxignore`.
 #[derive(Debug, Clone, Default)]
 pub struct IgnoreFilter {
-    pattern_rules: Vec<CompiledPatternRule>,
+    /// Later layers win over earlier ones. Shared between a folder's filter and its subfolders'.
+    rule_layers: Vec<Arc<RuleLayer>>,
     excluded_box_ids: HashSet<String>,
     excluded_rel_paths: HashSet<String>,
     skip_detected_python_conda_envs: bool,
+    /// Folders whose disk is not mounted now, so that their files cannot be seen.
+    pub missing_disks: Arc<[String]>,
 }
 
 impl IgnoreFilter {
@@ -867,9 +1004,9 @@ impl IgnoreFilter {
                         parse_pattern_rule("", trimmed, IgnoreRuleLayer::RootGlobRule)
                     {
                         pattern_rules.push(compiled);
-                    } else if let Some(matcher) = compile_glob_matcher(trimmed) {
+                    } else if let Ok(glob) = build_literal_sep_glob(trimmed) {
                         pattern_rules.push(CompiledPatternRule {
-                            matcher,
+                            glob,
                             basename_only: !trimmed.contains('/'),
                             dir_only: false,
                             negated: false,
@@ -885,11 +1022,24 @@ impl IgnoreFilter {
             .contains(&IgnorePresetId::EnvAndSystemCaches)
             || enabled_set.contains(&IgnorePresetId::ScientificAndDataTools);
 
-        Self {
-            pattern_rules,
+        let mut filter = Self {
+            rule_layers: Vec::new(),
             excluded_box_ids,
             excluded_rel_paths,
             skip_detected_python_conda_envs,
+            missing_disks: Arc::default(),
+        };
+        filter.add_rule_layer("", pattern_rules);
+        filter
+    }
+
+    fn add_rule_layer(&mut self, dir_rel: &str, rules: Vec<CompiledPatternRule>) {
+        if !rules.is_empty() {
+            self.rule_layers.push(Arc::new(RuleLayer {
+                dir_rel: dir_rel.to_string(),
+                rules,
+                index: OnceLock::new(),
+            }));
         }
     }
 
@@ -911,7 +1061,7 @@ impl IgnoreFilter {
             return false;
         }
         if let Some(compiled) = parse_pattern_rule("", trimmed, layer) {
-            self.pattern_rules.push(compiled);
+            self.add_rule_layer("", vec![compiled]);
             true
         } else {
             false
@@ -921,6 +1071,7 @@ impl IgnoreFilter {
     /// Parses and appends rules from a `.boxignore` file located at `dir_rel_path` (`""` for root).
     pub fn add_boxignore_file(&mut self, dir_rel_path: &str, content: &str) {
         let prefix = normalize_rel_path(dir_rel_path);
+        let mut rules = Vec::new();
         for raw_line in content.lines() {
             let trimmed = raw_line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -930,9 +1081,10 @@ impl IgnoreFilter {
                 dir_rel: prefix.clone(),
             };
             if let Some(rule) = parse_pattern_rule(&prefix, trimmed, layer) {
-                self.pattern_rules.push(rule);
+                rules.push(rule);
             }
         }
+        self.add_rule_layer(&prefix, rules);
     }
 
     /// Returns true if a local path is matched unconditionally regardless of whether it is a file
@@ -955,7 +1107,7 @@ impl IgnoreFilter {
         if self.matches_rel_path_exclusion(&norm) {
             return true;
         }
-        if !self.pattern_rules.is_empty()
+        if !self.rule_layers.is_empty()
             && self.matches_pattern_rules(&norm, name, false)
             && self.matches_pattern_rules(&norm, name, true)
         {
@@ -992,9 +1144,12 @@ impl IgnoreFilter {
     /// Explicit `!negation` rules matching `rel_path` (e.g. `!my_custom_env/` in `.boxignore`)
     /// override marker-based virtual-environment skipping.
     pub fn should_ignore_local_dir_on_disk(&self, rel_path: &str, dir_disk_path: &Path) -> bool {
-        if self.should_ignore_local(rel_path, true) {
-            return true;
-        }
+        self.should_ignore_local(rel_path, true)
+            || self.is_skipped_env_on_disk(rel_path, dir_disk_path)
+    }
+
+    /// The part of [`Self::should_ignore_local_dir_on_disk`] that has to look at the disk.
+    pub fn is_skipped_env_on_disk(&self, rel_path: &str, dir_disk_path: &Path) -> bool {
         if !self.skip_detected_python_conda_envs {
             return false;
         }
@@ -1196,7 +1351,7 @@ impl IgnoreFilter {
     }
 
     fn matches_pattern_rules(&self, norm_rel: &str, name: &str, is_dir: bool) -> bool {
-        if self.pattern_rules.is_empty() {
+        if self.rule_layers.is_empty() {
             return false;
         }
         // If any ancestor directory of `norm_rel` is ignored as a directory, all of its
@@ -1214,42 +1369,23 @@ impl IgnoreFilter {
     }
 
     fn eval_single_target(&self, norm_rel: &str, name: &str, is_dir: bool) -> bool {
-        let mut ignored = false;
-        for rule in &self.pattern_rules {
-            if rule.dir_only && !is_dir {
-                continue;
-            }
-            let target = if rule.basename_only { name } else { norm_rel };
-            if rule.matcher.is_match(target) {
-                ignored = !rule.negated;
-            }
-        }
-        ignored
+        RuleTarget::new(norm_rel, name, is_dir)
+            .deciding_rule(&self.rule_layers)
+            .is_some_and(|rule| !rule.negated)
     }
 
-    fn eval_single_target_detailed<'a>(
-        &'a self,
+    /// `(is ignored, deciding rule, whether any ignore rule matched)`.
+    fn eval_single_target_detailed(
+        &self,
         norm_rel: &str,
         name: &str,
         is_dir: bool,
-    ) -> (bool, Option<&'a CompiledPatternRule>, bool) {
-        let mut ignored = false;
-        let mut saw_ignore = false;
-        let mut winning: Option<&'a CompiledPatternRule> = None;
-        for rule in &self.pattern_rules {
-            if rule.dir_only && !is_dir {
-                continue;
-            }
-            let target = if rule.basename_only { name } else { norm_rel };
-            if rule.matcher.is_match(target) {
-                ignored = !rule.negated;
-                if ignored {
-                    saw_ignore = true;
-                }
-                winning = Some(rule);
-            }
-        }
-        (ignored, winning, saw_ignore)
+    ) -> (bool, Option<&CompiledPatternRule>, bool) {
+        let target = RuleTarget::new(norm_rel, name, is_dir);
+        let deciding = target.deciding_rule(&self.rule_layers);
+        let is_ignored = deciding.is_some_and(|rule| !rule.negated);
+        let is_matched = is_ignored || target.is_matched_by_ignore_rule(&self.rule_layers);
+        (is_ignored, deciding, is_matched)
     }
 
     fn is_explicitly_unignored_by_negation(
@@ -1280,56 +1416,187 @@ pub fn is_linux_system_etc_root(root_dir: &Path) -> bool {
     }
 }
 
-/// Detects whether `dir_disk_path` is the root of a Python virtual environment (`python -m venv`,
-/// `uv venv`, `virtualenv`, Poetry/Hatch/PDM via `pyvenv.cfg`) or a Conda/Mamba/Micromamba/Pixi
-/// environment (`conda create -p <dir>` via `conda-meta/` + environment layout markers).
-pub fn is_detected_python_or_conda_env_dir(dir_disk_path: &Path) -> bool {
-    let pyvenv_cfg = crate::platform::to_os_fs_path(&dir_disk_path.join("pyvenv.cfg"));
-    if fs::symlink_metadata(&pyvenv_cfg).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
-        return true;
-    }
+/// Names that can make a folder an environment or a cache, together with their content.
+const FOLDER_MARKER_NAMES: [&str; 17] = [
+    "pyvenv.cfg",
+    "conda-meta",
+    "CACHEDIR.TAG",
+    "engine-id",
+    "containers",
+    "image",
+    "buildkit",
+    "containerd",
+    "overlay2",
+    "volumes",
+    "oci-tmp",
+    "shub",
+    "oras",
+    "library",
+    "blob",
+    "net",
+    "cache",
+];
 
-    let conda_meta = crate::platform::to_os_fs_path(&dir_disk_path.join("conda-meta"));
-    if fs::symlink_metadata(&conda_meta).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
-        for marker in ["conda-meta/history", "lib", "Library", "bin", "Scripts"] {
-            let p = crate::platform::to_os_fs_path(&dir_disk_path.join(marker));
-            if fs::symlink_metadata(&p).is_ok() {
-                return true;
-            }
-        }
-    }
-    false
+/// Which of these names a folder contains, from one look at its list of names. Asking for each
+/// name separately takes far longer on drives where every question goes through a helper program
+/// (NTFS, exFAT, network drives).
+struct FolderMarkers<'a> {
+    dir: &'a Path,
+    present: u32,
+    /// Installed Python packages among the first names.
+    packages: Vec<OsString>,
+    /// The folder has more names than were read: the others have to be asked for.
+    has_more: bool,
 }
 
-/// Detects a relocated rootless or rootful Docker Engine `data-root` directory by its internal
-/// engine layout markers (regular non-symlink `engine-id` file alongside `>= 2` Docker runtime
-/// subdirectories, or classic `overlay2/` + `image/` + `containers/` triple), so custom-path
-/// container image stores on shared lab disks are skipped without matching regular user projects.
-pub fn is_detected_docker_data_root_dir(dir_disk_path: &Path) -> bool {
-    let is_regular_dir = |name: &str| {
-        let p = crate::platform::to_os_fs_path(&dir_disk_path.join(name));
-        fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-    };
-    let engine_id = crate::platform::to_os_fs_path(&dir_disk_path.join("engine-id"));
-    if fs::symlink_metadata(&engine_id).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
-        let mut docker_subdirs = 0usize;
-        for marker in [
+impl<'a> FolderMarkers<'a> {
+    const NAMES_TO_READ: usize = 1024;
+    const NAMES_TO_SEARCH_FOR_PACKAGES: usize = 256;
+
+    fn of(dir: &'a Path) -> Self {
+        let mut markers = Self {
+            dir,
+            present: 0,
+            packages: Vec::new(),
+            has_more: false,
+        };
+        let Ok(entries) = fs::read_dir(crate::platform::to_os_fs_path(dir)) else {
+            markers.has_more = true;
+            return markers;
+        };
+        for (at, entry) in entries.enumerate() {
+            let (Ok(entry), true) = (entry, at < Self::NAMES_TO_READ) else {
+                markers.has_more = true;
+                break;
+            };
+            let name = entry.file_name();
+            let Some(text) = name.to_str() else {
+                continue;
+            };
+            if let Some(marker) = Self::position(text) {
+                markers.present |= 1 << marker;
+            }
+            if at < Self::NAMES_TO_SEARCH_FOR_PACKAGES && text.ends_with(".dist-info") {
+                markers.packages.push(name);
+            }
+        }
+        markers
+    }
+
+    fn position(name: &str) -> Option<usize> {
+        FOLDER_MARKER_NAMES
+            .iter()
+            .position(|marker| marker.eq_ignore_ascii_case(name))
+    }
+
+    fn metadata(&self, name: &str) -> Option<fs::Metadata> {
+        let listed = Self::position(name).is_none_or(|at| self.present & (1 << at) != 0);
+        if !listed && !self.has_more {
+            return None;
+        }
+        let path = crate::platform::to_os_fs_path(&self.dir.join(name));
+        fs::symlink_metadata(path).ok()
+    }
+
+    fn has_file(&self, name: &str) -> bool {
+        self.metadata(name).is_some_and(|m| m.is_file())
+    }
+
+    fn has_dir(&self, name: &str) -> bool {
+        self.metadata(name).is_some_and(|m| m.is_dir())
+    }
+
+    fn count_dirs(&self, names: &[&str]) -> usize {
+        names.iter().filter(|name| self.has_dir(name)).count()
+    }
+
+    /// A Python virtual environment (`python -m venv`, `uv venv`, `virtualenv`, Poetry/Hatch/PDM
+    /// via `pyvenv.cfg`) or a Conda/Mamba/Micromamba/Pixi environment (`conda create -p <dir>` via
+    /// `conda-meta/` + environment layout markers).
+    fn is_python_or_conda_env(&self) -> bool {
+        self.has_file("pyvenv.cfg")
+            || self.has_dir("conda-meta")
+                && ["conda-meta/history", "lib", "Library", "bin", "Scripts"]
+                    .iter()
+                    .any(|name| self.metadata(name).is_some())
+    }
+
+    /// A relocated rootless or rootful Docker Engine `data-root` directory, by its internal
+    /// engine layout markers (regular non-symlink `engine-id` file alongside `>= 2` Docker runtime
+    /// subdirectories, or classic `overlay2/` + `image/` + `containers/` triple), so custom-path
+    /// container image stores on shared lab disks are skipped without matching regular projects.
+    fn is_docker_data_root(&self) -> bool {
+        let engine_dirs = [
             "containers",
             "image",
             "buildkit",
             "containerd",
             "overlay2",
             "volumes",
-        ] {
-            if is_regular_dir(marker) {
-                docker_subdirs += 1;
-                if docker_subdirs >= 2 {
-                    return true;
-                }
-            }
-        }
+        ];
+        self.has_file("engine-id") && self.count_dirs(&engine_dirs) >= 2
+            || self.count_dirs(&["overlay2", "image", "containers"]) == 3
     }
-    is_regular_dir("overlay2") && is_regular_dir("image") && is_regular_dir("containers")
+
+    /// A directory marked as a regenerable cache via a regular non-symlink `CACHEDIR.TAG` file
+    /// whose first 43 bytes match the standard Cache Directory Tagging signature.
+    fn is_tagged_cache(&self) -> bool {
+        use std::io::Read;
+        if !self
+            .metadata("CACHEDIR.TAG")
+            .is_some_and(|m| m.is_file() && m.len() >= 43)
+        {
+            return false;
+        }
+        let tag_path = crate::platform::to_os_fs_path(&self.dir.join("CACHEDIR.TAG"));
+        let mut header = [0u8; 43];
+        fs::File::open(tag_path).is_ok_and(|mut file| file.read_exact(&mut header).is_ok())
+            && &header == CACHEDIR_TAG_SIGNATURE
+    }
+
+    /// The layout of an Apptainer / Singularity image cache: at least one Singularity/OCI-specific
+    /// subdir (`oci-tmp`/`shub`/`oras`) alongside at least one other cache subdir, so generic
+    /// project folders never false-positive.
+    fn has_singularity_layout(&self) -> bool {
+        let specific = self.count_dirs(&["oci-tmp", "shub", "oras"]);
+        specific > 0 && specific + self.count_dirs(&["library", "blob", "net"]) >= 2
+    }
+
+    /// Such a cache, either the cache root directly or a wrapper folder with the layout in
+    /// `cache/`.
+    fn is_singularity_cache(&self) -> bool {
+        self.has_singularity_layout()
+            || self.metadata("cache").is_some()
+                && FolderMarkers::of(&self.dir.join("cache")).has_singularity_layout()
+    }
+
+    /// A standalone `pip install --target <dir>` / `uv pip install --target <dir>` package
+    /// directory (for example `.cluster_pylibs/`) containing `>= 2` installed `*.dist-info`
+    /// metadata subdirectories (`METADATA` or `INSTALLER`) while explicitly excluding any source
+    /// repository or project root (`.git`, `pyproject.toml`, `setup.py`, `setup.cfg`,
+    /// `Cargo.toml`).
+    fn is_pip_target(&self) -> bool {
+        let is_package = |name: &&OsString| {
+            let dir = crate::platform::to_os_fs_path(&self.dir.join(name));
+            let is = |path: &Path, wanted: fn(&fs::Metadata) -> bool| {
+                fs::symlink_metadata(path).is_ok_and(|m| wanted(&m))
+            };
+            is(&dir, fs::Metadata::is_dir)
+                && (is(&dir.join("METADATA"), fs::Metadata::is_file)
+                    || is(&dir.join("INSTALLER"), fs::Metadata::is_file))
+        };
+        self.packages.len() >= 2
+            && ![
+                ".git",
+                "pyproject.toml",
+                "setup.py",
+                "setup.cfg",
+                "Cargo.toml",
+            ]
+            .iter()
+            .any(|name| self.metadata(name).is_some())
+            && self.packages.iter().filter(is_package).nth(1).is_some()
+    }
 }
 
 /// Official 43-byte ASCII header from the Cache Directory Tagging Specification
@@ -1337,117 +1604,19 @@ pub fn is_detected_docker_data_root_dir(dir_disk_path: &Path) -> bool {
 /// `pytest`, `uv`, `fontconfig`, and other standard developer/scientific tools.
 pub const CACHEDIR_TAG_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
-/// Detects a directory marked as a regenerable cache via a regular non-symlink `CACHEDIR.TAG`
-/// file whose first 43 bytes match the standard Cache Directory Tagging signature.
-pub fn is_detected_cachedir_tag_dir(dir_disk_path: &Path) -> bool {
-    use std::io::Read;
-    let tag_path = crate::platform::to_os_fs_path(&dir_disk_path.join("CACHEDIR.TAG"));
-    let Ok(meta) = fs::symlink_metadata(&tag_path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < 43 {
-        return false;
-    }
-    let Ok(mut file) = fs::File::open(&tag_path) else {
-        return false;
-    };
-    let mut header = [0u8; 43];
-    file.read_exact(&mut header).is_ok() && &header == CACHEDIR_TAG_SIGNATURE
-}
-
-/// Detects a relocated Apptainer / Singularity image cache directory (either the cache root
-/// directly or a wrapper folder containing `cache/{oci-tmp,library,shub,oras,net,blob}`) by
-/// requiring at least one Singularity/OCI-specific subdir (`oci-tmp`/`shub`/`oras`) alongside at
-/// least one other cache subdir so generic project folders never false-positive.
-pub fn is_detected_singularity_cache_dir(dir_disk_path: &Path) -> bool {
-    let has_layout = |base: &Path| {
-        let is_regular_dir = |name: &str| {
-            let p = crate::platform::to_os_fs_path(&base.join(name));
-            fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-        };
-        let mut specific = 0usize;
-        for marker in ["oci-tmp", "shub", "oras"] {
-            if is_regular_dir(marker) {
-                specific += 1;
-            }
-        }
-        if specific == 0 {
-            return false;
-        }
-        let mut total = specific;
-        for marker in ["library", "blob", "net"] {
-            if is_regular_dir(marker) {
-                total += 1;
-            }
-        }
-        total >= 2
-    };
-    has_layout(dir_disk_path) || has_layout(&dir_disk_path.join("cache"))
-}
-
-/// Detects a standalone `pip install --target <dir>` / `uv pip install --target <dir>` package
-/// directory (for example `.cluster_pylibs/`) containing `>= 2` installed `*.dist-info` metadata
-/// subdirectories (`METADATA` or `INSTALLER`) while explicitly excluding any source repository or
-/// project root (`.git`, `pyproject.toml`, `setup.py`, `setup.cfg`, `Cargo.toml`).
-pub fn is_detected_pip_target_dir(dir_disk_path: &Path) -> bool {
-    for source_marker in [
-        ".git",
-        "pyproject.toml",
-        "setup.py",
-        "setup.cfg",
-        "Cargo.toml",
-    ] {
-        let p = crate::platform::to_os_fs_path(&dir_disk_path.join(source_marker));
-        if fs::symlink_metadata(&p).is_ok() {
-            return false;
-        }
-    }
-    let os_dir = crate::platform::to_os_fs_path(dir_disk_path);
-    let Ok(entries) = fs::read_dir(&os_dir) else {
-        return false;
-    };
-    let mut dist_info_count = 0usize;
-    for entry in entries.take(256).flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() || !ft.is_dir() {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.ends_with(".dist-info") {
-            continue;
-        }
-        let entry_path = entry.path();
-        let has_metadata = fs::symlink_metadata(entry_path.join("METADATA"))
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-            || fs::symlink_metadata(entry_path.join("INSTALLER"))
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
-        if has_metadata {
-            dist_info_count += 1;
-            if dist_info_count >= 2 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Returns a short human-readable marker label when `dir_disk_path` is an auto-detected
 /// regenerable environment or cache directory covered by `EnvAndSystemCaches`.
 pub fn detected_env_or_cache_reason(dir_disk_path: &Path) -> Option<&'static str> {
-    if is_detected_cachedir_tag_dir(dir_disk_path) {
+    let markers = FolderMarkers::of(dir_disk_path);
+    if markers.is_tagged_cache() {
         Some("CACHEDIR.TAG")
-    } else if is_detected_python_or_conda_env_dir(dir_disk_path) {
+    } else if markers.is_python_or_conda_env() {
         Some("Python/Conda environment")
-    } else if is_detected_docker_data_root_dir(dir_disk_path) {
+    } else if markers.is_docker_data_root() {
         Some("Docker data-root")
-    } else if is_detected_singularity_cache_dir(dir_disk_path) {
+    } else if markers.is_singularity_cache() {
         Some("Singularity/Apptainer cache")
-    } else if is_detected_pip_target_dir(dir_disk_path) {
+    } else if markers.is_pip_target() {
         Some("pip --target package directory")
     } else {
         None
@@ -1623,6 +1792,18 @@ pub fn is_builtin_local_ignored_name(name: &str) -> bool {
         || is_msoffice_owner_lock_name(name)
 }
 
+/// Built-in ignored files that nobody misses when their folder is deleted. Unlike them, a swap or
+/// backup file of an editor can hold the only copy of unsaved work.
+pub fn is_worthless_leftover_name(name: &str) -> bool {
+    name == ".DS_Store"
+        || name.starts_with(".~lock.")
+        || name.starts_with(".obs-case-tmp-")
+        || name.starts_with(".obs-adopt-dl-")
+        || name.ends_with(".boxpart")
+        || is_windows_os_artifact_name(name)
+        || is_msoffice_owner_lock_name(name)
+}
+
 /// Case-insensitive Windows OS metadata files and system directories commonly left behind
 /// on NTFS/exFAT drives or migrated Windows `Box Sync` folders.
 fn is_windows_os_artifact_name(name: &str) -> bool {
@@ -1729,12 +1910,6 @@ fn build_literal_sep_glob(pattern: &str) -> Result<Glob, globset::Error> {
     GlobBuilder::new(pattern).literal_separator(true).build()
 }
 
-fn compile_glob_matcher(pattern: &str) -> Option<GlobMatcher> {
-    build_literal_sep_glob(pattern)
-        .ok()
-        .map(|g| g.compile_matcher())
-}
-
 fn parse_boxignore_signatures(prefix: &str, content: &str) -> Vec<CompiledRuleSig> {
     let mut out = Vec::new();
     for raw_line in content.lines() {
@@ -1777,6 +1952,8 @@ fn compile_rule_signature(prefix: &str, raw: &str) -> Result<CompiledRuleSig, Ig
     }
 
     let has_slash = clean.contains('/');
+    // A folder name is not a pattern, even if it holds characters such as `[` or `*`.
+    let prefix = globset::escape(prefix);
     let (basename_only, final_pattern) = if prefix.is_empty() {
         if anchored || has_slash {
             (false, clean)
@@ -1803,9 +1980,9 @@ fn parse_pattern_rule(
     layer: IgnoreRuleLayer,
 ) -> Option<CompiledPatternRule> {
     let sig = compile_rule_signature(prefix, raw).ok()?;
-    let matcher = compile_glob_matcher(&sig.final_pattern)?;
+    let glob = build_literal_sep_glob(&sig.final_pattern).ok()?;
     Some(CompiledPatternRule {
-        matcher,
+        glob,
         basename_only: sig.basename_only,
         dir_only: sig.dir_only,
         negated: sig.negated,
@@ -2372,10 +2549,10 @@ build/
         let benign = root.join("notes_dir");
         fs::create_dir_all(benign.join("conda-meta")).unwrap();
 
-        assert!(is_detected_python_or_conda_env_dir(&py_env));
-        assert!(is_detected_python_or_conda_env_dir(&conda_env));
-        assert!(!is_detected_python_or_conda_env_dir(&proj));
-        assert!(!is_detected_python_or_conda_env_dir(&benign));
+        assert!(FolderMarkers::of(&py_env).is_python_or_conda_env());
+        assert!(FolderMarkers::of(&conda_env).is_python_or_conda_env());
+        assert!(!FolderMarkers::of(&proj).is_python_or_conda_env());
+        assert!(!FolderMarkers::of(&benign).is_python_or_conda_env());
 
         // Disabled by default when `EnvAndSystemCaches` is off.
         let default_filter = IgnoreFilter::empty();
@@ -2433,9 +2610,9 @@ build/
         fs::create_dir_all(benign_img.join("image")).unwrap();
         fs::write(benign_img.join("engine-id"), "notes\n").unwrap();
 
-        assert!(is_detected_docker_data_root_dir(&rootless_docker));
-        assert!(is_detected_docker_data_root_dir(&rootful_docker));
-        assert!(!is_detected_docker_data_root_dir(&benign_img));
+        assert!(FolderMarkers::of(&rootless_docker).is_docker_data_root());
+        assert!(FolderMarkers::of(&rootful_docker).is_docker_data_root());
+        assert!(!FolderMarkers::of(&benign_img).is_docker_data_root());
         assert!(!default_filter.should_ignore_local_dir_on_disk("docker/alice", &rootless_docker));
         assert!(server_filter.should_ignore_local_dir_on_disk("docker/alice", &rootless_docker));
         assert!(server_filter.should_ignore_local_with_disk_root(
@@ -2490,8 +2667,8 @@ build/
         )
         .unwrap();
 
-        assert!(is_detected_cachedir_tag_dir(&cachedir));
-        assert!(!is_detected_cachedir_tag_dir(&fake_cachedir));
+        assert!(FolderMarkers::of(&cachedir).is_tagged_cache());
+        assert!(!FolderMarkers::of(&fake_cachedir).is_tagged_cache());
         assert!(!default_filter.should_ignore_local_dir_on_disk("font_cache", &cachedir));
         assert!(server_filter.should_ignore_local_dir_on_disk("font_cache", &cachedir));
         assert!(!server_filter.should_ignore_local_dir_on_disk("fake_cache", &fake_cachedir));
@@ -2502,8 +2679,8 @@ build/
         let sing_defs = root.join("singularity");
         fs::create_dir_all(&sing_defs).unwrap();
         fs::write(sing_defs.join("container.def"), "Bootstrap: docker\n").unwrap();
-        assert!(is_detected_singularity_cache_dir(&sing_cache));
-        assert!(!is_detected_singularity_cache_dir(&sing_defs));
+        assert!(FolderMarkers::of(&sing_cache).is_singularity_cache());
+        assert!(!FolderMarkers::of(&sing_defs).is_singularity_cache());
         assert!(server_filter.should_ignore_local_dir_on_disk("singularity_cache", &sing_cache));
         assert!(!server_filter.should_ignore_local_dir_on_disk("singularity", &sing_defs));
 
@@ -2527,8 +2704,8 @@ build/
         fs::write(real_py_repo.join("b-1.0.dist-info/METADATA"), "Name: b\n").unwrap();
         fs::write(real_py_repo.join("pyproject.toml"), "[project]\nname='x'\n").unwrap();
 
-        assert!(is_detected_pip_target_dir(&pylibs));
-        assert!(!is_detected_pip_target_dir(&real_py_repo));
+        assert!(FolderMarkers::of(&pylibs).is_pip_target());
+        assert!(!FolderMarkers::of(&real_py_repo).is_pip_target());
         assert!(server_filter.should_ignore_local_dir_on_disk("proj/.cluster_pylibs", &pylibs));
         assert!(!server_filter.should_ignore_local_dir_on_disk("my_py_repo", &real_py_repo));
 
@@ -2846,6 +3023,140 @@ build/
                     "preset {preset:?} must preserve Claude config/memory path '{path}'"
                 );
             }
+        }
+    }
+
+    /// The rules one by one, in order: what matching them all at once has to agree with.
+    fn deciding_rule_one_by_one<'a>(
+        rules: &[(&'a CompiledPatternRule, globset::GlobMatcher)],
+        rel: &str,
+        is_dir: bool,
+    ) -> (Option<&'a str>, bool) {
+        let mut deciding = None;
+        let mut is_matched_by_ignore_rule = false;
+        for (rule, matcher) in rules {
+            let target = if rule.basename_only {
+                rel_basename(rel)
+            } else {
+                rel
+            };
+            if (is_dir || !rule.dir_only) && matcher.is_match(target) {
+                deciding = Some(rule.raw_pattern.as_str());
+                is_matched_by_ignore_rule |= !rule.negated;
+            }
+        }
+        (deciding, is_matched_by_ignore_rule)
+    }
+
+    #[test]
+    fn test_matching_all_rules_at_once_decides_like_matching_them_in_order() {
+        let global = GlobalIgnoreConfig {
+            enabled_presets: IgnorePresetId::ALL.to_vec(),
+            ..Default::default()
+        };
+        let mut filter =
+            IgnoreFilter::from_global_and_exclusion_rules_with_etc_secret_guard(&global, &[]);
+        filter.add_boxignore_file("", "*.log\n!keep.log\n/data/raw/\nout*/\n!src/**/out.d\n");
+        filter.add_boxignore_file("src", "*.o\n!keep.o\n/gen/\n!node_modules/\n");
+        filter.add_boxignore_file("src/deep", "!*.log\nsecret?.txt\n*.o\n");
+        filter.add_custom_pattern("!*.keep", IgnoreRuleLayer::GlobalRule);
+
+        let mut names: Vec<String> = [
+            "a.log",
+            "keep.log",
+            "keep.o",
+            "x.o",
+            "x.o.keep",
+            "out.d",
+            "output",
+            "gen",
+            "raw",
+            "secret1.txt",
+            "secret12.txt",
+            "notes.txt",
+            "shadow",
+            "src",
+            "source",
+            "Cache",
+        ]
+        .map(String::from)
+        .to_vec();
+        for rule in filter.rule_layers.iter().flat_map(|layer| &layer.rules) {
+            let name = rel_basename(rule.raw_pattern.trim_matches(['!', '/']));
+            names.push(
+                name.replace('*', "any")
+                    .replace(['?', '['], "x")
+                    .replace(']', ""),
+            );
+        }
+        names.sort();
+        names.dedup();
+        let one_by_one: Vec<_> = filter
+            .rule_layers
+            .iter()
+            .flat_map(|layer| &layer.rules)
+            .map(|rule| (rule, rule.glob.compile_matcher()))
+            .collect();
+        let mut decided = 0;
+        for dir in [
+            "",
+            "data/",
+            "src/",
+            "src/deep/",
+            "src/deep/er/",
+            "srcs/",
+            "ssl/",
+            ".claude/",
+        ] {
+            for name in &names {
+                for is_dir in [false, true] {
+                    let rel = format!("{dir}{name}");
+                    let (_, rule, matched) =
+                        filter.eval_single_target_detailed(&rel, rel_basename(&rel), is_dir);
+                    let all_at_once = (rule.map(|r| r.raw_pattern.as_str()), matched);
+                    assert_eq!(
+                        all_at_once,
+                        deciding_rule_one_by_one(&one_by_one, &rel, is_dir),
+                        "{rel} (folder: {is_dir})"
+                    );
+                    decided += usize::from(rule.is_some());
+                }
+            }
+        }
+        assert!(decided > 1_000, "only {decided} paths met a rule");
+    }
+
+    #[test]
+    fn test_boxignore_works_in_a_folder_whose_name_looks_like_a_pattern() {
+        let mut filter = IgnoreFilter::empty();
+        filter.add_boxignore_file("Photos [2024]/raw*", "*.tmp\n/cache/\n");
+        assert!(filter.should_ignore_local("Photos [2024]/raw*/a.tmp", false));
+        assert!(filter.should_ignore_local("Photos [2024]/raw*/sub/a.tmp", false));
+        assert!(filter.should_ignore_local("Photos [2024]/raw*/cache", true));
+        assert!(!filter.should_ignore_local("Photos 2/raws/a.tmp", false));
+    }
+
+    #[test]
+    fn test_folder_markers_are_found_in_long_and_short_lists_of_names() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        for others in [0, FolderMarkers::NAMES_TO_READ + 50] {
+            let dir = tmp.path().join(format!("with_{others}"));
+            fs::create_dir_all(dir.join("conda-meta")).unwrap();
+            for n in 0..others {
+                fs::write(dir.join(format!("{n}.txt")), b"").unwrap();
+            }
+            assert_eq!(detected_env_or_cache_reason(&dir), None);
+            fs::create_dir(dir.join("bin")).unwrap();
+            let reason = detected_env_or_cache_reason(&dir);
+            assert_eq!(reason, Some("Python/Conda environment"), "{others}");
+            fs::remove_dir(dir.join("conda-meta")).unwrap();
+            assert_eq!(detected_env_or_cache_reason(&dir), None);
+            // A file or a link of that name is not the real thing.
+            fs::create_dir(dir.join("pyvenv.cfg")).unwrap();
+            assert_eq!(detected_env_or_cache_reason(&dir), None);
+            fs::remove_dir(dir.join("pyvenv.cfg")).unwrap();
+            fs::write(dir.join("pyvenv.cfg"), b"").unwrap();
+            assert!(detected_env_or_cache_reason(&dir).is_some(), "{others}");
         }
     }
 }

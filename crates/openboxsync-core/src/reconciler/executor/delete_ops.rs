@@ -4,9 +4,6 @@ use super::context::{
 };
 use super::error_policy::{is_folder_not_empty_error, record_upload_rejection};
 use super::folder_ops::{path_depth, resolve_parent_box_id};
-use super::local_moves::{
-    remove_empty_dir_if_possible_async, rename_with_lock_retry_async, unlink_local_path_async,
-};
 use crate::reconciler::planner::{
     is_equal_or_under_any_prefix, normalize_local_rel_path, parent_rel_of,
 };
@@ -399,60 +396,6 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// Executes local deletions deepest paths first so child deletions precede parent folder deletions.
-    pub(super) async fn execute_local_deletes(
-        &self,
-        ctx: &mut ReconcileExecCtx<'_>,
-        mut delete_locals: Vec<SyncAction>,
-    ) -> Result<(), ReconcileError> {
-        delete_locals.sort_by(|a, b| match (a, b) {
-            (
-                SyncAction::DeleteLocal { rel_path: pa, .. },
-                SyncAction::DeleteLocal { rel_path: pb, .. },
-            ) => path_depth(pb).cmp(&path_depth(pa)).then_with(|| pb.cmp(pa)),
-            _ => std::cmp::Ordering::Equal,
-        });
-        let total_local_deletes = delete_locals.len();
-        for (idx, action) in delete_locals.into_iter().enumerate() {
-            check_cancelled(ctx.cancel)?;
-            if let SyncAction::DeleteLocal {
-                box_id,
-                rel_path,
-                item_type,
-            } = action
-            {
-                if total_local_deletes > 1 {
-                    emit_progress(
-                        ctx.progress,
-                        format!(
-                            "Removing local item ({}/{total_local_deletes}): {rel_path}",
-                            idx + 1
-                        ),
-                        Some(idx + 1),
-                        Some(total_local_deletes),
-                    );
-                }
-                self.notify_local_write_path(ctx.root.id, &rel_path, Duration::from_millis(800));
-                let target = rel_path_to_local_path(ctx.root_dir, &rel_path);
-                if box_id.is_empty() && item_type == ItemType::Folder {
-                    remove_empty_dir_if_possible_async(&target).await?;
-                } else {
-                    unlink_local_path_async(&target).await?;
-                }
-                if !box_id.is_empty() {
-                    if let Some(existing) = self.store.get_tracked_item_by_box_id(&box_id)? {
-                        if existing.rel_path == rel_path {
-                            self.store.delete_tracked_item(&box_id)?;
-                        }
-                    }
-                }
-                ctx.local_delete_count += 1;
-                ctx.actions_executed += 1;
-            }
-        }
-        Ok(())
-    }
-
     async fn try_recursive_folder_deletes_fast_path(
         &self,
         ctx: &mut ReconcileExecCtx<'_>,
@@ -601,6 +544,28 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Remembers that a copy kept beside a read-only Box file is not to be uploaded.
+    pub(super) fn record_read_only_copy(
+        &self,
+        ctx: &mut ReconcileExecCtx<'_>,
+        path: &Path,
+        rel_path: String,
+        message: String,
+    ) {
+        if let Ok(snap) = snapshot_single_local_with_inodes(path, &rel_path, ctx.trust_inodes) {
+            let _ = self.store.upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: ctx.root.id,
+                rel_path,
+                item_type: ItemType::File,
+                size: snap.size,
+                mtime_ns: snap.mtime_ns,
+                reason: UploadRejectionReason::Forbidden,
+                message,
+            });
+        }
+        ctx.read_only_preserved += 1;
+    }
+
     async fn restore_read_only_deleted_file_403(
         &self,
         ctx: &mut ReconcileExecCtx<'_>,
@@ -610,36 +575,13 @@ impl SyncEngine {
     ) -> Result<(), ReconcileError> {
         let remote_entry = self.client.get_file_info(&box_id).await?;
         let target_path = rel_path_to_local_path(ctx.root_dir, &rel_path);
-        if target_path.exists() {
-            let ro_rel = unique_readonly_copy_rel_path(
-                ctx.root_dir,
-                &rel_path,
-                self.policy.effective_date(),
-                &self.policy.hostname,
-            );
-            let ro_path = rel_path_to_local_path(ctx.root_dir, &ro_rel);
-            if let Some(p) = ro_path.parent() {
-                tokio::fs::create_dir_all(p).await?;
-            }
-            rename_with_lock_retry_async(&target_path, &ro_path).await?;
-            if let Ok(ro_snap) =
-                snapshot_single_local_with_inodes(&ro_path, &ro_rel, ctx.trust_inodes)
-            {
-                let _ = self.store.upsert_rejected_upload(&NewRejectedUpload {
-                    sync_root_id: ctx.root.id,
-                    rel_path: ro_rel,
-                    item_type: ItemType::File,
-                    size: ro_snap.size,
-                    mtime_ns: ro_snap.mtime_ns,
-                    reason: UploadRejectionReason::Forbidden,
-                    message: format!(
-                        "Preserved local file before restoring read-only Box file '{rel_path}'"
-                    ),
-                });
-            }
-            ctx.read_only_preserved += 1;
-        }
-
+        let ro_rel = unique_readonly_copy_rel_path(
+            ctx.root_dir,
+            &rel_path,
+            self.policy.effective_date(),
+            &self.policy.hostname,
+        );
+        let ro_path = rel_path_to_local_path(ctx.root_dir, &ro_rel);
         let dl = download_file_resumable(
             &self.client,
             &self.store,
@@ -652,9 +594,18 @@ impl SyncEngine {
                 expected_sha1: remote_entry.sha1.as_deref(),
                 expected_size: remote_entry.size,
                 content_modified_at: remote_entry.effective_modified_at(),
+                replace: ReplacePolicy::KeepEditAs(ro_path.clone()),
             },
         )
         .await?;
+        if dl.kept_edit {
+            self.record_read_only_copy(
+                ctx,
+                &ro_path,
+                ro_rel,
+                format!("Preserved local file before restoring read-only Box file '{rel_path}'"),
+            );
+        }
         let remote_snap = remote_snapshot_from_entry(
             &remote_entry,
             &rel_path,
@@ -745,6 +696,55 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Only what is certainly gone from this computer is deleted on Box. An error if the folder
+    /// itself, or its drive, is not the synced one any more.
+    async fn keep_what_cannot_be_looked_at(
+        &self,
+        ctx: &ReconcileExecCtx<'_>,
+        delete_remotes: &mut Vec<SyncAction>,
+    ) -> Result<(), ReconcileError> {
+        let missing_disks = self.missing_disks_now(ctx.root, ctx.root_dir)?;
+        let mut kept_for = std::collections::BTreeSet::new();
+        delete_remotes.retain(|action| {
+            let SyncAction::DeleteRemote { rel_path, .. } = action else {
+                return true;
+            };
+            let mut disks = missing_disks_at(&missing_disks, rel_path).peekable();
+            let is_kept = disks.peek().is_some();
+            kept_for.extend(disks.cloned());
+            !is_kept
+        });
+        if !kept_for.is_empty() {
+            let kept_for: Vec<String> = kept_for.into_iter().collect();
+            log_unreadable_scan_prefixes(&self.store, ctx.root.id, &kept_for);
+        }
+        let root_dir = ctx.root_dir.to_path_buf();
+        let rel_paths: Vec<String> = delete_remotes
+            .iter()
+            .filter_map(|action| match action {
+                SyncAction::DeleteRemote { rel_path, .. } => Some(rel_path.clone()),
+                _ => None,
+            })
+            .collect();
+        let unknown = tokio::task::spawn_blocking(move || {
+            let mut rel_paths = rel_paths;
+            rel_paths.retain(|rel_path| unknown_state(&root_dir, rel_path).is_some());
+            rel_paths
+        })
+        .await
+        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))?;
+        if !unknown.is_empty() {
+            log_unreadable_scan_prefixes(&self.store, ctx.root.id, &unknown);
+            delete_remotes.retain(|action| match action {
+                SyncAction::DeleteRemote { rel_path, .. } => {
+                    !is_equal_or_under_any_prefix(rel_path, &unknown)
+                }
+                _ => true,
+            });
+        }
+        Ok(())
+    }
+
     pub(super) async fn execute_remote_deletes(
         &self,
         ctx: &mut ReconcileExecCtx<'_>,
@@ -756,8 +756,8 @@ impl SyncEngine {
             return Ok(());
         }
         check_cancelled(ctx.cancel)?;
-        // Re-verify .openboxsync-root (or detached backup marker) UUID immediately before propagating any deletions to Box.
-        self.verify_sync_root_marker(ctx.root, ctx.root_dir)?;
+        self.keep_what_cannot_be_looked_at(ctx, &mut delete_remotes)
+            .await?;
 
         self.try_recursive_folder_deletes_fast_path(ctx, &mut delete_remotes, non_delete_rel_paths)
             .await?;

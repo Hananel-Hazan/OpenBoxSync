@@ -127,12 +127,10 @@ impl DaemonController {
             .store
             .list_sync_roots()
             .map_err(|e| SyncOpError::User("db_error", e.to_string()))?;
-        let cb_paused_ids: std::collections::HashSet<i64> =
-            load_circuit_breaker_reports(&self.store)
-                .into_iter()
-                .map(|r| r.sync_root_id)
-                .collect();
+        let held_ids = self.held_folder_ids();
         if let Some(explicit_id) = root_id {
+            self.ensure_folder_not_waiting(explicit_id)
+                .map_err(|(code, message)| SyncOpError::User(code, message))?;
             if let Some(cb) = load_circuit_breaker_report_for_root(&self.store, explicit_id) {
                 return Err(SyncOpError::User(
                     "circuit_breaker_active",
@@ -146,7 +144,7 @@ impl DaemonController {
         let targets: Vec<SyncRoot> = all_roots
             .into_iter()
             .filter(|r| {
-                r.enabled && !cb_paused_ids.contains(&r.id) && root_id.is_none_or(|id| r.id == id)
+                r.enabled && !held_ids.contains(&r.id) && root_id.is_none_or(|id| r.id == id)
             })
             .collect();
         if targets.is_empty() {
@@ -154,6 +152,7 @@ impl DaemonController {
         }
 
         self.set_syncing_phase(true).await;
+        let _ = self.store.retry_blocked_changes_now();
         let mut total_actions = 0usize;
 
         // Flush any pending dirty OnlineOnly staged files across target OnlineOnly roots.
@@ -225,94 +224,52 @@ impl DaemonController {
                         } else if has_more_pages {
                             let _ = self.ops.enqueue_remote_events_sync();
                         } else {
-                            for root in remote_targets
-                                .iter()
+                            let disk_targets: Vec<SyncRoot> = remote_targets
+                                .into_iter()
                                 .filter(|r| r.sync_mode != SyncMode::OnlineOnly)
-                            {
-                                let sync_res = if has_cursor && root.last_full_scan_at.is_some() {
-                                    engine
-                                        .reconcile_local_full_disk_diff_with_hooks(
-                                            root, cancel, progress,
-                                        )
-                                        .await
-                                } else {
-                                    engine
-                                        .reconcile_and_sync_root_with_hooks(
-                                            root, true, cancel, progress,
-                                        )
-                                        .await
-                                };
-                                match sync_res {
-                                    Ok(rep) => {
-                                        total_actions +=
-                                            self.process_sync_report(root.id, rep).await
-                                    }
-                                    Err(ReconcileError::Cancelled) => {
-                                        self.clear_syncing_phase_without_error().await;
-                                        return Err(SyncOpError::Cancelled);
-                                    }
-                                    Err(err) => {
-                                        self.record_sync_error(err.to_string()).await;
-                                        return Err(SyncOpError::User(
-                                            "sync_failed",
-                                            err.to_string(),
-                                        ));
-                                    }
-                                }
-                            }
+                                .collect();
+                            total_actions += self
+                                .sync_roots_one_by_one(
+                                    &engine,
+                                    &disk_targets,
+                                    if has_cursor { |_| false } else { |_| true },
+                                    "sync_failed",
+                                    cancel,
+                                    progress,
+                                )
+                                .await?;
                         }
+                        self.report_failed_event_roots(&outcome.failed_roots).await;
                     }
                     Err(ReconcileError::Cancelled) => {
                         self.clear_syncing_phase_without_error().await;
                         return Err(SyncOpError::Cancelled);
                     }
-                    Err(err) => {
-                        self.record_sync_error(err.to_string()).await;
-                        return Err(SyncOpError::User("sync_failed", err.to_string()));
-                    }
+                    Err(err) => return Err(self.failed_sync("sync_failed", &err).await),
                 }
             }
 
-            for root in &backup_targets {
-                match engine
-                    .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
-                    .await
-                {
-                    Ok(rep) => total_actions += self.process_sync_report(root.id, rep).await,
-                    Err(ReconcileError::Cancelled) => {
-                        self.clear_syncing_phase_without_error().await;
-                        return Err(SyncOpError::Cancelled);
-                    }
-                    Err(err) => {
-                        self.record_sync_error(err.to_string()).await;
-                        return Err(SyncOpError::User("sync_failed", err.to_string()));
-                    }
-                }
-            }
+            total_actions += self
+                .sync_roots_one_by_one(
+                    &engine,
+                    &backup_targets,
+                    |_| false,
+                    "sync_failed",
+                    cancel,
+                    progress,
+                )
+                .await?;
         } else {
-            for root in &targets {
-                let sync_res = if root.sync_mode == SyncMode::BackupUploadOnly {
-                    engine
-                        .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
-                        .await
-                } else {
-                    let scan_local = root.sync_mode != SyncMode::OnlineOnly;
-                    engine
-                        .reconcile_and_sync_root_with_hooks(root, scan_local, cancel, progress)
-                        .await
-                };
-                match sync_res {
-                    Ok(rep) => total_actions += self.process_sync_report(root.id, rep).await,
-                    Err(ReconcileError::Cancelled) => {
-                        self.clear_syncing_phase_without_error().await;
-                        return Err(SyncOpError::Cancelled);
-                    }
-                    Err(err) => {
-                        self.record_sync_error(err.to_string()).await;
-                        return Err(SyncOpError::User("sync_failed", err.to_string()));
-                    }
-                }
-            }
+            total_actions += self
+                .sync_roots_one_by_one(
+                    &engine,
+                    &targets,
+                    |r| r.sync_mode.brings_box_changes(),
+                    "sync_failed",
+                    cancel,
+                    progress,
+                )
+                .await?;
         }
 
         self.finish_sync_cycle().await;
@@ -334,12 +291,10 @@ impl DaemonController {
             .store
             .list_sync_roots()
             .map_err(|e| SyncOpError::User("db_error", e.to_string()))?;
-        let cb_paused_ids: std::collections::HashSet<i64> =
-            load_circuit_breaker_reports(&self.store)
-                .into_iter()
-                .map(|r| r.sync_root_id)
-                .collect();
+        let held_ids = self.held_folder_ids();
         if let Some(explicit_id) = root_id {
+            self.ensure_folder_not_waiting(explicit_id)
+                .map_err(|(code, message)| SyncOpError::User(code, message))?;
             if let Some(cb) = load_circuit_breaker_report_for_root(&self.store, explicit_id) {
                 return Err(SyncOpError::User(
                     "circuit_breaker_active",
@@ -353,7 +308,7 @@ impl DaemonController {
         let targets: Vec<SyncRoot> = all_roots
             .into_iter()
             .filter(|r| {
-                r.enabled && !cb_paused_ids.contains(&r.id) && root_id.is_none_or(|id| r.id == id)
+                r.enabled && !held_ids.contains(&r.id) && root_id.is_none_or(|id| r.id == id)
             })
             .collect();
         if targets.is_empty() {
@@ -361,23 +316,9 @@ impl DaemonController {
         }
 
         self.set_syncing_phase(true).await;
-        let mut total_actions = 0usize;
-        for root in &targets {
-            match engine
-                .reconcile_and_sync_root_with_hooks(root, true, cancel, progress)
-                .await
-            {
-                Ok(rep) => total_actions += self.process_sync_report(root.id, rep).await,
-                Err(ReconcileError::Cancelled) => {
-                    self.clear_syncing_phase_without_error().await;
-                    return Err(SyncOpError::Cancelled);
-                }
-                Err(err) => {
-                    self.record_sync_error(err.to_string()).await;
-                    return Err(SyncOpError::User("scan_failed", err.to_string()));
-                }
-            }
-        }
+        let total_actions = self
+            .sync_roots_one_by_one(&engine, &targets, |_| true, "scan_failed", cancel, progress)
+            .await?;
 
         self.finish_sync_cycle().await;
         Ok(format!(
@@ -386,10 +327,137 @@ impl DaemonController {
         ))
     }
 
-    pub(super) async fn enqueue_watch_trigger(&self, trigger: WatchTrigger) {
+    /// Runs a whole pass over each folder in turn and returns the number of actions. A folder that
+    /// fails does not keep the next ones from being synced; the first such error is returned at
+    /// the end. `compare_with_box` names the folders to compare with Box even if nothing suggests
+    /// that a change there was missed.
+    async fn sync_roots_one_by_one(
+        &self,
+        engine: &SyncEngine,
+        roots: &[SyncRoot],
+        compare_with_box: fn(&SyncRoot) -> bool,
+        error_code: &'static str,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<usize, SyncOpError> {
+        let mut total_actions = 0usize;
+        let mut first_error: Option<ReconcileError> = None;
+        for root in roots {
+            let result = if compare_with_box(root) {
+                engine
+                    .reconcile_and_sync_root_with_hooks(root, true, cancel, progress)
+                    .await
+            } else {
+                self.whole_root_pass(engine, root, None, cancel, progress)
+                    .await
+            };
+            match result {
+                Ok(rep) => total_actions += self.process_sync_report(root.id, rep).await,
+                Err(ReconcileError::Cancelled) => {
+                    self.clear_syncing_phase_without_error().await;
+                    return Err(SyncOpError::Cancelled);
+                }
+                Err(err) => {
+                    tracing::warn!(root_id = root.id, error = %err, "folder could not be synced");
+                    let stop = err.concerns_every_folder();
+                    first_error.get_or_insert(err);
+                    if stop {
+                        break;
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(err) => Err(self.failed_sync(error_code, &err).await),
+            None => Ok(total_actions),
+        }
+    }
+
+    /// One pass over a whole folder. If it could not be compared with Box, what the pass did with
+    /// the local changes is reported first and the error is returned.
+    async fn whole_root_pass(
+        &self,
+        engine: &SyncEngine,
+        root: &SyncRoot,
+        yield_probe: Option<&BackupYieldProbe>,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
+        let pass = engine
+            .reconcile_whole_root_with_hooks(root, yield_probe, cancel, progress)
+            .await?;
+        match (pass.report, pass.comparison_error) {
+            (report @ SyncRunReport::Completed { .. }, Some(err)) => {
+                self.process_sync_report(root.id, report).await;
+                Err(err)
+            }
+            (report, _) => Ok(report),
+        }
+    }
+
+    async fn failed_sync(&self, code: &'static str, err: &ReconcileError) -> SyncOpError {
+        let failure = WorkFailure::from(err);
+        self.record_sync_error(&failure).await;
+        SyncOpError::Failed(code, failure)
+    }
+
+    /// Shows the folders that a round of changes from Box could not update, and compares them in
+    /// full next.
+    pub(super) async fn report_failed_event_roots(&self, failed_roots: &[(i64, String)]) {
+        if let Some((_, message)) = failed_roots.first() {
+            self.record_sync_error(&WorkFailure::from(message.clone()))
+                .await;
+            self.queue_owed_comparisons().await;
+        }
+    }
+
+    /// Queues a whole pass over every watched folder whose changes on Box may have been missed,
+    /// and over those whose own changes could not be queued earlier. Folders without a watch are
+    /// found by [`Self::run_due_low_freq_scans`].
+    pub(super) async fn queue_owed_comparisons(&self) {
         if self.ensure_sync_allowed().await.is_err() {
             return;
         }
+        self.queue_unqueued_changes();
+        let Ok(roots) = self.store.list_sync_roots() else {
+            return;
+        };
+        let watched_ids = self.watched_root_ids();
+        for root in roots.iter().filter(|r| {
+            r.enabled
+                && r.sync_mode.uses_inotify()
+                && r.must_compare_with_box()
+                && watched_ids.contains(&r.id)
+        }) {
+            if self.is_folder_held(root.id) {
+                continue;
+            }
+            if let Err(err) = self.ops.enqueue_whole_folder_pass_once(root.id, &root.name) {
+                tracing::warn!(root_id = root.id, error = %err, "failed to queue the comparison of a folder with Box");
+            }
+        }
+    }
+
+    /// Tries again to queue changes that could not be stored when they were reported.
+    fn queue_unqueued_changes(&self) {
+        let mut waiting = self
+            .folders_with_unqueued_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        waiting.retain(|root_id| match self.store.get_sync_root(*root_id) {
+            Ok(Some(root)) => self
+                .ops
+                .enqueue_local_watch_sync(root.id, Vec::new(), false, true, Some(&root.name))
+                .is_err(),
+            Ok(None) => false,
+            Err(_) => true,
+        });
+    }
+
+    /// Queues the change even while syncing is paused, waiting for a drive or signed out. The
+    /// coordinator leaves it alone until then; dropping it would lose the change for good, since
+    /// nothing reports it a second time.
+    pub(super) async fn enqueue_watch_trigger(&self, trigger: WatchTrigger) {
         let Ok(Some(root)) = self.store.get_sync_root(trigger.root_id) else {
             return;
         };
@@ -415,7 +483,11 @@ impl DaemonController {
             trigger.full_root_scan,
             Some(&root.name),
         ) {
-            tracing::warn!(root_id = root.id, error = %err, "failed to enqueue LocalWatchSync");
+            tracing::warn!(root_id = root.id, error = %err, "failed to enqueue LocalWatchSync; the whole folder will be compared later");
+            self.folders_with_unqueued_changes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(root.id);
         }
     }
 
@@ -437,10 +509,13 @@ impl DaemonController {
         let Ok(Some(root)) = self.store.get_sync_root(root_id) else {
             return CoordinatedOutcome::BackgroundCompleted;
         };
-        if !root.enabled
-            || root.sync_mode == SyncMode::OnlineOnly
-            || load_circuit_breaker_report_for_root(&self.store, root_id).is_some()
-        {
+        if !root.enabled || root.sync_mode == SyncMode::OnlineOnly || self.is_folder_held(root_id) {
+            // The change is found again by the comparison that follows when the folder is back.
+            if root.sync_mode.brings_box_changes() {
+                if let Err(err) = self.store.request_full_comparison(root_id) {
+                    return CoordinatedOutcome::BackgroundTransientError(err.to_string().into());
+                }
+            }
             return CoordinatedOutcome::BackgroundCompleted;
         }
 
@@ -556,7 +631,7 @@ impl DaemonController {
                         }
                         Err(err) => {
                             tracing::error!(root_id = root.id, error = %err, "tightened .boxignore sync failed");
-                            return CoordinatedOutcome::BackgroundTransientError(err.to_string());
+                            return CoordinatedOutcome::BackgroundTransientError((&err).into());
                         }
                     }
 
@@ -602,8 +677,7 @@ impl DaemonController {
         let reconcile_res =
             if full_root_scan || (merged_dirty_prefixes.is_empty() && !merged_shallow_root) {
                 self.sync_watcher_from_store_async().await;
-                engine
-                    .reconcile_local_full_disk_diff_with_hooks(&root, Some(cancel), Some(progress))
+                self.whole_root_pass(&engine, &root, None, Some(cancel), Some(progress))
                     .await
             } else {
                 let shallow_set: std::collections::HashSet<&str> =
@@ -640,7 +714,7 @@ impl DaemonController {
             }
             Err(err) => {
                 tracing::error!(root_id = root.id, error = %err, "watched root sync failed");
-                CoordinatedOutcome::BackgroundTransientError(err.to_string())
+                CoordinatedOutcome::BackgroundTransientError((&err).into())
             }
         }
     }
@@ -670,7 +744,7 @@ impl DaemonController {
         .unwrap_or_default();
         let ordered_keys: Vec<(String, i32)> = ordered
             .into_iter()
-            .map(|(root, op_priority)| (format!("low_freq_scan:root={}", root.id), op_priority))
+            .map(|(root, op_priority)| (crate::ops::low_freq_scan_key(root.id), op_priority))
             .collect();
         let _ = self
             .store
@@ -681,6 +755,7 @@ impl DaemonController {
         if self.ensure_sync_allowed().await.is_err() {
             return;
         }
+        self.queue_owed_comparisons().await;
         let Ok(roots) = self.store.list_sync_roots() else {
             return;
         };
@@ -698,18 +773,12 @@ impl DaemonController {
         fallback_two_way_policy.low_freq_scan_interval = dyn_policy
             .low_freq_scan_interval
             .min(Duration::from_secs(300));
-        let cb_paused_ids: std::collections::HashSet<i64> =
-            load_circuit_breaker_reports(&self.store)
-                .into_iter()
-                .map(|r| r.sync_root_id)
-                .collect();
+        let held_ids = self.held_folder_ids();
         let now = Utc::now();
         let due_roots: Vec<SyncRoot> = roots
             .into_iter()
             .filter(|r| {
-                if !r.enabled
-                    || cb_paused_ids.contains(&r.id)
-                    || self.ops.is_low_freq_scan_active(r.id)
+                if !r.enabled || held_ids.contains(&r.id) || self.ops.is_low_freq_scan_active(r.id)
                 {
                     return false;
                 }
@@ -761,7 +830,7 @@ impl DaemonController {
             guard.watch_limit_exhausted() || !guard.watched_root_ids().contains(&root.id)
         };
         if !root.enabled
-            || load_circuit_breaker_report_for_root(&self.store, root_id).is_some()
+            || self.is_folder_held(root_id)
             || (!matches!(
                 root.sync_mode,
                 SyncMode::LowFreqClone | SyncMode::BackupUploadOnly
@@ -804,7 +873,7 @@ impl DaemonController {
                 == RootScanPriority::Normal;
         let yielded_for_lower_tier = Arc::new(AtomicBool::new(false));
         let yielded_for_lower_tier_cb = Arc::clone(&yielded_for_lower_tier);
-        let yield_probe = openboxsync_core::reconciler::BackupYieldProbe::new(move || {
+        let yield_probe = BackupYieldProbe::new(move || {
             should_yield_low_freq_scan_at_checkpoint(
                 &store_for_yield,
                 op_id,
@@ -819,8 +888,9 @@ impl DaemonController {
             )
         });
 
-        match engine
-            .reconcile_local_full_disk_diff_with_yield_hooks(
+        match self
+            .whole_root_pass(
+                &engine,
                 &root,
                 Some(&yield_probe),
                 Some(cancel),
@@ -863,9 +933,9 @@ impl DaemonController {
                 let after_ckpt = self.store.get_meta(&ckpt_key).ok().flatten();
                 let made_progress = after_tracked != before_tracked || after_ckpt != before_ckpt;
                 if made_progress {
-                    CoordinatedOutcome::BackgroundTransientErrorWithProgress(err.to_string())
+                    CoordinatedOutcome::BackgroundTransientErrorWithProgress((&err).into())
                 } else {
-                    CoordinatedOutcome::BackgroundTransientError(err.to_string())
+                    CoordinatedOutcome::BackgroundTransientError((&err).into())
                 }
             }
         }
@@ -888,7 +958,7 @@ impl DaemonController {
             .await
         {
             Ok((results, was_preempted)) => {
-                if !results.is_empty() {
+                if results.iter().any(|(_, sent)| sent.is_ok()) {
                     let roots = self.store.list_sync_roots().unwrap_or_default();
                     for r in roots.iter().filter(|r| r.sync_mode == SyncMode::OnlineOnly) {
                         self.mount_manager.invalidate_root(r.id).await;
@@ -900,13 +970,13 @@ impl DaemonController {
                 }
                 let first_err = results.iter().find_map(|(_, r)| r.as_ref().err());
                 if let Some(err) = first_err {
-                    CoordinatedOutcome::BackgroundTransientError(err.to_string())
+                    CoordinatedOutcome::BackgroundTransientError(err.into())
                 } else {
                     self.finish_sync_cycle().await;
                     CoordinatedOutcome::BackgroundCompleted
                 }
             }
-            Err(err) => CoordinatedOutcome::BackgroundTransientError(err.to_string()),
+            Err(err) => CoordinatedOutcome::BackgroundTransientError((&err).into()),
         }
     }
 
@@ -920,21 +990,19 @@ impl DaemonController {
                 break;
             }
 
-            let max_priority = {
-                let st = self.state.lock().await;
-                if st.paused
-                    || matches!(
-                        st.phase,
-                        DaemonPhase::WaitingForDrive
-                            | DaemonPhase::PausedNeedsRecovery
-                            | DaemonPhase::NeedsFirstRunSetup
-                            | DaemonPhase::AuthRequired
-                    )
-                {
-                    OP_PRIORITY_INTERACTIVE
-                } else {
-                    OP_PRIORITY_BACKGROUND_MAX
+            // The same rule as everywhere else, so that work queued while syncing is not allowed
+            // waits here instead of being claimed and handed back over and over.
+            let not_allowed = match self.ensure_sync_allowed().await {
+                Err(reason) => Some(reason),
+                Ok(_) if self.state.lock().await.phase == DaemonPhase::AuthRequired => {
+                    Some(("auth_required", "Box sign-in is required".to_string()))
                 }
+                Ok(_) => None,
+            };
+            let max_priority = if not_allowed.is_none() {
+                OP_PRIORITY_BACKGROUND_MAX
+            } else {
+                OP_PRIORITY_INTERACTIVE
             };
 
             let claimed = {
@@ -956,6 +1024,10 @@ impl DaemonController {
             };
 
             let Some(op) = claimed else {
+                if let Some((code, message)) = not_allowed {
+                    self.ops
+                        .refuse_waiting_requests(max_priority, code, &message);
+                }
                 {
                     let mut fs = self
                         .fair_backup_scheduler
@@ -1031,6 +1103,7 @@ impl DaemonController {
                 CoordinatorDispatchOutcome::BackgroundNoOp => {
                     let _ = self.store.complete_pending_operation(op.id);
                     let _ = self.ops.finish_active(op.id);
+                    self.end_waits_if_box_is_back(&op);
                     {
                         let mut fs = self
                             .fair_backup_scheduler
@@ -1057,16 +1130,12 @@ impl DaemonController {
                         let affected_ids: Vec<i64> = if let Some(rid) = op.sync_root_id {
                             vec![rid]
                         } else {
-                            let cb_paused: std::collections::HashSet<i64> =
-                                load_circuit_breaker_reports(&self.store)
-                                    .into_iter()
-                                    .map(|r| r.sync_root_id)
-                                    .collect();
+                            let held_ids = self.held_folder_ids();
                             self.store
                                 .list_sync_roots()
                                 .unwrap_or_default()
                                 .into_iter()
-                                .filter(|r| r.enabled && !cb_paused.contains(&r.id))
+                                .filter(|r| r.enabled && !held_ids.contains(&r.id))
                                 .map(|r| r.id)
                                 .collect()
                         };
@@ -1175,6 +1244,7 @@ impl DaemonController {
                 CoordinatedOutcome::BackgroundCompleted => {
                     let _ = self.store.complete_pending_operation(op.id);
                     let _ = self.ops.finish_active(op.id);
+                    self.end_waits_if_box_is_back(&op);
                     if let Some(rid) = op.sync_root_id {
                         let mut guard = self
                             .consecutive_root_failures
@@ -1289,15 +1359,17 @@ impl DaemonController {
                         let _ = self.store.mark_pending_operation_preempted(op.id);
                     }
                 }
-                CoordinatedOutcome::BackgroundTransientError(err_msg) => {
+                CoordinatedOutcome::BackgroundTransientError(failure) => {
                     let _ = self.ops.finish_active(op.id);
+                    self.note_failure(&failure);
+                    let err_msg = failure.message.clone();
                     if let Some(rid) = op.sync_root_id {
                         // Per-root failure: record `last_error` without flipping global
                         // `DaemonPhase::Error` (preventing sibling roots from flapping global
                         // `daemon_error` open/resolved on every scheduled turn).
                         {
                             let mut st = self.state.lock().await;
-                            st.last_error = Some(err_msg.clone());
+                            st.last_error = Some(failure.for_display());
                             if !st.paused
                                 && st.recovery_issues.is_empty()
                                 && st.phase == DaemonPhase::Syncing
@@ -1329,7 +1401,7 @@ impl DaemonController {
                         }
                         self.refresh_tray().await;
                     } else {
-                        self.record_sync_error(err_msg.clone()).await;
+                        self.record_sync_error(&failure).await;
                         if op.attempts >= 3 {
                             self.record_persistent_sync_failure(
                                 None,
@@ -1340,12 +1412,14 @@ impl DaemonController {
                             .await;
                         }
                     }
-                    if op.attempts < MAX_BACKGROUND_OP_ATTEMPTS {
-                        let nb = OperationCoordinator::compute_retry_not_before(op.attempts);
-                        let _ = self
-                            .store
-                            .requeue_pending_operation_with_backoff(op.id, &err_msg, nb);
-                    } else {
+                    let nb = OperationCoordinator::compute_retry_not_before(
+                        op.attempts,
+                        op.sync_root_id.is_some(),
+                    );
+                    let _ = self
+                        .store
+                        .requeue_pending_operation_with_backoff(op.id, &err_msg, nb);
+                    if op.attempts == QUICK_BACKGROUND_OP_TRIES {
                         let _ = self.store.log_activity(&NewActivityEntry {
                             level: ActivityLevel::Error,
                             category: "operation_failed".to_string(),
@@ -1353,20 +1427,21 @@ impl DaemonController {
                             box_id: None,
                             rel_path: None,
                             message: format!(
-                                "Operation '{}' failed after {} attempts: {err_msg}",
+                                "Operation '{}' failed {} times in a row and is tried again less often: {err_msg}",
                                 op.label, op.attempts
                             ),
                             details_json: None,
                         });
-                        let _ = self.store.complete_pending_operation(op.id);
                         if let Some(rid) = op.sync_root_id {
                             self.clear_pending_rejection_retry_hold(rid);
                         }
                         self.reconcile_alert_incidents().await;
                     }
                 }
-                CoordinatedOutcome::BackgroundTransientErrorWithProgress(err_msg) => {
+                CoordinatedOutcome::BackgroundTransientErrorWithProgress(failure) => {
                     let _ = self.ops.finish_active(op.id);
+                    self.note_failure(&failure);
+                    let err_msg = failure.message.clone();
                     if let Some(rid) = op.sync_root_id {
                         let sanitized_err =
                             openboxsync_core::alerts::sanitize_single_line_display(&err_msg);
@@ -1389,7 +1464,7 @@ impl DaemonController {
                         };
                         {
                             let mut st = self.state.lock().await;
-                            st.last_error = Some(err_msg.clone());
+                            st.last_error = Some(failure.for_display());
                             if !st.paused
                                 && st.recovery_issues.is_empty()
                                 && st.phase == DaemonPhase::Syncing
@@ -1408,11 +1483,11 @@ impl DaemonController {
                         }
                         self.refresh_tray().await;
                     } else {
-                        self.record_sync_error(err_msg.clone()).await;
+                        self.record_sync_error(&failure).await;
                     }
                     // Reset consecutive failure count because the scan made real forward progress
                     // before hitting a transient interruption.
-                    let nb = OperationCoordinator::compute_retry_not_before(1);
+                    let nb = OperationCoordinator::compute_retry_not_before(1, true);
                     let _ = self
                         .store
                         .requeue_pending_operation_with_backoff_options(op.id, &err_msg, nb, true);
@@ -1421,6 +1496,29 @@ impl DaemonController {
         }
 
         self.ops.drop_all_waiters_on_shutdown();
+    }
+
+    fn note_failure(&self, failure: &WorkFailure) {
+        if failure.box_unreachable {
+            self.box_was_unreachable.store(true, Ordering::Release);
+        }
+    }
+
+    /// `op` succeeded. If it needed Box for that and Box was unreachable before, whatever still
+    /// waits for its next try may run now.
+    fn end_waits_if_box_is_back(&self, op: &PendingOperation) {
+        let asked_box = op.op_kind == "remote_events_sync" || op.attempts > 1;
+        if asked_box && self.box_was_unreachable.swap(false, Ordering::AcqRel) {
+            match self.store.end_waits_of_pending_operations() {
+                Ok(0) => {}
+                Ok(count) => {
+                    tracing::info!(count, "Box is reachable again; trying the waiting work now")
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to end the waits of queued work")
+                }
+            }
+        }
     }
 
     async fn execute_coordinated_operation(
@@ -1464,6 +1562,12 @@ impl DaemonController {
             };
         }
 
+        let changes_a_folder = matches!(
+            payload,
+            DurableOpPayload::UpsertSyncRoot { .. }
+                | DurableOpPayload::MoveSyncRoot { .. }
+                | DurableOpPayload::DeselectSyncRoot { .. }
+        );
         let outcome = match payload {
             DurableOpPayload::LocalWatchSync {
                 root_id,
@@ -1493,19 +1597,23 @@ impl DaemonController {
                 self.execute_low_freq_scan(op.id, op.priority, root_id, cancel, progress)
                     .await
             }
+            DurableOpPayload::SyncNow { root_id: Some(id) }
+                if self.waiting_folder_ids().contains(&id)
+                    && !self.ops.has_live_waiter(&op.dedup_key) =>
+            {
+                // Asked for before a restart. It is synced anyway when it is back.
+                return CoordinatorDispatchOutcome::BackgroundNoOp;
+            }
             DurableOpPayload::SyncNow { root_id } => {
                 match self.sync_now(root_id, Some(cancel), Some(progress)).await {
                     Ok(msg) => CoordinatedOutcome::InteractiveAck(msg),
                     Err(SyncOpError::Cancelled) => CoordinatedOutcome::PreemptedOrCancelled,
-                    Err(SyncOpError::User(code, message)) => {
-                        if self.ops.has_live_waiter(&op.dedup_key) {
-                            CoordinatedOutcome::InteractiveError {
-                                code: code.to_string(),
-                                message,
-                            }
-                        } else {
-                            CoordinatedOutcome::BackgroundTransientError(message)
-                        }
+                    Err(err) if self.ops.has_live_waiter(&op.dedup_key) => err.for_the_caller(),
+                    Err(SyncOpError::User(_, message)) => {
+                        CoordinatedOutcome::BackgroundTransientError(message.into())
+                    }
+                    Err(SyncOpError::Failed(_, failure)) => {
+                        CoordinatedOutcome::BackgroundTransientError(failure)
                     }
                 }
             }
@@ -1516,10 +1624,7 @@ impl DaemonController {
                 {
                     Ok(msg) => CoordinatedOutcome::InteractiveAck(msg),
                     Err(SyncOpError::Cancelled) => CoordinatedOutcome::PreemptedOrCancelled,
-                    Err(SyncOpError::User(code, message)) => CoordinatedOutcome::InteractiveError {
-                        code: code.to_string(),
-                        message,
-                    },
+                    Err(err) => err.for_the_caller(),
                 }
             }
             DurableOpPayload::MakeSubtreeOnlineOnly { path } => {
@@ -1739,7 +1844,7 @@ impl DaemonController {
             DurableOpPayload::UpdateIgnoreRules { mutation } => {
                 self.ops
                     .update_active_detail(op.id, "Updating ignore rules...");
-                match self.update_ignore_rules(mutation).await {
+                match self.update_ignore_rules(mutation, None).await {
                     Ok(dto) => CoordinatedOutcome::InteractiveIgnoreRulesUpdated(Box::new(dto)),
                     Err((code, message)) => CoordinatedOutcome::InteractiveError {
                         code: code.to_string(),
@@ -1763,10 +1868,13 @@ impl DaemonController {
                     .await
                 {
                     Ok(()) => CoordinatedOutcome::BackgroundCompleted,
-                    Err(err) => CoordinatedOutcome::BackgroundTransientError(err),
+                    Err(err) => CoordinatedOutcome::BackgroundTransientError(err.into()),
                 }
             }
         };
+        if changes_a_folder {
+            self.recheck_waiting_folders().await;
+        }
         CoordinatorDispatchOutcome::Coordinated(Box::new(outcome))
     }
 
@@ -1788,7 +1896,11 @@ impl DaemonController {
     pub(super) async fn set_syncing_phase(&self, syncing: bool) {
         {
             let mut st = self.state.lock().await;
-            if syncing && !st.paused && st.recovery_issues.is_empty() {
+            if syncing
+                && !st.paused
+                && st.recovery_issues.is_empty()
+                && st.phase != DaemonPhase::AuthRequired
+            {
                 st.phase = DaemonPhase::Syncing;
             }
         }
@@ -2318,9 +2430,15 @@ mod fast_root_priority_tests {
         );
 
         // Realistic Linux `/etc` (~3,600 entries) is below the default 10,000-entry cap, so
-        // `order_due_low_freq_roots_for_enqueue` classifies the 2,050-entry root as fast too.
+        // the 2,050-entry root counts as fast too. The real time cap would make this depend on how
+        // busy the test machine is.
         const { assert!(QUICK_ROOT_PROBE_ENTRY_CAP >= 10_000) };
-        let default_ranked = order_due_low_freq_roots_for_enqueue(&store, vec![r_disk.clone()]);
+        let default_ranked = order_due_low_freq_roots_for_enqueue_with_caps(
+            &store,
+            vec![r_disk.clone()],
+            QUICK_ROOT_PROBE_ENTRY_CAP,
+            Duration::from_secs(5),
+        );
         assert_eq!(default_ranked[0].1, OP_PRIORITY_HEAVY_BACKGROUND);
 
         // Simulate stale pre-upgrade / interrupted queued ops where `data1` was preempted first,

@@ -668,6 +668,9 @@ impl DaemonController {
                 .prepare_existing_root_mode_or_move(&existing, &existing_roots, sync_mode, new_eff)
                 .await?;
 
+            bring_marker_into_folder(&existing, sync_mode, self.paths.root(), &mount_table)
+                .map_err(|e| ("root_update_failed", e.to_string()))?;
+
             if !existing.enabled {
                 self.store
                     .set_sync_root_enabled(existing.id, true)
@@ -678,12 +681,7 @@ impl DaemonController {
                 .update_sync_root_mode(existing.id, sync_mode)
                 .map_err(|e| ("db_error", e.to_string()))?;
             if sync_mode == SyncMode::BackupUploadOnly {
-                let marker = RootMarker {
-                    version: 1,
-                    uuid: updated_mode.root_marker_uuid.clone(),
-                    box_folder_id: updated_mode.box_folder_id.clone(),
-                    created_at: format_utc(Utc::now()),
-                };
+                let marker = RootMarker::of(&updated_mode);
                 write_detached_backup_marker(self.paths.root(), Path::new(new_eff), &marker)
                     .map_err(|e| ("root_update_failed", e.to_string()))?;
             }
@@ -1110,7 +1108,7 @@ impl DaemonController {
         self.store
             .set_root_scan_priority(root.id, priority)
             .map_err(|e| ("db_error", e.to_string()))?;
-        let dedup_key = format!("low_freq_scan:root={}", root.id);
+        let dedup_key = crate::ops::low_freq_scan_key(root.id);
         let _ = self.store.update_queued_pending_operation_priority(
             &dedup_key,
             priority.to_background_op_priority(),

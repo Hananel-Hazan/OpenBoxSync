@@ -1,14 +1,25 @@
-use super::context::{tracked_from_download, tracked_from_remote_and_path, ReconcileExecCtx};
+use super::blocked_changes::problem_of_one_item;
+use super::context::{relocated_file_record, tracked_from_remote_and_path, ReconcileExecCtx};
 use super::delete_ops::unlink_local_path;
 use super::folder_ops::path_depth;
-use crate::reconciler::planner::{is_strict_descendant_of, parent_rel_of};
+use super::other_disk::move_to_other_disk;
+use crate::db::{TransferDirection, UnconfirmedMove};
+use crate::reconciler::planner::{
+    is_equal_or_under_any_prefix, is_strict_descendant_of, parent_rel_of,
+};
 use crate::reconciler::scanner::check_windows_incompatible_remote_path;
 use crate::reconciler::*;
 
 pub(super) async fn rename_with_lock_retry_async(src: &Path, dst: &Path) -> io::Result<()> {
     let src_owned = to_os_fs_path(src);
     let dst_owned = to_os_fs_path(dst);
-    tokio::task::spawn_blocking(move || rename_with_lock_retry(&src_owned, &dst_owned))
+    let rename = move || match rename_with_lock_retry(&src_owned, &dst_owned) {
+        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+            move_to_other_disk(&src_owned, &dst_owned)
+        }
+        renamed => renamed,
+    };
+    tokio::task::spawn_blocking(rename)
         .await
         .map_err(|e| io::Error::other(e.to_string()))?
 }
@@ -20,24 +31,19 @@ pub(super) async fn unlink_local_path_async(target: &Path) -> io::Result<()> {
         .map_err(|e| io::Error::other(e.to_string()))?
 }
 
-pub(super) async fn remove_empty_dir_if_possible_async(target: &Path) -> io::Result<()> {
+pub(super) fn remove_empty_dir_if_possible(target: &Path) -> io::Result<()> {
     let os_target = to_os_fs_path(target);
-    tokio::task::spawn_blocking(move || {
-        match crate::platform::retry_on_lock_io(|| fs::remove_dir(&os_target)) {
-            Ok(()) => Ok(()),
+    match crate::platform::retry_on_lock_io(|| fs::remove_dir(&os_target)) {
+        Err(e)
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
             Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-                ) =>
-            {
-                Ok(())
-            }
-            Err(e) => Err(e),
         }
-    })
-    .await
-    .map_err(|e| io::Error::other(e.to_string()))?
+        _ => Ok(()),
+    }
 }
 
 pub(super) fn rewrite_local_moved_path(
@@ -90,6 +96,18 @@ pub(super) fn remap_folder_id_map_prefix(
     }
     folder_id_map.remove(old_prefix);
     folder_id_map.insert(new_prefix.to_string(), box_id.to_string());
+}
+
+/// Whether something else than `src` itself, seen with another spelling, stands at `dst`.
+fn is_other_item(src: &Path, dst: &Path) -> bool {
+    let Ok(dst_meta) = fs::symlink_metadata(to_os_fs_path(dst)) else {
+        return false;
+    };
+    let id_of = |path: &Path, meta: Option<&fs::Metadata>| file_identity_for_path(path, meta);
+    match (id_of(src, None), id_of(dst, Some(&dst_meta))) {
+        (Some(src_id), Some(dst_id)) => src_id != dst_id,
+        _ => true,
+    }
 }
 
 fn partition_ready_local_moves(
@@ -242,7 +260,51 @@ impl SyncEngine {
         Ok(true)
     }
 
+    /// Repeats a rename made on Box, or sets it aside if this item cannot be renamed here.
     async fn apply_single_local_move(
+        &self,
+        ctx: &mut ReconcileExecCtx<'_>,
+        mv: SyncAction,
+        moved_local_prefixes: &mut Vec<(String, String, bool)>,
+    ) -> Result<(), ReconcileError> {
+        let SyncAction::LocalMoveRename {
+            remote,
+            to_rel_path,
+            ..
+        } = &mv
+        else {
+            return Ok(());
+        };
+        if is_equal_or_under_any_prefix(to_rel_path, &ctx.missing_local_folders) {
+            return Ok(());
+        }
+        let (remote, to_rel_path) = (remote.clone(), to_rel_path.clone());
+        match self.try_local_move(ctx, mv, moved_local_prefixes).await {
+            Err(ReconcileError::Transfer(err @ TransferError::LocalTargetChanged { .. })) => {
+                // Usually it appeared after the comparison, and the next one sees both. Should it
+                // still be here then, it is something that a comparison does not look at.
+                let is_known = self
+                    .store
+                    .list_blocked_changes(ctx.root.id)?
+                    .iter()
+                    .any(|change| change.box_id == remote.box_id);
+                let reason = "something else has its name here".to_string();
+                self.set_remote_item_aside(ctx, &remote, &to_rel_path, reason)?;
+                if is_known {
+                    Ok(())
+                } else {
+                    Err(err.into())
+                }
+            }
+            Err(err) => match problem_of_one_item(&err) {
+                Some(reason) => self.set_remote_item_aside(ctx, &remote, &to_rel_path, reason),
+                None => Err(err),
+            },
+            done => done,
+        }
+    }
+
+    async fn try_local_move(
         &self,
         ctx: &mut ReconcileExecCtx<'_>,
         mv: SyncAction,
@@ -254,7 +316,7 @@ impl SyncEngine {
             to_rel_path,
             item_type,
             remote,
-            also_download,
+            ..
         } = mv
         else {
             return Ok(());
@@ -273,21 +335,43 @@ impl SyncEngine {
         self.notify_local_write_path(ctx.root.id, &to_rel_path, Duration::from_secs(30));
         let src = rel_path_to_local_path(ctx.root_dir, &eff_from_rel);
         let dst = rel_path_to_local_path(ctx.root_dir, &to_rel_path);
-        let mut effective_also_download = also_download;
+        let mut needs_download = false;
+        let mut is_renamed = false;
         if eff_from_rel == to_rel_path {
             // Already moved along with an enclosing ancestor folder rename.
             if !dst.exists() {
                 if item_type == ItemType::Folder {
                     tokio::fs::create_dir_all(&dst).await?;
                 } else {
-                    effective_also_download = true;
+                    needs_download = true;
                 }
             }
         } else if src.exists() {
             if let Some(parent) = dst.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
+            if is_other_item(&src, &dst) {
+                return Err(ReconcileError::Transfer(
+                    TransferError::LocalTargetChanged {
+                        rel_path: to_rel_path,
+                    },
+                ));
+            }
+            self.store.note_unconfirmed_move(&UnconfirmedMove {
+                direction: TransferDirection::Download,
+                sync_root_id: ctx.root.id,
+                box_id: box_id.clone(),
+                item_type,
+                from_rel_path: eff_from_rel.clone(),
+                to_rel_path: to_rel_path.clone(),
+                parent_box_id: remote
+                    .parent_box_id
+                    .clone()
+                    .unwrap_or_else(|| ctx.root.box_folder_id.clone()),
+                noted_at: Utc::now(),
+            })?;
             rename_with_lock_retry_async(&src, &dst).await?;
+            is_renamed = true;
             if item_type == ItemType::Folder {
                 moved_local_prefixes.push((eff_from_rel.clone(), to_rel_path.clone(), true));
             }
@@ -296,7 +380,7 @@ impl SyncEngine {
             if item_type == ItemType::Folder {
                 tokio::fs::create_dir_all(&dst).await?;
             } else {
-                effective_also_download = true;
+                needs_download = true;
             }
         }
         if item_type == ItemType::Folder {
@@ -316,39 +400,56 @@ impl SyncEngine {
             ctx.folder_id_map
                 .insert(to_rel_path.clone(), box_id.clone());
         }
-        if effective_also_download && item_type == ItemType::File {
-            let dl = download_file_resumable(
-                &self.client,
-                &self.store,
-                &DownloadRequest {
-                    sync_root_id: ctx.root.id,
-                    box_file_id: &remote.box_id,
-                    rel_path: &to_rel_path,
-                    target_path: &dst,
-                    expected_etag: remote.etag.as_deref(),
-                    expected_sha1: remote.sha1.as_deref(),
-                    expected_size: Some(remote.size),
-                    content_modified_at: remote.effective_modified_at(),
-                },
-            )
-            .await?;
-            self.store.upsert_tracked_item(&tracked_from_download(
-                ctx.root.id,
-                &remote,
-                &dl,
-                ctx.trust_inodes,
-            ))?;
-            self.notify_local_write_path(ctx.root.id, &to_rel_path, Duration::from_millis(800));
-            ctx.downloads += 1;
-        } else {
-            self.notify_local_write_path(ctx.root.id, &to_rel_path, Duration::from_millis(800));
-            self.store
-                .upsert_tracked_item(&tracked_from_remote_and_path(
-                    &remote,
-                    ctx.root.id,
-                    &dst,
-                    ctx.trust_inodes,
-                )?)?;
+        self.notify_local_write_path(ctx.root.id, &to_rel_path, Duration::from_millis(800));
+        let last_synced = match item_type {
+            ItemType::File => self.store.get_tracked_item_by_box_id(&box_id)?,
+            ItemType::Folder => None,
+        };
+        if item_type == ItemType::File && (needs_download || last_synced.is_none()) {
+            ctx.downloads_after_moves.push((*remote).clone());
+        }
+        if !needs_download {
+            let mut tracked =
+                tracked_from_remote_and_path(&remote, ctx.root.id, &dst, ctx.trust_inodes)?;
+            if let Some(last_synced) = last_synced {
+                let is_changed_on_box;
+                (tracked, is_changed_on_box) = relocated_file_record(&last_synced, tracked);
+                if is_changed_on_box {
+                    ctx.downloads_after_moves.push((*remote).clone());
+                }
+            } else if item_type == ItemType::File {
+                // Nobody knows which content this is, so the download has to look.
+                tracked.local_mtime_ns = None;
+            }
+            // A renamed folder took its content along, and that is recorded in the same step.
+            let is_recorded = is_renamed
+                && item_type == ItemType::Folder
+                && self
+                    .store
+                    .relocate_tracked_folder_subtree(&FolderSubtreeRelocation {
+                        sync_root_id: ctx.root.id,
+                        folder_box_id: &box_id,
+                        from_rel_path: &eff_from_rel,
+                        to_rel_path: &to_rel_path,
+                        new_name: &tracked.name,
+                        new_parent_box_id: tracked
+                            .parent_box_id
+                            .as_deref()
+                            .unwrap_or(&ctx.root.box_folder_id),
+                        etag: tracked.etag.as_deref(),
+                        remote_modified_at: tracked.remote_modified_at.as_deref(),
+                        local_mtime_ns: tracked.local_mtime_ns,
+                        local_dev: tracked.local_dev,
+                        local_ino: tracked.local_ino,
+                        new_remote_name: tracked.remote_name.as_deref(),
+                    })
+                    .is_ok();
+            if !is_recorded {
+                self.store.upsert_tracked_item(&tracked)?;
+            }
+        }
+        if is_renamed {
+            self.store.forget_unconfirmed_move(ctx.root.id, &box_id)?;
         }
         ctx.actions_executed += 1;
         Ok(())

@@ -1,3 +1,4 @@
+use super::skipped_paths::SkipProblem;
 use super::*;
 use crate::ignore::IgnorePresetId;
 use tempfile::TempDir;
@@ -2887,4 +2888,191 @@ fn test_analyze_noisy_folders_deep_dominance_drilldown_and_deep_flat_dirs() {
     assert_eq!(tiles.file_count, 575);
     assert_eq!(tiles.folder_count, 1);
     assert!(tiles.reason.contains("Box upload quota"));
+}
+
+#[test]
+fn test_waiting_operations_run_when_the_clock_was_put_back() {
+    let tmp = TempDir::new().unwrap();
+    let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+    let op = NewPendingOperation {
+        priority: OP_PRIORITY_INCREMENTAL_SYNC,
+        op_kind: "remote_events_sync".to_string(),
+        dedup_key: "remote_events".to_string(),
+        sync_root_id: None,
+        label: "Sync".to_string(),
+        payload_json: "{}".to_string(),
+    };
+    let id = store.enqueue_pending_operation(&op).unwrap().id;
+    let claim = |now| {
+        store
+            .claim_next_pending_operation(OP_PRIORITY_HEAVY_BACKGROUND, now)
+            .unwrap()
+            .map(|op| op.id)
+    };
+    let now = Utc::now();
+    let hour_from_now = now + chrono::Duration::hours(1);
+    assert_eq!(claim(now), Some(id));
+
+    // An ordinary wait, up to the longest there is, is kept.
+    store
+        .requeue_pending_operation_with_backoff(id, "offline", hour_from_now)
+        .unwrap();
+    assert!(store
+        .is_operation_waiting_after_failure("remote_events")
+        .unwrap());
+    assert_eq!(claim(now), None);
+
+    // Seen from a clock put back by a year, the same wait would last a year.
+    assert_eq!(claim(now - chrono::Duration::days(365)), Some(id));
+
+    // The end of an outage ends the waits.
+    store
+        .requeue_pending_operation_with_backoff(id, "offline", hour_from_now)
+        .unwrap();
+    assert_eq!(store.end_waits_of_pending_operations().unwrap(), 1);
+    assert!(!store
+        .is_operation_waiting_after_failure("remote_events")
+        .unwrap());
+    assert_eq!(claim(now), Some(id));
+}
+
+#[test]
+fn test_paths_that_cannot_be_read_are_tried_again_and_forgotten_when_solved() {
+    let tmp = TempDir::new().unwrap();
+    let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+    let folder = |name: &str| {
+        let new = NewSyncRoot {
+            box_folder_id: name.to_string(),
+            name: name.to_string(),
+            sync_mode: SyncMode::ActiveTwoWay,
+            local_path: tmp.path().join(name).display().to_string(),
+            local_override_path: None,
+            root_marker_uuid: name.to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        };
+        store.insert_sync_root(&new).unwrap().id
+    };
+    let (docs, photos) = (folder("docs"), folder("photos"));
+    let now = Utc::now();
+    let hours = chrono::Duration::hours;
+    let note = |id, path: &str, problem, at| {
+        store
+            .note_skipped_path(id, path, problem, "reason", at)
+            .unwrap()
+    };
+    assert!(note(docs, "a/locked.txt", SkipProblem::NotReadable, now));
+    assert!(!note(docs, "a/locked.txt", SkipProblem::NotReadable, now));
+    assert!(note(docs, "ab/busy.log", SkipProblem::Changing, now));
+    assert!(note(photos, "damaged.jpg", SkipProblem::DiskFault, now));
+
+    let due = |at| store.take_skipped_paths_to_retry(at).unwrap();
+    assert!(due(now).is_empty());
+    let after_an_hour = due(now + hours(1));
+    assert_eq!(after_an_hour.len(), 1);
+    assert_eq!(after_an_hour[0].1, ["a/locked.txt", "ab/busy.log"]);
+    assert!(due(now + hours(1)).is_empty(), "handed out once");
+    store.set_sync_root_enabled(docs, false).unwrap();
+    assert_eq!(due(now + hours(24)), [(photos, vec!["damaged.jpg".into()])]);
+
+    // Only what was looked at again counts as solved.
+    let later = format_utc(now + hours(2));
+    note(
+        docs,
+        "a/still.txt",
+        SkipProblem::NotReadable,
+        now + hours(3),
+    );
+    store
+        .forget_solved_skipped_paths(docs, &["a".to_string()], &later)
+        .unwrap();
+    let left = |id| -> Vec<String> {
+        let rows = store.list_skipped_paths(id).unwrap();
+        rows.into_iter().map(|(path, _)| path).collect()
+    };
+    assert_eq!(left(docs), ["a/still.txt", "ab/busy.log"]);
+    store
+        .forget_solved_skipped_paths(docs, &[], &later)
+        .unwrap();
+    assert_eq!(left(docs), ["a/still.txt"]);
+    assert_eq!(left(photos), ["damaged.jpg"]);
+}
+
+#[test]
+fn test_only_refused_files_that_fit_into_the_account_are_sent_again() {
+    let tmp = TempDir::new().unwrap();
+    let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+    let new = NewSyncRoot {
+        box_folder_id: "1".to_string(),
+        name: "online".to_string(),
+        sync_mode: SyncMode::OnlineOnly,
+        local_path: tmp.path().join("online").display().to_string(),
+        local_override_path: None,
+        root_marker_uuid: "online".to_string(),
+        expected_mount_point: None,
+        expected_device_id: None,
+        enabled: true,
+    };
+    let root = store.insert_sync_root(&new).unwrap().id;
+    let refuse = |rel_path: &str, size, reason| {
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root,
+                rel_path: rel_path.to_string(),
+                item_type: ItemType::File,
+                size,
+                mtime_ns: 0,
+                reason,
+                message: "refused".to_string(),
+            })
+            .unwrap();
+        store
+            .upsert_dirty_staging_file(&NewDirtyStagingFile {
+                sync_root_id: root,
+                rel_path: rel_path.to_string(),
+                parent_box_id: "1".to_string(),
+                box_file_id: None,
+                base_etag: None,
+                base_sha1: None,
+                content_modified_at: None,
+                staging_path: format!("/{rel_path}"),
+                size,
+                local_mtime_ns: 0,
+                dirty_state: DirtyStagingState::Rejected,
+                rejection_reason: Some(reason),
+                last_error: None,
+            })
+            .unwrap();
+    };
+    assert!(!store.has_refusals_by_account_limits().unwrap());
+    refuse("no.txt", 1, UploadRejectionReason::Forbidden);
+    assert!(!store.has_refusals_by_account_limits().unwrap());
+    refuse("large", 600, UploadRejectionReason::StorageQuotaExceeded);
+    refuse("small", 100, UploadRejectionReason::StorageQuotaExceeded);
+    refuse("middle", 500, UploadRejectionReason::FileSizeLimitExceeded);
+    assert!(store.has_refusals_by_account_limits().unwrap());
+
+    let take = |used, largest| {
+        let limits = crate::box_api::BoxUserAccountLimits {
+            user_id: "1".to_string(),
+            max_upload_size_bytes: Some(largest),
+            space_amount_bytes: Some(1000),
+            space_used_bytes: Some(used),
+            fetched_at: String::new(),
+        };
+        store.take_refusals_that_fit(&limits).unwrap()
+    };
+    assert!(take(950, 5000).is_empty());
+    assert_eq!(take(0, 499), [(root, vec!["small".to_string()])]);
+    assert_eq!(take(0, 5000), [(root, vec!["middle".to_string()])]);
+    assert_eq!(take(300, 5000), [(root, vec!["large".to_string()])]);
+    let states: Vec<_> = store
+        .list_all_dirty_staging_files()
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.rel_path, d.dirty_state == DirtyStagingState::Rejected))
+        .collect();
+    let expected = [("large", false), ("middle", false), ("no.txt", true)];
+    assert_eq!(states[..3], expected.map(|(p, r)| (p.to_string(), r)));
 }

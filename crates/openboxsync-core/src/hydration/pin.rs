@@ -225,4 +225,18 @@ impl HydrationCacheManager {
         }
         Ok(deleted + anc_deleted)
     }
+
+    /// Drops the offline copies of items that are no longer on Box. Unlike unpinning, which is a
+    /// wish of the user, it leaves the folders above them kept offline.
+    pub fn forget_kept_items(&self, gone: &[PinnedItem]) -> Result<(), HydrationError> {
+        for pin in gone {
+            self.store
+                .delete_pinned_item_by_box_id(pin.sync_root_id, &pin.box_id)?;
+            if let Some(path) = &pin.pinned_path {
+                let _ = fs::remove_file(path);
+            }
+            self.invalidate_file_blocks_except_etag(&pin.box_id, None);
+        }
+        Ok(())
+    }
 }

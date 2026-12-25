@@ -1,10 +1,15 @@
+mod blocked_changes;
 mod context;
 mod delete_ops;
 mod deselect_ops;
 mod error_policy;
 mod folder_ops;
+mod gone_folders;
+mod local_deletes;
 mod local_moves;
 mod namemap_ops;
+mod other_disk;
+mod own_upload;
 mod remote_move_wave;
 mod remote_moves;
 #[cfg(test)]
@@ -15,6 +20,8 @@ mod transfer_split;
 mod transfer_upload;
 mod transfer_waf;
 
+pub(in crate::reconciler) use self::blocked_changes::leave_out_unreadable;
+pub(crate) use self::blocked_changes::{problem_of_one_path, problem_of_one_transfer};
 pub(crate) use self::context::{
     remote_snapshot_from_entry, tracked_from_box_entry, tracked_from_download,
     tracked_from_remote_and_local, tracked_from_remote_and_path,
@@ -41,9 +48,43 @@ pub(in crate::reconciler) use self::transfer_ops::execute_single_transfer_action
 
 use self::context::{partition_plan_actions, PartitionedPlanActions, ReconcileExecCtx};
 use self::delete_ops::partition_pre_replacement_deletes;
+use self::local_deletes::{
+    leave_out_kept_folders, leftovers_to_delete, settle_folders_deleted_on_box,
+};
+use self::own_upload::{flag_large_conflict, is_own_content_on_box};
 use crate::reconciler::*;
 use crate::safe_namemap::IncompatibleNamePolicy;
 use crate::split_backup::OversizedFilePolicy;
+
+/// Fetches the new content of files that were first renamed here, unless the plan already deals
+/// with an edit of the same file.
+fn add_downloads_after_moves(
+    ctx: &mut ReconcileExecCtx<'_>,
+    mut transfers: Vec<SyncAction>,
+) -> Vec<SyncAction> {
+    let mut downloads = std::mem::take(&mut ctx.downloads_after_moves);
+    if downloads.is_empty() {
+        return transfers;
+    }
+    let planned: HashSet<&str> = transfers
+        .iter()
+        .filter_map(|action| match action {
+            SyncAction::UploadFileVersion { box_id, .. } => Some(box_id.as_str()),
+            SyncAction::ResolveSmallConflict { remote, .. }
+            | SyncAction::DownloadFile { remote } => Some(remote.box_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    downloads.retain(|remote| !planned.contains(remote.box_id.as_str()));
+    transfers.extend(
+        downloads
+            .into_iter()
+            .map(|remote| SyncAction::DownloadFile {
+                remote: Box::new(remote),
+            }),
+    );
+    transfers
+}
 
 impl SyncEngine {
     pub(in crate::reconciler) async fn execute_plan(
@@ -137,59 +178,53 @@ impl SyncEngine {
 
         for action in large_conflicts {
             if let SyncAction::FlagLargeConflict {
-                box_id,
                 rel_path,
                 remote,
                 local_size,
+                ..
             } = action
             {
-                let existing = self.store.get_tracked_item_by_box_id(&box_id)?;
-                let mut item = existing.unwrap_or_else(|| TrackedItem {
-                    box_id: box_id.clone(),
-                    sync_root_id: ctx.root.id,
-                    parent_box_id: remote.parent_box_id.clone(),
-                    item_type: remote.item_type,
-                    rel_path: rel_path.clone(),
-                    name: remote.name.clone(),
-                    size: remote.size as i64,
-                    sha1: remote.sha1.clone(),
-                    etag: remote.etag.clone(),
-                    remote_modified_at: remote.effective_modified_at().map(str::to_string),
-                    local_mtime_ns: None,
-                    local_dev: None,
-                    local_ino: None,
-                    sync_state: SyncState::ConflictPendingUser,
-                    last_synced_at: None,
-                    updated_at: format_utc(Utc::now()),
-                    remote_name: None,
-                });
-                item.rel_path = rel_path.clone();
-                item.name = remote.name.clone();
-                if remote.parent_box_id.is_some() {
-                    item.parent_box_id = remote.parent_box_id.clone();
-                }
-                item.sync_state = SyncState::ConflictPendingUser;
-                item.etag = remote.etag.clone().or(item.etag);
-                item.sha1 = remote.sha1.clone().or(item.sha1);
-                item.updated_at = format_utc(Utc::now());
-                self.store.upsert_tracked_item(&item)?;
-                let _ = self.store.log_activity(&NewActivityEntry {
-                    level: ActivityLevel::Warn,
-                    category: "conflict_pending_user".to_string(),
-                    sync_root_id: Some(ctx.root.id),
-                    box_id: Some(box_id),
-                    rel_path: Some(rel_path),
-                    message: format!(
-                        "Paused large file conflict (local={local_size} B, remote={} B) for user choice",
-                        remote.size
-                    ),
-                    details_json: None,
-                });
+                flag_large_conflict(&self.store, ctx.root.id, &rel_path, &remote, local_size)?;
                 ctx.large_conflicts_flagged += 1;
                 ctx.actions_executed += 1;
             }
         }
         Ok(())
+    }
+
+    /// A large file whose newer version on Box came from this computer needs no user decision, so
+    /// it goes to the transfer lane, where `settle_own_earlier_upload` finishes the upload.
+    fn divert_own_large_uploads(
+        &self,
+        root_id: i64,
+        large_conflicts: Vec<SyncAction>,
+        mut transfers: Vec<SyncAction>,
+    ) -> Result<(Vec<SyncAction>, Vec<SyncAction>), ReconcileError> {
+        let mut for_user = Vec::with_capacity(large_conflicts.len());
+        for action in large_conflicts {
+            match action {
+                SyncAction::FlagLargeConflict {
+                    box_id,
+                    rel_path,
+                    remote,
+                    ..
+                } if is_own_content_on_box(&self.store, root_id, &rel_path, &remote)? => {
+                    let conflict_rel_path = format_conflict_rel_path(
+                        &rel_path,
+                        self.policy.effective_date(),
+                        &self.policy.hostname,
+                    );
+                    transfers.push(SyncAction::ResolveSmallConflict {
+                        box_id,
+                        rel_path,
+                        conflict_rel_path,
+                        remote,
+                    });
+                }
+                other => for_user.push(other),
+            }
+        }
+        Ok((for_user, transfers))
     }
 
     async fn flush_remaining_dirty_namemaps(
@@ -257,7 +292,7 @@ impl SyncEngine {
                 actions,
             )
         } else {
-            actions
+            settle_folders_deleted_on_box(&self.store, root.id, root_dir, trust_inodes, actions)?
         };
         let folder_id_map = self.load_initial_folder_id_map(root.id, folder_map_scope)?;
 
@@ -274,6 +309,17 @@ impl SyncEngine {
             delete_remotes,
             non_delete_rel_paths,
         } = partition_plan_actions(actions);
+        let (large_conflicts, transfers) =
+            self.divert_own_large_uploads(root.id, large_conflicts, transfers)?;
+        let create_remote_folders = leave_out_kept_folders(
+            &self.store,
+            root.id,
+            root_dir,
+            create_remote_folders,
+            &transfers,
+            &remote_moves,
+        )?;
+        let leftovers = leftovers_to_delete(&self.store, root.id, &delete_locals)?;
 
         let (pre_replacement_deletes, delete_remotes) =
             partition_pre_replacement_deletes(delete_remotes, &create_remote_folders, &transfers);
@@ -318,6 +364,9 @@ impl SyncEngine {
             dirty_namemap_parents: DirtyNameMapTracker::new(root.id),
             deleted_folder_box_ids: HashSet::new(),
             protected_delete_rules,
+            downloads_after_moves: Vec::new(),
+            missing_local_folders: Vec::new(),
+            changes_set_aside: 0,
             actions_executed: 0,
             uploads: 0,
             downloads: 0,
@@ -337,6 +386,7 @@ impl SyncEngine {
         };
 
         if !untracks.is_empty() {
+            self.verify_sync_root_marker(ctx.root, ctx.root_dir)?;
             let untrack_set: HashSet<&str> = untracks.iter().map(String::as_str).collect();
             ctx.folder_id_map
                 .retain(|_, fid| !untrack_set.contains(fid.as_str()));
@@ -363,13 +413,18 @@ impl SyncEngine {
 
         let mut pending_folder_moves: Vec<SyncAction> = Vec::new();
         let mut file_moves: Vec<SyncAction> = Vec::new();
+        let mut moved_on_box: HashSet<String> = HashSet::new();
         for action in remote_moves {
             match &action {
                 SyncAction::RemoteMoveRename {
                     item_type: ItemType::Folder,
                     ..
                 } => pending_folder_moves.push(action),
-                _ => file_moves.push(action),
+                SyncAction::RemoteMoveRename { box_id, .. } => {
+                    moved_on_box.insert(box_id.clone());
+                    file_moves.push(action);
+                }
+                _ => {}
             }
         }
         self.execute_folder_moves_and_creates_wave(
@@ -381,7 +436,10 @@ impl SyncEngine {
         self.execute_file_moves_wave(&mut ctx, file_moves).await?;
         self.execute_adopts_and_large_conflicts(&mut ctx, adopts, large_conflicts)?;
 
-        let runnable_transfers = self.prepare_runnable_transfers(&mut ctx, transfers).await?;
+        let transfers = add_downloads_after_moves(&mut ctx, transfers);
+        let runnable_transfers = self
+            .prepare_runnable_transfers(&mut ctx, transfers, &moved_on_box)
+            .await?;
         ctx.blocked_replacement_paths_lower.clear();
         ctx.blocked_replacement_paths_lower.shrink_to_fit();
         ctx.skipped_vanished_folder_prefixes.clear();
@@ -408,7 +466,8 @@ impl SyncEngine {
             return Ok(ctx.into_report());
         }
 
-        self.execute_local_deletes(&mut ctx, delete_locals).await?;
+        self.execute_local_deletes(&mut ctx, delete_locals, leftovers)
+            .await?;
         self.execute_remote_deletes(
             &mut ctx,
             delete_remotes,
@@ -417,6 +476,9 @@ impl SyncEngine {
         )
         .await?;
         self.flush_remaining_dirty_namemaps(&mut ctx).await?;
+        if ctx.changes_set_aside > 0 {
+            self.store.update_blocked_changes_alert(root.id)?;
+        }
 
         Ok(ctx.into_report())
     }

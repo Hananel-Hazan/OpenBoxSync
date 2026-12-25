@@ -74,7 +74,14 @@ pub(in crate::reconciler) fn log_skipped_transient_upload_error(
     rel_path: &str,
     err: &TransferError,
 ) {
+    let not_readable = match err {
+        TransferError::Io(err) if TransferError::is_unreadable_file(err) => {
+            Some((SkipProblem::of(err), why_not_readable(err)))
+        }
+        _ => None,
+    };
     let (level, reason_desc) = match err {
+        _ if not_readable.is_some() => (ActivityLevel::Warn, "it cannot be read now"),
         TransferError::LocalFileChangedDuringTransfer { .. } => (
             ActivityLevel::Warn,
             "modified while uploading; will retry on next scan",
@@ -83,10 +90,6 @@ pub(in crate::reconciler) fn log_skipped_transient_upload_error(
             io::ErrorKind::NotFound => (
                 ActivityLevel::Info,
                 "removed or moved before upload started",
-            ),
-            io::ErrorKind::PermissionDenied => (
-                ActivityLevel::Warn,
-                "unreadable due to local file permissions",
             ),
             io::ErrorKind::UnexpectedEof => (
                 ActivityLevel::Warn,
@@ -101,8 +104,13 @@ pub(in crate::reconciler) fn log_skipped_transient_upload_error(
             err,
             TransferError::Io(io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof
         );
-    if is_changing_live_file {
-        let _ = store.record_live_file_skip_pass(root_id, rel_path, Utc::now());
+    let problem = match not_readable {
+        Some(problem) => Some(problem),
+        None if is_changing_live_file => Some((SkipProblem::Changing, reason_desc.to_string())),
+        None => None,
+    };
+    if let Some((problem, reason)) = problem {
+        let _ = store.note_skipped_path(root_id, rel_path, problem, &reason, Utc::now());
     }
     let msg = format!("Skipped uploading '{rel_path}': {reason_desc} ({err})");
     if level == ActivityLevel::Warn {

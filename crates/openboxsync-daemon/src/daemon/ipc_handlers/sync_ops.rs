@@ -218,12 +218,18 @@ impl DaemonController {
     }
 
     pub(in crate::daemon) async fn resume_sync(&self) -> Result<String, (&'static str, String)> {
-        let is_waiting = { self.state.lock().await.phase == DaemonPhase::WaitingForDrive };
-        if is_waiting {
-            {
-                let mut st = self.state.lock().await;
+        let everything_waits = {
+            let mut st = self.state.lock().await;
+            let waits = st.phase == DaemonPhase::WaitingForDrive
+                || (st.phase == DaemonPhase::PausedNeedsRecovery
+                    && concern_single_folders(&st.recovery_issues));
+            if waits {
+                // Syncing goes on by itself when the folders are there again.
                 st.user_paused = false;
             }
+            waits
+        };
+        if everything_waits {
             let msg = match self
                 .ops
                 .submit_and_wait(
@@ -240,9 +246,10 @@ impl DaemonController {
                 }
                 _ => "Recovery check completed".to_string(),
             };
-            let still_waiting = { self.state.lock().await.phase == DaemonPhase::WaitingForDrive };
-            if still_waiting {
-                return Err(("waiting_for_drive", msg));
+            match self.state.lock().await.phase {
+                DaemonPhase::WaitingForDrive => return Err(("waiting_for_drive", msg)),
+                DaemonPhase::PausedNeedsRecovery => return Err(("recovery_required", msg)),
+                _ => {}
             }
             self.ops.wake();
             return Ok(msg);
@@ -290,6 +297,7 @@ impl DaemonController {
         }
         self.executor.resume();
         self.sync_watcher_from_store_async().await;
+        self.queue_owed_comparisons().await;
         self.ops.wake();
         let _ = self.evaluate_and_apply_pacing().await;
         self.refresh_tray().await;
@@ -668,6 +676,7 @@ impl DaemonController {
                     ),
                 ));
             };
+            self.ensure_folder_not_waiting(root.id)?;
             let norm_rel = rel.trim_matches('/').to_string();
             if !targets
                 .iter()
@@ -685,9 +694,10 @@ impl DaemonController {
 
         // Pull incremental remote `/2.0/events` once if a stream cursor is active.
         if self.store.event_stream_position().ok().flatten().is_some() {
+            let held_ids = self.held_folder_ids();
             let remote_roots: Vec<SyncRoot> = all_roots
                 .iter()
-                .filter(|r| r.enabled && root_needs_remote_events(r))
+                .filter(|r| root_needs_remote_events(r) && !held_ids.contains(&r.id))
                 .cloned()
                 .collect();
             if let Ok((_outcome, ev_actions)) = self

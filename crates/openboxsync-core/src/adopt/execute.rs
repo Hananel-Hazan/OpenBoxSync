@@ -100,6 +100,8 @@ pub(super) struct AdoptionExecState<'a> {
     pub(super) remote_delete_files: Vec<AdoptionRemoteMeta>,
     pub(super) filters: AdoptionHierarchyFilters,
     pub(super) report: AdoptionReport,
+    /// Some files were busy; the first sync compares the whole folder with Box.
+    pub(super) has_files_left: bool,
 }
 
 pub(super) struct EnsureParentTarget<'a> {
@@ -274,6 +276,7 @@ impl AdoptionExecutor {
             remote_delete_files: Vec::new(),
             filters,
             report,
+            has_files_left: false,
         };
 
         // Stages 1–3: folder alignment, remote folder creation, zero-transfer file linking.
@@ -1044,13 +1047,7 @@ impl AdoptionExecutor {
                     self.executor.lane_for_size(remote.size)
                 }
             };
-            let job_rel_path = match &job {
-                QueuedAdoptTransfer::UploadNew { rel_path, .. } => rel_path.clone(),
-                QueuedAdoptTransfer::ModifiedUseLocal { local, .. } => local.rel_path.clone(),
-                QueuedAdoptTransfer::DownloadCloud { remote }
-                | QueuedAdoptTransfer::ModifiedUseCloud { remote, .. }
-                | QueuedAdoptTransfer::ModifiedKeepBoth { remote, .. } => remote.rel_path.clone(),
-            };
+            let job_rel_path = job.rel_path().to_string();
             let client = self.client.clone();
             let store = Arc::clone(&self.store);
             let transfer_cfg = self.transfer_config.clone();
@@ -1111,6 +1108,7 @@ impl AdoptionExecutor {
                 AdoptTransferResult::AdoptedIdenticalRace => {
                     state.report.adopted_matched += 1;
                 }
+                AdoptTransferResult::LeftForFirstSync => state.has_files_left = true,
             }
         }
         Ok(())
@@ -1283,8 +1281,12 @@ impl AdoptionExecutor {
             }
         }
         self.store.set_sync_root_enabled(root.id, true)?;
-        self.store
-            .update_sync_root_last_full_scan(root.id, Utc::now())?;
+        if state.has_files_left {
+            self.store.request_full_comparison(root.id)?;
+        } else {
+            self.store
+                .update_sync_root_last_full_scan(root.id, Utc::now())?;
+        }
         let updated_root = self.store.get_sync_root(root.id)?.unwrap_or(root);
 
         let _ = self.store.log_activity(&NewActivityEntry {

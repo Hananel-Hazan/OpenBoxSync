@@ -142,12 +142,22 @@ async fn get_json<T: DeserializeOwned>(
         let clean_body = crate::box_api::redact_urls_and_tokens(&body, access_token);
         let snippet = crate::truncate_utf8(&clean_body, 240);
         let safe_url = crate::box_api::redact_urls_and_tokens(url, access_token);
-        return Err(AuthError::Http(format!(
+        let message = format!(
             "Box API returned HTTP {} for {}: {}",
             status.as_u16(),
             safe_url,
             snippet
-        )));
+        );
+        // The page of a hotel network can say 403 as well; Box says it with an error object.
+        let is_box_error = || {
+            let answer = serde_json::from_str::<serde_json::Value>(&body).ok();
+            answer.is_some_and(|answer| answer["type"] == "error")
+        };
+        return Err(match status.as_u16() {
+            401 => AuthError::NotAuthenticated(message),
+            403 if is_box_error() => AuthError::NotAuthenticated(message),
+            _ => AuthError::Http(message),
+        });
     }
 
     Ok(serde_json::from_str(&body)?)

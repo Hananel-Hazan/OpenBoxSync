@@ -6,14 +6,14 @@ use crate::platform::{
     file_identity_for_path, remove_file_with_lock_retry, rename_with_lock_retry,
 };
 use crate::reconciler::{
-    compute_sha1_hex_sync, record_upload_rejection, remote_snapshot_from_entry,
-    snapshot_single_local_with_inodes, tracked_from_box_entry, tracked_from_download,
-    unique_conflict_rel_path, unique_readonly_copy_rel_path, unlink_local_path, LocalSnapshotEntry,
-    ReconcilePolicy, RemoteSnapshotEntry,
+    compute_sha1_hex_sync, problem_of_one_transfer, record_upload_rejection,
+    remote_snapshot_from_entry, snapshot_single_local_with_inodes, tracked_from_box_entry,
+    tracked_from_download, unique_conflict_rel_path, unique_readonly_copy_rel_path,
+    unlink_local_path, LocalSnapshotEntry, ReconcilePolicy, RemoteSnapshotEntry,
 };
 use crate::transfers::{
     download_file_resumable, format_mtime_ns_rfc3339, upload_file_smart, DownloadRequest,
-    TransferConfig, TransferError, UploadRequest,
+    ReplacePolicy, TransferConfig, TransferError, UploadRequest,
 };
 use std::fs;
 use std::io;
@@ -48,13 +48,29 @@ pub(super) enum QueuedAdoptTransfer {
     },
 }
 
+impl QueuedAdoptTransfer {
+    pub(super) fn rel_path(&self) -> &str {
+        match self {
+            Self::UploadNew { rel_path, .. } => rel_path,
+            Self::ModifiedUseLocal { local, .. } => &local.rel_path,
+            Self::DownloadCloud { remote }
+            | Self::ModifiedUseCloud { remote, .. }
+            | Self::ModifiedKeepBoth { remote, .. } => &remote.rel_path,
+        }
+    }
+}
+
 pub(super) enum AdoptTransferResult {
     Uploaded,
     Downloaded,
-    KeptBoth { uploaded_copy: bool },
+    KeptBoth {
+        uploaded_copy: bool,
+    },
     ReadOnlyPreserved,
     UploadRejected,
     AdoptedIdenticalRace,
+    /// Only this file could not be read, written or downloaded. The first sync compares it again.
+    LeftForFirstSync,
 }
 
 pub(super) struct AdoptTransferContext<'a> {
@@ -68,6 +84,27 @@ pub(super) struct AdoptTransferContext<'a> {
 }
 
 pub(super) async fn execute_adopt_transfer_job(
+    ctx: &AdoptTransferContext<'_>,
+    job: QueuedAdoptTransfer,
+) -> Result<AdoptTransferResult, AdoptionError> {
+    let rel_path = job.rel_path().to_string();
+    match run_adopt_transfer_job(ctx, job).await {
+        Err(AdoptionError::Transfer(err))
+            if err.is_single_local_file_problem() || problem_of_one_transfer(&err).is_some() =>
+        {
+            tracing::warn!(
+                root_id = ctx.root_id,
+                rel_path,
+                error = %err,
+                "left one file for the first sync after connecting the folder"
+            );
+            Ok(AdoptTransferResult::LeftForFirstSync)
+        }
+        other => other,
+    }
+}
+
+async fn run_adopt_transfer_job(
     ctx: &AdoptTransferContext<'_>,
     job: QueuedAdoptTransfer,
 ) -> Result<AdoptTransferResult, AdoptionError> {
@@ -125,6 +162,7 @@ async fn execute_modified_use_cloud(
                 expected_sha1: remote.sha1.as_deref(),
                 expected_size: Some(remote.size),
                 content_modified_at: remote.effective_modified_at(),
+                replace: ReplacePolicy::AnyFile,
             },
         )
         .await?;
@@ -187,6 +225,7 @@ async fn execute_modified_use_cloud(
                 expected_sha1: remote.sha1.as_deref(),
                 expected_size: Some(remote.size),
                 content_modified_at: remote.effective_modified_at(),
+                replace: ReplacePolicy::AnyFile,
             },
         )
         .await?;
@@ -278,7 +317,7 @@ async fn execute_modified_use_local(
                 if let Some(parent) = readonly_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::rename(&local_path, &readonly_path)?;
+                rename_with_lock_retry(&local_path, &readonly_path)?;
                 if let Ok(ro_snap) = snapshot_single_local_with_inodes(
                     &readonly_path,
                     &readonly_rel,
@@ -311,6 +350,7 @@ async fn execute_modified_use_local(
                     expected_sha1,
                     expected_size,
                     content_modified_at: remote_mtime,
+                    replace: ReplacePolicy::OnlySyncedContent,
                 },
             )
             .await?;
@@ -647,6 +687,7 @@ async fn execute_download_cloud(
             expected_sha1: remote.sha1.as_deref(),
             expected_size: Some(remote.size),
             content_modified_at: remote.effective_modified_at(),
+            replace: ReplacePolicy::OnlySyncedContent,
         },
     )
     .await?;
@@ -679,7 +720,7 @@ async fn execute_keep_both_transfer(
         fs::create_dir_all(parent)?;
     }
     if src_local_path.exists() {
-        fs::rename(&src_local_path, &conflict_path)?;
+        rename_with_lock_retry(&src_local_path, &conflict_path)?;
     }
 
     let target_path = ctx.root_dir.join(&remote.rel_path);
@@ -695,6 +736,7 @@ async fn execute_keep_both_transfer(
             expected_sha1: remote.sha1.as_deref(),
             expected_size: Some(remote.size),
             content_modified_at: remote.effective_modified_at(),
+            replace: ReplacePolicy::OnlySyncedContent,
         },
     )
     .await?;

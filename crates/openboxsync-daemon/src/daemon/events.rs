@@ -1,5 +1,6 @@
 use super::ipc_handlers::validate_folder_basename;
 use super::*;
+use openboxsync_core::platform::rename_with_lock_retry;
 
 pub(super) enum RemoteEventsExecResult {
     /// Completed background remote-events check that touched zero local disk roots, healed zero
@@ -7,7 +8,7 @@ pub(super) enum RemoteEventsExecResult {
     BackgroundNoOp,
     BackgroundCompleted,
     PreemptedOrCancelled,
-    BackgroundTransientError(String),
+    BackgroundTransientError(WorkFailure),
 }
 
 impl DaemonController {
@@ -17,6 +18,9 @@ impl DaemonController {
         poll_fallback: Duration,
     ) {
         let mut backoff = Duration::from_secs(2);
+        // Box announces only what changes from now on, so ask once for what was missed while the
+        // program was off, paused, or waiting for a drive.
+        let mut may_have_missed_events = true;
         loop {
             if *shutdown_rx.borrow() {
                 break;
@@ -37,6 +41,7 @@ impl DaemonController {
             let engine = match self.ensure_sync_allowed().await {
                 Ok(e) => e,
                 Err(_) => {
+                    may_have_missed_events = true;
                     tokio::select! {
                         _ = shutdown_rx.changed() => break,
                         _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
@@ -51,6 +56,11 @@ impl DaemonController {
                     _ = shutdown_rx.changed() => break,
                     _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
                 }
+            }
+
+            if std::mem::take(&mut may_have_missed_events) {
+                self.apply_remote_events_cycle().await;
+                continue;
             }
 
             // When sibling hosts (e.g. headless backup servers) continuously upload to unrelated
@@ -149,14 +159,10 @@ impl DaemonController {
         let Ok(roots) = self.store.list_sync_roots() else {
             return RemoteEventsExecResult::BackgroundNoOp;
         };
-        let cb_paused_ids: std::collections::HashSet<i64> =
-            load_circuit_breaker_reports(&self.store)
-                .into_iter()
-                .map(|r| r.sync_root_id)
-                .collect();
+        let held_ids = self.held_folder_ids();
         let enabled: Vec<SyncRoot> = roots
             .into_iter()
-            .filter(|r| !cb_paused_ids.contains(&r.id) && root_needs_remote_events(r))
+            .filter(|r| !held_ids.contains(&r.id) && root_needs_remote_events(r))
             .collect();
         if enabled.is_empty() {
             return RemoteEventsExecResult::BackgroundNoOp;
@@ -215,6 +221,7 @@ impl DaemonController {
                     self.process_sync_report(rid, rep).await;
                 }
                 self.finish_sync_cycle().await;
+                self.report_failed_event_roots(&outcome.failed_roots).await;
                 RemoteEventsExecResult::BackgroundCompleted
             }
             Err(ReconcileError::Cancelled) => {
@@ -223,7 +230,7 @@ impl DaemonController {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "event stream sync failed");
-                RemoteEventsExecResult::BackgroundTransientError(err.to_string())
+                RemoteEventsExecResult::BackgroundTransientError((&err).into())
             }
         }
     }
@@ -502,6 +509,8 @@ impl DaemonController {
                     self.mount_manager
                         .apply_remote_events(&out.events, out.full_invalidation)
                         .await;
+                    #[cfg(target_os = "linux")]
+                    self.note_kept_offline_changes(&out.events, out.full_invalidation);
                 }
                 Ok((out, healed, entered_syncing))
             }
@@ -604,7 +613,7 @@ impl DaemonController {
                             rename_case_two_step(parent, old_base, new_base)
                                 .map_err(|e| ("io_error", e.to_string()))?;
                         } else {
-                            match std::fs::rename(&old_dir_for_move, &new_dir_for_move) {
+                            match rename_with_lock_retry(&old_dir_for_move, &new_dir_for_move) {
                                 Ok(()) => {}
                                 Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
                                     std::fs::create_dir_all(&new_dir_for_move)

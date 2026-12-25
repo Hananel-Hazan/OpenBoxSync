@@ -6,8 +6,8 @@ use openboxsync_core::box_api::{
     BoxApiConfig, BOX_EDGE_WAF_BLOCKED_MESSAGE,
 };
 use openboxsync_core::db::{
-    format_utc, ItemType, NewRejectedUpload, StateStore, SyncMode, SyncRoot, SyncState,
-    TrackedItem, UploadRejectionReason,
+    format_utc, BackupDeletePolicy, ItemType, NewRejectedUpload, StateStore, SyncMode, SyncRoot,
+    SyncState, TrackedItem, UploadRejectionReason,
 };
 use openboxsync_core::ignore::IgnoreFilter;
 use openboxsync_core::paths::AppPaths;
@@ -22,8 +22,8 @@ use openboxsync_core::restore::{
 };
 use openboxsync_core::safe_namemap::{
     encode_safe_box_name, encode_safe_waf_gzip_box_name, is_reserved_namemap_filename,
-    sha256_name_tag, BackupContentEncoding, BackupNameMapEntry, BackupNameMapFolderDecoder,
-    BackupNameMapManifest, IncompatibleNamePolicy, NameMapReason, BACKUP_NAMEMAP_FILENAME,
+    sha256_name_tag, BackupNameMapEntry, BackupNameMapFolderDecoder, BackupNameMapManifest,
+    IncompatibleNamePolicy, NameMapReason, BACKUP_NAMEMAP_FILENAME,
 };
 use openboxsync_core::split_backup::{
     is_split_backup_folder_name, split_folder_name_for, SplitBackupManifest, SplitBackupPartEntry,
@@ -44,9 +44,9 @@ use wiremock::matchers::any;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 #[cfg(not(windows))]
-use openboxsync_core::db::{BackupDeletePolicy, SplitBackupState};
+use openboxsync_core::db::SplitBackupState;
 #[cfg(not(windows))]
-use openboxsync_core::safe_namemap::load_pending_namemap_parents;
+use openboxsync_core::safe_namemap::{load_pending_namemap_parents, BackupContentEncoding};
 #[cfg(not(windows))]
 use openboxsync_core::split_backup::{
     OversizedFilePolicy, SPLIT_BACKUP_FOLDER_SUFFIX, SPLIT_BACKUP_RESTORE_README_NAME,
@@ -399,13 +399,11 @@ impl SafeNameMapBoxState {
         true
     }
 
-    #[cfg(not(windows))]
     fn read_namemap_in_folder(&self, folder_id: &str) -> Option<BackupNameMapManifest> {
         let raw = self.read_raw_file_in_folder(folder_id, BACKUP_NAMEMAP_FILENAME)?;
         Some(BackupNameMapManifest::parse_bytes(&raw).expect("valid sidecar manifest JSON"))
     }
 
-    #[cfg(not(windows))]
     fn read_raw_file_in_folder(&self, folder_id: &str, name: &str) -> Option<Vec<u8>> {
         self.files
             .values()

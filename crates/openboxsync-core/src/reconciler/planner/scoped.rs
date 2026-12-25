@@ -3,7 +3,7 @@ use super::{
     remote_snapshot_from_tracked, CircuitBreakerTripInput, FolderMoveBlockingRequest,
     ThreeWayBlockingRequest,
 };
-use crate::reconciler::executor::{ExecutePlanRequest, FolderMapScope};
+use crate::reconciler::executor::{leave_out_unreadable, ExecutePlanRequest, FolderMapScope};
 use crate::reconciler::scanner::{
     ignore_for_rel_prefix, scan_local_direct_children_checked,
     should_fallback_for_scoped_deletes_async,
@@ -765,6 +765,38 @@ impl SyncEngine {
         cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<SyncRunReport, ReconcileError> {
+        let started_at = format_utc(Utc::now());
+        let report = self
+            .reconcile_local_scope(
+                root,
+                dirty_prefixes,
+                shallow_dirs,
+                shallow_root_scan,
+                cancel,
+                progress,
+            )
+            .await?;
+        let synced: Vec<String> = dirty_prefixes
+            .iter()
+            .map(|raw| normalize_local_rel_path(raw))
+            .filter(|prefix| !prefix.is_empty())
+            .collect();
+        if matches!(report, SyncRunReport::Completed { .. }) && !synced.is_empty() {
+            self.store
+                .forget_solved_skipped_paths(root.id, &synced, &started_at)?;
+        }
+        Ok(report)
+    }
+
+    async fn reconcile_local_scope(
+        &self,
+        root: &SyncRoot,
+        dirty_prefixes: &[String],
+        shallow_dirs: &[String],
+        shallow_root_scan: bool,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
         if root.sync_mode == SyncMode::OnlineOnly {
             return Ok(SyncRunReport::empty_completed());
         }
@@ -812,6 +844,8 @@ impl SyncEngine {
         let root_dir = effective_sync_root_path(root).to_path_buf();
         self.verify_sync_root_marker(root, &root_dir)?;
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
+        self.settle_unfinished_work(root, &root_dir, trust_inodes, cancel)
+            .await?;
         let base_ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
 
         emit_progress(
@@ -1077,7 +1111,7 @@ impl SyncEngine {
                 topmost_missing_prefixes,
                 folder_summaries,
                 sample_paths,
-            } => Ok(self.record_circuit_breaker_trip(CircuitBreakerTripInput {
+            } => self.record_circuit_breaker_trip(CircuitBreakerTripInput {
                 root,
                 detected_file_deletes,
                 already_deleted_before_trip: 0,
@@ -1086,7 +1120,7 @@ impl SyncEngine {
                 topmost_missing_prefixes,
                 folder_summaries,
                 sample_paths,
-            })),
+            }),
             ReconcileOutcome::Planned { actions } => {
                 if should_fallback_for_scoped_deletes_async(
                     &root_dir,
@@ -1302,6 +1336,8 @@ impl SyncEngine {
         let root_dir = effective_sync_root_path(root).to_path_buf();
         self.verify_sync_root_marker(root, &root_dir)?;
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
+        self.settle_unfinished_work(root, &root_dir, trust_inodes, None)
+            .await?;
 
         let _ = self
             .untrack_ignored_async(root.id, &root_dir, Some(&trimmed), &[])
@@ -1392,11 +1428,13 @@ impl SyncEngine {
         baseline.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         let mut remote_entries: Vec<RemoteSnapshotEntry> = remote_by_id.into_values().collect();
         remote_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-        if !unreadable_prefixes.is_empty() {
-            baseline.retain(|b| !is_equal_or_under_any_prefix(&b.rel_path, &unreadable_prefixes));
-            remote_entries
-                .retain(|r| !is_equal_or_under_any_prefix(&r.rel_path, &unreadable_prefixes));
-        }
+        leave_out_unreadable(
+            &self.store,
+            root.id,
+            &mut baseline,
+            &mut remote_entries,
+            &unreadable_prefixes,
+        )?;
 
         if baseline.is_empty()
             && remote_entries.is_empty()
@@ -1429,7 +1467,7 @@ impl SyncEngine {
                 topmost_missing_prefixes,
                 folder_summaries,
                 sample_paths,
-            } => Ok(self.record_circuit_breaker_trip(CircuitBreakerTripInput {
+            } => self.record_circuit_breaker_trip(CircuitBreakerTripInput {
                 root,
                 detected_file_deletes,
                 already_deleted_before_trip: 0,
@@ -1438,7 +1476,7 @@ impl SyncEngine {
                 topmost_missing_prefixes,
                 folder_summaries,
                 sample_paths,
-            })),
+            }),
             ReconcileOutcome::Planned { actions } => {
                 let filtered_actions = if let Some(ref local_entries) = local_opt {
                     let scoped_rej = self

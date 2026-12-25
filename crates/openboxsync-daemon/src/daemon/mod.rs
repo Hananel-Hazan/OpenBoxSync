@@ -1,7 +1,10 @@
 pub mod alerts;
 pub mod badges;
 pub mod events;
+mod held_folders;
 pub mod ipc_handlers;
+#[cfg(target_os = "linux")]
+mod kept_offline;
 pub mod lifecycle;
 pub mod ops_tools;
 pub mod pacing;
@@ -14,15 +17,16 @@ use crate::fuse_mount::{
     FuseMountError, OnlineOnlyMountConfig, OnlineOnlyMountManager,
     DEFAULT_DESKTOP_HYDRATION_NOTIFY_DELAY,
 };
-use crate::ipc_server::{bind_ipc_listener, spawn_ipc_server, IpcServerError};
+use crate::ipc_server::{become_the_only_run, bind_ipc_listener, spawn_ipc_server, IpcServerError};
 use crate::mount_watch::MountTableMonitor;
 use crate::notifications::{DesktopNotifier, NoopNotifier, NotificationUrgency, Notifier};
 use crate::ops::{
-    DurableOpPayload, OperationCoordinator, PreemptReason, MAX_BACKGROUND_OP_ATTEMPTS,
+    DurableOpPayload, OperationCoordinator, PreemptReason, QUICK_BACKGROUND_OP_TRIES,
 };
 use crate::tray::{spawn_tray, TrayCommand, TrayHandle, TraySnapshot};
 use crate::watcher::{ActiveFolderWatcher, WatchTrigger, DEFAULT_SETTLE_DEBOUNCE};
 use chrono::{Local, Utc};
+use held_folders::{name_missing_drives, tell_about_waiting};
 use openboxsync_core::adopt::{
     rename_case_two_step, AdoptionError, AdoptionExecuteRequest, AdoptionExecutor, AdoptionJobKind,
     AdoptionJobPhase, AdoptionJobProgress, AdoptionPlan, AdoptionPreview, AdoptionReport,
@@ -37,7 +41,8 @@ use openboxsync_core::alerts::{
     send_alert_verification_codes_in_paths, send_backup_status_report_now,
     send_test_alert_email_in_paths, update_weekly_report_schedule_in_paths,
     verify_alert_email_code_in_paths, AlertEmailTransport, AlertIncidentDto, AlertIncidentKind,
-    AlertIncidentUpdate, WeeklyReportDispatchOutcome, DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
+    AlertIncidentUpdate, OwnRecordsWatch, WeeklyReportDispatchOutcome,
+    DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
 };
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig};
 use openboxsync_core::auth::oauth2::{
@@ -47,6 +52,7 @@ use openboxsync_core::auth::probe::probe_box_api_with_as_user;
 use openboxsync_core::auth::server_auth::{
     CcgAuthProvider, CcgConfig, JwtAuthProvider, JwtServerConfig,
 };
+use openboxsync_core::auth::sign_in::{SignIn, WatchedAuthProvider};
 use openboxsync_core::auth::{resolve_configured_api_urls, AuthModeConfig, AuthProvider};
 use openboxsync_core::badges::{
     bump_file_manager_badge_epoch, heal_file_manager_badges_with_cache_refresh,
@@ -54,8 +60,8 @@ use openboxsync_core::badges::{
     BadgesInstallOptions,
 };
 use openboxsync_core::box_api::{
-    BandwidthLimiter, BoxApiClient, BoxApiConfig, BoxEvent, UploadWritePacingSnapshot,
-    DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL, UPLOAD_WRITE_PACING_STATE_META_KEY,
+    BandwidthLimiter, BoxApiClient, BoxEvent, UploadWritePacingSnapshot, DEFAULT_BOX_API_BASE_URL,
+    DEFAULT_BOX_UPLOAD_BASE_URL, UPLOAD_WRITE_PACING_STATE_META_KEY,
 };
 use openboxsync_core::db::{
     format_utc, ActivityLevel, BackupDeletePolicy, DirtyStagingState, ExclusionRule,
@@ -97,20 +103,21 @@ use openboxsync_core::queue::{QueueConfig, TwoLaneExecutor};
 use openboxsync_core::reconciler::{
     clear_backup_scan_checkpoint, find_newly_unignored_local_prefixes_with_old_boxignores,
     invalidate_backup_checkpoint_for_prefixes, is_low_freq_scan_due, unlink_local_path,
-    DeselectDirtyPolicy, ReconcileError, ReconcilePolicy, RemoteEventsCycleOutcome, SyncEngine,
-    SyncProgressCallback, SyncRunReport,
+    BackupYieldProbe, DeselectDirtyPolicy, ReconcileError, ReconcilePolicy,
+    RemoteEventsCycleOutcome, SyncEngine, SyncProgressCallback, SyncRunReport,
 };
 use openboxsync_core::service::SystemBackupPublicStatus;
 use openboxsync_core::startup::{
-    capture_mount_and_device, detect_unmounted_roots, effective_sync_root_path,
-    find_enclosing_disk_root, format_waiting_mount_points, is_path_inside,
+    bring_marker_into_folder, capture_mount_and_device, concern_single_folders,
+    detect_unmounted_roots, effective_sync_root_path, find_enclosing_disk_root,
+    format_waiting_mount_points, is_other_drive_connected, is_path_inside,
     is_waiting_for_drive_only, move_sync_root_local_dir, nested_online_only_children,
     normalize_lexical_path, probe_fuse_available, read_root_marker, read_root_marker_for_root,
     refresh_healthy_roots_for_new_machine, relative_subpath_str, relink_or_recreate_root_marker,
     set_autostart_enabled, set_desktop_shortcut_enabled, sweep_orphaned_fuse_mounts,
     sync_root_paths_conflict, unmount_fuse_mountpoint, write_detached_backup_marker,
     write_root_marker, AuthHealth, AutostartAction, MountTable, RecoveryIssue, RootMarker,
-    StartupEnvironment, StartupMode, StartupValidator, LEGACY_ROOT_MARKER_FILENAME,
+    SharedMounts, StartupEnvironment, StartupMode, StartupValidator, LEGACY_ROOT_MARKER_FILENAME,
     ROOT_MARKER_FILENAME,
 };
 use openboxsync_core::transfers::{metadata_mtime_ns, TransferConfig};
@@ -122,7 +129,7 @@ use openboxsync_core::updater::{
     META_PENDING_UPGRADE_COMPLETE_NOTICE, META_PENDING_UPGRADE_RELAUNCH_UI,
     META_UPDATE_LAST_NOTIFIED_VERSION,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -168,6 +175,17 @@ pub enum DaemonError {
     Io(#[from] std::io::Error),
 }
 
+impl DaemonError {
+    /// The program's own records are damaged, not just out of reach.
+    fn is_damaged_records(&self) -> bool {
+        use openboxsync_core::startup::StartupError;
+        match self {
+            Self::Db(err) | Self::Startup(StartupError::Db(err)) => err.is_damage(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DaemonConfig {
     pub paths: AppPaths,
@@ -185,6 +203,8 @@ pub struct DaemonConfig {
     pub settle_debounce: Duration,
     pub low_freq_check_interval: Duration,
     pub event_poll_fallback_interval: Duration,
+    /// How often to ask Box again after it refused the sign-in.
+    pub sign_in_check_interval: Duration,
     pub hydration_sweep_interval: Duration,
     pub api_base_url: String,
     pub upload_base_url: String,
@@ -236,6 +256,7 @@ impl DaemonConfig {
             settle_debounce: DEFAULT_SETTLE_DEBOUNCE,
             low_freq_check_interval: Duration::from_secs(60),
             event_poll_fallback_interval: Duration::from_secs(30),
+            sign_in_check_interval: Duration::from_secs(10 * 60),
             hydration_sweep_interval: Duration::from_secs(5),
             api_base_url: DEFAULT_BOX_API_BASE_URL.to_string(),
             upload_base_url: DEFAULT_BOX_UPLOAD_BASE_URL.to_string(),
@@ -350,7 +371,24 @@ impl ActiveAdoptionJob {
 
 pub(super) enum SyncOpError {
     Cancelled,
+    /// Not possible as asked.
     User(&'static str, String),
+    /// Was tried and failed.
+    Failed(&'static str, WorkFailure),
+}
+
+impl SyncOpError {
+    pub(super) fn for_the_caller(self) -> CoordinatedOutcome {
+        let (code, message) = match self {
+            Self::Cancelled => return CoordinatedOutcome::PreemptedOrCancelled,
+            Self::User(code, message) => (code, message),
+            Self::Failed(code, failure) => (code, failure.for_display()),
+        };
+        CoordinatedOutcome::InteractiveError {
+            code: code.to_string(),
+            message,
+        }
+    }
 }
 
 pub(super) enum CoordinatedOutcome {
@@ -380,10 +418,58 @@ pub(super) enum CoordinatedOutcome {
         min_priority: i32,
     },
     PreemptedOrCancelled,
-    BackgroundTransientError(String),
+    BackgroundTransientError(WorkFailure),
     /// Transient background failure after verified forward progress (e.g. files uploaded or
     /// checkpoint advanced), which resets the op's consecutive failure counter on requeue.
-    BackgroundTransientErrorWithProgress(String),
+    BackgroundTransientErrorWithProgress(WorkFailure),
+}
+
+/// Why background work failed.
+#[derive(Debug, Clone)]
+pub(super) struct WorkFailure {
+    pub(super) message: String,
+    /// Nothing is wrong with the files: the network or Box is down for the moment.
+    pub(super) box_unreachable: bool,
+}
+
+impl WorkFailure {
+    pub(super) fn for_display(&self) -> String {
+        if self.box_unreachable {
+            format!(
+                "Box cannot be reached right now; syncing continues by itself when the connection is back ({})",
+                self.message
+            )
+        } else {
+            self.message.clone()
+        }
+    }
+}
+
+impl From<&ReconcileError> for WorkFailure {
+    fn from(err: &ReconcileError) -> Self {
+        Self {
+            message: err.to_string(),
+            box_unreachable: err.is_box_unreachable(),
+        }
+    }
+}
+
+impl From<&HydrationError> for WorkFailure {
+    fn from(err: &HydrationError) -> Self {
+        Self {
+            message: err.to_string(),
+            box_unreachable: err.is_box_unreachable(),
+        }
+    }
+}
+
+impl From<String> for WorkFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            box_unreachable: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -397,7 +483,9 @@ pub struct DaemonController {
     pub(super) paths: AppPaths,
     pub(super) env: StartupEnvironment,
     pub(super) store: Arc<StateStore>,
-    pub(super) auth: Arc<Mutex<Option<Arc<dyn AuthProvider>>>>,
+    pub(super) auth: Arc<Mutex<Option<Arc<WatchedAuthProvider>>>>,
+    /// What Box says about the sign-in, kept up to date by everything that asks for a token.
+    pub(super) sign_in: watch::Sender<SignIn>,
     pub(super) engine: Arc<Mutex<Option<Arc<SyncEngine>>>>,
     pub(super) hydration: Arc<Mutex<Option<Arc<HydrationCacheManager>>>>,
     pub(super) mount_manager: Arc<OnlineOnlyMountManager>,
@@ -405,7 +493,12 @@ pub struct DaemonController {
     pub(super) api_base_url: String,
     pub(super) upload_base_url: String,
     pub(super) use_live_mount_table: bool,
-    pub(super) mount_table_override: Arc<StdMutex<Option<MountTable>>>,
+    /// Used instead of the live mounts when `use_live_mount_table` is off.
+    pub(super) given_mounts: SharedMounts,
+    waiting_folders: StdMutex<held_folders::WaitingFolders>,
+    /// Held from looking at the folders until the result is noted.
+    pub(super) folder_check: Mutex<()>,
+    looking_at_folders: Arc<AtomicBool>,
     pub(super) executor: TwoLaneExecutor,
     pub(super) watcher: Arc<StdMutex<ActiveFolderWatcher>>,
     pub(super) notifier: Arc<dyn Notifier>,
@@ -440,6 +533,9 @@ pub struct DaemonController {
     pub(super) alert_wake: Arc<Notify>,
     pub(super) next_weekly_report_check_epoch: AtomicI64,
     pub(super) alert_transport_override: Option<Arc<dyn AlertEmailTransport>>,
+    pub(super) own_records_watch: Mutex<OwnRecordsWatch>,
+    /// The user knows that the cache of the online-only folders cannot be used now.
+    pub(super) online_cache_reported: AtomicBool,
     pub(super) enforce_headless_alert_email_on_setup: bool,
     pub(super) last_box_user_login: Arc<StdMutex<Option<String>>>,
     pub(super) last_public_upload_sample: Arc<StdMutex<Option<(Instant, u64)>>>,
@@ -463,10 +559,15 @@ pub struct DaemonController {
     /// waiting lower-priority backup roots earn periodic time-slices without starving indefinitely.
     pub(super) fair_backup_scheduler: StdMutex<scheduler::FairBackupSchedulerState>,
     /// Consecutive failed background operations per sync root (`(count, last_sanitized_error)`):
-    /// survives `complete_pending_operation` when a failing op hits `MAX_BACKGROUND_OP_ATTEMPTS`,
     /// tracks repeated identical crashes even across partial-progress retries, and clears on clean
     /// root completion or checkpoint yield.
     pub(super) consecutive_root_failures: StdMutex<HashMap<i64, (u32, Option<String>)>>,
+    /// Background work failed because Box could not be reached. The first work that gets through
+    /// again also ends the waits of the rest.
+    pub(super) box_was_unreachable: AtomicBool,
+    /// Folders with a change that could not even be queued, because the disk was full for
+    /// example. They are compared in full as soon as that can be stored.
+    pub(super) folders_with_unqueued_changes: StdMutex<HashSet<i64>>,
     /// Sync roots that cleared rejected uploads for an immediate targeted retry; holds resolution
     /// of any open `rejected_uploads:root:<id>` alert until the targeted retry verifies whether
     /// those files actually uploaded cleanly (bounded by a safety TTL so holds never stick).
@@ -474,6 +575,16 @@ pub struct DaemonController {
     /// Last Unix epoch when periodic Box account limits refresh was checked (`ensure_user_limits_cached`
     /// itself makes 0 API calls while the 24h SQLite cache is fresh).
     pub(super) last_user_limits_check_epoch: AtomicI64,
+    pub(super) refusal_retry_wait: StdMutex<RefusalRetryWait>,
+    #[cfg(target_os = "linux")]
+    kept_offline: kept_offline::KeptOffline,
+}
+
+/// How long files that Box refused although the account has room are left alone.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct RefusalRetryWait {
+    pub(super) hours: u32,
+    pub(super) hours_left: u32,
 }
 
 pub struct DaemonHandle {
@@ -483,4 +594,6 @@ pub struct DaemonHandle {
     pub(super) mount_event_tx: mpsc::UnboundedSender<MountTable>,
     pub(super) mount_monitor: Option<MountTableMonitor>,
     pub(super) tasks: Vec<JoinHandle<()>>,
+    /// Given up as the very last step, or by the end of the process.
+    pub(super) run_lock: Option<openboxsync_core::platform::AdvisoryFileLock>,
 }

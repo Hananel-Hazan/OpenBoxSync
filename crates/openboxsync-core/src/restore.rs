@@ -10,7 +10,7 @@ use crate::split_backup::{
 };
 use crate::transfers::{
     compute_file_sha1, compute_file_sha256_streaming, download_file_resumable,
-    parse_rfc3339_to_system_time, DownloadRequest, FastSha1, TransferError,
+    parse_rfc3339_to_system_time, DownloadRequest, FastSha1, ReplacePolicy, TransferError,
     DEFAULT_HASH_BUFFER_BYTES,
 };
 use flate2::read::GzDecoder;
@@ -304,6 +304,7 @@ async fn restore_wrapped_gzip_file(
         expected_sha1: params.compressed_sha1,
         expected_size: Some(params.compressed_size),
         content_modified_at: None,
+        replace: ReplacePolicy::AnyFile,
     };
     if let Some(ref sig) = params.cancel {
         tokio::select! {
@@ -1353,6 +1354,7 @@ pub async fn execute_verified_restore_with_decoder(
                             expected_sha1: sha1.as_deref(),
                             expected_size: Some(spec.size),
                             content_modified_at: content_modified_at.as_deref(),
+                            replace: ReplacePolicy::AnyFile,
                         };
                         match download_file_resumable(&client_c, &store_c, &req).await {
                             Ok(dl) => FileRestoreResult::Downloaded {

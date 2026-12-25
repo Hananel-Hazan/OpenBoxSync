@@ -60,7 +60,10 @@ pub const XATTR_OPENBOXSYNC_STATUS: &str = "user.openboxsync.status";
 pub const XATTR_OPENBOXSYNC_PIN: &str = "user.openboxsync.pin";
 pub const UI_INSTANCE_LOCK_FILENAME: &str = "ui-instance.lock";
 pub const UI_ACTIVATE_FILENAME: &str = "ui-activate.json";
-const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for the answer to a question.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for the end of some work, like comparing a large folder with Box.
+const WORK_TIMEOUT: Duration = Duration::from_secs(600);
 const SOCKET_PING_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Cross-process window focus and lifecycle handoff payload written to `<state_root>/ui-activate.json`.
@@ -128,13 +131,16 @@ pub enum IpcError {
     #[error("daemon closed IPC connection without responding")]
     UnexpectedEof,
 
-    #[error("IPC request timed out")]
+    #[error("OpenBoxSync did not answer in time")]
     Timeout,
+
+    #[error("OpenBoxSync is still working on this and goes on with it in the background")]
+    StillWorking,
 }
 
 impl IpcError {
     pub fn is_timeout(&self) -> bool {
-        matches!(self, Self::Timeout)
+        matches!(self, Self::Timeout | Self::StillWorking)
             || matches!(self, Self::Io(e) if e.kind() == io::ErrorKind::TimedOut)
     }
 
@@ -1202,6 +1208,9 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub warnings: Vec<String>,
     pub recovery_issues: Vec<RecoveryIssue>,
+    /// Folders that wait, mostly for their drive, while the others are synced.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_folders: Vec<RecoveryIssue>,
     #[serde(default)]
     pub circuit_breaker: Option<CircuitBreakerReport>,
     /// All currently safety-paused roots (populated alongside `circuit_breaker` so multi-root
@@ -2444,6 +2453,45 @@ pub enum IpcRequest {
     Quit,
 }
 
+impl IpcRequest {
+    /// Such a request may be dropped at any time. All others are finished even if nobody waits for
+    /// the answer any more.
+    pub fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::Ping
+                | Self::Status
+                | Self::SystemInfo
+                | Self::QueryPathBadges { .. }
+                | Self::GetHydrationStatus
+                | Self::ListConflicts
+                | Self::ListBoxFolder { .. }
+                | Self::ListUnsyncedRemoteFolders { .. }
+                | Self::GetAdoptionJob { .. }
+                | Self::GetBadgesStatus
+                | Self::RecentActivity { .. }
+                | Self::GetIgnoreRules
+                | Self::TestIgnorePath { .. }
+                | Self::AnalyzeNoisyFolders { .. }
+                | Self::GetTransferSettings
+                | Self::GetShareSettings
+                | Self::GetAlertEmailStatus
+                | Self::ListAlertIncidents { .. }
+                | Self::GetBackupReport
+                | Self::ExportConfigSnapshot
+                | Self::QueryActivityHistory { .. }
+        )
+    }
+
+    fn timeout(&self) -> Duration {
+        if self.only_reads() {
+            READ_TIMEOUT
+        } else {
+            WORK_TIMEOUT
+        }
+    }
+}
+
 fn default_alert_incidents_limit() -> usize {
     100
 }
@@ -2612,7 +2660,7 @@ pub struct IpcClient;
 
 impl IpcClient {
     pub async fn send(socket_path: &Path, request: &IpcRequest) -> Result<IpcResponse, IpcError> {
-        Self::send_with_timeout(socket_path, request, DEFAULT_IPC_TIMEOUT).await
+        Self::send_with_timeout(socket_path, request, request.timeout()).await
     }
 
     pub async fn send_with_timeout(
@@ -2646,7 +2694,13 @@ impl IpcClient {
             Ok(resp)
         })
         .await
-        .map_err(|_| IpcError::Timeout)?
+        .map_err(|_| {
+            if request.only_reads() {
+                IpcError::Timeout
+            } else {
+                IpcError::StillWorking
+            }
+        })?
     }
 }
 
@@ -2958,6 +3012,7 @@ mod tests {
             warnings: vec!["[413 File Size Limit] video.mp4: exceeds account limit".to_string()],
             recovery_issues: Vec::new(),
             circuit_breaker: None,
+            waiting_folders: Vec::new(),
             circuit_breakers: Vec::new(),
             move_rejections: Vec::new(),
             update_status: None,

@@ -6,9 +6,8 @@ use super::error_policy::{
     format_forbidden_upload_reason, log_skipped_transient_upload_error, record_upload_rejection,
 };
 use super::folder_ops::resolve_transfer_parent_or_skip_vanished;
-use super::local_moves::rename_with_lock_retry_async;
 use super::namemap_ops::reserved_namemap_conflict_message;
-use super::transfer_download::resolve_small_conflict_transfer;
+use super::own_upload::{keep_both_versions, settle_edit_on_both_sides};
 use super::transfer_ops::{notify_local_write_hook, snapshot_from_upload_outcome};
 use super::transfer_split::{
     execute_upload_version_for_existing_split, run_split_backup_upload_action,
@@ -393,50 +392,14 @@ async fn handle_upload_new_file_conflict_409(
                 };
             }
 
-            let max_size = local.size.max(remote_size);
-            if max_size >= ctx.policy.large_conflict_threshold_bytes {
-                let item = TrackedItem {
-                    box_id: remote_entry.id.clone(),
-                    sync_root_id: ctx.root_id,
-                    parent_box_id: remote_entry
-                        .parent
-                        .as_ref()
-                        .map(|p| p.id.clone())
-                        .or_else(|| Some(parent_id.clone())),
-                    item_type: ItemType::File,
-                    rel_path: rel_path.clone(),
-                    name: remote_entry.name.clone(),
-                    size: remote_size as i64,
-                    sha1: remote_entry.sha1.clone(),
-                    etag: remote_entry.etag.clone(),
-                    remote_modified_at: remote_entry.effective_modified_at().map(str::to_string),
-                    local_mtime_ns: Some(local.mtime_ns),
-                    local_dev: local.dev,
-                    local_ino: local.ino,
-                    sync_state: SyncState::ConflictPendingUser,
-                    last_synced_at: None,
-                    updated_at: format_utc(Utc::now()),
-                    remote_name: None,
-                };
-                ctx.store.upsert_tracked_item(&item)?;
-                return Ok(TransferOutcomeKind::LargeConflictFlagged);
-            }
-
-            let conflict_rel = format_conflict_rel_path(
-                &rel_path,
-                ctx.policy.effective_date(),
-                &ctx.policy.hostname,
-            );
-            let remote_snap = remote_snapshot_from_entry(
+            let mut remote_snap = remote_snapshot_from_entry(
                 &remote_entry,
                 &rel_path,
                 remote_size,
                 remote_entry.sha1.clone(),
             );
-            let uploaded_copy =
-                resolve_small_conflict_transfer(ctx, &rel_path, &conflict_rel, &remote_snap)
-                    .await?;
-            return Ok(TransferOutcomeKind::SmallConflictResolved { uploaded_copy });
+            remote_snap.parent_box_id.get_or_insert(parent_id);
+            return settle_edit_on_both_sides(ctx, &rel_path, &remote_snap).await;
         }
     }
 
@@ -953,11 +916,23 @@ async fn handle_upload_version_forbidden_403(
         Duration::from_millis(800),
     );
     let readonly_path = rel_path_to_local_path(ctx.root_dir, &readonly_rel);
-    if local_path.exists() {
-        if let Some(parent) = readonly_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        rename_with_lock_retry_async(local_path, &readonly_path).await?;
+    let dl = download_file_resumable(
+        ctx.client,
+        ctx.store,
+        &DownloadRequest {
+            sync_root_id: ctx.root_id,
+            box_file_id: &box_id,
+            rel_path: &rel_path,
+            target_path: local_path,
+            expected_etag: remote_entry.etag.as_deref(),
+            expected_sha1: remote_entry.sha1.as_deref(),
+            expected_size: remote_entry.size,
+            content_modified_at: remote_entry.effective_modified_at(),
+            replace: ReplacePolicy::KeepEditAs(readonly_path.clone()),
+        },
+    )
+    .await?;
+    if dl.kept_edit {
         if let Ok(ro_snap) =
             snapshot_single_local_with_inodes(&readonly_path, &readonly_rel, ctx.trust_inodes)
         {
@@ -974,22 +949,6 @@ async fn handle_upload_version_forbidden_403(
             })?;
         }
     }
-
-    let dl = download_file_resumable(
-        ctx.client,
-        ctx.store,
-        &DownloadRequest {
-            sync_root_id: ctx.root_id,
-            box_file_id: &box_id,
-            rel_path: &rel_path,
-            target_path: local_path,
-            expected_etag: remote_entry.etag.as_deref(),
-            expected_sha1: remote_entry.sha1.as_deref(),
-            expected_size: remote_entry.size,
-            content_modified_at: remote_entry.effective_modified_at(),
-        },
-    )
-    .await?;
     notify_local_write_hook(
         ctx.local_write_hook,
         ctx.root_id,
@@ -1023,6 +982,7 @@ async fn handle_upload_version_forbidden_403(
 async fn handle_upload_version_precondition_412(
     ctx: &TransferActionContext<'_>,
     err_ctx: UploadVersionErrorContext<'_>,
+    refused_etag: Option<&str>,
 ) -> Result<TransferOutcomeKind, ReconcileError> {
     let UploadVersionErrorContext {
         box_id,
@@ -1098,42 +1058,16 @@ async fn handle_upload_version_precondition_412(
         };
     }
     let remote_size = remote_entry.size.unwrap_or(0);
-    let max_size = local.size.max(remote_size);
-    if max_size >= ctx.policy.large_conflict_threshold_bytes {
-        let item = TrackedItem {
-            box_id: box_id.clone(),
-            sync_root_id: ctx.root_id,
-            parent_box_id: remote_entry.parent.as_ref().map(|p| p.id.clone()),
-            item_type: ItemType::File,
-            rel_path: rel_path.clone(),
-            name: remote_entry.name.clone(),
-            size: remote_size as i64,
-            sha1: remote_entry.sha1.clone(),
-            etag: remote_entry.etag.clone(),
-            remote_modified_at: remote_entry.effective_modified_at().map(str::to_string),
-            local_mtime_ns: Some(local.mtime_ns),
-            local_dev: local.dev,
-            local_ino: local.ino,
-            sync_state: SyncState::ConflictPendingUser,
-            last_synced_at: None,
-            updated_at: format_utc(Utc::now()),
-            remote_name: None,
-        };
-        ctx.store.upsert_tracked_item(&item)?;
-        Ok(TransferOutcomeKind::LargeConflictFlagged)
-    } else {
-        let conflict_rel =
-            format_conflict_rel_path(&rel_path, ctx.policy.effective_date(), &ctx.policy.hostname);
-        let remote_snap = remote_snapshot_from_entry(
-            &remote_entry,
-            &rel_path,
-            remote_size,
-            remote_entry.sha1.clone(),
-        );
-        let uploaded_copy =
-            resolve_small_conflict_transfer(ctx, &rel_path, &conflict_rel, &remote_snap).await?;
-        Ok(TransferOutcomeKind::SmallConflictResolved { uploaded_copy })
+    let remote_snap = remote_snapshot_from_entry(
+        &remote_entry,
+        &rel_path,
+        remote_size,
+        remote_entry.sha1.clone(),
+    );
+    if remote_entry.etag.as_deref() == refused_etag {
+        return keep_both_versions(ctx, &rel_path, &remote_snap).await;
     }
+    settle_edit_on_both_sides(ctx, &rel_path, &remote_snap).await
 }
 
 pub(super) async fn execute_upload_file_version(
@@ -1474,6 +1408,7 @@ pub(super) async fn execute_upload_file_version(
                     mtime_rfc: mtime_rfc.as_deref(),
                     box_name_override: override_owned.as_deref(),
                 },
+                etag.as_deref(),
             )
             .await
         }

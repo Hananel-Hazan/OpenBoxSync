@@ -43,6 +43,23 @@ pub struct HealthCheckVerdict {
     pub reason: String,
 }
 
+fn describe_waiting_folders(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "{count} folder(s) wait, because their drive is not connected or they are not where they were; the others are synced as usual"
+        )
+    })
+}
+
+fn folders_wait(reason: String) -> HealthCheckVerdict {
+    HealthCheckVerdict {
+        healthy: false,
+        exit_code: HEALTH_EXIT_RECOVERY_NEEDED,
+        status_code: "folders_waiting".to_string(),
+        reason,
+    }
+}
+
 /// Evaluates a live [`DaemonStatus`] into a monitoring [`HealthCheckVerdict`] with distinct
 /// non-zero exit codes for scripts, cron jobs, and `systemd` / Nagios / Prometheus checks.
 pub fn evaluate_daemon_health_check(status: &DaemonStatus) -> HealthCheckVerdict {
@@ -115,6 +132,10 @@ pub fn evaluate_daemon_health_check(status: &DaemonStatus) -> HealthCheckVerdict
                 status.phase.label()
             ),
         };
+    }
+
+    if let Some(reason) = describe_waiting_folders(status.waiting_folders.len()) {
+        return folders_wait(reason);
     }
 
     if status.pending_conflicts > 0 {
@@ -734,6 +755,9 @@ pub struct SystemBackupPublicStatus {
     pub circuit_breaker_limit: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub circuit_breaker_paused_roots: Vec<String>,
+    /// How many folders wait, mostly for their drive, while the others are backed up.
+    #[serde(default)]
+    pub waiting_folders: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -907,6 +931,8 @@ impl SystemBackupPublicStatus {
                 "Safety recovery required ({} issue(s))",
                 status.recovery_issues.len()
             ))
+        } else if let Some(reason) = describe_waiting_folders(status.waiting_folders.len()) {
+            Some(reason)
         } else if status.phase == DaemonPhase::Error {
             Some("Sync error occurred (inspect daemon log or status)".to_string())
         } else if status.paused {
@@ -969,6 +995,7 @@ impl SystemBackupPublicStatus {
             circuit_breaker_deletes,
             circuit_breaker_limit,
             circuit_breaker_paused_roots,
+            waiting_folders: status.waiting_folders.len(),
             pause_reason,
             alert_email_verified: status.alert_email.as_ref().map(|a| a.verified),
             open_alert_incidents: status
@@ -1127,6 +1154,10 @@ pub fn evaluate_public_status_health_check(
         };
     }
 
+    if let Some(reason) = describe_waiting_folders(pub_status.waiting_folders) {
+        return folders_wait(reason);
+    }
+
     if pub_status.pending_conflicts > 0 {
         return HealthCheckVerdict {
             healthy: false,
@@ -1244,6 +1275,7 @@ mod tests {
             warnings: Vec::new(),
             recovery_issues: Vec::new(),
             circuit_breaker: None,
+            waiting_folders: Vec::new(),
             circuit_breakers: Vec::new(),
             move_rejections: Vec::new(),
             update_status: None,
@@ -1349,6 +1381,7 @@ mod tests {
             ],
             recovery_issues: Vec::new(),
             circuit_breaker: None,
+            waiting_folders: Vec::new(),
             circuit_breakers: Vec::new(),
             move_rejections: Vec::new(),
             update_status: None,
@@ -1500,6 +1533,7 @@ mod tests {
             circuit_breaker_deletes: None,
             circuit_breaker_limit: None,
             circuit_breaker_paused_roots: Vec::new(),
+            waiting_folders: 0,
             pause_reason: None,
             alert_email_verified: None,
             open_alert_incidents: 0,
@@ -1532,6 +1566,12 @@ mod tests {
             evaluate_public_status_health_check(&cb_pub, true).exit_code,
             HEALTH_EXIT_RECOVERY_NEEDED
         );
+
+        let mut waiting_pub = base_pub.clone();
+        waiting_pub.waiting_folders = 1;
+        let waiting = evaluate_public_status_health_check(&waiting_pub, true);
+        assert!(!waiting.healthy);
+        assert_eq!(waiting.status_code, "folders_waiting");
 
         let mut conf_pub = base_pub;
         conf_pub.pending_conflicts = 3;

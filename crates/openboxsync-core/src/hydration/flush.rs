@@ -1,11 +1,11 @@
-use crate::box_api::BoxApiError;
+use crate::box_api::{BoxApiError, BoxEntry};
 use crate::db::{
     ActivityLevel, DbError, DirtyStagingFile, DirtyStagingState, ItemType, NewActivityEntry,
     NewDirtyStagingFile, NewRejectedUpload, UploadRejectionReason,
 };
 use crate::reconciler::{
-    format_conflict_filename, format_readonly_copy_filename, CancelSignal, SyncProgressCallback,
-    SyncProgressUpdate,
+    compute_sha1_hex_async, format_conflict_filename, format_readonly_copy_filename, CancelSignal,
+    SyncProgressCallback, SyncProgressUpdate,
 };
 use crate::startup::is_path_inside;
 use crate::transfers::{
@@ -35,6 +35,17 @@ struct DirtyUploadSnapshot {
     start_seq: u64,
 }
 
+/// The Box id of the file that already has the name.
+fn file_in_the_way(upload_res: &Result<UploadOutcome, TransferError>) -> Option<&str> {
+    match upload_res {
+        Err(TransferError::Api(BoxApiError::Conflict { conflicts, .. })) => conflicts
+            .iter()
+            .find(|c| c.item_type == "file" && !c.id.is_empty())
+            .map(|c| c.id.as_str()),
+        _ => None,
+    }
+}
+
 impl HydrationCacheManager {
     /// Uploads a closed dirty staging file to Box (`< 20 MiB` multipart or `>= 20 MiB` `/plan`
     /// chunked delta upload), keeping the staged bytes strictly locked on disk across transient
@@ -49,7 +60,7 @@ impl HydrationCacheManager {
 
         // Snapshot staging row, metadata, and mutation generation atomically under the same
         // `migration_lock -> write_staging_lock` lock order used by all staging writers.
-        let (snapshot, _upload_guard) = {
+        let (mut snapshot, _upload_guard) = {
             let _mig_guard = self.migration_lock.read().await;
             let _stg_guard = self.write_staging_lock.lock().await;
             if self.writer_count(sync_root_id, &norm_rel) > 0 {
@@ -108,26 +119,53 @@ impl HydrationCacheManager {
             )
         };
 
-        let upload_res = upload_file_smart(
-            &self.client,
-            &self.store,
-            &UploadRequest {
-                sync_root_id: snapshot.dirty.sync_root_id,
-                rel_path: &snapshot.dirty.rel_path,
-                parent_folder_id: &snapshot.dirty.parent_box_id,
-                existing_file_id: snapshot.dirty.box_file_id.as_deref(),
-                if_match_etag: snapshot.dirty.base_etag.as_deref(),
-                local_path: &snapshot.stg_path,
-                content_modified_at: snapshot.mtime_rfc.as_deref(),
-            },
-            &self.config.transfer_config,
-        )
-        .await;
+        let mut upload_res = self.send_edit(&mut snapshot).await;
+        if let Err(TransferError::Api(BoxApiError::NotFound(_))) = upload_res {
+            upload_res = match self.find_new_place_for_edit(&mut snapshot).await {
+                Ok(()) => self.send_edit(&mut snapshot).await,
+                Err(err) => Err(err),
+            };
+        }
+        if self.free_name_on_box(&snapshot.dirty, &upload_res).await {
+            upload_res = self.send_edit(&mut snapshot).await;
+        }
+        if let Some(own) = self
+            .own_content_refusing_upload(&snapshot, &upload_res)
+            .await
+        {
+            upload_res = match self.already_uploaded(&snapshot, &own).await {
+                Some(done) => Ok(done),
+                None => {
+                    self.upload_dirty_snapshot(&snapshot, Some(&own.id), own.etag.as_deref())
+                        .await
+                }
+            };
+        }
 
         match upload_res {
             Ok(up) => {
-                self.finalize_uploaded_dirty_row(snapshot, &norm_rel, up)
-                    .await
+                let entry = up.entry.clone();
+                let observer = self.upload_observer(sync_root_id);
+                if let Some(observer) = &observer {
+                    observer.uploaded(&norm_rel, &entry).await;
+                }
+                let parent_box_id = snapshot.dirty.parent_box_id.clone();
+                let outcome = DirtyFlushOutcome::Uploaded {
+                    entry: up.entry.clone(),
+                    used_chunked: up.used_chunked,
+                    parts_reused: up.parts_reused,
+                    parts_uploaded: up.parts_uploaded,
+                };
+                let is_wanted = self
+                    .finalize_uploaded_dirty_row(snapshot, &norm_rel, up)
+                    .await;
+                if matches!(is_wanted, Ok(false)) {
+                    self.withdraw_finished_upload(sync_root_id, &norm_rel, &parent_box_id, &entry)
+                        .await;
+                } else if let Some(observer) = &observer {
+                    observer.upload_settled(&norm_rel, &entry).await;
+                }
+                is_wanted.map(|_| outcome)
             }
             Err(TransferError::Api(BoxApiError::Forbidden { message, .. })) => {
                 self.handle_forbidden_dirty_upload(snapshot, &message).await
@@ -220,12 +258,205 @@ impl HydrationCacheManager {
         }
     }
 
+    /// Tells Box the new name or folder of an edited file, if it does not know it yet.
+    pub async fn send_move_of_edit(
+        &self,
+        edit: &mut DirtyStagingFile,
+    ) -> Result<Option<BoxEntry>, TransferError> {
+        let Some(box_file_id) = edit.box_file_id.clone() else {
+            return Ok(None);
+        };
+        if !self.store.has_unsent_move(edit.id)? {
+            return Ok(None);
+        }
+        let (folder, name) = (&edit.parent_box_id, rel_leaf_name(&edit.rel_path));
+        let moved = self
+            .client
+            .move_or_rename_file(&box_file_id, Some(folder), Some(name), None)
+            .await?;
+        // The move itself made a new version tag. Other content stays a conflict.
+        if moved.sha1.is_some() && moved.sha1 == edit.base_sha1 {
+            edit.base_etag.clone_from(&moved.etag);
+        }
+        self.store.note_move_sent(edit)?;
+        Ok(Some(moved))
+    }
+
+    /// The name of a new file may still belong to a file on Box that was renamed here and whose edit
+    /// is not sent yet. Then that rename is sent first. Returns whether the name is free now.
+    async fn free_name_on_box(
+        &self,
+        new_file: &DirtyStagingFile,
+        upload_res: &Result<UploadOutcome, TransferError>,
+    ) -> bool {
+        let Some(box_file_id) = file_in_the_way(upload_res) else {
+            return false;
+        };
+        let owner = self
+            .store
+            .get_dirty_staging_by_box_id(new_file.sync_root_id, box_file_id);
+        match owner {
+            Ok(Some(mut owner)) if owner.id != new_file.id => {
+                matches!(self.send_move_of_edit(&mut owner).await, Ok(Some(_)))
+            }
+            _ => false,
+        }
+    }
+
+    async fn send_edit(
+        &self,
+        snapshot: &mut DirtyUploadSnapshot,
+    ) -> Result<UploadOutcome, TransferError> {
+        self.send_move_of_edit(&mut snapshot.dirty).await?;
+        self.upload_dirty_snapshot(
+            snapshot,
+            snapshot.dirty.box_file_id.as_deref(),
+            snapshot.dirty.base_etag.as_deref(),
+        )
+        .await
+    }
+
+    /// Box no longer has the edited file, its folder, or both. The edit exists only here, so it
+    /// goes there as a new file, in a new folder if need be.
+    async fn find_new_place_for_edit(
+        &self,
+        snapshot: &mut DirtyUploadSnapshot,
+    ) -> Result<(), TransferError> {
+        let dirty = &mut snapshot.dirty;
+        if let Some(box_file_id) = dirty.box_file_id.as_deref() {
+            match self.client.get_file_info(box_file_id).await {
+                Ok(_) => {}
+                Err(BoxApiError::NotFound(_)) => {
+                    dirty.box_file_id = None;
+                    dirty.base_etag = None;
+                    dirty.base_sha1 = None;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        match self.client.get_folder_info(&dirty.parent_box_id).await {
+            Ok(_) => {}
+            Err(BoxApiError::NotFound(_)) => {
+                let root = self
+                    .store
+                    .get_sync_root(dirty.sync_root_id)?
+                    .ok_or_else(|| BoxApiError::NotFound("folder is no longer synced".into()))?;
+                let parent_rel = dirty.rel_path.rsplit_once('/').map_or("", |(p, _)| p);
+                dirty.parent_box_id = self
+                    .client
+                    .ensure_folder_path(&root.box_folder_id, parent_rel)
+                    .await?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+        tracing::info!(
+            rel_path = %dirty.rel_path,
+            "the edited file or its folder was deleted on Box; sending the edit as a new file"
+        );
+        if !self.store.retarget_edit(dirty)? {
+            // It was the user who deleted or renamed it here, a moment ago.
+            return Err(BoxApiError::NotFound("the file is gone here too".into()).into());
+        }
+        Ok(())
+    }
+
+    async fn upload_dirty_snapshot(
+        &self,
+        snapshot: &DirtyUploadSnapshot,
+        existing_file_id: Option<&str>,
+        if_match_etag: Option<&str>,
+    ) -> Result<UploadOutcome, TransferError> {
+        upload_file_smart(
+            &self.client,
+            &self.store,
+            &UploadRequest {
+                sync_root_id: snapshot.dirty.sync_root_id,
+                rel_path: &snapshot.dirty.rel_path,
+                parent_folder_id: &snapshot.dirty.parent_box_id,
+                existing_file_id,
+                if_match_etag,
+                local_path: &snapshot.stg_path,
+                content_modified_at: snapshot.mtime_rfc.as_deref(),
+            },
+            &self.config.transfer_config,
+        )
+        .await
+    }
+
+    /// When Box refuses an edit because the file there is newer (or already exists), returns that
+    /// file if its content is only this computer's own: an upload that was cut off before it was
+    /// recorded, or the very content the edit started from. `None` means someone else changed it,
+    /// or that Box could not be asked.
+    async fn own_content_refusing_upload(
+        &self,
+        snapshot: &DirtyUploadSnapshot,
+        upload_res: &Result<UploadOutcome, TransferError>,
+    ) -> Option<BoxEntry> {
+        let dirty = &snapshot.dirty;
+        let box_file_id = match upload_res {
+            Err(TransferError::Api(BoxApiError::PreconditionFailed { .. })) => {
+                dirty.box_file_id.as_deref()?
+            }
+            _ => file_in_the_way(upload_res)?,
+        };
+        let owner = self
+            .store
+            .get_dirty_staging_by_box_id(dirty.sync_root_id, box_file_id);
+        if matches!(owner, Ok(Some(owner)) if owner.id != dirty.id) {
+            return None;
+        }
+        let remote = self.client.get_file_info(box_file_id).await.ok()?;
+        let same_place = remote.name == rel_leaf_name(&dirty.rel_path)
+            && remote
+                .parent
+                .as_ref()
+                .is_none_or(|p| p.id == dirty.parent_box_id);
+        let sha1 = remote.sha1.as_deref()?;
+        let own_content = dirty
+            .base_sha1
+            .as_deref()
+            .is_some_and(|base| base.eq_ignore_ascii_case(sha1))
+            || self
+                .store
+                .is_unconfirmed_upload(dirty.sync_root_id, &dirty.rel_path, sha1)
+                .unwrap_or(false);
+        (same_place && own_content).then_some(remote)
+    }
+
+    /// The upload outcome when Box already holds exactly the staged content.
+    async fn already_uploaded(
+        &self,
+        snapshot: &DirtyUploadSnapshot,
+        on_box: &BoxEntry,
+    ) -> Option<UploadOutcome> {
+        let staged_sha1 = compute_sha1_hex_async(&snapshot.stg_path).await.ok()?;
+        on_box
+            .sha1
+            .as_deref()
+            .is_some_and(|sha1| sha1.eq_ignore_ascii_case(&staged_sha1))
+            .then(|| UploadOutcome {
+                entry: on_box.clone(),
+                used_chunked: false,
+                resumed_session: false,
+                total_parts: 0,
+                parts_reused: 0,
+                parts_uploaded: 0,
+                file_sha1_hex: staged_sha1,
+                source_size: snapshot.disk_size,
+                source_mtime_ns: Some(snapshot.disk_mtime_ns),
+                source_dev: None,
+                source_ino: None,
+            })
+    }
+
+    /// Returns `false` when Box now has a new file that the user has renamed or deleted here in the
+    /// meantime.
     async fn finalize_uploaded_dirty_row(
         &self,
         snapshot: DirtyUploadSnapshot,
         norm_rel: &str,
         up: UploadOutcome,
-    ) -> Result<DirtyFlushOutcome, HydrationError> {
+    ) -> Result<bool, HydrationError> {
         let DirtyUploadSnapshot {
             dirty,
             stg_path,
@@ -244,6 +475,7 @@ impl HydrationCacheManager {
         // opens, writes, renames, folder renames, or atomic-save replacements can NEVER
         // have their live staging file unlinked or SQLite dirty row deleted out from under them.
         let mut should_reclaim_space = false;
+        let mut is_wanted = true;
         {
             let _mig_guard = self.migration_lock.read().await;
             let _stg_guard = self.write_staging_lock.lock().await;
@@ -253,7 +485,13 @@ impl HydrationCacheManager {
                 .get_dirty_staging_by_rel_path(dirty.sync_root_id, norm_rel)?;
             let current_by_id = self.store.get_dirty_staging_by_id(dirty.id)?;
 
-            match current_by_rel {
+            // Another file may have the old name by now.
+            let is_renamed = current_by_id.as_ref().is_some_and(|row| {
+                row.rel_path != norm_rel
+                    && row.box_file_id.is_some()
+                    && row.box_file_id == dirty.box_file_id
+            });
+            match current_by_rel.filter(|_| !is_renamed) {
                 Some(cur) if cur.id == dirty.id && cur.staging_path == dirty.staging_path => {
                     let cur_writers = self.writer_count(dirty.sync_root_id, norm_rel);
                     let cur_seq = self.dirty_seq(dirty.sync_root_id, norm_rel);
@@ -443,11 +681,14 @@ impl HydrationCacheManager {
                             // uploading: NEVER unlink `stg_path` if `rebound` still owns it!
                             if rebound.box_file_id.as_deref() == Some(up.entry.id.as_str()) {
                                 self.retarget_dirty_row_to_uploaded(rebound, &up)?;
+                            } else {
+                                is_wanted = !self.is_withdrawn(&dirty)?;
                             }
                             self.remove_staging_path_if_unreferenced(&dirty.staging_path);
                         }
                     } else {
                         // Row was deleted/unlinked while uploading.
+                        is_wanted = !self.is_withdrawn(&dirty)?;
                         self.remove_staging_path_if_unreferenced(&dirty.staging_path);
                     }
                     self.clear_dirty_seq_if_idle(dirty.sync_root_id, norm_rel);
@@ -463,12 +704,16 @@ impl HydrationCacheManager {
             .await;
         }
 
-        Ok(DirtyFlushOutcome::Uploaded {
-            entry: up.entry,
-            used_chunked: up.used_chunked,
-            parts_reused: up.parts_reused,
-            parts_uploaded: up.parts_uploaded,
-        })
+        Ok(is_wanted)
+    }
+
+    fn is_withdrawn(&self, sent: &DirtyStagingFile) -> Result<bool, HydrationError> {
+        Ok(sent.box_file_id.is_none()
+            && self.store.is_withdrawn_upload(
+                sent.sync_root_id,
+                &sent.parent_box_id,
+                &sent.rel_path,
+            )?)
     }
 
     fn retarget_dirty_row_to_uploaded(

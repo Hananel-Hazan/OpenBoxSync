@@ -219,7 +219,22 @@ pub fn describe_recovery_issue(issue: &RecoveryIssue) -> (&'static str, String) 
         RecoveryIssue::SyncRootUnmounted {
             root_id,
             path,
+            other_drive: true,
+            ..
+        } => (
+            "A Different Drive Is Connected",
+            format!(
+                "Sync root #{root_id} at `{}` was backed up from another drive than the one that is \
+                 connected now. Nothing was changed on Box. Connect the old drive again or, if you \
+                 replaced it, relink the folder below to go on with the new one.",
+                path.display()
+            ),
+        ),
+        RecoveryIssue::SyncRootUnmounted {
+            root_id,
+            path,
             expected_mount_point,
+            ..
         } => (
             "Waiting for Drive / Mount",
             format!(

@@ -3,7 +3,7 @@ use super::*;
 use openboxsync_core::auth::oauth2::OAuth2ClientConfig;
 #[cfg(unix)]
 use openboxsync_core::auth::AuthModeConfig;
-use openboxsync_core::auth::BoxCloudPreset;
+use openboxsync_core::auth::{BoxCloudEndpoints, BoxCloudPreset};
 use openboxsync_core::db::StateStore;
 use openboxsync_core::ipc::{
     apply_offline_ignore_mutation, DaemonStatus, DeselectDirtyPolicyDto, IgnoreRuleMutation,
@@ -13,6 +13,7 @@ use openboxsync_core::paths::AppPaths;
 #[cfg(unix)]
 use openboxsync_core::paths::RealUserHome;
 use openboxsync_core::sharing::SharedLinkAccess;
+use std::io::{Read, Write};
 use std::net::TcpListener as StdTcpListener;
 
 #[test]
@@ -197,21 +198,38 @@ if [ "$1" = "login" ] && [ "$2" = "--help" ]; then
   echo "Usage: box login -d --name <name> --no-color"
   exit 0
 fi
+if [ "$1" = "users:get" ]; then
+  echo '{"id":"1","name":"Gov User","login":"gov@example.com"}'
+  exit 0
+fi
+if [ "$1" = "tokens:get" ]; then
+  echo "govclitoken0123456789"
+  exit 0
+fi
 echo "Starting enterprise @box/cli login..."
 xdg-open "https://account.box-gov.com/api/oauth2/authorize?response_type=code&client_id=govcli&state=g1"
-sleep 60
+[ -e "$(dirname "$0")/approved" ] || sleep 60
 "#;
     std::fs::write(&mock_cli, script).unwrap();
+    // The sign-in that works until now.
+    let standard = BoxCloudPreset::Standard;
+    std::fs::create_dir_all(paths.auth_mode_path().parent().unwrap()).unwrap();
+    AuthModeConfig::native(standard, &standard.endpoints())
+        .save(&paths.auth_mode_path())
+        .unwrap();
     #[cfg(unix)]
     std::fs::set_permissions(&mock_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    bridge.start_cli_login_with_options(
-        format!("  \"{}\"  ", mock_cli.display()),
-        BoxCloudPreset::GovCloud,
-        BoxCloudPreset::GovCloud.endpoints(),
-        Duration::from_secs(60),
-        false,
-    );
+    let sign_in = || {
+        bridge.start_cli_login_with_options(
+            format!("  \"{}\"  ", mock_cli.display()),
+            BoxCloudPreset::GovCloud,
+            BoxCloudPreset::GovCloud.endpoints(),
+            Duration::from_secs(60),
+            false,
+        );
+    };
+    sign_in();
 
     let mut saw_line = false;
     let mut saw_url = false;
@@ -252,11 +270,27 @@ sleep 60
         "expected AuthFlowCancelled after cancelling CLI login"
     );
 
-    // Verify persisted auth_mode.json recorded GovCloud preset and trimmed binary path,
+    let saved_mode = || {
+        AuthModeConfig::load(&paths.auth_mode_path())
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        (saved_mode().mode.as_str(), saved_mode().cloud_preset),
+        ("native", standard),
+        "a sign-in that was given up must leave the working one as it is"
+    );
+
+    // Verify a finished sign-in recorded GovCloud preset and trimmed binary path in auth_mode.json,
     // with zero browser profile directories inside .AppImage.home
-    let saved_mode = AuthModeConfig::load(&paths.auth_mode_path())
-        .unwrap()
-        .unwrap();
+    std::fs::write(tmp.path().join("approved"), "").unwrap();
+    let _program = running_program_that_answers(&paths, "signed in");
+    sign_in();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while saved_mode().mode != "cli" && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let saved_mode = saved_mode();
     assert_eq!(saved_mode.mode, "cli");
     assert_eq!(saved_mode.cloud_preset, BoxCloudPreset::GovCloud);
     assert_eq!(
@@ -266,6 +300,61 @@ sleep 60
     assert_eq!(saved_mode.cli_bin, Some(mock_cli));
     assert!(!state_root.join(".mozilla").exists());
     assert!(!state_root.join(".config/google-chrome").exists());
+}
+
+/// Stands in for the running program, so that a finished sign-in is not checked at Box itself.
+fn running_program_that_answers(paths: &AppPaths, answer: &str) -> tokio::runtime::Runtime {
+    use openboxsync_core::platform::{split_ipc_server_stream, IpcServerListener};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    paths.ensure_dirs().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt
+        .block_on(async { IpcServerListener::bind(&paths.socket_path()).await })
+        .unwrap();
+    let mut answer = serde_json::to_vec(&IpcResponse::Error {
+        code: "test".to_string(),
+        message: answer.to_string(),
+    })
+    .unwrap();
+    answer.push(b'\n');
+    rt.spawn(async move {
+        while let Ok(stream) = listener.accept().await {
+            let (r, mut w) = split_ipc_server_stream(stream);
+            let mut line = String::new();
+            let _ = BufReader::new(r).read_line(&mut line).await;
+            let _ = w.write_all(&answer).await;
+            let _ = w.flush().await;
+        }
+    });
+    rt
+}
+
+/// Reads one request (its form body included) and answers it with `json`.
+fn answer_http_once(mut stream: std::net::TcpStream, json: &str) {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut chunk).unwrap();
+        request.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        let complete = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |len| len.trim().parse::<usize>().unwrap());
+            body.len() >= length
+        });
+        if n == 0 || complete {
+            break;
+        }
+    }
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+        json.len()
+    )
+    .unwrap();
 }
 
 #[test]
@@ -305,14 +394,28 @@ fn test_ipc_bridge_native_oauth_port_in_use_diagnostic_and_govcloud_url() {
     assert!(msg.contains("address already in use"));
     assert!(explain_auth_error(&msg, &redirect).is_some());
 
-    // 2. Bind atomic ephemeral port -> GovCloud authorize URL generated and credentials saved trimmed
+    // 2. Port free again -> GovCloud authorize URL generated; the credentials are
+    //    saved trimmed as soon as Box has accepted the sign-in, and not before.
     drop(held);
+    let _program = running_program_that_answers(&paths, "signed in");
+    let token_server = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let token_url = format!("http://{}/token", token_server.local_addr().unwrap());
+    let token_answers = std::thread::spawn(move || {
+        let (stream, _) = token_server.accept().unwrap();
+        answer_http_once(
+            stream,
+            r#"{"access_token":"a","refresh_token":"r","expires_in":3600}"#,
+        );
+    });
     bridge.start_native_oauth_login_with_endpoints(NativeOAuthLoginRequest {
         client_id: " \"gov-cid\" ".to_string(),
         client_secret: " 'gov-csec' ".to_string(),
-        redirect_uri: "http://127.0.0.1:0/callback".to_string(),
+        redirect_uri: redirect,
         preset: BoxCloudPreset::GovCloud,
-        endpoints: BoxCloudPreset::GovCloud.endpoints(),
+        endpoints: BoxCloudEndpoints {
+            token_url,
+            ..BoxCloudPreset::GovCloud.endpoints()
+        },
         timeout: Duration::from_secs(30),
         open_browser: false,
     });
@@ -329,14 +432,54 @@ fn test_ipc_bridge_native_oauth_port_in_use_diagnostic_and_govcloud_url() {
     let url = gen_url.expect("expected GovCloud authorize URL");
     assert!(url.starts_with("https://account.box-gov.com/api/oauth2/authorize?"));
     assert!(url.contains("client_id=gov-cid"));
+    assert!(
+        !paths.oauth_client_path().exists(),
+        "nothing may be replaced before the sign-in has worked"
+    );
+
+    // Box sends the browser back to the address given in the authorize URL.
+    let query = |name: &str| {
+        url.split(['?', '&'])
+            .find_map(|part| part.strip_prefix(&format!("{name}=")))
+            .unwrap()
+            .to_string()
+    };
+    let callback = query("redirect_uri")
+        .replace("%3A", ":")
+        .replace("%2F", "/");
+    let host = callback
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/callback"))
+        .unwrap();
+    let mut browser = std::net::TcpStream::connect(host).unwrap();
+    write!(
+        browser,
+        "GET /callback?code=x&state={} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n",
+        query("state")
+    )
+    .unwrap();
+    let mut outcome = None;
+    let deadline3 = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline3 && outcome.is_none() {
+        if let Some(UiEvent::AuthFlowCompleted(result)) = bridge.try_recv() {
+            outcome = Some(result);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        outcome
+            .expect("expected the sign-in to finish")
+            .unwrap_err()
+            .ends_with("[test] signed in"),
+        "the running program must be told about the new sign-in"
+    );
+    token_answers.join().unwrap();
 
     let saved_oauth = OAuth2ClientConfig::load(&paths.oauth_client_path()).unwrap();
     assert_eq!(saved_oauth.client_id, "gov-cid");
     assert_eq!(saved_oauth.client_secret, "gov-csec");
     assert_eq!(saved_oauth.cloud_preset, BoxCloudPreset::GovCloud);
     assert_eq!(saved_oauth.api_base_url, "https://api.box-gov.com");
-
-    assert!(bridge.cancel_auth_login());
 }
 
 #[test]
@@ -440,6 +583,7 @@ fn test_ipc_bridge_serializes_status_actions_fifo_retries_sync_busy_and_honors_c
                                 warnings: Vec::new(),
                                 recovery_issues: Vec::new(),
                                 circuit_breaker: None,
+                                waiting_folders: Vec::new(),
                                 circuit_breakers: Vec::new(),
                                 move_rejections: Vec::new(),
                                 update_status: None,

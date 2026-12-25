@@ -163,6 +163,7 @@ async fn test_part_coverage_validation_and_boxpart_416_recovery() {
             expected_sha1: Some(&sha1),
             expected_size: Some(payload.len() as u64),
             content_modified_at: None,
+            replace: ReplacePolicy::AnyFile,
         },
     )
     .await
@@ -204,12 +205,80 @@ async fn test_part_coverage_validation_and_boxpart_416_recovery() {
             expected_sha1: Some(&sha1),
             expected_size: Some(payload.len() as u64),
             content_modified_at: None,
+            replace: ReplacePolicy::AnyFile,
         },
     )
     .await
     .unwrap();
     assert_eq!(dl_retry.resumed_from_bytes, 0);
     assert_eq!(fs::read(&target_retry).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn test_part_of_an_earlier_version_is_not_continued_with_the_new_one() {
+    let server = wiremock::MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+    let sync_dir = tmp.path().join("Box");
+    fs::create_dir_all(&sync_dir).unwrap();
+    let root = crate::startup::initialize_sync_root(
+        &store,
+        &crate::startup::MountTable::from_mount_points(["/"]),
+        "0",
+        "Box",
+        crate::db::SyncMode::ActiveTwoWay,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+    let new_version = b"NEW-NEW-NEW-NEW";
+    let sha1 = hex::encode(FastSha1::digest(new_version).as_ref());
+    // Box continues with its present version, which is the announced one.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::header("range", "bytes=7-"))
+        .respond_with(wiremock::ResponseTemplate::new(206).set_body_bytes(&new_version[7..]))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(new_version.as_slice()))
+        .mount(&server)
+        .await;
+    let client = BoxApiClient::new(
+        Arc::new(StaticTransferAuth),
+        crate::box_api::BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 1,
+            base_retry_delay: std::time::Duration::from_millis(5),
+            request_timeout: std::time::Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+
+    for (name, expected_sha1) in [("known.bin", Some(sha1.as_str())), ("unknown.bin", None)] {
+        let target = sync_dir.join(name);
+        fs::write(boxpart_path_for(&target), b"old-old").unwrap();
+        let downloaded = download_file_resumable(
+            &client,
+            &store,
+            &DownloadRequest {
+                sync_root_id: root.id,
+                box_file_id: name,
+                rel_path: name,
+                target_path: &target,
+                expected_etag: Some("e2"),
+                expected_sha1,
+                expected_size: Some(new_version.len() as u64),
+                content_modified_at: None,
+                replace: ReplacePolicy::AnyFile,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(downloaded.resumed_from_bytes, 0, "{name}");
+        assert_eq!(fs::read(&target).unwrap(), new_version, "{name}");
+        assert!(!boxpart_path_for(&target).exists(), "{name}");
+    }
 }
 
 #[test]
@@ -301,6 +370,7 @@ async fn test_download_preserves_remote_content_modified_at_and_matches_disk_mti
             expected_sha1: Some(&sha1),
             expected_size: Some(payload.len() as u64),
             content_modified_at: Some(remote_ts),
+            replace: ReplacePolicy::AnyFile,
         },
     )
     .await

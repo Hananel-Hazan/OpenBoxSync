@@ -1,8 +1,10 @@
 use crate::daemon::*;
+use openboxsync_core::paths::DaemonLaunch;
 
 const DAEMON_SHUTDOWN_TASK_GRACE_TIMEOUT: Duration = Duration::from_secs(15);
 const DAEMON_SHUTDOWN_UNMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_SHUTDOWN_TRAY_TIMEOUT: Duration = Duration::from_secs(2);
+const DAEMON_SHUTDOWN_TOKEN_RENEWAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn await_background_tasks_with_grace(
     mut tasks: Vec<JoinHandle<()>>,
@@ -55,10 +57,10 @@ impl DaemonHandle {
         {
             let mut guard = self
                 .controller
-                .mount_table_override
+                .given_mounts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            *guard = Some(table.clone());
+            *guard = table.clone();
         }
         let _ = self.mount_event_tx.send(table);
     }
@@ -139,13 +141,17 @@ impl DaemonHandle {
             relaunch.relaunch_ui,
             &self.controller.relaunch_extra_cli_args,
         ) {
-            Ok(new_pid) => {
-                // Brief post-start health check: confirm the upgraded binary binds IPC
-                // without crashing immediately. If it exits early or never binds, roll
-                // back automatically to `.prev` and relaunch the known-good binary.
+            Ok(DaemonLaunch::ByServiceManager) => {
+                tracing::info!("the service manager starts the upgraded OpenBoxSync");
+            }
+            Ok(DaemonLaunch::Process(new_pid)) => {
+                // Post-start health check: confirm the upgraded binary binds IPC without crashing.
+                // If it exits early or never binds, roll back automatically to `.prev` and
+                // relaunch the known-good binary. The first start reads the whole new package,
+                // which takes long on a slow or busy disk.
                 let mut healthy = false;
                 #[cfg_attr(not(unix), allow(unused_variables))]
-                for attempt in 0..40u32 {
+                for attempt in 0..600u32 {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     if is_socket_alive(&self.socket_path).await {
                         healthy = true;
@@ -169,9 +175,12 @@ impl DaemonHandle {
                     );
                 } else {
                     needs_rollback = true;
+                    // It must not go on beside the one that is started next.
+                    #[cfg(unix)]
+                    openboxsync_core::platform::ask_process_to_end(new_pid);
                     if failure_reason.is_empty() {
                         failure_reason = format!(
-                            "upgraded daemon (pid {new_pid}) did not answer IPC health check within 4s"
+                            "upgraded daemon (pid {new_pid}) did not answer IPC health check within a minute"
                         );
                     }
                 }
@@ -289,6 +298,14 @@ impl DaemonHandle {
         self.controller
             .persist_upload_write_pacing_state(true)
             .await;
+        if !openboxsync_core::auth::oauth2::wait_for_token_renewal(
+            &self.controller.paths.oauth_tokens_path(),
+            DAEMON_SHUTDOWN_TOKEN_RENEWAL_TIMEOUT,
+        )
+        .await
+        {
+            tracing::warn!("stopping while a Box sign-in renewal is still running");
+        }
         if let Err(err) = self
             .controller
             .store
@@ -297,6 +314,7 @@ impl DaemonHandle {
             tracing::warn!(error = %err, "failed to record clean daemon shutdown state");
         }
         openboxsync_core::platform::IpcServerListener::cleanup_endpoint_file(&self.socket_path);
+        drop(self.run_lock.take());
 
         let pending_relaunch = self
             .controller

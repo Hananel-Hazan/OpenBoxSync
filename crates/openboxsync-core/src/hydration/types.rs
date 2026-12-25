@@ -79,6 +79,17 @@ pub enum HydrationError {
     },
 }
 
+impl HydrationError {
+    /// See [`BoxApiError::is_box_unreachable`].
+    pub fn is_box_unreachable(&self) -> bool {
+        match self {
+            Self::Api(err) => err.is_box_unreachable(),
+            Self::Transfer(err) => err.is_box_unreachable(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HydrationConfig {
     pub block_size_bytes: u64,

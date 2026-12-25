@@ -6,6 +6,8 @@ mod cli_recipe;
 mod cli_report;
 mod cli_share;
 mod cli_split;
+#[cfg(target_os = "linux")]
+mod runtime_exe;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -49,7 +51,11 @@ use openboxsync_core::paths::{
 };
 use openboxsync_core::startup::StartupEnvironment;
 use openboxsync_core::UNOFFICIAL_NOTICE;
-use openboxsync_daemon::daemon::{resolve_ui_binary_path, start_daemon, DaemonConfig};
+use openboxsync_daemon::daemon::{
+    resolve_ui_binary_path, start_daemon, DaemonConfig, DaemonError, DaemonHandle,
+};
+use openboxsync_daemon::ipc_server::IpcServerError;
+use openboxsync_daemon::notifications::{DesktopNotifier, NotificationUrgency, Notifier};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -334,9 +340,12 @@ fn maybe_trim_mimalloc_on_worker_park() {
     });
 }
 
+const LEFTOVER_WORK_TIMEOUT: Duration = Duration::from_secs(3);
+
 fn main() -> Result<()> {
     openboxsync_core::reconciler::register_allocator_trim_hook(trim_mimalloc_heap);
     raise_open_file_limit();
+    end_quietly_without_reader();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(daemon_tokio_worker_threads())
         .max_blocking_threads(16)
@@ -348,7 +357,34 @@ fn main() -> Result<()> {
         .context("failed to build Tokio runtime")?;
     // Heap-allocate the top-level future so Windows' 1 MiB default main-thread stack never
     // carries large async state machines in unoptimized debug builds.
-    rt.block_on(Box::pin(async_main()))
+    run_to_end(rt, Box::pin(async_main()))
+}
+
+/// In `openboxsync activity | head` nobody reads the rest. That is no error to report.
+fn end_quietly_without_reader() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let is_closed_pipe = panic
+            .payload()
+            .downcast_ref::<String>()
+            .is_some_and(|text| {
+                text.starts_with("failed printing to stdout")
+                    && (text.ends_with("(os error 32)") || text.ends_with("(os error 232)"))
+            });
+        if is_closed_pipe && std::thread::current().name() == Some("main") {
+            std::process::exit(0);
+        }
+        report(panic);
+    }));
+}
+
+/// Does not wait long for file or network work that is still going on after the end of `future`.
+/// Reading a huge file, or asking a network that is already down, can take minutes, and the next
+/// start copes with work that was cut off anywhere.
+fn run_to_end<T>(rt: tokio::runtime::Runtime, future: impl std::future::Future<Output = T>) -> T {
+    let result = rt.block_on(future);
+    rt.shutdown_timeout(LEFTOVER_WORK_TIMEOUT);
+    result
 }
 
 async fn async_main() -> Result<()> {
@@ -761,6 +797,8 @@ async fn run_daemon_entrypoint(
     paths
         .ensure_dirs_for_mode(system_mode)
         .map_err(|e| attach_permission_hint(e.into(), paths.root(), system_mode))?;
+    #[cfg(target_os = "linux")]
+    runtime_exe::leave_package_mount(&paths);
     init_daemon_logging_with_format(&paths, true, log_format)
         .map_err(|e| attach_permission_hint(e.into(), paths.root(), system_mode))?;
     let env = StartupEnvironment::from_host(paths.clone())?;
@@ -800,8 +838,9 @@ async fn run_daemon_entrypoint(
     // startup validation so an early stop signal unmounts cleanly and removes `run.sock`.
     let (ext_shutdown_tx, ext_shutdown_rx) = tokio::sync::watch::channel(false);
     let ctrl_socket = paths.socket_path();
+    let termination_signal = termination_signal();
     tokio::spawn(async move {
-        wait_for_termination_signal().await;
+        termination_signal.await;
         tracing::info!(
             socket = %ctrl_socket.display(),
             "received termination signal; shutting down daemon"
@@ -810,12 +849,71 @@ async fn run_daemon_entrypoint(
     });
     cfg.external_shutdown_rx = Some(ext_shutdown_rx);
 
-    let handle = start_daemon(cfg)
-        .await
-        .map_err(|e| attach_permission_hint(e.into(), paths.root(), system_mode))?;
+    let started = if headless_mode {
+        start_daemon(cfg).await
+    } else {
+        start_until_it_works(cfg).await
+    };
+    let is_running_already = matches!(
+        started,
+        Err(DaemonError::IpcServer(IpcServerError::AlreadyRunning(_)))
+    );
+    if is_running_already
+        && should_open_ui_when_already_running(cli, headless_mode, has_graphical_display)
+    {
+        // Two starts at nearly the same time, for example at login and by a click.
+        return exec_ui_helper(&paths, cli).await;
+    }
+    let handle = started.map_err(|e| {
+        tracing::error!(error = %e, "OpenBoxSync could not start");
+        attach_permission_hint(e.into(), paths.root(), system_mode)
+    })?;
     handle.wait().await;
 
     Ok(())
+}
+
+/// A service is started again by the system. On a desktop nobody does that, and nobody would see
+/// the error: the user is told once, and the program goes on trying, because a full disk or a
+/// drive that is not connected yet often solves itself.
+async fn start_until_it_works(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
+    const LONGEST_WAIT: Duration = Duration::from_secs(60);
+    let mut wait = Duration::from_secs(2);
+    let mut was_told = false;
+    loop {
+        let err = match Box::pin(start_daemon(cfg.clone())).await {
+            Err(DaemonError::IpcServer(err @ IpcServerError::AlreadyRunning(_))) => {
+                return Err(err.into())
+            }
+            Err(err) => err,
+            Ok(handle) => return Ok(handle),
+        };
+        tracing::error!(error = %err, "OpenBoxSync could not start; trying again soon");
+        eprintln!("OpenBoxSync could not start; trying again soon: {err}");
+        // Most hiccups at login are over by the second try.
+        if wait > Duration::from_secs(5) && !was_told && cfg.enable_notifications {
+            was_told = true;
+            DesktopNotifier::new()
+                .notify(
+                    "OpenBoxSync Cannot Start",
+                    &format!(
+                        "{err}. Nothing is synced now. It starts by itself once this is solved."
+                    ),
+                    NotificationUrgency::Critical,
+                )
+                .await;
+        }
+        let stop = async {
+            match cfg.external_shutdown_rx.clone() {
+                Some(mut stop) => stop.wait_for(|stop| *stop).await.is_ok(),
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = stop => return Err(err),
+            () = tokio::time::sleep(wait) => wait = (wait * 2).min(LONGEST_WAIT),
+        }
+    }
 }
 
 async fn exec_ui_helper(paths: &AppPaths, cli: &Cli) -> Result<()> {
@@ -913,25 +1011,58 @@ async fn exec_ui_helper(paths: &AppPaths, cli: &Cli) -> Result<()> {
     }
 }
 
-async fn wait_for_termination_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+/// Listens from the moment of the call, not from the first time the future runs.
+#[cfg(unix)]
+fn termination_signal() -> impl std::future::Future<Output = ()> {
+    use tokio::signal::unix::{signal, Signal, SignalKind};
+    async fn received(sig: Option<Signal>) {
+        match sig {
+            Some(mut s) => {
+                s.recv().await;
+            }
+            None => std::future::pending().await,
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+    let sigint = signal(SignalKind::interrupt()).ok();
+    let sigterm = signal(SignalKind::terminate()).ok();
+    // Sent when the terminal or session that started the program closes. A program started
+    // with `nohup` ignores it on purpose and must keep doing so.
+    let sighup = if is_signal_ignored(libc::SIGHUP) {
+        None
+    } else {
+        signal(SignalKind::hangup()).ok()
+    };
+    async move {
+        tokio::select! {
+            _ = received(sigint) => {}
+            _ = received(sigterm) => {}
+            _ = received(sighup) => {}
+        }
+    }
+}
+
+/// Listens from the moment of the call, not from the first time the future runs.
+#[cfg(windows)]
+fn termination_signal() -> impl std::future::Future<Output = ()> {
+    let ctrl_c = tokio::signal::windows::ctrl_c().ok();
+    async move {
+        match ctrl_c {
+            Some(mut c) => {
+                c.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_signal_ignored(signum: libc::c_int) -> bool {
+    // SAFETY: a null new action only queries the current one into `current`, which `sigaction`
+    // fully initializes when it returns 0.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signum, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
     }
 }
 
@@ -943,4 +1074,35 @@ fn init_stderr_tracing() {
         )
         .with_writer(std::io::stderr)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_the_end_does_not_wait_for_work_that_hangs() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let started = std::time::Instant::now();
+        let result = run_to_end(rt, async {
+            tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(60)));
+            7
+        });
+        assert_eq!(result, 7);
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    /// Without a listener these signals end the program at once, here the test itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_stop_signal_is_heard_before_anyone_waits_for_it() {
+        for signum in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let stop = termination_signal();
+            // SAFETY: `raise` only sends a signal, which the line above listens to.
+            unsafe { libc::raise(signum) };
+            tokio::time::timeout(Duration::from_secs(5), stop)
+                .await
+                .expect("the signal was lost");
+        }
+    }
 }

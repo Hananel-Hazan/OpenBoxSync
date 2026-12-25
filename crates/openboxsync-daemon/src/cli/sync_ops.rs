@@ -433,15 +433,15 @@ pub(super) async fn notify_cli_ipc_error(
     if !notify_enabled {
         return;
     }
-    let is_timeout = err
+    let timeout = err
         .chain()
         .find_map(|cause| cause.downcast_ref::<openboxsync_core::ipc::IpcError>())
-        .is_some_and(|ipc_err| ipc_err.is_timeout());
-    if is_timeout {
+        .filter(|ipc_err| ipc_err.is_timeout());
+    if let Some(timeout) = timeout {
         notifier
             .notify(
                 "OpenBoxSync Is Busy",
-                "OpenBoxSync is still finishing another operation. Please try again shortly.",
+                &format!("{timeout}."),
                 NotificationUrgency::Normal,
             )
             .await;
@@ -542,7 +542,7 @@ pub async fn run_sync_command(
     let req = IpcRequest::SyncNow {
         root_id: args.root_id,
     };
-    let resp = match IpcClient::send_with_timeout(&sock, &req, LONG_IPC_TIMEOUT).await {
+    let resp = match IpcClient::send(&sock, &req).await {
         Ok(r) => r,
         Err(err) => {
             let wrapped = anyhow::Error::new(err).context(format!(
@@ -1160,7 +1160,7 @@ pub async fn run_cloud_here_command(paths: &AppPaths, args: CloudHereArgs) -> Re
         .display()
         .to_string();
     let hydrate_in_parent = keep_offline && dto.sync_mode != SyncMode::OnlineOnly;
-    let inc_resp = IpcClient::send_with_timeout(
+    let inc_resp = IpcClient::send(
         &sock,
         &IpcRequest::IncludeSubtree {
             root_id: dto.sync_root_id,
@@ -1168,7 +1168,6 @@ pub async fn run_cloud_here_command(paths: &AppPaths, args: CloudHereArgs) -> Re
             box_item_id: Some(matched.box_id.clone()),
             hydrate: hydrate_in_parent,
         },
-        LONG_IPC_TIMEOUT,
     )
     .await?;
     if let IpcResponse::Error { code, message } = inc_resp {
@@ -1176,17 +1175,16 @@ pub async fn run_cloud_here_command(paths: &AppPaths, args: CloudHereArgs) -> Re
     }
 
     let final_resp = if dto.sync_mode == SyncMode::OnlineOnly && keep_offline {
-        IpcClient::send_with_timeout(
+        IpcClient::send(
             &sock,
             &IpcRequest::SetPathPinned {
                 path: child_local_path.clone(),
                 pinned: true,
             },
-            LONG_IPC_TIMEOUT,
         )
         .await?
     } else if dto.sync_mode != SyncMode::OnlineOnly && !keep_offline {
-        IpcClient::send_with_timeout(
+        IpcClient::send(
             &sock,
             &IpcRequest::UpsertSyncRoot {
                 box_folder_id: matched.box_id.clone(),
@@ -1195,7 +1193,6 @@ pub async fn run_cloud_here_command(paths: &AppPaths, args: CloudHereArgs) -> Re
                 local_path: child_local_path.clone(),
                 local_override_path: None,
             },
-            LONG_IPC_TIMEOUT,
         )
         .await?
     } else {

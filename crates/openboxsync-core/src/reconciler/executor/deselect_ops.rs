@@ -1087,6 +1087,16 @@ impl SyncEngine {
         root: &SyncRoot,
         root_dir: &Path,
     ) -> Result<(), ReconcileError> {
+        // The marker of a backup is not kept on its drive, so it says nothing about the drive.
+        if self
+            .mounts_now()
+            .is_ok_and(|mounts| is_root_mount_missing(root, root_dir, &mounts))
+        {
+            return Err(ReconcileError::RootSafetyFailed {
+                path: root_dir.to_path_buf(),
+                detail: "the drive of this folder is not connected".to_string(),
+            });
+        }
         let state_root = self.store.state_root_dir();
         verify_root_marker_for_sync_root(root, root_dir, state_root.as_deref())
     }

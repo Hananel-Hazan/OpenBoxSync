@@ -1,8 +1,15 @@
-use crate::db::{DirtyStagingFile, ItemType, PinnedItem, StateStore};
+use crate::db::safe_copy::META_RESCUE_UNKNOWN_EDITS;
+use crate::db::{
+    ActivityLevel, DirtyStagingFile, DirtyStagingState, ItemType, NewActivityEntry, PinnedItem,
+    StateStore,
+};
 #[cfg(unix)]
 use crate::paths::apply_file_permissions_with;
 use crate::paths::ensure_dir_0700_with_policy;
-use crate::transfers::{parse_rfc3339_to_system_time, FastSha1};
+use crate::platform::{rename_with_lock_retry, sync_dir};
+use crate::transfers::{
+    format_mtime_ns_rfc3339, metadata_mtime_ns, parse_rfc3339_to_system_time, FastSha1,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -452,6 +459,61 @@ impl HydrationCacheManager {
             .unwrap_or_else(|e| Err(io::Error::other(e.to_string())))
     }
 
+    /// A file whose content may exist nowhere else. Its `name` is unknown if only the lost records
+    /// had it.
+    fn rescue_edit(&self, path: &Path, name: Option<&str>) -> Result<PathBuf, HydrationError> {
+        let dir = self.app_paths.recovered_edits_dir();
+        fs::create_dir_all(&dir)?;
+        let saved = fs::metadata(path)?.modified()?;
+        let saved = chrono::DateTime::<chrono::Local>::from(saved).format("%Y-%m-%d %H-%M-%S");
+        let id = path.file_stem().unwrap_or_default().to_string_lossy();
+        let id: String = id.chars().rev().take(6).collect();
+        let name = name.unwrap_or_default();
+        let to = dir.join(format!("saved {saved} ({id}) {name}").trim_end());
+        tracing::warn!(to = %to.display(), "kept an edit of an online-only file");
+        move_file_durable(path, &to, false)?;
+        Ok(to)
+    }
+
+    /// Scratch files are left over from programs that did not finish saving, or were renamed to a
+    /// name that is never synced.
+    fn clear_scratch_files(&self, scr_dir: &Path) -> Result<(), HydrationError> {
+        for entry in fs::read_dir(scr_dir)? {
+            let path = entry?.path();
+            let note = scratch_origin_note(&path);
+            if note == path {
+                continue;
+            }
+            let Ok(rel_path) = fs::read_to_string(note) else {
+                continue;
+            };
+            if !fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+                continue;
+            }
+            let to = self.rescue_edit(&path, Some(rel_leaf_name(&rel_path)))?;
+            let _ = self.store.log_activity(&NewActivityEntry {
+                level: ActivityLevel::Warn,
+                category: "edit_recovered".to_string(),
+                sync_root_id: None,
+                box_id: None,
+                message: format!(
+                    "'{rel_path}' was being replaced or had a name that is not synced when \
+                     OpenBoxSync ended. Its content is in {}",
+                    to.display()
+                ),
+                rel_path: Some(rel_path),
+                details_json: None,
+            });
+        }
+        for entry in fs::read_dir(scr_dir)? {
+            let path = entry?.path();
+            if path.is_file() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn reconcile_disk_state_on_startup(&self) -> Result<(), HydrationError> {
         let settings = self
             .settings
@@ -553,13 +615,35 @@ impl HydrationCacheManager {
             }
         }
 
-        let locked_staging: HashSet<PathBuf> = self
-            .store
-            .list_all_dirty_staging_files()?
-            .into_iter()
-            .map(|r| normalize_lex(Path::new(&r.staging_path)))
-            .collect();
+        // A file still open for writing when the program was killed never recorded its final size
+        // and time. Its contents are on disk, so bring the record up to date and queue the upload.
+        let mut locked_staging: HashSet<PathBuf> = HashSet::new();
+        for row in self.store.list_all_dirty_staging_files()? {
+            let path = Path::new(&row.staging_path);
+            if let Ok(meta) = fs::metadata(path) {
+                let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(row.local_mtime_ns);
+                if meta.len() as i64 != row.size || mtime_ns != row.local_mtime_ns {
+                    self.store.update_dirty_staging_metadata(
+                        row.id,
+                        meta.len(),
+                        mtime_ns,
+                        format_mtime_ns_rfc3339(mtime_ns).as_deref(),
+                        DirtyStagingState::PendingUpload,
+                    )?;
+                }
+            } else {
+                tracing::warn!(
+                    rel_path = %row.rel_path,
+                    staging_path = %row.staging_path,
+                    "the saved copy of an unsent online-only edit is missing from disk"
+                );
+            }
+            locked_staging.insert(normalize_lex(path));
+        }
 
+        // Usually such a file is on Box already. After the loss of the records nobody can tell.
+        let must_rescue = !self.store.is_initialized()?
+            || self.store.get_meta(META_RESCUE_UNKNOWN_EDITS)?.is_some();
         let stg_dir = staging_subdir(&settings.cache_dir);
         if stg_dir.is_dir() {
             for entry in fs::read_dir(&stg_dir)? {
@@ -567,13 +651,18 @@ impl HydrationCacheManager {
                 let path = entry.path();
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str.contains(".tmp.")
-                    || (path.is_file() && !locked_staging.contains(&normalize_lex(&path)))
-                {
+                if name_str.contains(".tmp.") || name_str.ends_with(".dl.stg") {
                     let _ = fs::remove_file(&path);
+                } else if path.is_file() && !locked_staging.contains(&normalize_lex(&path)) {
+                    if must_rescue && entry.metadata()?.len() > 0 {
+                        self.rescue_edit(&path, None)?;
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
                 }
             }
         }
+        self.store.delete_meta(META_RESCUE_UNKNOWN_EDITS)?;
 
         let pinned_rows = self.store.list_all_pinned_items()?;
         let mut valid_pinned: HashSet<PathBuf> = HashSet::new();
@@ -609,13 +698,7 @@ impl HydrationCacheManager {
 
         let scr_dir = scratch_subdir(&settings.cache_dir);
         if scr_dir.is_dir() {
-            for entry in fs::read_dir(&scr_dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path.is_file() {
-                    let _ = fs::remove_file(&path);
-                }
-            }
+            self.clear_scratch_files(&scr_dir)?;
         }
 
         Ok(())
@@ -761,7 +844,7 @@ impl HydrationCacheManager {
             out.sync_all()?;
             drop(out);
             apply_staging_perms(&tmp_path, strict_perms)?;
-            fs::rename(&tmp_path, &target_c)?;
+            rename_with_lock_retry(&tmp_path, &target_c)?;
             let _ = tmp_guard.take();
             Ok(true)
         })
@@ -784,6 +867,11 @@ pub(super) fn pinned_subdir(cache_dir: &Path) -> PathBuf {
 
 pub(super) fn staging_subdir(cache_dir: &Path) -> PathBuf {
     cache_dir.join("staging")
+}
+
+/// Beside a scratch file: the path in the synced folder whose content it took over.
+pub(super) fn scratch_origin_note(scratch_path: &Path) -> PathBuf {
+    scratch_path.with_extension("origin")
 }
 
 pub(super) fn scratch_subdir(cache_dir: &Path) -> PathBuf {
@@ -1016,8 +1104,7 @@ pub(super) fn copy_file_atomic(
         f.sync_data()?;
         drop(f);
         apply_staging_perms(&tmp_path, strict_perms)?;
-        fs::rename(&tmp_path, target_path)?;
-        Ok(())
+        rename_with_lock_retry(&tmp_path, target_path)
     })();
     if res.is_err() {
         let _ = fs::remove_file(&tmp_path);
@@ -1063,8 +1150,11 @@ pub(super) fn write_cache_file_atomic_with_sync(
         }
         drop(f);
         apply_staging_perms(&tmp_path, strict_perms)?;
-        fs::rename(&tmp_path, target_path)?;
-        Ok(())
+        if sync_data {
+            rename_with_lock_retry(&tmp_path, target_path)
+        } else {
+            fs::rename(&tmp_path, target_path)
+        }
     })();
 
     if res.is_err() {
@@ -1114,6 +1204,46 @@ pub(super) fn move_file_with_fallback(
         }
         Err(err) => Err(err),
     }
+}
+
+/// Gives a file holding unsent user edits a second location: `dst` is durable when this returns and
+/// `src` is left in place, so the database can switch from one to the other without a moment in
+/// which a crash loses the edit. The caller removes `src` afterwards.
+pub(super) fn duplicate_file_durable(src: &Path, dst: &Path, strict_perms: bool) -> io::Result<()> {
+    let dir = dst.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path has no parent directory: {}", dst.display()),
+        )
+    })?;
+    ensure_dir_0700_with_policy(dir, strict_perms)?;
+    let src_file = OpenOptions::new().read(true).write(true).open(src)?;
+    src_file.sync_all()?;
+    if fs::hard_link(src, dst).is_ok() {
+        sync_dir(dir);
+        return Ok(());
+    }
+    let mtime = src_file.metadata()?.modified().ok();
+    drop(src_file);
+    copy_file_atomic(dir, src, dst, strict_perms)?;
+    if let Some(mtime) = mtime {
+        let _ = OpenOptions::new()
+            .write(true)
+            .open(dst)
+            .and_then(|f| f.set_modified(mtime));
+    }
+    Ok(())
+}
+
+/// Moves a file holding unsent user edits: when this returns, its contents and its new name survive
+/// a power cut, so the database may start pointing at `dst`.
+pub(super) fn move_file_durable(src: &Path, dst: &Path, strict_perms: bool) -> io::Result<()> {
+    OpenOptions::new().write(true).open(src)?.sync_all()?;
+    move_file_with_fallback(src, dst, strict_perms)?;
+    if let Some(parent) = dst.parent() {
+        sync_dir(parent);
+    }
+    Ok(())
 }
 
 pub(super) fn read_local_file_slice(path: &Path, offset: u64, dst: &mut [u8]) -> io::Result<usize> {

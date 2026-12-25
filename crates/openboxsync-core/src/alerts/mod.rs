@@ -6,6 +6,7 @@ pub mod config;
 pub mod http;
 pub mod incidents;
 pub mod ops;
+mod records;
 pub mod report;
 pub mod sendmail;
 pub mod smtp;
@@ -38,6 +39,7 @@ pub use self::ops::{
     list_alert_incidents_dto, run_watchdog_email_check, send_alert_verification_codes_in_paths,
     send_test_alert_email_in_paths, verify_alert_email_code_in_paths, AlertOperationError,
 };
+pub use self::records::OwnRecordsWatch;
 pub use self::report::{
     build_backup_status_report, capture_backup_report_baseline, compose_backup_status_report_email,
     dispatch_due_weekly_report, ensure_weekly_report_baseline_seeded, format_bytes_delta,

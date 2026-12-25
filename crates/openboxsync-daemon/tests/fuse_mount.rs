@@ -1,11 +1,17 @@
 #![cfg(target_os = "linux")]
 
+#[path = "../../openboxsync-core/tests/support/live_mock_box.rs"]
+mod live_mock_box;
+
 use async_trait::async_trait;
 use chrono::{NaiveDate, Utc};
+use live_mock_box::{LiveMockBoxResponder, LiveMockBoxState};
 use openboxsync_core::auth::{AuthError, AuthProvider};
 use openboxsync_core::box_api::{BoxApiClient, BoxApiConfig};
 use openboxsync_core::db::{HydrationSettings, StateStore, SyncMode};
-use openboxsync_core::hydration::{HydrationCacheManager, HydrationConfig, RemoteFileSpec};
+use openboxsync_core::hydration::{
+    DirtyFlushOutcome, HydrationCacheManager, HydrationConfig, RemoteFileSpec,
+};
 use openboxsync_core::ipc::{
     DaemonPhase, DeselectDirtyPolicyDto, IpcClient, IpcPayload, IpcRequest, IpcResponse,
 };
@@ -18,7 +24,7 @@ use openboxsync_core::startup::{
 };
 use openboxsync_daemon::daemon::{start_daemon, DaemonConfig};
 use openboxsync_daemon::fuse_mount::{
-    OnlineOnlyMountConfig, VIRTUAL_NOINDEX_FILENAME, XDG_ROBOTS_INDEX_XATTR,
+    OnlineOnlyMountConfig, OnlineOnlyMountHandle, VIRTUAL_NOINDEX_FILENAME, XDG_ROBOTS_INDEX_XATTR,
 };
 use openboxsync_daemon::notifications::{NotificationUrgency, Notifier};
 use serde_json::json;
@@ -34,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -1263,6 +1269,16 @@ async fn test_orphaned_enotconn_fuse_mount_auto_recovery_on_startup() {
         })))
         .mount(&server)
         .await;
+    // Every start asks where the list of changes is now.
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk_size": 0,
+            "next_stream_position": "now_1",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
     Mock::given(method("OPTIONS"))
         .and(path("/2.0/events"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -1320,7 +1336,8 @@ async fn test_orphaned_enotconn_fuse_mount_auto_recovery_on_startup() {
     drop(store);
 
     // 2. Leave a second orphaned `ENOTCONN` mount and boot `start_daemon` directly: it must
-    //    sweep the stale mount, start in `Idle` (zero recovery issues), and mount a fresh FUSE view!
+    //    sweep the stale mount, come to rest without an error or a recovery issue, and mount a
+    //    fresh FUSE view!
     assert!(create_real_orphaned_enotconn_mount(&mount_dir, &paths));
     let env = make_test_env(paths.clone(), real_home, "machine-orphan-1");
     let mut cfg = DaemonConfig::new(paths, env);
@@ -1332,8 +1349,13 @@ async fn test_orphaned_enotconn_fuse_mount_auto_recovery_on_startup() {
     cfg.use_live_mount_table = true;
 
     let daemon = start_daemon(cfg).await.unwrap();
-    let st = daemon.status().await;
-    assert_eq!(st.phase, DaemonPhase::Idle);
+    let mut st = daemon.status().await;
+    let start = std::time::Instant::now();
+    while st.phase == DaemonPhase::Syncing && start.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        st = daemon.status().await;
+    }
+    assert_eq!(st.phase, DaemonPhase::Idle, "{st:?}");
     assert!(st.recovery_issues.is_empty());
     assert!(mount_dir.join("recovered.txt").exists());
 
@@ -2383,4 +2405,270 @@ async fn test_fuse_displaced_open_inode_close_and_rename_data_safety_regressions
 
     daemon.shutdown();
     daemon.wait().await;
+}
+
+/// An online-only folder on a complete mock Box, where nothing is uploaded unless a test asks.
+struct OnlineFolder {
+    dir: PathBuf,
+    root_id: i64,
+    on_box: Arc<Mutex<LiveMockBoxState>>,
+    store: Arc<StateStore>,
+    hydration: Arc<HydrationCacheManager>,
+    handle: OnlineOnlyMountHandle,
+    _cleanup: MountCleanupGuard,
+    _server: MockServer,
+    _tmp: TempDir,
+}
+
+impl OnlineFolder {
+    async fn mount(dir_cache_ttl: Duration) -> Self {
+        let server = MockServer::start().await;
+        let mut state = LiveMockBoxState::new(server.uri(), "3000", 1024 * 1024);
+        state.full_service = true;
+        let on_box = Arc::new(Mutex::new(state));
+        Mock::given(wiremock::matchers::any())
+            .respond_with(LiveMockBoxResponder::new(Arc::clone(&on_box)))
+            .mount(&server)
+            .await;
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("state"));
+        let dir = tmp.path().join("Online");
+        let store = Arc::new(StateStore::open_in_app_paths(&paths).unwrap());
+        let mounts = MountTable::from_proc_mountinfo().unwrap();
+        let mode = SyncMode::OnlineOnly;
+        let root =
+            initialize_sync_root(&store, &mounts, "3000", "Online", mode, &dir, None).unwrap();
+        let api = BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            ..BoxApiConfig::default()
+        };
+        let client = Arc::new(BoxApiClient::new(Arc::new(DummyAuth), api).unwrap());
+        let hydration = HydrationCacheManager::open(
+            paths.clone(),
+            Arc::clone(&store),
+            Arc::clone(&client),
+            HydrationConfig::default(),
+        )
+        .unwrap();
+        let root_id = root.id;
+        let handle = OnlineOnlyMountHandle::mount(
+            root,
+            paths,
+            Arc::clone(&store),
+            client,
+            Arc::clone(&hydration),
+            Arc::new(RecordingNotifier::default()),
+            OnlineOnlyMountConfig {
+                new_file_flush_coalesce: Duration::from_secs(600),
+                dir_cache_ttl,
+                ..OnlineOnlyMountConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        Self {
+            _cleanup: MountCleanupGuard(dir.clone()),
+            dir,
+            root_id,
+            on_box,
+            store,
+            hydration,
+            handle,
+            _server: server,
+            _tmp: tmp,
+        }
+    }
+
+    /// Uses the folder like any other program, without blocking the mount that has to answer.
+    async fn on_file<T: Send + 'static>(
+        &self,
+        name: &str,
+        work: impl FnOnce(PathBuf) -> T + Send + 'static,
+    ) -> T {
+        let file = self.dir.join(name);
+        tokio::task::spawn_blocking(move || work(file))
+            .await
+            .unwrap()
+    }
+
+    async fn save(&self, name: &str, text: &'static str) {
+        self.on_file(name, move |file| fs::write(file, text).unwrap())
+            .await;
+    }
+
+    async fn append(&self, name: &str, text: &'static str) {
+        self.on_file(name, move |file| {
+            let mut file = OpenOptions::new().append(true).open(file).unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+        })
+        .await;
+    }
+
+    async fn read(&self, name: &str) -> (u64, String) {
+        self.on_file(name, |file| {
+            let size = fs::metadata(&file).unwrap().len();
+            (size, fs::read_to_string(&file).unwrap())
+        })
+        .await
+    }
+
+    /// Uploads like the daemon does on its own, which is not started by the mount.
+    async fn upload(&self, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let outcome = self.hydration.flush_dirty_file(self.root_id, name).await;
+            let is_sent = !self.unsent().iter().any(|unsent| unsent == name);
+            match outcome {
+                Ok(DirtyFlushOutcome::Uploaded { .. }) => return,
+                // It is open just now, or the mount itself is uploading what was just closed.
+                Ok(DirtyFlushOutcome::SkippedOpenHandle) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Err(_) if is_sent => return,
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+
+    fn unsent(&self) -> Vec<String> {
+        let rows = self.store.list_dirty_staging_for_root(self.root_id);
+        rows.unwrap().into_iter().map(|row| row.rel_path).collect()
+    }
+
+    async fn upload_what_is_left(&self) {
+        while let Some(name) = self.unsent().first() {
+            self.upload(name).await;
+        }
+    }
+
+    /// Name, version and content of every file on Box.
+    fn files_on_box(&self) -> Vec<(String, u64, String)> {
+        let state = self.on_box.lock().unwrap();
+        let mut files: Vec<_> = state
+            .files
+            .values()
+            .map(|f| {
+                let text = String::from_utf8(f.bytes.to_vec()).unwrap();
+                (f.name.clone(), f.etag, text)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+}
+
+/// The daemon also uploads saves on its own, for example all that piled up while it was offline.
+/// From then on the file is the one on Box, whoever opens it next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_new_file_stays_the_same_file_when_the_daemon_uploads_it() {
+    if !require_or_probe_fuse_for_tests() {
+        return;
+    }
+    let folder = OnlineFolder::mount(Duration::from_secs(60)).await;
+    for name in ["append.txt", "read.txt", "replace.txt", "shorten.txt"] {
+        folder.save(name, "first").await;
+        folder.upload(name).await;
+    }
+
+    assert_eq!(folder.read("read.txt").await, (5, "first".to_string()));
+    folder.append("append.txt", " and second").await;
+    folder.save("replace.txt", "other").await;
+    let shorten = |file| {
+        let file = OpenOptions::new().write(true).open(file).unwrap();
+        file.set_len(3).unwrap();
+    };
+    folder.on_file("shorten.txt", shorten).await;
+
+    folder.upload_what_is_left().await;
+    assert_eq!(
+        folder.files_on_box(),
+        [
+            ("append.txt".to_string(), 2, "first and second".to_string()),
+            ("read.txt".to_string(), 1, "first".to_string()),
+            ("replace.txt".to_string(), 2, "other".to_string()),
+            ("shorten.txt".to_string(), 2, "fir".to_string()),
+        ]
+    );
+    folder.handle.unmount().await.unwrap();
+}
+
+/// A list of the folder that Box made just before an upload arrives just after it. It does not
+/// know the new file, or knows only its previous version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_an_older_folder_listing_does_not_undo_an_upload() {
+    if !require_or_probe_fuse_for_tests() {
+        return;
+    }
+    let list_is_fresh_for = Duration::from_secs(2);
+    let folder = OnlineFolder::mount(list_is_fresh_for).await;
+    folder.save("known.txt", "first").await;
+    folder.upload("known.txt").await;
+    let open_for_append = |file| OpenOptions::new().append(true).open(file).unwrap();
+    let mut known = folder.on_file("known.txt", open_for_append).await;
+    folder.save("new.txt", "first").await;
+    tokio::time::sleep(list_is_fresh_for).await;
+
+    let on_the_way = Duration::from_millis(900);
+    folder.on_box.lock().unwrap().list_folder_delay = on_the_way;
+    let listing = folder.on_file("", |dir| fs::read_dir(dir).unwrap().count());
+    let uploads = async {
+        tokio::time::sleep(on_the_way / 3).await;
+        folder.upload("new.txt").await;
+        // Closing a file that is on Box already makes the mount upload it.
+        let save = move |_| known.write_all(b" and second").unwrap();
+        folder.on_file("known.txt", save).await;
+    };
+    let (listed, ()) = tokio::join!(listing, uploads);
+    folder.on_box.lock().unwrap().list_folder_delay = Duration::ZERO;
+
+    let marker_and_files = 3;
+    assert_eq!(listed, marker_and_files);
+    assert_eq!(folder.read("new.txt").await, (5, "first".to_string()));
+    let known = folder.read("known.txt").await;
+    assert_eq!(known, (16, "first and second".to_string()));
+
+    folder.append("new.txt", " and second").await;
+    folder.append("known.txt", " and third").await;
+    folder.upload_what_is_left().await;
+    let known = "first and second and third".to_string();
+    assert_eq!(
+        folder.files_on_box(),
+        [
+            ("known.txt".to_string(), 3, known),
+            ("new.txt".to_string(), 2, "first and second".to_string()),
+        ]
+    );
+    folder.handle.unmount().await.unwrap();
+}
+
+/// A save can come at any moment of an upload, also while its last steps are being taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_saving_a_new_file_again_while_its_upload_finishes() {
+    if !require_or_probe_fuse_for_tests() {
+        return;
+    }
+    let folder = OnlineFolder::mount(Duration::from_secs(60)).await;
+    let count = 300;
+    for i in 0..count {
+        let name = format!("{i:03}.txt");
+        folder.save(&name, "first").await;
+        let save_again = async {
+            tokio::time::sleep(Duration::from_micros(i % 60 * 100)).await;
+            assert_eq!(folder.read(&name).await, (5, "first".to_string()));
+            folder.append(&name, " and second").await;
+        };
+        tokio::join!(folder.upload(&name), save_again);
+        let all = "first and second".to_string();
+        assert_eq!(folder.read(&name).await, (16, all));
+    }
+    folder.upload_what_is_left().await;
+
+    let on_box = folder.files_on_box();
+    assert_eq!(on_box.len(), count as usize);
+    for (name, _, text) in on_box {
+        assert_eq!(text, "first and second", "{name}");
+    }
+    folder.handle.unmount().await.unwrap();
 }

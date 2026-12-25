@@ -142,7 +142,7 @@ impl From<&DaemonStatus> for TraySnapshot {
         let waiting_mounts = if s.phase == DaemonPhase::WaitingForDrive {
             format_waiting_mount_points(&s.recovery_issues)
         } else {
-            Vec::new()
+            format_waiting_mount_points(&s.waiting_folders)
         };
         let active_operation_label = s.active_operation.as_ref().map(|op| {
             op.detail
@@ -213,6 +213,13 @@ impl TraySnapshot {
 
     pub fn status_line(&self) -> String {
         match self.visual_state() {
+            TrayVisualState::Idle if self.last_error.is_some() => {
+                "Not everything is synced yet; trying again".to_string()
+            }
+            TrayVisualState::Idle if !self.waiting_mounts.is_empty() => format!(
+                "Up to date, but waiting for drive ({})",
+                self.waiting_mounts.join(", ")
+            ),
             TrayVisualState::Idle => {
                 let base = format!(
                     "Up to date ({} active folder{})",
@@ -637,7 +644,9 @@ impl Tray for OpenBoxSyncTray {
             );
         }
 
-        if self.snapshot.phase == DaemonPhase::WaitingForDrive {
+        if !self.snapshot.waiting_mounts.is_empty()
+            || self.snapshot.phase == DaemonPhase::WaitingForDrive
+        {
             items.push(
                 StandardItem {
                     label: "Check Drives Now".to_string(),

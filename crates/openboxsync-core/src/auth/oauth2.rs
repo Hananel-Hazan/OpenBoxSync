@@ -1,10 +1,12 @@
 use crate::auth::{
-    expired_refresh_cooldown, format_loopback_bind_error, post_token_form_with_retry,
-    proactive_refresh_cooldown, AuthError, AuthProvider, BoxCloudEndpoints, BoxCloudPreset,
-    DEFAULT_TOKEN_RETRY_BASE_DELAY, STILL_VALID_FALLBACK_MIN_SECS,
+    expired_refresh_cooldown, format_loopback_bind_error, parse_token_answer,
+    post_token_form_with_retry, proactive_refresh_cooldown, AuthError, AuthProvider,
+    BoxCloudEndpoints, BoxCloudPreset, DEFAULT_TOKEN_RETRY_BASE_DELAY,
+    STILL_VALID_FALLBACK_MIN_SECS,
 };
 use crate::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
-use crate::paths::{read_secret_file, write_secret_file_atomic};
+use crate::paths::{overwrite_secret_file, read_secret_file, write_secret_file_atomic};
+use crate::platform::AdvisoryFileLock;
 use async_trait::async_trait;
 use chrono::Utc;
 use rand::distributions::Alphanumeric;
@@ -13,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -34,6 +36,9 @@ pub const COMPILE_TIME_DEFAULT_CLIENT_SECRET: Option<&str> =
     option_env!("OPENBOXSYNC_DEFAULT_CLIENT_SECRET");
 
 const REFRESH_MARGIN_SECS: i64 = 120;
+/// How long a connection from the browser may stay silent before the next one is looked at.
+const SILENT_BROWSER_CONNECTION: Duration = Duration::from_secs(2);
+
 const MAX_CALLBACK_REQUEST_BYTES: usize = 16 * 1024;
 const DEFAULT_OAUTH2_TOKENS_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -43,17 +48,27 @@ fn oauth2_tokens_lock_path(tokens_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-async fn acquire_oauth2_tokens_lock(
-    tokens_path: &Path,
-) -> Result<crate::platform::AdvisoryFileLock, AuthError> {
+async fn acquire_oauth2_tokens_lock(tokens_path: &Path) -> Result<AdvisoryFileLock, AuthError> {
     let lock_path = oauth2_tokens_lock_path(tokens_path);
     tokio::time::timeout(
         DEFAULT_OAUTH2_TOKENS_LOCK_TIMEOUT,
-        crate::platform::AdvisoryFileLock::acquire_exclusive(&lock_path, None),
+        AdvisoryFileLock::acquire_exclusive(&lock_path, None),
     )
     .await
     .map_err(|_| AuthError::LoginTimedOut(DEFAULT_OAUTH2_TOKENS_LOCK_TIMEOUT.as_secs().max(1)))?
     .map_err(AuthError::Io)
+}
+
+/// Waits up to `timeout` for a token renewal in progress to finish and be saved. Box has already
+/// invalidated the previous refresh token by then, so exiting before the save would leave the user
+/// signed out. Returns `false` if the renewal is still running.
+pub async fn wait_for_token_renewal(tokens_path: &Path, timeout: Duration) -> bool {
+    if !oauth2_tokens_lock_path(tokens_path).exists() {
+        return true;
+    }
+    tokio::time::timeout(timeout, acquire_oauth2_tokens_lock(tokens_path))
+        .await
+        .is_ok()
 }
 
 /// Trims leading/trailing whitespace and removes matching surrounding quotes (`"..."`, `'...'`, `` `...` ``)
@@ -322,6 +337,15 @@ impl StoredOAuth2Tokens {
         write_secret_file_atomic(path, &bytes)?;
         Ok(())
     }
+
+    /// Saves over tokens that Box has just replaced. Those are worth nothing any more, so there
+    /// is nothing to lose when only writing over them is possible.
+    fn save_over_replaced(&self, path: &Path) -> Result<(), AuthError> {
+        self.save(path).or_else(|err| {
+            let bytes = serde_json::to_vec_pretty(self)?;
+            overwrite_secret_file(path, &bytes).map_err(|_| err)
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -339,6 +363,37 @@ struct OAuth2TokenState {
     refresh_cooldown_until: Option<tokio::time::Instant>,
 }
 
+/// A self-contained token endpoint request, so it can run in its own task.
+struct TokenRequest {
+    http: reqwest::Client,
+    token_url: String,
+    retry_base_delay: Duration,
+    form: Vec<(&'static str, String)>,
+}
+
+impl TokenRequest {
+    async fn send(&self) -> Result<StoredOAuth2Tokens, AuthError> {
+        let body = post_token_form_with_retry(
+            &self.http,
+            &self.token_url,
+            "native-oauth2",
+            self.retry_base_delay,
+            || Ok(self.form.clone()),
+            format_oauth_token_error_body,
+        )
+        .await?;
+
+        let parsed: BoxTokenResponse = parse_token_answer(&body)?;
+        Ok(StoredOAuth2Tokens {
+            access_token: parsed.access_token,
+            refresh_token: parsed.refresh_token,
+            expires_in: parsed.expires_in,
+            obtained_at: Utc::now().timestamp(),
+            token_type: parsed.token_type,
+        })
+    }
+}
+
 /// Native Rust Box OAuth 2.0 Authorization Code provider with single-flight rotating refresh.
 pub struct NativeOAuth2Provider {
     config: OAuth2ClientConfig,
@@ -346,6 +401,28 @@ pub struct NativeOAuth2Provider {
     http: reqwest::Client,
     retry_base_delay: Duration,
     state: Arc<Mutex<OAuth2TokenState>>,
+    unsaved: Arc<StdMutex<Option<UnsavedTokens>>>,
+}
+
+/// Tokens that did not get onto the disk, which knows only worthless ones by now.
+struct UnsavedTokens {
+    tokens: StoredOAuth2Tokens,
+    /// The refresh token of the worthless ones.
+    replaced: String,
+    next_try: tokio::time::Instant,
+}
+
+impl UnsavedTokens {
+    const TRY_EVERY: Duration = Duration::from_secs(30);
+
+    fn new(tokens: StoredOAuth2Tokens, replaced: String) -> Self {
+        let next_try = tokio::time::Instant::now() + Self::TRY_EVERY;
+        Self {
+            tokens,
+            replaced,
+            next_try,
+        }
+    }
 }
 
 impl NativeOAuth2Provider {
@@ -367,7 +444,55 @@ impl NativeOAuth2Provider {
                 tokens: initial,
                 refresh_cooldown_until: None,
             })),
+            unsaved: Arc::default(),
         })
+    }
+
+    async fn adopt_new_sign_in(&self, tokens: &StoredOAuth2Tokens) -> Result<(), AuthError> {
+        let mut state = self.state.lock().await;
+        let _file_lock = acquire_oauth2_tokens_lock(&self.tokens_path).await?;
+        tokens.save(&self.tokens_path)?;
+        *self.unsaved.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        state.tokens = Some(tokens.clone());
+        state.refresh_cooldown_until = None;
+        Ok(())
+    }
+
+    /// The newest tokens if they were not on the disk so far, after trying to save them once more.
+    /// Tokens that got there meanwhile are of a newer sign-in and are never written over.
+    fn unsaved_tokens(&self, holds_file_lock: bool) -> Option<StoredOAuth2Tokens> {
+        let mut unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
+        let waiting = unsaved.as_mut()?;
+        let tokens = waiting.tokens.clone();
+        let is_time_to_try = waiting.next_try <= tokio::time::Instant::now();
+        if !is_time_to_try && !holds_file_lock {
+            return Some(tokens);
+        }
+        let lock_path = oauth2_tokens_lock_path(&self.tokens_path);
+        let file_lock = match holds_file_lock {
+            true => None,
+            false => AdvisoryFileLock::try_acquire_exclusive(&lock_path)
+                .ok()
+                .flatten(),
+        };
+        if file_lock.is_none() && !holds_file_lock {
+            return Some(tokens);
+        }
+        let on_disk = StoredOAuth2Tokens::load(&self.tokens_path).ok().flatten();
+        let is_known =
+            |token: &String| *token == waiting.replaced || *token == tokens.refresh_token;
+        if let Some(newer) = on_disk.filter(|on_disk| !is_known(&on_disk.refresh_token)) {
+            *unsaved = None;
+            return Some(newer);
+        }
+        if is_time_to_try {
+            if tokens.save_over_replaced(&self.tokens_path).is_ok() {
+                *unsaved = None;
+            } else {
+                *waiting = UnsavedTokens::new(tokens.clone(), waiting.replaced.clone());
+            }
+        }
+        Some(tokens)
     }
 
     /// Overrides the base retry delay for transient token-endpoint errors (used by tests).
@@ -456,13 +581,7 @@ impl NativeOAuth2Provider {
             ("redirect_uri", self.config.redirect_uri.as_str()),
         ];
         let tokens = self.post_token_form(&token_params).await?;
-        {
-            let mut guard = self.state.lock().await;
-            let _file_lock = acquire_oauth2_tokens_lock(&self.tokens_path).await?;
-            tokens.save(&self.tokens_path)?;
-            guard.tokens = Some(tokens.clone());
-            guard.refresh_cooldown_until = None;
-        }
+        self.adopt_new_sign_in(&tokens).await?;
         Ok(tokens)
     }
 
@@ -563,12 +682,13 @@ impl NativeOAuth2Provider {
                     drop(listener);
                     return Err(AuthError::LoginTimedOut(timeout_secs));
                 }
-                res = stream.read(&mut buf) => res,
+                // Browsers open spare connections and leave them silent; the real answer then
+                // waits in a second one.
+                res = tokio::time::timeout(SILENT_BROWSER_CONNECTION, stream.read(&mut buf)) => res,
             };
-            let n = read_res?;
-            if n == 0 {
+            let Ok(Ok(n @ 1..)) = read_res else {
                 continue;
-            }
+            };
 
             let req_str = String::from_utf8_lossy(&buf[..n]);
             let first_line = req_str.lines().next().unwrap_or_default();
@@ -655,13 +775,7 @@ impl NativeOAuth2Provider {
                 res = self.post_token_form(&token_params) => res?,
             };
 
-            {
-                let mut guard = self.state.lock().await;
-                let _file_lock = acquire_oauth2_tokens_lock(&self.tokens_path).await?;
-                tokens.save(&self.tokens_path)?;
-                guard.tokens = Some(tokens.clone());
-                guard.refresh_cooldown_until = None;
-            }
+            self.adopt_new_sign_in(&tokens).await?;
 
             send_http_html(
                 &mut stream,
@@ -679,26 +793,16 @@ impl NativeOAuth2Provider {
         &self,
         params: &[(&'static str, &str)],
     ) -> Result<StoredOAuth2Tokens, AuthError> {
-        let owned: Vec<(&'static str, String)> =
-            params.iter().map(|(k, v)| (*k, (*v).to_string())).collect();
-        let body = post_token_form_with_retry(
-            &self.http,
-            &self.config.token_url,
-            "native-oauth2",
-            self.retry_base_delay,
-            || Ok(owned.clone()),
-            format_oauth_token_error_body,
-        )
-        .await?;
+        self.token_request(params).send().await
+    }
 
-        let parsed: BoxTokenResponse = serde_json::from_str(&body)?;
-        Ok(StoredOAuth2Tokens {
-            access_token: parsed.access_token,
-            refresh_token: parsed.refresh_token,
-            expires_in: parsed.expires_in,
-            obtained_at: Utc::now().timestamp(),
-            token_type: parsed.token_type,
-        })
+    fn token_request(&self, params: &[(&'static str, &str)]) -> TokenRequest {
+        TokenRequest {
+            http: self.http.clone(),
+            token_url: self.config.token_url.clone(),
+            retry_base_delay: self.retry_base_delay,
+            form: params.iter().map(|(k, v)| (*k, (*v).to_string())).collect(),
+        }
     }
 
     /// Performs token refresh while holding both the single-flight `state` mutex and a
@@ -709,11 +813,13 @@ impl NativeOAuth2Provider {
         state: &mut OAuth2TokenState,
         failed_token: Option<&str>,
     ) -> Result<String, AuthError> {
-        let _file_lock = acquire_oauth2_tokens_lock(&self.tokens_path).await?;
+        let file_lock = acquire_oauth2_tokens_lock(&self.tokens_path).await?;
 
         // Re-read tokens from disk under the cross-process lock: a peer process may have
         // already rotated the single-use refresh token while we were waiting.
-        if let Some(disk_tokens) = StoredOAuth2Tokens::load(&self.tokens_path)? {
+        if let Some(newest) = self.unsaved_tokens(true) {
+            state.tokens = Some(newest);
+        } else if let Some(disk_tokens) = StoredOAuth2Tokens::load(&self.tokens_path)? {
             let rotated_on_disk = state.tokens.as_ref().is_none_or(|cur| {
                 cur.refresh_token != disk_tokens.refresh_token
                     || cur.access_token != disk_tokens.access_token
@@ -745,16 +851,46 @@ impl NativeOAuth2Provider {
             .refresh_token
             .clone();
 
-        let updated = self
-            .post_token_form(&[
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh_token.as_str()),
-                ("client_id", self.config.client_id.as_str()),
-                ("client_secret", self.config.client_secret.as_str()),
-            ])
-            .await?;
+        // Box invalidates the old refresh token when it answers, so the new one must reach the disk
+        // even if whoever asked for it is cancelled meanwhile (timeout, pause, shutdown). The task
+        // holds the file lock until then: other callers and `wait_for_token_renewal` wait for it.
+        let request = self.token_request(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token.as_str()),
+            ("client_id", self.config.client_id.as_str()),
+            ("client_secret", self.config.client_secret.as_str()),
+        ]);
+        let tokens_path = self.tokens_path.clone();
+        let unsaved = Arc::clone(&self.unsaved);
+        let on_disk = {
+            let unsaved = unsaved.lock().unwrap_or_else(|e| e.into_inner());
+            unsaved.as_ref().map(|waiting| waiting.replaced.clone())
+        };
+        let replaced = on_disk.unwrap_or(refresh_token);
+        let updated = tokio::spawn(async move {
+            let _file_lock = file_lock;
+            let answer = request.send().await;
+            let still_unsaved = match &answer {
+                Ok(updated) => match updated.save_over_replaced(&tokens_path) {
+                    Ok(()) => None,
+                    Err(err) => {
+                        tracing::error!(
+                            error = %err,
+                            "could not save the renewed Box sign-in; keeping it in memory and trying again"
+                        );
+                        Some(UnsavedTokens::new(updated.clone(), replaced))
+                    }
+                },
+                Err(err) if err.is_transient() => return answer,
+                // Worthless too. The user can have signed in again meanwhile.
+                Err(_) => None,
+            };
+            *unsaved.lock().unwrap_or_else(|e| e.into_inner()) = still_unsaved;
+            answer
+        })
+        .await
+        .map_err(|e| AuthError::Http(format!("token renewal interrupted: {e}")))??;
 
-        updated.save(&self.tokens_path)?;
         let access = updated.access_token.clone();
         state.tokens = Some(updated);
         state.refresh_cooldown_until = None;
@@ -770,7 +906,9 @@ impl AuthProvider for NativeOAuth2Provider {
 
     async fn access_token(&self) -> Result<String, AuthError> {
         let mut guard = self.state.lock().await;
-        if guard.tokens.is_none() {
+        if let Some(newest) = self.unsaved_tokens(false) {
+            guard.tokens = Some(newest);
+        } else if guard.tokens.is_none() {
             guard.tokens = StoredOAuth2Tokens::load(&self.tokens_path)?;
         }
 
@@ -1199,6 +1337,8 @@ mod tests {
                 .await
         });
 
+        // A spare connection the browser opened first and never uses.
+        let _silent = tokio::net::TcpStream::connect(addr).await.unwrap();
         let client = reqwest::Client::new();
         let cb_url = format!("http://{addr}/callback?code=auth-code-42&state=expected-state");
         let resp = client.get(&cb_url).send().await.unwrap();
@@ -1668,5 +1808,187 @@ mod tests {
             2,
             "second peer process must adopt rotated token on disk after 401 without re-spending refresh token"
         );
+    }
+
+    /// Box invalidates the old refresh token when it answers. If the new one is not saved because
+    /// whoever asked for it gave up waiting, the user has to sign in again.
+    #[tokio::test]
+    async fn test_oauth2_renewal_is_saved_even_when_its_caller_gives_up() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(400))
+                    .set_body_json(serde_json::json!({
+                        "access_token": "new-access",
+                        "refresh_token": "new-refresh",
+                        "expires_in": 3600,
+                        "token_type": "bearer"
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tmp = TempDir::new().unwrap();
+        let tokens_path = tmp.path().join("oauth2_tokens.json");
+        assert!(
+            wait_for_token_renewal(&tokens_path, Duration::from_millis(10)).await,
+            "nothing to wait for"
+        );
+        StoredOAuth2Tokens {
+            access_token: "stale".to_string(),
+            refresh_token: "single-use".to_string(),
+            expires_in: 3600,
+            obtained_at: Utc::now().timestamp() - 5000,
+            token_type: "bearer".to_string(),
+        }
+        .save(&tokens_path)
+        .unwrap();
+        let provider =
+            NativeOAuth2Provider::new(test_config(&server), tokens_path.clone()).unwrap();
+
+        let gave_up =
+            tokio::time::timeout(Duration::from_millis(150), provider.access_token()).await;
+        assert!(gave_up.is_err());
+        assert!(!wait_for_token_renewal(&tokens_path, Duration::from_millis(20)).await);
+        assert!(wait_for_token_renewal(&tokens_path, Duration::from_secs(10)).await);
+        let saved = StoredOAuth2Tokens::load(&tokens_path).unwrap().unwrap();
+        assert_eq!(saved.refresh_token, "new-refresh");
+        assert_eq!(provider.access_token().await.unwrap(), "new-access");
+    }
+
+    fn expired_tokens(refresh_token: &str) -> StoredOAuth2Tokens {
+        StoredOAuth2Tokens {
+            access_token: "stale".to_string(),
+            refresh_token: refresh_token.to_string(),
+            expires_in: 3600,
+            obtained_at: Utc::now().timestamp() - 7200,
+            token_type: "bearer".to_string(),
+        }
+    }
+
+    /// Box accepts each refresh token once, so losing the answer means signing in again.
+    #[tokio::test]
+    async fn test_a_renewed_sign_in_that_cannot_be_saved_is_kept_and_saved_later() {
+        let tmp = TempDir::new().unwrap();
+        let tokens_path = tmp.path().join("tokens.json");
+        expired_tokens("refresh-0").save(&tokens_path).unwrap();
+        let server = MockServer::start().await;
+        let (blocked, renewals) = (tokens_path.clone(), std::sync::atomic::AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                let n = renewals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = String::from_utf8_lossy(&request.body);
+                assert!(
+                    body.contains(&format!("refresh_token=refresh-{n}")),
+                    "{body}"
+                );
+                if n == 0 {
+                    // No file can be put here now.
+                    std::fs::remove_file(&blocked).unwrap();
+                    std::fs::create_dir(&blocked).unwrap();
+                }
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": format!("access-{}", n + 1),
+                    "refresh_token": format!("refresh-{}", n + 1),
+                    "expires_in": 3600,
+                }))
+            })
+            .mount(&server)
+            .await;
+        let provider = NativeOAuth2Provider::new(test_config(&server), tokens_path.clone())
+            .unwrap()
+            .with_retry_base_delay(Duration::from_millis(5));
+        assert_eq!(provider.access_token().await.unwrap(), "access-1");
+        assert_eq!(provider.access_token().await.unwrap(), "access-1");
+        assert_eq!(provider.force_refresh().await.unwrap(), "access-2");
+
+        std::fs::remove_dir(&tokens_path).unwrap();
+        assert_eq!(provider.force_refresh().await.unwrap(), "access-3");
+        let saved = StoredOAuth2Tokens::load(&tokens_path).unwrap().unwrap();
+        assert_eq!(saved.refresh_token, "refresh-3");
+        assert!(provider.unsaved_tokens(false).is_none());
+    }
+
+    /// The disk was full at a renewal, and meanwhile the user signed in with another account.
+    #[tokio::test]
+    async fn test_an_unsaved_renewal_does_not_replace_a_newer_sign_in() {
+        let tmp = TempDir::new().unwrap();
+        let tokens_path = tmp.path().join("tokens.json");
+        expired_tokens("refresh-0").save(&tokens_path).unwrap();
+        let server = MockServer::start().await;
+        let blocked = tokens_path.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                std::fs::remove_file(&blocked).unwrap();
+                std::fs::create_dir(&blocked).unwrap();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "access-1",
+                    "refresh_token": "refresh-1",
+                    "expires_in": 3600,
+                }))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = NativeOAuth2Provider::new(test_config(&server), tokens_path.clone())
+            .unwrap()
+            .with_retry_base_delay(Duration::from_millis(5));
+        assert_eq!(provider.access_token().await.unwrap(), "access-1");
+
+        std::fs::remove_dir(&tokens_path).unwrap();
+        let newer = StoredOAuth2Tokens {
+            access_token: "newer".to_string(),
+            obtained_at: Utc::now().timestamp(),
+            ..expired_tokens("newer-refresh")
+        };
+        newer.save(&tokens_path).unwrap();
+        provider.unsaved.lock().unwrap().as_mut().unwrap().next_try = tokio::time::Instant::now();
+        assert_eq!(provider.access_token().await.unwrap(), "newer");
+        let saved = StoredOAuth2Tokens::load(&tokens_path).unwrap().unwrap();
+        assert_eq!(saved.refresh_token, "newer-refresh");
+        assert_eq!(provider.access_token().await.unwrap(), "newer");
+    }
+
+    #[test]
+    fn test_writing_over_a_secret_file_leaves_nothing_of_the_old_content() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("tokens.json");
+        assert!(overwrite_secret_file(&path, b"no such file").is_err());
+        write_secret_file_atomic(&path, b"a long old secret").unwrap();
+        for text in ["short", "a much longer secret than before"] {
+            overwrite_secret_file(&path, text.as_bytes()).unwrap();
+            assert_eq!(read_secret_file(&path).unwrap(), text.as_bytes());
+        }
+    }
+
+    /// The page of a hotel network or a company gateway is not a refusal by Box.
+    #[tokio::test]
+    async fn test_only_box_can_refuse_the_sign_in() {
+        let page = "<html>Please accept the terms of use</html>";
+        let refusal = r#"{"error":"access_denied","error_description":"no longer allowed"}"#;
+        for (status, body, refused) in [
+            (200, page, false),
+            (403, page, false),
+            (407, page, false),
+            (511, page, false),
+            (403, refusal, true),
+            (400, r#"{"error":"invalid_grant"}"#, true),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let tokens_path = tmp.path().join("tokens.json");
+            expired_tokens("refresh").save(&tokens_path).unwrap();
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .mount(&server)
+                .await;
+            let provider = NativeOAuth2Provider::new(test_config(&server), tokens_path)
+                .unwrap()
+                .with_retry_base_delay(Duration::from_millis(1));
+            let err = provider.access_token().await.unwrap_err();
+            assert_eq!(!err.is_transient(), refused, "{status}: {err}");
+        }
     }
 }

@@ -1,5 +1,9 @@
 use openboxsync_core::ipc::{read_line_capped, IpcRequest, IpcResponse};
-use openboxsync_core::platform::{split_ipc_server_stream, IpcServerListener, IpcServerStream};
+use openboxsync_core::paths::AppPaths;
+use openboxsync_core::platform::{
+    is_process_pid_alive, probe_ipc_endpoint_alive, split_ipc_server_stream, AdvisoryFileLock,
+    IpcServerListener, IpcServerStream,
+};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,23 +19,88 @@ const MAX_CONCURRENT_IPC_CONNECTIONS: usize = 128;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const IPC_ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const IPC_ACCEPT_WARN_INTERVAL: Duration = Duration::from_secs(5);
+const IPC_PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longer than all the time limits of a shutdown together.
+const LONGEST_SHUTDOWN: Duration = Duration::from_secs(60);
+const IPC_BIND_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Error)]
 pub enum IpcServerError {
     #[error("another OpenBoxSync daemon is already listening on {0}")]
     AlreadyRunning(PathBuf),
 
+    #[error("the previous run of OpenBoxSync has not ended yet")]
+    PreviousRunNotEnded,
+
     #[error("IPC socket I/O error: {0}")]
     Io(#[from] io::Error),
 }
 
-pub async fn bind_ipc_listener(socket_path: &Path) -> Result<IpcServerListener, IpcServerError> {
-    match IpcServerListener::bind(socket_path).await {
-        Ok(listener) => Ok(listener),
-        Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
-            Err(IpcServerError::AlreadyRunning(socket_path.to_path_buf()))
+/// Of all the programs that use the same state folder, only the one with the returned lock may touch
+/// the records, the mounts and the socket. The socket alone does not tell: a program that is about
+/// to end closes it first, and still has edits to send and mounts to take down. Returns `None` on a
+/// disk that has no locks, where the socket has to do.
+pub async fn become_the_only_run(
+    paths: &AppPaths,
+) -> Result<Option<AdvisoryFileLock>, IpcServerError> {
+    let lock_path = paths.run_lock_path();
+    let start = Instant::now();
+    loop {
+        match AdvisoryFileLock::try_acquire_exclusive(&lock_path) {
+            Ok(Some(lock)) => {
+                // Tells a later start whether this run was killed.
+                let _ = std::fs::write(&lock_path, std::process::id().to_string());
+                return Ok(Some(lock));
+            }
+            Ok(None) => {}
+            Err(err) if has_no_locks(&err) => {
+                tracing::warn!(error = %err, "the disk of the state folder has no file locks");
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
         }
-        Err(err) => Err(IpcServerError::Io(err)),
+        let holder = std::fs::read_to_string(&lock_path).ok();
+        let holder = holder.and_then(|pid| pid.trim().parse().ok());
+        if holder.is_some_and(|pid| !is_process_pid_alive(pid)) {
+            #[cfg(target_os = "linux")]
+            openboxsync_core::startup::release_online_folders_of_killed_run(paths);
+        }
+        let socket_path = paths.socket_path();
+        if start.elapsed() >= IPC_PREDECESSOR_EXIT_TIMEOUT
+            && probe_ipc_endpoint_alive(&socket_path, Duration::from_millis(250)).await
+        {
+            return Err(IpcServerError::AlreadyRunning(socket_path));
+        }
+        if start.elapsed() >= LONGEST_SHUTDOWN {
+            return Err(IpcServerError::PreviousRunNotEnded);
+        }
+        tokio::time::sleep(IPC_BIND_RETRY_INTERVAL).await;
+    }
+}
+
+fn has_no_locks(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ENOLCK) {
+        return true;
+    }
+    err.kind() == io::ErrorKind::Unsupported
+}
+
+/// A daemon that was just killed or is about to stop holds its socket for a moment longer. The next
+/// one waits for that moment instead of giving up.
+pub async fn bind_ipc_listener(socket_path: &Path) -> Result<IpcServerListener, IpcServerError> {
+    let deadline = Instant::now() + IPC_PREDECESSOR_EXIT_TIMEOUT;
+    loop {
+        match IpcServerListener::bind(socket_path).await {
+            Ok(listener) => return Ok(listener),
+            Err(err) if err.kind() != io::ErrorKind::AddrInUse => {
+                return Err(IpcServerError::Io(err));
+            }
+            Err(_) if Instant::now() >= deadline => {
+                return Err(IpcServerError::AlreadyRunning(socket_path.to_path_buf()));
+            }
+            Err(_) => tokio::time::sleep(IPC_BIND_RETRY_INTERVAL).await,
+        }
     }
 }
 
@@ -159,7 +228,7 @@ where
 
     let response = match serde_json::from_slice::<IpcRequest>(&req_buf) {
         Ok(req) => {
-            if is_cancel_safe_read_only_request(&req) {
+            if req.only_reads() {
                 // Poll disconnect & shutdown FIRST (`biased`) so clients that already dropped
                 // right after writing their request never invoke `handler(req)` or spawn
                 // background SQLite/filesystem work.
@@ -192,33 +261,6 @@ where
     }
 }
 
-fn is_cancel_safe_read_only_request(req: &IpcRequest) -> bool {
-    matches!(
-        req,
-        IpcRequest::Ping
-            | IpcRequest::Status
-            | IpcRequest::SystemInfo
-            | IpcRequest::QueryPathBadges { .. }
-            | IpcRequest::GetHydrationStatus
-            | IpcRequest::ListConflicts
-            | IpcRequest::ListBoxFolder { .. }
-            | IpcRequest::ListUnsyncedRemoteFolders { .. }
-            | IpcRequest::GetAdoptionJob { .. }
-            | IpcRequest::GetBadgesStatus
-            | IpcRequest::RecentActivity { .. }
-            | IpcRequest::GetIgnoreRules
-            | IpcRequest::TestIgnorePath { .. }
-            | IpcRequest::AnalyzeNoisyFolders { .. }
-            | IpcRequest::GetTransferSettings
-            | IpcRequest::GetShareSettings
-            | IpcRequest::GetAlertEmailStatus
-            | IpcRequest::ListAlertIncidents { .. }
-            | IpcRequest::GetBackupReport
-            | IpcRequest::ExportConfigSnapshot
-            | IpcRequest::QueryActivityHistory { .. }
-    )
-}
-
 async fn wait_for_client_disconnect<R: AsyncBufReadExt + Unpin>(reader: &mut R) {
     loop {
         match reader.fill_buf().await {
@@ -239,4 +281,24 @@ async fn write_response<W: AsyncWriteExt + Unpin>(
     bytes.push(b'\n');
     writer.write_all(&bytes).await?;
     writer.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_a_start_waits_for_the_previous_daemon_to_be_gone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let socket = tmp.path().join("run.sock");
+        let previous = bind_ipc_listener(&socket).await.unwrap();
+        let next = tokio::spawn({
+            let socket = socket.clone();
+            async move { bind_ipc_listener(&socket).await }
+        });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!next.is_finished());
+        drop(previous);
+        assert!(next.await.unwrap().is_ok());
+    }
 }

@@ -1,10 +1,10 @@
 use super::step3b_verify::ParentListingFetchRequest;
 use super::{
-    coalesce_rel_prefixes, is_equal_or_under_any_prefix, normalize_local_rel_path,
-    reconcile_three_way_with_inode_policy, CircuitBreakerTripInput, ThreeWayBlockingRequest,
+    coalesce_rel_prefixes, normalize_local_rel_path, reconcile_three_way_with_inode_policy,
+    CircuitBreakerTripInput, ThreeWayBlockingRequest,
 };
 use crate::reconciler::backup_chunked::{BackupChunkedRunRequest, BackupScanCheckpoint};
-use crate::reconciler::executor::{ExecutePlanRequest, FolderMapScope};
+use crate::reconciler::executor::{leave_out_unreadable, ExecutePlanRequest, FolderMapScope};
 use crate::reconciler::local_diff_shared::{
     compute_local_vs_baseline_diff, keep_deleted_on_box_for_root, LocalBaselineDiffOptions,
     LocalDiffRemoteProbeOutcome, LocalDiffRemoteProbeRequest,
@@ -65,10 +65,34 @@ impl SyncEngine {
         if root.sync_mode == SyncMode::OnlineOnly {
             return Ok(SyncRunReport::empty_completed());
         }
+        self.store.retry_blocked_changes_of(root.id)?;
+        let started_at = format_utc(Utc::now());
+        let report = self
+            .compare_with_box_and_sync(root, scan_local, cancel, progress)
+            .await?;
+        if matches!(report, SyncRunReport::Completed { .. }) {
+            self.store.forget_solved_blocked_changes(root.id)?;
+            if scan_local {
+                self.store
+                    .forget_solved_skipped_paths(root.id, &[], &started_at)?;
+            }
+        }
+        Ok(report)
+    }
+
+    async fn compare_with_box_and_sync(
+        &self,
+        root: &SyncRoot,
+        scan_local: bool,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<SyncRunReport, ReconcileError> {
         check_cancelled(cancel)?;
         let root_dir = effective_sync_root_path(root).to_path_buf();
         self.verify_sync_root_marker(root, &root_dir)?;
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
+        self.settle_unfinished_work(root, &root_dir, trust_inodes, cancel)
+            .await?;
 
         // Untrack any baseline items newly matched by ignore rules / `.boxignore` BEFORE 3-way
         // reconciliation so `LowFreqClone` (`scan_local == false`) never emits `DeleteLocal` on
@@ -201,10 +225,6 @@ impl SyncEngine {
             baseline = returned_baseline;
             if !scan_out.unreadable_prefixes.is_empty() {
                 log_unreadable_scan_prefixes(&self.store, root.id, &scan_out.unreadable_prefixes);
-            } else {
-                let _ = self
-                    .store
-                    .clear_unreadable_scan_dirs_for_root(root.id, Utc::now());
             }
             let existing_rejected = self.store.list_rejected_uploads_for_root(root.id)?;
             let skipped = self.sync_scan_warnings(
@@ -223,7 +243,7 @@ impl SyncEngine {
         };
         check_cancelled(cancel)?;
 
-        let remote =
+        let mut remote =
             if root.sync_mode == SyncMode::BackupUploadOnly && !name_cfg.is_zero_overhead_skip() {
                 let base_by_id: HashMap<&str, &TrackedItem> =
                     baseline.iter().map(|b| (b.box_id.as_str(), b)).collect();
@@ -246,15 +266,13 @@ impl SyncEngine {
                 remote
             };
 
-        let remote = if unreadable_prefixes.is_empty() {
-            remote
-        } else {
-            baseline.retain(|b| !is_equal_or_under_any_prefix(&b.rel_path, &unreadable_prefixes));
-            remote
-                .into_iter()
-                .filter(|r| !is_equal_or_under_any_prefix(&r.rel_path, &unreadable_prefixes))
-                .collect()
-        };
+        leave_out_unreadable(
+            &self.store,
+            root.id,
+            &mut baseline,
+            &mut remote,
+            &unreadable_prefixes,
+        )?;
 
         let remote = if keep_deleted_on_box_for_root(&self.store, root) {
             if let Some(ref local_entries) = local {
@@ -302,7 +320,7 @@ impl SyncEngine {
                 topmost_missing_prefixes,
                 folder_summaries,
                 sample_paths,
-            } => Ok(self.record_circuit_breaker_trip(CircuitBreakerTripInput {
+            } => self.record_circuit_breaker_trip(CircuitBreakerTripInput {
                 root,
                 detected_file_deletes,
                 already_deleted_before_trip: 0,
@@ -311,7 +329,7 @@ impl SyncEngine {
                 topmost_missing_prefixes,
                 folder_summaries,
                 sample_paths,
-            })),
+            }),
             ReconcileOutcome::Planned { actions } => {
                 let filtered_actions = if let Some(ref local_entries) = local {
                     let rejected = self.store.list_rejected_uploads_for_root(root.id)?;
@@ -359,6 +377,63 @@ impl SyncEngine {
                 Ok(report)
             }
         }
+    }
+
+    /// Brings all of `root` up to date: compared with Box when changes there may have been missed
+    /// ([`SyncRoot::must_compare_with_box`]), otherwise only this computer's files with what is
+    /// recorded about them, which asks Box about changed items alone.
+    ///
+    /// When something in this folder on Box cannot be read, the comparison stays due
+    /// ([`WholeRootPass::comparison_error`]), but the changes made on this computer are synced all
+    /// the same.
+    pub async fn reconcile_whole_root_with_hooks(
+        &self,
+        root: &SyncRoot,
+        yield_probe: Option<&BackupYieldProbe>,
+        cancel: Option<&CancelSignal>,
+        progress: Option<&SyncProgressCallback>,
+    ) -> Result<WholeRootPass, ReconcileError> {
+        if root.must_compare_with_box() {
+            let compared = self
+                .reconcile_and_sync_root_with_hooks(root, true, cancel, progress)
+                .await;
+            match compared {
+                Err(err) if !err.concerns_every_folder() => {
+                    tracing::warn!(
+                        root_id = root.id,
+                        error = %err,
+                        "folder could not be compared with Box; syncing only the local changes"
+                    );
+                    let report = self
+                        .reconcile_local_full_disk_diff_with_hooks(root, cancel, progress)
+                        .await?;
+                    return Ok(WholeRootPass {
+                        report,
+                        comparison_error: Some(err),
+                    });
+                }
+                other => return other.map(WholeRootPass::from),
+            }
+        }
+        self.reconcile_local_full_disk_diff_with_yield_hooks(root, yield_probe, cancel, progress)
+            .await
+            .map(WholeRootPass::from)
+    }
+
+    /// Records that a pass over this computer's side of `root` is complete. It does not replace a
+    /// comparison with Box that is still due.
+    fn record_full_local_pass(
+        &self,
+        root: &SyncRoot,
+        started_at: &str,
+    ) -> Result<(), ReconcileError> {
+        self.store
+            .forget_solved_skipped_paths(root.id, &[], started_at)?;
+        if !root.must_compare_with_box() {
+            self.store
+                .update_sync_root_last_full_scan(root.id, Utc::now())?;
+        }
+        Ok(())
     }
 
     /// Reconciles local disk changes across `root` by diffing the full local tree against SQLite
@@ -646,10 +721,13 @@ impl SyncEngine {
             return Ok(SyncRunReport::empty_completed());
         }
         check_cancelled(cancel)?;
+        let started_at = format_utc(Utc::now());
 
         let root_dir = effective_sync_root_path(root).to_path_buf();
         self.verify_sync_root_marker(root, &root_dir)?;
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
+        self.settle_unfinished_work(root, &root_dir, trust_inodes, cancel)
+            .await?;
 
         let base_ignore = self.store.load_root_ignore_filter(root.id, &root_dir)?;
         let name_cfg = self.backup_scan_name_config(root);
@@ -792,8 +870,7 @@ impl SyncEngine {
 
         if diff.is_empty() {
             let _ = self.store.delete_meta(&backup_checkpoint_meta_key(root.id));
-            self.store
-                .update_sync_root_last_full_scan(root.id, Utc::now())?;
+            self.record_full_local_pass(root, &started_at)?;
             return Ok(SyncRunReport::Completed {
                 actions_executed: pre_untracked_actions,
                 uploads: 0,
@@ -903,7 +980,7 @@ impl SyncEngine {
                 topmost_missing_prefixes,
                 folder_summaries,
                 sample_paths,
-            } => Ok(self.record_circuit_breaker_trip(CircuitBreakerTripInput {
+            } => self.record_circuit_breaker_trip(CircuitBreakerTripInput {
                 root,
                 detected_file_deletes,
                 already_deleted_before_trip: 0,
@@ -912,7 +989,7 @@ impl SyncEngine {
                 topmost_missing_prefixes,
                 folder_summaries,
                 sample_paths,
-            })),
+            }),
             ReconcileOutcome::Planned { actions } => {
                 let rejected = self.store.list_rejected_uploads_for_root(root.id)?;
                 let filtered_actions = self.filter_unchanged_rejected_actions(
@@ -950,8 +1027,7 @@ impl SyncEngine {
                 trim_allocator_heap();
                 if !yield_probe.is_some_and(BackupYieldProbe::did_yield) {
                     let _ = self.store.delete_meta(&backup_checkpoint_meta_key(root.id));
-                    self.store
-                        .update_sync_root_last_full_scan(root.id, Utc::now())?;
+                    self.record_full_local_pass(root, &started_at)?;
                 }
                 Ok(report)
             }
@@ -984,6 +1060,8 @@ impl SyncEngine {
         let root_dir = effective_sync_root_path(root).to_path_buf();
         self.verify_sync_root_marker(root, &root_dir)?;
         let trust_inodes = self.root_supports_posix_inodes(&root_dir);
+        self.settle_unfinished_work(root, &root_dir, trust_inodes, cancel)
+            .await?;
 
         emit_progress(
             progress,
@@ -1132,7 +1210,7 @@ impl SyncEngine {
             let outcome = reconcile_three_way_with_inode_policy(
                 root.id,
                 &scoped_baseline,
-                Some(&scoped_local),
+                &scoped_local,
                 &remote_entries,
                 &self.policy,
                 trust_inodes,

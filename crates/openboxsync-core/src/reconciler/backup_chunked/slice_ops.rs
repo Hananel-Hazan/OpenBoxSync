@@ -406,7 +406,7 @@ impl SyncEngine {
                     unit_local: vec![dir_snap],
                     unreadable_prefixes: &[],
                     folder_scope,
-                    rejected_scope: RejectedScope::DirectChildrenOf(parent_rel),
+                    rejected_scope: RejectedScope::Prefix(dir_rel),
                     case_collisions_skipped: 0,
                     remaining_delete_budget,
                     deferred_heavy_sink: None,
@@ -480,6 +480,15 @@ impl SyncEngine {
         else {
             return Ok(SyncRunReport::empty_completed());
         };
+        let missing_disks = self.missing_disks_now(root, pass.root_dir)?;
+        if let Some(disk) = missing_disks_at(&missing_disks, dir_rel).next() {
+            log_unreadable_scan_prefixes(&self.store, root.id, std::slice::from_ref(disk));
+            return Ok(SyncRunReport::empty_completed());
+        }
+        if unknown_state(pass.root_dir, dir_rel).is_some() {
+            log_unreadable_scan_prefixes(&self.store, root.id, &[dir_rel.to_string()]);
+            return Ok(SyncRunReport::empty_completed());
+        }
         if keep_deleted_on_box_for_root(&self.store, root) {
             // Append-only archival backup: keep backed-up folder & files safely on Box forever
             // and untrack locally in SQLite with zero Box DELETE calls and zero circuit-breaker pauses.
@@ -576,7 +585,7 @@ impl SyncEngine {
                     }];
                     let (merged_bytes, folder_summaries) = remaining_delete_budget
                         .merge_into_trip_summary(total_bytes, slice_summaries);
-                    return Ok(self.record_circuit_breaker_trip(CircuitBreakerTripInput {
+                    return self.record_circuit_breaker_trip(CircuitBreakerTripInput {
                         root,
                         detected_file_deletes: cumulative_so_far + file_count,
                         already_deleted_before_trip: cumulative_so_far,
@@ -585,8 +594,9 @@ impl SyncEngine {
                         topmost_missing_prefixes: vec![dir_rel.to_string()],
                         folder_summaries,
                         sample_paths,
-                    }));
+                    });
                 }
+                self.verify_sync_root_marker(root, pass.root_dir)?;
                 // Verify protected exclusions (`RelPath`, `BoxItemId`, `Glob`, nested Online-Only)
                 // BEFORE allowing recursive deletion of the missing folder.
                 let protected_delete_rules =
@@ -804,7 +814,7 @@ impl SyncEngine {
                     let cumulative_so_far = remaining_delete_budget.consumed();
                     let (merged_bytes, merged_summaries) = remaining_delete_budget
                         .merge_into_trip_summary(total_bytes, folder_summaries);
-                    Ok(self.record_circuit_breaker_trip(CircuitBreakerTripInput {
+                    self.record_circuit_breaker_trip(CircuitBreakerTripInput {
                         root,
                         detected_file_deletes: cumulative_so_far + detected_file_deletes,
                         already_deleted_before_trip: cumulative_so_far,
@@ -813,7 +823,7 @@ impl SyncEngine {
                         topmost_missing_prefixes,
                         folder_summaries: merged_summaries,
                         sample_paths,
-                    }))
+                    })
                 }
                 ReconcileOutcome::Planned { actions } => {
                     let rejected = if self.store.has_rejected_uploads_for_root(root.id)? {
@@ -831,17 +841,21 @@ impl SyncEngine {
                                 }
                                 out
                             }
-                            RejectedScope::DirectChildrenOf("") => self
-                                .store
-                                .list_rejected_uploads_for_root(root.id)?
-                                .into_iter()
-                                .filter(|r| parent_rel_of(&r.rel_path).is_empty())
-                                .collect(),
-                            RejectedScope::DirectChildrenOf(dir_rel) => self
+                            RejectedScope::FilesInWindow {
+                                dir_rel,
+                                after,
+                                up_to,
+                            } => self
                                 .store
                                 .list_rejected_uploads_by_prefix(root.id, dir_rel)?
                                 .into_iter()
-                                .filter(|r| parent_rel_of(&r.rel_path) == dir_rel)
+                                .filter(|r| {
+                                    let name = r.rel_path.rsplit('/').next().unwrap_or("");
+                                    r.item_type == ItemType::File
+                                        && parent_rel_of(&r.rel_path) == dir_rel
+                                        && after.is_none_or(|after| name > after)
+                                        && up_to.is_none_or(|up_to| name <= up_to)
+                                })
                                 .collect(),
                         }
                     } else {

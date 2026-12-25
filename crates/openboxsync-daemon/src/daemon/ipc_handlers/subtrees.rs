@@ -608,7 +608,11 @@ impl DaemonController {
 
         let mut hydrate_suffix = String::new();
         if hydrate && root.sync_mode != SyncMode::OnlineOnly && !trimmed.is_empty() {
-            match self.ensure_sync_allowed().await {
+            let allowed = match self.ensure_folder_not_waiting(root.id) {
+                Ok(()) => self.ensure_sync_allowed().await,
+                Err(err) => Err(err),
+            };
+            match allowed {
                 Ok(engine) => {
                     self.set_syncing_phase(true).await;
                     {
@@ -635,13 +639,15 @@ impl DaemonController {
                             };
                         }
                         Err(err) => {
-                            self.record_sync_error(err.to_string()).await;
+                            self.record_sync_error(&WorkFailure::from(&err)).await;
                             self.finish_sync_cycle().await;
+                            let _ = self.ops.enqueue_background_sync_now(root.id, &root.name);
                             return Err(("hydrate_failed", err.to_string()));
                         }
                     }
                 }
                 Err(_) => {
+                    let _ = self.ops.enqueue_background_sync_now(root.id, &root.name);
                     hydrate_suffix =
                         " (sync paused — will download automatically when resumed)".to_string();
                 }

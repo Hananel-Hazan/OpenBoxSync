@@ -739,7 +739,7 @@ impl OpenBoxSyncUiApp {
                         .open_fallback_dir_picker(target, &initial_dir, Some(ctx.clone()));
                 }
             },
-            UiEvent::DaemonStartRequested(Ok(_pid)) => {
+            UiEvent::DaemonStartRequested(Ok(())) => {
                 if self.state.daemon_status.is_none() {
                     self.state
                         .mark_daemon_starting(Duration::from_secs(DAEMON_START_GRACE_SECS));

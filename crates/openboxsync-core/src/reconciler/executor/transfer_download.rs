@@ -2,15 +2,17 @@ use super::context::{
     remote_snapshot_from_entry, tracked_from_box_entry, tracked_from_download,
     TransferActionContext, TransferOutcomeKind,
 };
-use super::error_policy::record_upload_rejection;
+use super::error_policy::{log_skipped_transient_upload_error, record_upload_rejection};
 use super::folder_ops::resolve_parent_box_id;
-use super::local_moves::rename_with_lock_retry_async;
-use super::transfer_ops::{local_mtime_rfc3339, notify_local_write_hook};
+use super::own_upload::settle_edit_on_both_sides;
+use super::transfer_ops::{
+    local_mtime_rfc3339, notify_local_write_hook, snapshot_from_upload_outcome,
+};
 use crate::reconciler::*;
 
 pub(super) async fn execute_download_file(
     ctx: &TransferActionContext<'_>,
-    remote: Box<RemoteSnapshotEntry>,
+    remote: &RemoteSnapshotEntry,
 ) -> Result<TransferOutcomeKind, ReconcileError> {
     notify_local_write_hook(
         ctx.local_write_hook,
@@ -31,6 +33,7 @@ pub(super) async fn execute_download_file(
             expected_sha1: remote.sha1.as_deref(),
             expected_size: Some(remote.size),
             content_modified_at: remote.effective_modified_at(),
+            replace: ReplacePolicy::OnlySyncedContent,
         },
     )
     .await;
@@ -40,22 +43,29 @@ pub(super) async fn execute_download_file(
         &remote.rel_path,
         Duration::from_millis(600),
     );
-    let dl = dl_res?;
+    let dl = match dl_res {
+        Err(TransferError::LocalTargetChanged { .. }) => {
+            return settle_edit_on_both_sides(ctx, &remote.rel_path, remote).await;
+        }
+        other => other?,
+    };
     ctx.store.upsert_tracked_item(&tracked_from_download(
         ctx.root_id,
-        &remote,
+        remote,
         &dl,
         ctx.trust_inodes,
     ))?;
     Ok(TransferOutcomeKind::Downloaded)
 }
 
+/// Puts Box's version in place and keeps the local edit beside it as a conflicted copy, which is
+/// uploaded too.
 pub(super) async fn resolve_small_conflict_transfer(
     ctx: &TransferActionContext<'_>,
     rel_path: &str,
     proposed_conflict_rel_path: &str,
     remote: &RemoteSnapshotEntry,
-) -> Result<bool, ReconcileError> {
+) -> Result<TransferOutcomeKind, ReconcileError> {
     let proposed_conflict_path = rel_path_to_local_path(ctx.root_dir, proposed_conflict_rel_path);
     let conflict_rel_owned = if tokio::fs::symlink_metadata(&proposed_conflict_path)
         .await
@@ -93,11 +103,6 @@ pub(super) async fn resolve_small_conflict_transfer(
     );
     let local_path = rel_path_to_local_path(ctx.root_dir, rel_path);
     let conflict_path = rel_path_to_local_path(ctx.root_dir, conflict_rel_path);
-    if let Some(parent) = conflict_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    rename_with_lock_retry_async(&local_path, &conflict_path).await?;
-
     let dl_res = download_file_resumable(
         ctx.client,
         ctx.store,
@@ -110,6 +115,7 @@ pub(super) async fn resolve_small_conflict_transfer(
             expected_sha1: remote.sha1.as_deref(),
             expected_size: Some(remote.size),
             content_modified_at: remote.effective_modified_at(),
+            replace: ReplacePolicy::KeepEditAs(conflict_path.clone()),
         },
     )
     .await;
@@ -127,173 +133,143 @@ pub(super) async fn resolve_small_conflict_transfer(
         ctx.trust_inodes,
     ))?;
     let _ = ctx.store.delete_rejected_upload(ctx.root_id, rel_path);
+    if !dl.kept_edit {
+        return Ok(TransferOutcomeKind::Downloaded);
+    }
 
     let parent_id = remote.parent_box_id.clone().unwrap_or_else(|| {
         resolve_parent_box_id(conflict_rel_path, ctx.root_box_folder_id, ctx.folder_id_map)
             .unwrap_or_else(|_| ctx.root_box_folder_id.to_string())
     });
-    let conflict_mtime_rfc = local_mtime_rfc3339(&conflict_path);
+    let uploaded_copy = upload_conflict_copy(ConflictCopyUpload {
+        client: ctx.client,
+        store: ctx.store,
+        transfer_config: ctx.transfer_config,
+        root_id: ctx.root_id,
+        rel_path: conflict_rel_path,
+        path: &conflict_path,
+        parent_id: &parent_id,
+        trust_inodes: ctx.trust_inodes,
+    })
+    .await?;
+    if uploaded_copy {
+        let _ = ctx.store.log_activity(&NewActivityEntry {
+            level: ActivityLevel::Info,
+            category: "conflict_auto_copy".to_string(),
+            sync_root_id: Some(ctx.root_id),
+            box_id: Some(remote.box_id.clone()),
+            rel_path: Some(rel_path.to_string()),
+            message: format!("Created conflicted copy `{conflict_rel_path}`"),
+            details_json: None,
+        });
+    }
+    Ok(TransferOutcomeKind::SmallConflictResolved { uploaded_copy })
+}
+
+struct ConflictCopyUpload<'a> {
+    client: &'a BoxApiClient,
+    store: &'a StateStore,
+    transfer_config: &'a TransferConfig,
+    root_id: i64,
+    rel_path: &'a str,
+    path: &'a Path,
+    parent_id: &'a str,
+    trust_inodes: bool,
+}
+
+/// Uploads a conflicted copy as a new file. `false` means that Box does not take it, or that it
+/// changed meanwhile; it stays on this computer.
+async fn upload_conflict_copy(copy: ConflictCopyUpload<'_>) -> Result<bool, ReconcileError> {
+    let ConflictCopyUpload {
+        client,
+        store,
+        transfer_config,
+        root_id,
+        rel_path,
+        path,
+        parent_id,
+        trust_inodes,
+    } = copy;
+    let mtime_rfc = local_mtime_rfc3339(path);
     let up_res = upload_file_smart(
-        ctx.client,
-        ctx.store,
+        client,
+        store,
         &UploadRequest {
-            sync_root_id: ctx.root_id,
-            rel_path: conflict_rel_path,
-            parent_folder_id: &parent_id,
+            sync_root_id: root_id,
+            rel_path,
+            parent_folder_id: parent_id,
             existing_file_id: None,
             if_match_etag: None,
-            local_path: &conflict_path,
-            content_modified_at: conflict_mtime_rfc.as_deref(),
+            local_path: path,
+            content_modified_at: mtime_rfc.as_deref(),
         },
-        ctx.transfer_config,
+        transfer_config,
     )
     .await;
-    let conflict_snap =
-        snapshot_single_local_with_inodes(&conflict_path, conflict_rel_path, ctx.trust_inodes).ok();
-
-    match up_res {
+    let snap = snapshot_single_local_with_inodes(path, rel_path, trust_inodes).ok();
+    let (reason, category, detail) = match up_res {
         Ok(up) => {
-            let _ = ctx
-                .store
-                .delete_rejected_upload(ctx.root_id, conflict_rel_path);
-            let uploaded_snap = LocalSnapshotEntry {
-                rel_path: conflict_rel_path.to_string(),
-                name: Path::new(conflict_rel_path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(conflict_rel_path)
-                    .to_string(),
-                item_type: ItemType::File,
-                size: up.source_size,
-                mtime_ns: up
-                    .source_mtime_ns
-                    .or_else(|| conflict_snap.as_ref().map(|s| s.mtime_ns))
-                    .unwrap_or(0),
-                dev: if ctx.trust_inodes {
-                    up.source_dev
-                } else {
-                    None
-                },
-                ino: if ctx.trust_inodes {
-                    up.source_ino
-                } else {
-                    None
-                },
-                sha1: Some(up.file_sha1_hex.clone()),
-                remote_name: None,
-            };
-            ctx.store.upsert_tracked_item(&tracked_from_box_entry(
-                ctx.root_id,
-                &up.entry,
-                conflict_rel_path,
-                Some(&uploaded_snap),
-                Some(up.file_sha1_hex),
-                Some(&parent_id),
-            ))?;
-
-            let _ = ctx.store.log_activity(&NewActivityEntry {
-                level: ActivityLevel::Info,
-                category: "conflict_auto_copy".to_string(),
-                sync_root_id: Some(ctx.root_id),
-                box_id: Some(remote.box_id.clone()),
-                rel_path: Some(rel_path.to_string()),
-                message: format!("Created conflicted copy `{conflict_rel_path}`"),
-                details_json: None,
-            });
-            Ok(true)
-        }
-        Err(TransferError::Api(BoxApiError::Forbidden { message, .. })) => {
-            let (sz, mt) = conflict_snap
+            let _ = store.delete_rejected_upload(root_id, rel_path);
+            let uploaded_snap = snap
                 .as_ref()
-                .map(|s| (s.size, s.mtime_ns))
-                .unwrap_or((0, 0));
-            let warn_msg = format!(
-                "Saved conflicted copy '{conflict_rel_path}' locally and restored Box's '{rel_path}', but parent Box folder is read-only (HTTP 403: {message})"
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                conflict_rel_path,
-                ItemType::File,
-                sz,
-                mt,
-                UploadRejectionReason::Forbidden,
-                "read_only_preserved",
-                &warn_msg,
-            )?;
-            Ok(false)
+                .map(|snap| snapshot_from_upload_outcome(&up, snap, trust_inodes));
+            store.upsert_tracked_item(&tracked_from_box_entry(
+                root_id,
+                &up.entry,
+                rel_path,
+                uploaded_snap.as_ref(),
+                Some(up.file_sha1_hex),
+                Some(parent_id),
+            ))?;
+            return Ok(true);
         }
+        Err(ref err) if err.is_skippable_local_source_error() => {
+            log_skipped_transient_upload_error(store, root_id, rel_path, err);
+            return Ok(false);
+        }
+        Err(TransferError::Api(BoxApiError::Forbidden { message, .. })) => (
+            UploadRejectionReason::Forbidden,
+            "read_only_preserved",
+            format!("its Box folder is read-only (HTTP 403: {message})"),
+        ),
         Err(TransferError::Api(BoxApiError::FileSizeLimitExceeded {
             status, message, ..
-        })) => {
-            let (sz, mt) = conflict_snap
-                .as_ref()
-                .map(|s| (s.size, s.mtime_ns))
-                .unwrap_or((0, 0));
-            let warn_msg = format!(
-                "Saved conflicted copy '{conflict_rel_path}' locally, but it exceeds Box file size limit (HTTP {status}: {message})"
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                conflict_rel_path,
-                ItemType::File,
-                sz,
-                mt,
-                UploadRejectionReason::FileSizeLimitExceeded,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(false)
-        }
+        })) => (
+            UploadRejectionReason::FileSizeLimitExceeded,
+            "upload_rejected",
+            format!("it exceeds Box file size limit (HTTP {status}: {message})"),
+        ),
         Err(TransferError::Api(BoxApiError::StorageQuotaExceeded {
             status, message, ..
-        })) => {
-            let (sz, mt) = conflict_snap
-                .as_ref()
-                .map(|s| (s.size, s.mtime_ns))
-                .unwrap_or((0, 0));
-            let warn_msg = format!(
-                "Saved conflicted copy '{conflict_rel_path}' locally, but Box storage quota is full (HTTP {status}: {message})"
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                conflict_rel_path,
-                ItemType::File,
-                sz,
-                mt,
-                UploadRejectionReason::StorageQuotaExceeded,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(false)
-        }
+        })) => (
+            UploadRejectionReason::StorageQuotaExceeded,
+            "upload_rejected",
+            format!("Box storage quota is full (HTTP {status}: {message})"),
+        ),
         Err(TransferError::Api(ref err @ BoxApiError::Conflict { ref message, .. }))
             if err.is_item_name_in_use() =>
         {
-            let (sz, mt) = conflict_snap
-                .as_ref()
-                .map(|s| (s.size, s.mtime_ns))
-                .unwrap_or((0, 0));
-            let warn_msg = format!(
-                "Saved conflicted copy '{conflict_rel_path}' locally, but name conflicts on Box (HTTP 409: {message})"
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                conflict_rel_path,
-                ItemType::File,
-                sz,
-                mt,
+            (
                 UploadRejectionReason::NameConflict,
                 "name_conflict",
-                &warn_msg,
-            )?;
-            Ok(false)
+                format!("its name conflicts on Box (HTTP 409: {message})"),
+            )
         }
-        Err(err) => Err(ReconcileError::Transfer(err)),
-    }
+        Err(err) => return Err(ReconcileError::Transfer(err)),
+    };
+    let (size, mtime_ns) = snap.map_or((0, 0), |snap| (snap.size, snap.mtime_ns));
+    record_upload_rejection(
+        store,
+        root_id,
+        rel_path,
+        ItemType::File,
+        size,
+        mtime_ns,
+        reason,
+        category,
+        &format!("Saved conflicted copy '{rel_path}' on this computer only, because {detail}"),
+    )?;
+    Ok(false)
 }
 
 struct LargeConflictKeepBothParams<'a> {
@@ -333,10 +309,6 @@ impl SyncEngine {
         self.notify_local_write_path(root.id, &item.rel_path, Duration::from_secs(120));
         self.notify_local_write_path(root.id, &conflict_rel, Duration::from_millis(800));
         let conflict_path = rel_path_to_local_path(root_dir, &conflict_rel);
-        if local_path.exists() {
-            rename_with_lock_retry_async(local_path, &conflict_path).await?;
-        }
-
         let dl = download_file_resumable(
             &self.client,
             &self.store,
@@ -349,133 +321,23 @@ impl SyncEngine {
                 expected_sha1: remote_entry.sha1.as_deref(),
                 expected_size: remote_entry.size,
                 content_modified_at: remote_entry.effective_modified_at(),
+                replace: ReplacePolicy::KeepEditAs(conflict_path.clone()),
             },
         )
         .await?;
 
-        if conflict_path.exists() {
-            let conflict_mtime_rfc = local_mtime_rfc3339(&conflict_path);
-            let up_res = upload_file_smart(
-                &self.client,
-                &self.store,
-                &UploadRequest {
-                    sync_root_id: root.id,
-                    rel_path: &conflict_rel,
-                    parent_folder_id: parent_id,
-                    existing_file_id: None,
-                    if_match_etag: None,
-                    local_path: &conflict_path,
-                    content_modified_at: conflict_mtime_rfc.as_deref(),
-                },
-                &self.transfer_config,
-            )
-            .await;
-            let c_snap =
-                snapshot_single_local_with_inodes(&conflict_path, &conflict_rel, trust_inodes).ok();
-            match up_res {
-                Ok(up) => {
-                    let _ = self.store.delete_rejected_upload(root.id, &conflict_rel);
-                    self.store.upsert_tracked_item(&tracked_from_box_entry(
-                        root.id,
-                        &up.entry,
-                        &conflict_rel,
-                        c_snap.as_ref(),
-                        Some(up.file_sha1_hex),
-                        Some(parent_id),
-                    ))?;
-                }
-                Err(TransferError::Api(BoxApiError::Forbidden { message, .. })) => {
-                    let (sz, mt) = c_snap
-                        .as_ref()
-                        .map(|s| (s.size, s.mtime_ns))
-                        .unwrap_or((0, 0));
-                    let warn_msg = format!(
-                        "Saved local conflicted copy '{conflict_rel}' locally, but Box folder is read-only (HTTP 403: {message})"
-                    );
-                    record_upload_rejection(
-                        &self.store,
-                        root.id,
-                        &conflict_rel,
-                        ItemType::File,
-                        sz,
-                        mt,
-                        UploadRejectionReason::Forbidden,
-                        "upload_rejected",
-                        &warn_msg,
-                    )?;
-                }
-                Err(TransferError::Api(BoxApiError::FileSizeLimitExceeded {
-                    status,
-                    message,
-                    ..
-                })) => {
-                    let (sz, mt) = c_snap
-                        .as_ref()
-                        .map(|s| (s.size, s.mtime_ns))
-                        .unwrap_or((0, 0));
-                    let warn_msg = format!(
-                        "Saved local conflicted copy '{conflict_rel}' locally, but it exceeds Box file size limit (HTTP {status}: {message})"
-                    );
-                    record_upload_rejection(
-                        &self.store,
-                        root.id,
-                        &conflict_rel,
-                        ItemType::File,
-                        sz,
-                        mt,
-                        UploadRejectionReason::FileSizeLimitExceeded,
-                        "upload_rejected",
-                        &warn_msg,
-                    )?;
-                }
-                Err(TransferError::Api(BoxApiError::StorageQuotaExceeded {
-                    status,
-                    message,
-                    ..
-                })) => {
-                    let (sz, mt) = c_snap
-                        .as_ref()
-                        .map(|s| (s.size, s.mtime_ns))
-                        .unwrap_or((0, 0));
-                    let warn_msg = format!(
-                        "Saved local conflicted copy '{conflict_rel}' locally, but Box storage quota is full (HTTP {status}: {message})"
-                    );
-                    record_upload_rejection(
-                        &self.store,
-                        root.id,
-                        &conflict_rel,
-                        ItemType::File,
-                        sz,
-                        mt,
-                        UploadRejectionReason::StorageQuotaExceeded,
-                        "upload_rejected",
-                        &warn_msg,
-                    )?;
-                }
-                Err(TransferError::Api(ref err @ BoxApiError::Conflict { ref message, .. }))
-                    if err.is_item_name_in_use() =>
-                {
-                    let (sz, mt) = c_snap
-                        .as_ref()
-                        .map(|s| (s.size, s.mtime_ns))
-                        .unwrap_or((0, 0));
-                    let warn_msg = format!(
-                        "Saved local conflicted copy '{conflict_rel}' locally, but name conflicts on Box (HTTP 409: {message})"
-                    );
-                    record_upload_rejection(
-                        &self.store,
-                        root.id,
-                        &conflict_rel,
-                        ItemType::File,
-                        sz,
-                        mt,
-                        UploadRejectionReason::NameConflict,
-                        "name_conflict",
-                        &warn_msg,
-                    )?;
-                }
-                Err(err) => return Err(ReconcileError::Transfer(err)),
-            }
+        if dl.kept_edit {
+            upload_conflict_copy(ConflictCopyUpload {
+                client: &self.client,
+                store: &self.store,
+                transfer_config: &self.transfer_config,
+                root_id: root.id,
+                rel_path: &conflict_rel,
+                path: &conflict_path,
+                parent_id,
+                trust_inodes,
+            })
+            .await?;
         }
 
         let remote_snap = remote_snapshot_from_entry(
@@ -570,6 +432,7 @@ impl SyncEngine {
                         expected_sha1: remote_entry.sha1.as_deref(),
                         expected_size: remote_entry.size,
                         content_modified_at: remote_entry.effective_modified_at(),
+                        replace: ReplacePolicy::AnyFile,
                     },
                 )
                 .await?;

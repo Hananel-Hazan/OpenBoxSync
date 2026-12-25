@@ -8,9 +8,10 @@ use super::{
     FAILED_SAVE_NOTIFY_COOLDOWN,
 };
 use crate::notifications::NotificationUrgency;
+use async_trait::async_trait;
 use openboxsync_core::box_api::{BoxEntry, BoxEvent};
 use openboxsync_core::db::ItemType;
-use openboxsync_core::hydration::DirtyFlushOutcome;
+use openboxsync_core::hydration::{DirtyFlushOutcome, UploadObserver};
 use openboxsync_core::ignore::IgnoreFilter;
 use openboxsync_core::transfers::parse_rfc3339_to_system_time;
 use openboxsync_core::virtual_fs::{
@@ -21,6 +22,40 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
+
+#[async_trait]
+impl UploadObserver for OnlineOnlyFs {
+    async fn uploaded(&self, rel_path: &str, entry: &BoxEntry) {
+        self.tell_listings_in_flight(&entry.id, Some(entry));
+        self.update_inode_from_uploaded_entry(rel_path, entry).await;
+    }
+
+    async fn upload_settled(&self, rel_path: &str, entry: &BoxEntry) {
+        self.refresh_overlay_at(rel_path);
+        self.update_inode_from_uploaded_entry(rel_path, entry).await;
+    }
+
+    async fn hide_withdrawn(&self, entry: &BoxEntry) -> bool {
+        let hidden = {
+            let mut meta = self.meta.lock().await;
+            let shown = meta.by_box_id.get(&entry.id).copied();
+            let node = shown.and_then(|ino| meta.get(ino).cloned());
+            if node.as_ref().is_some_and(|node| node.open_handles > 0) {
+                return false;
+            }
+            node.map(|node| {
+                meta.remove_inode_completely(node.ino);
+                (node.parent_ino, node.name)
+            })
+        };
+        self.tell_listings_in_flight(&entry.id, None);
+        self.push_kernel_entry_invalidations(hidden.into_iter().collect());
+        true
+    }
+}
+
+/// How often to look for copies on Box that nobody wants and that could not be removed at once.
+const WITHDRAWN_UPLOADS_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 impl OnlineOnlyFs {
     /// Asynchronously pushes kernel dcache entry invalidations off-lock so `write(/dev/fuse)`
@@ -57,6 +92,19 @@ impl OnlineOnlyFs {
                 write_fuse_notify_inval_inode(fd, ino, -1, 0);
             });
         }
+    }
+
+    /// Makes sure that the system asks for the size of a file again before it uses it, if that has
+    /// changed on Box. Returns whether it had.
+    pub(super) async fn settle_size_news(&self, ino: u64) -> bool {
+        let is_news = self.meta.lock().await.take_size_news(ino);
+        if let Some(fd_keepalive) = self.clone_fuse_fd().filter(|_| is_news) {
+            let told = tokio::task::spawn_blocking(move || {
+                write_fuse_notify_inval_inode(fd_keepalive.get_ref().as_raw_fd(), ino, -1, 0);
+            });
+            let _ = told.await;
+        }
+        is_news
     }
 
     pub(super) fn push_kernel_inode_full_invalidation(&self, ino: u64) {
@@ -96,6 +144,29 @@ impl OnlineOnlyFs {
             }
         })
         .await;
+    }
+
+    /// The program may have been killed, or Box out of reach, before a file was taken off Box that
+    /// the user had renamed or deleted here while it was being sent.
+    pub(in crate::fuse_mount) fn spawn_withdrawn_uploads_check(self: &Arc<Self>) {
+        let fs = Arc::clone(self);
+        let mut stop = self.shutdown_rx.clone();
+        self.register_background_flush(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.wait_for(|stopping| *stopping) => return,
+                    checked = fs.hydration.remove_withdrawn_uploads(fs.root.id) => {
+                        if let Err(err) = checked {
+                            tracing::debug!(error = %err, "could not look for withdrawn uploads; will retry");
+                        }
+                    }
+                }
+                tokio::select! {
+                    _ = stop.wait_for(|stopping| *stopping) => return,
+                    () = tokio::time::sleep(WITHDRAWN_UPLOADS_CHECK_INTERVAL) => {}
+                }
+            }
+        }));
     }
 
     pub(crate) fn spawn_warm_root_prefetch(self: &Arc<Self>) {
@@ -154,7 +225,7 @@ impl OnlineOnlyFs {
                 {
                     break;
                 }
-                let already_cached = fs_clone.meta.lock().await.dir_cache.contains_key(&dir_ino);
+                let already_cached = fs_clone.meta.lock().await.has_current_listing(dir_ino);
                 if already_cached {
                     continue;
                 }
@@ -170,6 +241,12 @@ impl OnlineOnlyFs {
 
     pub(crate) fn refresh_overlay(&self) {
         self.overlay.refresh_from_store(&self.store);
+    }
+
+    /// The same after only the file at `rel_path` changed. It takes as long no matter how many files
+    /// wait for their upload.
+    pub(crate) fn refresh_overlay_at(&self, rel_path: &str) {
+        self.overlay.refresh_path(&self.store, rel_path);
     }
 
     pub(super) fn current_ignore_filter(&self) -> Arc<IgnoreFilter> {
@@ -539,13 +616,14 @@ impl OnlineOnlyFs {
             .hydration
             .flush_dirty_file(self.root.id, &norm_rel)
             .await;
-        self.refresh_overlay();
-        match res {
-            Ok(DirtyFlushOutcome::Uploaded { entry, .. }) => {
-                self.update_inode_from_uploaded_entry(&norm_rel, &entry)
-                    .await;
-                true
+        match &res {
+            Ok(DirtyFlushOutcome::Uploaded { .. } | DirtyFlushOutcome::SkippedOpenHandle) => {
+                self.refresh_overlay_at(&norm_rel);
             }
+            _ => self.refresh_overlay(),
+        }
+        match res {
+            Ok(DirtyFlushOutcome::Uploaded { .. }) => true,
             Ok(DirtyFlushOutcome::ReadOnlyPreserved {
                 preserved_rel_path,
                 remote_entry,

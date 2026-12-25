@@ -2551,6 +2551,7 @@ unsafe extern "system" fn cf_on_notify_rename_completion(
                                                 })
                                                 .unwrap_or(VIRTUAL_ROOT_NODE_ID);
                                             if let Some(src_ino) = src_ino_opt {
+                                                let content_modified_at = updated.effective_modified_at().map(str::to_string);
                                                 meta.rebind_inode_on_rename(
                                                     src_ino,
                                                     new_parent_ino,
@@ -2562,9 +2563,7 @@ unsafe extern "system" fn cf_on_notify_rename_completion(
                                                         size: sz,
                                                         sha1: updated.sha1.or(ident.sha1),
                                                         etag: updated.etag,
-                                                        content_modified_at: updated
-                                                            .effective_modified_at()
-                                                            .map(str::to_string),
+                                                        content_modified_at,
                                                         modified_ns: mod_ns,
                                                     },
                                                 );

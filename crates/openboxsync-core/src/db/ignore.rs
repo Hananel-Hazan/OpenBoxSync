@@ -277,11 +277,9 @@ impl StateStore {
             let ex = list_exclusion_rules_conn(&conn, sync_root_id)?;
             (g, ex)
         };
-        Ok(IgnoreFilter::load_from_root_with_global(
-            root_dir,
-            &global,
-            &exclusions,
-        ))
+        let mut filter = IgnoreFilter::load_from_root_with_global(root_dir, &global, &exclusions);
+        filter.missing_disks = self.missing_disks(sync_root_id)?.into();
+        Ok(filter)
     }
 
     /// Loads `GlobalIgnoreConfig` + per-root `exclusion_rules` under a single SQLite read lock for an

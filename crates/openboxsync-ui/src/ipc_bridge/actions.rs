@@ -3,7 +3,7 @@
 use super::{
     ActionJobOutcome, AtomicBoolResetGuard, DialogBackend, DirPickTarget, ExecuteAdoptionRequest,
     IpcBridge, NativeDirPickOutcome, QueuedMutationJob, StatusActionSpec, UiEvent,
-    ADOPTION_POLL_INTERVAL, LONG_IPC_TIMEOUT, MAX_SYNC_BUSY_RETRIES,
+    ADOPTION_POLL_INTERVAL, MAX_SYNC_BUSY_RETRIES,
 };
 use openboxsync_core::adopt::{AdoptionJobKind, AdoptionScanOptions};
 use openboxsync_core::ipc::{AdoptionJobState, IpcClient, IpcPayload, IpcRequest, IpcResponse};
@@ -352,13 +352,12 @@ impl IpcBridge {
         let new_parent_path = new_parent_path
             .as_deref()
             .map(crate::state::expand_tilde_ui_path_default);
-        self.spawn_ipc_with_timeout(
+        self.spawn_ipc(
             IpcRequest::RenameOnlineOnlyRoot {
                 root_or_path,
                 new_name,
                 new_parent_path,
             },
-            LONG_IPC_TIMEOUT,
             |res| {
                 UiEvent::OnlineOnlyRootRenamed(res.and_then(|p| match p {
                     IpcPayload::RootUpdated { root, status } => Ok((root, status)),
@@ -544,7 +543,7 @@ async fn send_status_action_once(sock: &Path, spec: &StatusActionSpec) -> Action
         },
     };
 
-    let resp = match IpcClient::send_with_timeout(sock, &req, LONG_IPC_TIMEOUT).await {
+    let resp = match IpcClient::send(sock, &req).await {
         Ok(IpcResponse::Ok(payload)) => payload,
         Ok(IpcResponse::Error { code, message }) => {
             return ActionJobOutcome::Failed {

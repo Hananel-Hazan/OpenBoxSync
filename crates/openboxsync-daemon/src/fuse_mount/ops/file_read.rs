@@ -10,7 +10,7 @@ use super::{
 };
 use crate::notifications::{NotificationSpec, NotificationUrgency};
 use openboxsync_core::hydration::RemoteFileSpec;
-use openboxsync_core::virtual_fs::{HydrationNoticeEvent, NodeBacking};
+use openboxsync_core::virtual_fs::{HydrationNoticeEvent, InodeRecord, NodeBacking};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::AtomicBool;
@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::{watch, Mutex};
 
 impl OnlineOnlyFs {
-    pub(super) async fn op_open(
+    pub(in crate::fuse_mount) async fn op_open(
         &self,
         ino: u64,
         flags: u32,
@@ -66,6 +66,7 @@ impl OnlineOnlyFs {
         }
 
         let _pin = self.pins.pin_node(ino);
+        self.settle_size_news(ino).await;
         let rec = {
             let mut meta = self.meta.lock().await;
             let r = meta.get_mut(ino).cloned().ok_or(EVICTED_NODE_ERRNO)?;
@@ -89,19 +90,14 @@ impl OnlineOnlyFs {
                     flushed: Arc::new(AtomicBool::new(false)),
                 }
             }
-            NodeBacking::LocalDirtyOnlyFile { parent_box_id } => {
+            NodeBacking::LocalDirtyOnlyFile { .. } => {
                 if is_write {
                     self.cancel_pending_new_flush(&rec.rel_path);
-                    let w = self
-                        .hydration
-                        .open_writable_new(self.root.id, parent_box_id, &rec.rel_path, truncate)
-                        .await
-                        .map_err(hydration_err_to_errno)?;
-                    self.refresh_overlay();
+                    let (w, is_new) = self.open_local_copy(rec.clone(), truncate).await?;
                     OpenFileHandle::WritableStaging {
                         ino,
                         writer: Arc::new(Mutex::new(Some(w))),
-                        is_new_unlinked_box_id: true,
+                        is_new_unlinked_box_id: is_new,
                     }
                 } else {
                     let staging_file = self
@@ -174,7 +170,11 @@ impl OnlineOnlyFs {
                         )
                         .await
                         .map_err(hydration_err_to_errno)?;
-                    OpenFileHandle::ReadOnlyCloud { ino, spec }
+                    OpenFileHandle::ReadOnlyCloud {
+                        ino,
+                        spec,
+                        opened_version: rec.foreign_versions,
+                    }
                 }
             }
             _ => return Err(libc::EISDIR),
@@ -220,6 +220,10 @@ impl OnlineOnlyFs {
         caller_pid: u32,
         mut req_cancel_rx: watch::Receiver<bool>,
     ) -> Result<Vec<u8>, i32> {
+        // The reader has the size of the old version, and maybe its first half.
+        if self.settle_size_news(ino).await {
+            return Err(libc::EIO);
+        }
         let caller_comm = self.resolve_caller_comm(caller_pid);
         let live_spec = {
             let meta = self.meta.lock().await;
@@ -382,7 +386,7 @@ impl OnlineOnlyFs {
         Ok(buf)
     }
 
-    pub(super) async fn op_read(
+    pub(in crate::fuse_mount) async fn op_read(
         &self,
         fh: u64,
         offset: u64,
@@ -525,7 +529,23 @@ impl OnlineOnlyFs {
                     }
                 }
             }
-            OpenFileHandle::ReadOnlyCloud { ino, spec } => {
+            OpenFileHandle::ReadOnlyCloud {
+                ino,
+                spec,
+                opened_version,
+            } => {
+                let is_other_version = |rec: &InodeRecord| rec.foreign_versions != opened_version;
+                if self
+                    .meta
+                    .lock()
+                    .await
+                    .get(ino)
+                    .is_some_and(is_other_version)
+                {
+                    // Half of the old version and half of the new one are neither of them.
+                    self.settle_size_news(ino).await;
+                    return Err(libc::EIO);
+                }
                 self.read_cloud_spec_with_progress(
                     ino,
                     spec,

@@ -1,17 +1,23 @@
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
+#[cfg(target_os = "linux")]
+use openboxsync_core::db::root_volume_uuid_key;
 use openboxsync_core::db::{
     format_utc, ActivityLevel, ItemType, NewActivityEntry, StateStore, SyncMode, SyncState,
     TrackedItem, TransferDirection, TransferSession,
 };
 use openboxsync_core::logging::RotatingFileWriter;
 use openboxsync_core::paths::{AppPaths, RealUserHome};
+#[cfg(target_os = "linux")]
+use openboxsync_core::platform::volume_uuid;
 use openboxsync_core::startup::{
     initialize_sync_root, set_autostart_enabled, set_desktop_shortcut_enabled, write_root_marker,
     AutostartAction, MountTable, RecoveryIssue, RootMarker, StartupEnvironment, StartupMode,
     StartupValidator, UploadSessionAborter, DEFAULT_STALE_BOXPART_AGE, LEGACY_ROOT_MARKER_FILENAME,
     ROOT_MARKER_FILENAME,
 };
+#[cfg(target_os = "linux")]
+use openboxsync_core::startup::{real_seam_tests_required, relink_or_recreate_root_marker};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -225,6 +231,7 @@ async fn test_unmounted_root_and_missing_marker_trigger_recovery_lock() {
             root_id: root.id,
             path: mounted_dir.clone(),
             expected_mount_point: Some(mount_point.clone()),
+            other_drive: false,
         }])
     );
 
@@ -688,6 +695,13 @@ async fn test_unclean_previous_daemon_run_triggers_deep_integrity_check_and_logs
 
     // Simulate a previous daemon process that was killed before recording clean shutdown.
     store.mark_daemon_started(42424).unwrap();
+    // As long as that process runs, a check is no sign of a crash.
+    let during = StartupValidator::validate(&store, &env, None, None)
+        .await
+        .unwrap();
+    assert!(!during.previous_run_unclean);
+    drop(store);
+    let store = StateStore::open_in_app_paths(&env.app_paths).unwrap();
     let r1 = StartupValidator::validate(&store, &env, None, None)
         .await
         .unwrap();
@@ -856,6 +870,117 @@ async fn test_backup_upload_only_detached_marker_dev_mismatch_emits_unmounted_wi
     // Stored `expected_device_id` must NOT have been overwritten with the fallback root filesystem device.
     let after = store.get_sync_root(root.id).unwrap().unwrap();
     assert_eq!(after.expected_device_id, Some(original_drive_dev));
+}
+
+/// Drives are numbered in the order the kernel finds them, so a reboot may renumber the same drive
+/// and give its old number to another one. Backup sources carry no marker that would tell.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_backup_source_follows_its_drive_after_a_reboot_and_refuses_another_drive() {
+    let tmp = TempDir::new().unwrap();
+    // Unlike a temporary folder, the build folder is on a real drive.
+    let on_drive = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let Some(uuid) = volume_uuid(on_drive.path()) else {
+        assert!(!real_seam_tests_required(), "no drive id here");
+        return;
+    };
+    let paths = AppPaths::from_root(tmp.path().join("state"));
+    paths.ensure_dirs().unwrap();
+    let mount_table = MountTable::from_proc_mountinfo().unwrap();
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("host").unwrap();
+    let root = initialize_sync_root(
+        &store,
+        &mount_table,
+        "9001",
+        "Backup",
+        SyncMode::BackupUploadOnly,
+        on_drive.path(),
+        None,
+    )
+    .unwrap();
+    let env = make_env(
+        paths,
+        RealUserHome::from_path(tmp.path().join("home")),
+        "host",
+        mount_table,
+        None,
+    );
+    let is_healthy = || {
+        let result = StartupValidator::validate_roots_and_machine(&store, &env).unwrap();
+        let waits_for_drive = result
+            .issues
+            .iter()
+            .any(|issue| matches!(issue, RecoveryIssue::SyncRootUnmounted { .. }));
+        assert_eq!(result.healthy_roots.is_empty(), waits_for_drive);
+        // The drive is there, but it is another one.
+        let is_other = openboxsync_core::startup::is_other_drive_connected(&result.issues);
+        assert_eq!(is_other, waits_for_drive);
+        !waits_for_drive
+    };
+    let number = root.expected_device_id.unwrap();
+    let key = root_volume_uuid_key(root.id);
+    assert!(is_healthy());
+    assert_eq!(store.get_meta(&key).unwrap(), Some(uuid.clone()));
+
+    // The same drive under another number: go on, and keep recognising moved files.
+    let old_number = number + 1;
+    store
+        .update_sync_root_marker(
+            root.id,
+            &root.root_marker_uuid,
+            root.expected_mount_point.as_deref(),
+            Some(old_number),
+        )
+        .unwrap();
+    let now = format_utc(Utc::now());
+    let mut item = TrackedItem {
+        box_id: "f1".to_string(),
+        sync_root_id: root.id,
+        parent_box_id: Some("9001".to_string()),
+        item_type: ItemType::File,
+        rel_path: "deleted by the user.dat".to_string(),
+        name: "deleted by the user.dat".to_string(),
+        size: 1,
+        sha1: None,
+        etag: None,
+        remote_modified_at: None,
+        local_mtime_ns: None,
+        local_dev: Some(old_number),
+        local_ino: Some(7),
+        sync_state: SyncState::Synced,
+        last_synced_at: None,
+        updated_at: now,
+        remote_name: None,
+    };
+    store.upsert_tracked_item(&item).unwrap();
+    assert!(is_healthy());
+    let after = store.get_sync_root(root.id).unwrap().unwrap();
+    assert_eq!(after.expected_device_id, Some(number));
+    item.local_dev = Some(number);
+    assert_eq!(
+        store.get_tracked_item_by_box_id("f1").unwrap(),
+        Some(item.clone())
+    );
+    // It is the same drive, so what is missing on it was deleted by the user.
+    relink_or_recreate_root_marker(&store, &env.mount_table, &env.app_paths, root.id, None)
+        .unwrap();
+    assert!(store.get_tracked_item_by_box_id("f1").unwrap().is_some());
+
+    // Another drive under the old number: wait and ask.
+    store.set_meta(&key, "another drive").unwrap();
+    assert!(!is_healthy());
+    assert_eq!(
+        store.get_meta(&key).unwrap().as_deref(),
+        Some("another drive")
+    );
+    // Told to go on with it: what is missing there is no longer taken for deleted.
+    relink_or_recreate_root_marker(&store, &env.mount_table, &env.app_paths, root.id, None)
+        .unwrap();
+    assert!(store.get_tracked_item_by_box_id("f1").unwrap().is_none());
+    assert!(is_healthy());
+    assert_eq!(store.get_meta(&key).unwrap(), Some(uuid));
 }
 
 #[tokio::test]

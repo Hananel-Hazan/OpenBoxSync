@@ -1,5 +1,7 @@
 use super::namemap_ops::DirtyNameMapTracker;
-use crate::reconciler::planner::is_equal_or_under_any_prefix;
+use crate::reconciler::planner::{
+    is_equal_or_under_any_prefix, remote_changed, remote_snapshot_from_tracked,
+};
 use crate::reconciler::*;
 use crate::safe_namemap::IncompatibleNamePolicy;
 use crate::split_backup::OversizedFilePolicy;
@@ -17,7 +19,12 @@ pub(in crate::reconciler) enum FolderMapScope<'a> {
 pub(in crate::reconciler) enum RejectedScope<'a> {
     Prefix(&'a str),
     MultiplePrefixes(&'a [String]),
-    DirectChildrenOf(&'a str),
+    /// The files directly in `dir_rel` whose names come after `after`, up to and including `up_to`.
+    FilesInWindow {
+        dir_rel: &'a str,
+        after: Option<&'a str>,
+        up_to: Option<&'a str>,
+    },
 }
 
 pub(in crate::reconciler) const UPLOAD_DB_BATCH_MAX_ITEMS: usize = 128;
@@ -78,6 +85,8 @@ pub(in crate::reconciler) enum TransferOutcomeKind {
         namemap_dirty_parent: Option<(String, String)>,
     },
     SkippedTransientLocal,
+    /// Set aside, see `blocked_changes`.
+    SetAside,
     YieldedSplitBackup,
 }
 
@@ -162,6 +171,11 @@ pub(super) struct ReconcileExecCtx<'a> {
     pub(super) dirty_namemap_parents: DirtyNameMapTracker,
     pub(super) deleted_folder_box_ids: HashSet<String>,
     pub(super) protected_delete_rules: ProtectedDeleteRules,
+    /// Files that follow a new name on Box and also have new content there.
+    pub(super) downloads_after_moves: Vec<RemoteSnapshotEntry>,
+    /// Folders on Box that could not be created or renamed here, so nothing in them can follow.
+    pub(super) missing_local_folders: Vec<String>,
+    pub(super) changes_set_aside: usize,
 
     pub(super) actions_executed: usize,
     pub(super) uploads: usize,
@@ -403,6 +417,32 @@ pub(crate) fn tracked_from_remote_and_path(
         updated_at: format_utc(Utc::now()),
         remote_name: None,
     })
+}
+
+/// The record of a file that only changed its place. `placed` is the new place with what Box says
+/// now; the record goes on saying which content was synced last, so an edit made on either side
+/// meanwhile is still noticed. The flag tells whether Box has another content.
+pub(super) fn relocated_file_record(
+    last_synced: &TrackedItem,
+    mut placed: TrackedItem,
+) -> (TrackedItem, bool) {
+    let on_box = remote_snapshot_from_tracked(&placed);
+    let is_changed_on_box = remote_changed(
+        &TrackedItem {
+            etag: None,
+            ..last_synced.clone()
+        },
+        &on_box,
+    );
+    placed.size = last_synced.size;
+    placed.sha1 = last_synced.sha1.clone();
+    placed.local_mtime_ns = last_synced.local_mtime_ns;
+    placed.last_synced_at = last_synced.last_synced_at.clone();
+    if is_changed_on_box {
+        placed.etag = last_synced.etag.clone();
+        placed.remote_modified_at = last_synced.remote_modified_at.clone();
+    }
+    (placed, is_changed_on_box)
 }
 
 pub(crate) fn tracked_from_remote_and_local(

@@ -5,8 +5,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::cache::{
-    blocks_subdir, ensure_cache_subdirs, move_file_with_fallback, paths_equal_lex_or_canon,
-    pinned_subdir, sanitize_id, scratch_subdir, staging_subdir,
+    blocks_subdir, duplicate_file_durable, ensure_cache_subdirs, move_file_with_fallback,
+    paths_equal_lex_or_canon, pinned_subdir, sanitize_id, scratch_subdir, staging_subdir,
 };
 use super::types::{BlockKey, HydrationError};
 use super::HydrationCacheManager;
@@ -81,7 +81,7 @@ impl HydrationCacheManager {
             let new_c = new_stg.clone();
             tokio::task::spawn_blocking(move || -> io::Result<()> {
                 if old_c.exists() {
-                    move_file_with_fallback(&old_c, &new_c, strict_new)?;
+                    duplicate_file_durable(&old_c, &new_c, strict_new)?;
                 }
                 Ok(())
             })
@@ -89,6 +89,7 @@ impl HydrationCacheManager {
             .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
             self.store
                 .update_dirty_staging_path(row.id, &new_stg.to_string_lossy())?;
+            let _ = fs::remove_file(&old_stg);
         }
 
         // 2. Move hydrated pinned files and update SQLite paths.

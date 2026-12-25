@@ -542,16 +542,18 @@ pub async fn run_recovery_command(
                         "phase": st.phase,
                         "paused": st.paused,
                         "recovery_issues": st.recovery_issues,
+                        "waiting_folders": st.waiting_folders,
                         "circuit_breaker": st.circuit_breaker,
                     });
                     if st_args.json {
                         println!("{}", serde_json::to_string_pretty(&out)?);
                     } else {
                         println!("Phase: {}", st.phase.label());
-                        if st.recovery_issues.is_empty() && st.circuit_breaker.is_none() {
+                        let issues = [&st.recovery_issues[..], &st.waiting_folders].concat();
+                        if issues.is_empty() && st.circuit_breaker.is_none() {
                             println!("No safety recovery issues.");
                         } else {
-                            for issue in &st.recovery_issues {
+                            for issue in &issues {
                                 println!("  - {issue:?}");
                             }
                             if let Some(ref cb) = st.circuit_breaker {
@@ -568,21 +570,23 @@ pub async fn run_recovery_command(
             let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
             let env = StartupEnvironment::from_host(paths.clone())?;
             let val = StartupValidator::validate_roots_and_machine(&store, &env)?;
+            let issues = [&val.issues[..], &val.waiting_folders].concat();
             let cb = load_circuit_breaker_report(&store);
             let out = serde_json::json!({
                 "healthy_roots": val.healthy_roots,
                 "recovery_issues": val.issues,
+                "waiting_folders": val.waiting_folders,
                 "circuit_breaker": cb,
             });
             if st_args.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
-            } else if val.issues.is_empty() && cb.is_none() {
+            } else if issues.is_empty() && cb.is_none() {
                 println!(
                     "No safety recovery issues ({} healthy root(s)).",
                     val.healthy_roots.len()
                 );
             } else {
-                for issue in &val.issues {
+                for issue in &issues {
                     println!("  - {issue:?}");
                 }
                 if let Some(ref c) = cb {
@@ -675,7 +679,7 @@ pub async fn run_recovery_command(
                     format!(
                         "Revalidated roots: {} healthy, {} issue(s)",
                         val.healthy_roots.len(),
-                        val.issues.len()
+                        val.issues.len() + val.waiting_folders.len()
                     )
                 }
                 RecoveryAction::ClearCircuitBreakerAndResume => {

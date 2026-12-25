@@ -1,9 +1,6 @@
 //! Core daemon status, auth, sync, links, updates, recovery, hydration, and badges IPC requests.
 
-use super::{
-    AtomicBoolResetGuard, AuthReloadInfo, IpcBridge, NativeOAuthLoginRequest, UiEvent,
-    LONG_IPC_TIMEOUT,
-};
+use super::{AtomicBoolResetGuard, AuthReloadInfo, IpcBridge, NativeOAuthLoginRequest, UiEvent};
 use openboxsync_core::auth::box_cli::{BoxCliBridgeProvider, BoxCliConfig, CliLoginEvent};
 use openboxsync_core::auth::oauth2::{
     parse_loopback_callback_target, sanitize_oauth_input, NativeOAuth2Provider, OAuth2ClientConfig,
@@ -192,9 +189,6 @@ impl IpcBridge {
                     preset,
                     endpoints,
                 );
-                cfg.save(&paths.oauth_client_path())?;
-                AuthModeConfig::native(preset, &cfg.endpoints()).save(&paths.auth_mode_path())?;
-
                 let provider = NativeOAuth2Provider::new(cfg.clone(), paths.oauth_tokens_path())?;
                 let (host, port, expected_path) =
                     parse_loopback_callback_target(&cfg.redirect_uri)?;
@@ -228,6 +222,9 @@ impl IpcBridge {
                 provider
                     .login_with_listener(listener, &state, &expected_path, timeout, Some(cancel_rx))
                     .await?;
+                // Not earlier: a sign-in that is given up must leave the working one as it is.
+                cfg.save(&paths.oauth_client_path())?;
+                AuthModeConfig::native(preset, &cfg.endpoints()).save(&paths.auth_mode_path())?;
 
                 let (effective_api, _) =
                     resolve_configured_api_urls(&paths, &api_base, DEFAULT_BOX_UPLOAD_BASE_URL);
@@ -317,9 +314,7 @@ impl IpcBridge {
                 } else {
                     cleaned_bin
                 };
-                AuthModeConfig::cli(PathBuf::from(&bin), preset, &endpoints)
-                    .save(&paths.auth_mode_path())?;
-
+                let mode = AuthModeConfig::cli(PathBuf::from(&bin), preset, &endpoints);
                 let mut cfg = BoxCliConfig::new(paths.root());
                 cfg.bin_path = PathBuf::from(bin);
                 let provider = BoxCliBridgeProvider::new(cfg);
@@ -342,6 +337,7 @@ impl IpcBridge {
                         }
                     })
                     .await?;
+                mode.save(&paths.auth_mode_path())?;
 
                 let (effective_api, _) =
                     resolve_configured_api_urls(&paths, &api_base, DEFAULT_BOX_UPLOAD_BASE_URL);
@@ -432,19 +428,18 @@ impl IpcBridge {
         self.rt.spawn(async move {
             let result: Result<(String, DaemonStatus), String> = (async {
                 let expanded_root = crate::state::expand_tilde_ui_path_default(&default_root_path);
-                let setup_resp = IpcClient::send_with_timeout(
+                let setup_resp = IpcClient::send(
                     &sock,
                     &IpcRequest::CompleteSetup {
                         default_root_path: expanded_root,
                         enable_autostart,
                         enable_desktop_shortcut,
                     },
-                    LONG_IPC_TIMEOUT,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
 
-                let (msg, mut status) = match setup_resp {
+                let (msg, status) = match setup_resp {
                     IpcResponse::Ok(IpcPayload::Ack { message, status }) => (message, status),
                     IpcResponse::Ok(other) => {
                         return Err(format!("unexpected setup payload: {other:?}"));
@@ -454,31 +449,25 @@ impl IpcBridge {
                     }
                 };
 
-                if status.auth_configured && !status.roots.is_empty() {
-                    if let Ok(IpcResponse::Ok(IpcPayload::Ack { status: synced, .. })) =
-                        IpcClient::send_with_timeout(
-                            &sock,
-                            &IpcRequest::SyncNow { root_id: None },
-                            LONG_IPC_TIMEOUT,
-                        )
-                        .await
-                    {
-                        status = synced;
-                    }
-                }
                 Ok((msg, status))
             })
             .await;
 
+            let can_sync =
+                matches!(&result, Ok((_, st)) if st.auth_configured && !st.roots.is_empty());
             let _ = tx.send(UiEvent::SetupCompleted(result));
             if let Some(ctx) = ctx_cell.get() {
                 ctx.request_repaint();
+            }
+            if can_sync {
+                // The first sync can take hours, so nobody waits for its end.
+                let _ = IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None }).await;
             }
         });
     }
 
     pub fn sync_now(&self, root_id: Option<i64>) {
-        self.spawn_ipc_with_timeout(IpcRequest::SyncNow { root_id }, LONG_IPC_TIMEOUT, |res| {
+        self.spawn_ipc(IpcRequest::SyncNow { root_id }, |res| {
             UiEvent::SyncNowFinished(res.map(|p| match p {
                 IpcPayload::Ack { message, status } => (message, Some(status)),
                 other => (format!("done ({other:?})"), None),
@@ -487,7 +476,7 @@ impl IpcBridge {
     }
 
     pub fn scan_now(&self, root_id: Option<i64>) {
-        self.spawn_ipc_with_timeout(IpcRequest::Scan { root_id }, LONG_IPC_TIMEOUT, |res| {
+        self.spawn_ipc(IpcRequest::Scan { root_id }, |res| {
             UiEvent::ScanFinished(res.map(|p| match p {
                 IpcPayload::Ack { message, status } => (message, Some(status)),
                 other => (format!("done ({other:?})"), None),
@@ -548,12 +537,11 @@ impl IpcBridge {
     }
 
     pub fn copy_box_links(&self, paths: Vec<String>) {
-        self.spawn_ipc_with_timeout(
+        self.spawn_ipc(
             IpcRequest::CopyBoxLinks {
                 paths,
                 access_override: None,
             },
-            LONG_IPC_TIMEOUT,
             |res| {
                 UiEvent::BoxLinksResolved(res.and_then(|p| match p {
                     IpcPayload::BoxLinksResolved(dto) => Ok(dto),
@@ -589,16 +577,12 @@ impl IpcBridge {
     }
 
     pub fn open_box_web_urls(&self, paths: Vec<String>) {
-        self.spawn_ipc_with_timeout(
-            IpcRequest::ResolveBoxWebUrls { paths },
-            LONG_IPC_TIMEOUT,
-            |res| {
-                UiEvent::BoxWebUrlsResolved(res.and_then(|p| match p {
-                    IpcPayload::BoxWebUrlsResolved(dto) => Ok(dto),
-                    other => Err(format!("unexpected box_web_urls payload: {other:?}")),
-                }))
-            },
-        );
+        self.spawn_ipc(IpcRequest::ResolveBoxWebUrls { paths }, |res| {
+            UiEvent::BoxWebUrlsResolved(res.and_then(|p| match p {
+                IpcPayload::BoxWebUrlsResolved(dto) => Ok(dto),
+                other => Err(format!("unexpected box_web_urls payload: {other:?}")),
+            }))
+        });
     }
 
     pub fn update_transfer_settings(
@@ -660,7 +644,7 @@ impl IpcBridge {
                     .display()
                     .to_string();
                 let hydrate_in_parent = keep_offline && parent_sync_mode != SyncMode::OnlineOnly;
-                let inc_resp = IpcClient::send_with_timeout(
+                let inc_resp = IpcClient::send(
                     &sock,
                     &IpcRequest::IncludeSubtree {
                         root_id: sync_root_id,
@@ -668,7 +652,6 @@ impl IpcBridge {
                         box_item_id: Some(entry.box_id.clone()),
                         hydrate: hydrate_in_parent,
                     },
-                    LONG_IPC_TIMEOUT,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -682,13 +665,12 @@ impl IpcBridge {
                 };
 
                 if parent_sync_mode == SyncMode::OnlineOnly && keep_offline {
-                    let pin_resp = IpcClient::send_with_timeout(
+                    let pin_resp = IpcClient::send(
                         &sock,
                         &IpcRequest::SetPathPinned {
                             path: child_local_path.clone(),
                             pinned: true,
                         },
-                        LONG_IPC_TIMEOUT,
                     )
                     .await
                     .map_err(|e| e.to_string())?;
@@ -701,7 +683,7 @@ impl IpcBridge {
                         latest_status = Some(st);
                     }
                 } else if parent_sync_mode != SyncMode::OnlineOnly && !keep_offline {
-                    let up_resp = IpcClient::send_with_timeout(
+                    let up_resp = IpcClient::send(
                         &sock,
                         &IpcRequest::UpsertSyncRoot {
                             box_folder_id: entry.box_id.clone(),
@@ -710,7 +692,6 @@ impl IpcBridge {
                             local_path: child_local_path.clone(),
                             local_override_path: None,
                         },
-                        LONG_IPC_TIMEOUT,
                     )
                     .await
                     .map_err(|e| e.to_string())?;
@@ -753,9 +734,8 @@ impl IpcBridge {
     }
 
     pub fn copy_rejected_move_target(&self, activity_id: i64) {
-        self.spawn_ipc_with_timeout(
+        self.spawn_ipc(
             IpcRequest::CopyRejectedMoveTarget { activity_id },
-            LONG_IPC_TIMEOUT,
             move |res| UiEvent::MoveCopyActionFinished {
                 entry_id: activity_id,
                 result: extract_ack_payload(res),
@@ -840,7 +820,7 @@ impl IpcBridge {
             let res = tokio::task::spawn_blocking(move || spawn_detached_daemon(&launch))
                 .await
                 .map_err(|e| format!("daemon launch task failed: {e}"))
-                .and_then(|r| r.map_err(|e| e.to_string()));
+                .and_then(|r| r.map(drop).map_err(|e| e.to_string()));
             let _ = tx.send(UiEvent::DaemonStartRequested(res));
             if let Some(ctx) = ctx_cell.get() {
                 ctx.request_repaint();
@@ -850,17 +830,15 @@ impl IpcBridge {
 
     pub fn resolve_conflict(&self, box_id: String, choice: ConflictResolutionDto) {
         let tracked_id = box_id.clone();
-        self.spawn_ipc_with_timeout(
-            IpcRequest::ResolveConflict { box_id, choice },
-            LONG_IPC_TIMEOUT,
-            move |res| UiEvent::ConflictResolved {
+        self.spawn_ipc(IpcRequest::ResolveConflict { box_id, choice }, move |res| {
+            UiEvent::ConflictResolved {
                 box_id: tracked_id,
                 result: res.map(|p| match p {
                     IpcPayload::Ack { message, status } => (message, Some(status)),
                     other => (format!("done ({other:?})"), None),
                 }),
-            },
-        );
+            }
+        });
     }
 
     pub fn apply_recovery(&self, action: RecoveryAction) {
@@ -881,15 +859,7 @@ impl IpcBridge {
             sync_root_id: cb_root_id,
             result: extract_ack_payload(res),
         };
-        if cb_root_id.is_some() {
-            self.spawn_ipc_with_timeout(
-                IpcRequest::ApplyRecovery { action },
-                LONG_IPC_TIMEOUT,
-                map_recovery,
-            );
-        } else {
-            self.spawn_ipc(IpcRequest::ApplyRecovery { action }, map_recovery);
-        }
+        self.spawn_ipc(IpcRequest::ApplyRecovery { action }, map_recovery);
     }
 
     pub fn refresh_hydration_status(&self) {
@@ -928,16 +898,12 @@ impl IpcBridge {
 
     pub fn move_hydration_cache(&self, new_cache_dir: String) {
         let new_cache_dir = crate::state::expand_tilde_ui_path_default(&new_cache_dir);
-        self.spawn_ipc_with_timeout(
-            IpcRequest::MoveHydrationCache { new_cache_dir },
-            LONG_IPC_TIMEOUT,
-            |res| {
-                UiEvent::HydrationCacheMoved(res.and_then(|p| match p {
-                    IpcPayload::HydrationStatus(dto) => Ok(dto),
-                    other => Err(format!("unexpected hydration_status payload: {other:?}")),
-                }))
-            },
-        );
+        self.spawn_ipc(IpcRequest::MoveHydrationCache { new_cache_dir }, |res| {
+            UiEvent::HydrationCacheMoved(res.and_then(|p| match p {
+                IpcPayload::HydrationStatus(dto) => Ok(dto),
+                other => Err(format!("unexpected hydration_status payload: {other:?}")),
+            }))
+        });
     }
 
     pub fn empty_hydration_cache(&self) {

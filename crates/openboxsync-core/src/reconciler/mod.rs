@@ -3,7 +3,10 @@ pub mod events;
 pub mod executor;
 pub(crate) mod local_diff_shared;
 pub mod planner;
+mod restored_records;
 pub mod scanner;
+mod unfinished_moves;
+mod unfinished_transfers;
 
 pub use self::backup_chunked::{
     backup_checkpoint_meta_key, clear_backup_scan_checkpoint,
@@ -13,25 +16,28 @@ pub use self::backup_chunked::{
 pub use self::events::{RemoteEventsCycleOutcome, RemoteEventsFetch};
 pub use self::executor::unlink_local_path;
 pub(crate) use self::executor::{
-    ensure_remote_parents_exist, path_depth, record_upload_rejection, remote_snapshot_from_entry,
-    resolve_parent_box_id, tracked_from_box_entry, tracked_from_download,
-    tracked_from_remote_and_local, tracked_from_remote_and_path, verify_root_marker,
+    ensure_remote_parents_exist, path_depth, problem_of_one_path, problem_of_one_transfer,
+    record_upload_rejection, remote_snapshot_from_entry, resolve_parent_box_id,
+    tracked_from_box_entry, tracked_from_download, tracked_from_remote_and_local,
+    tracked_from_remote_and_path, verify_root_marker,
 };
 pub use self::planner::{reconcile_three_way, reconcile_three_way_with_inode_policy};
 pub(crate) use self::scanner::{
-    compute_sha1_hex_async, compute_sha1_hex_cancellable, compute_sha1_hex_sync,
-    fetch_remote_subtree, fetch_remote_subtrees_concurrent,
-    fetch_remote_subtrees_concurrent_with_folder_filter, scan_local_subtree_checked_with_progress,
-    snapshot_single_local_with_inodes,
+    compute_sha1_hex_async, compute_sha1_hex_sync, fetch_remote_subtree,
+    fetch_remote_subtrees_concurrent, fetch_remote_subtrees_concurrent_with_folder_filter,
+    scan_local_subtree_checked_with_progress, snapshot_single_local_with_inodes,
 };
-use self::scanner::{fetch_remote_subtrees_with_options, RemoteCrawlOptions};
 pub use self::scanner::{
-    fetch_remote_tree, find_newly_unignored_local_prefixes,
+    compute_sha1_hex_cancellable, fetch_remote_tree, find_newly_unignored_local_prefixes,
     find_newly_unignored_local_prefixes_with_old_boxignores, scan_local_subtree,
     scan_local_subtree_checked, scan_local_tree, scan_local_tree_checked,
 };
+use self::scanner::{fetch_remote_subtrees_with_options, RemoteCrawlOptions};
+pub(crate) use self::unfinished_transfers::MAY_STILL_ARRIVE;
 
 use crate::box_api::{BoxApiClient, BoxApiError, BoxEntry, BoxEvent};
+use crate::db::disks_below::{is_same_or_below, missing_disks_at};
+use crate::db::skipped_paths::SkipProblem;
 use crate::db::{
     format_utc, ActivityLevel, BackupDeletePolicy, DbError, DeselectReport, ExclusionRuleType,
     FolderSubtreeRelocation, ItemType, NewActivityEntry, NewRejectedUpload, RejectedUpload,
@@ -44,9 +50,10 @@ use crate::ignore::{
 };
 use crate::ipc::{save_circuit_breaker_report, CircuitBreakerFolderSummary, CircuitBreakerReport};
 use crate::platform::{
-    file_identity_for_path, metadata_device_id, rel_path_to_local_path,
-    remove_file_with_lock_retry, rename_with_lock_retry, to_os_fs_path, validate_box_item_name,
-    validate_windows_rel_path, ACTIVITY_CATEGORY_WINDOWS_NAME_INCOMPATIBLE,
+    file_identity_for_path, is_disk_fault, is_transient_lock_error, means_nothing_is_there,
+    metadata_device_id, rel_path_to_local_path, remove_file_with_lock_retry,
+    rename_with_lock_retry, to_os_fs_path, validate_box_item_name, validate_windows_rel_path,
+    ACTIVITY_CATEGORY_WINDOWS_NAME_INCOMPATIBLE,
 };
 pub use crate::queue::CancelSignal;
 use crate::queue::{TransferLane, TwoLaneExecutor};
@@ -57,20 +64,21 @@ use crate::startup::{
     read_root_marker_for_root, relative_subpath_str, remove_detached_backup_marker, MarkerError,
     MountTable,
 };
+use crate::startup::{is_root_mount_missing, SharedMounts};
 use crate::transfers::{
     advise_std_file_dontneed, advise_std_file_sequential, download_file_resumable,
     format_mtime_ns_rfc3339, metadata_mtime_ns, upload_file_smart,
-    upload_file_smart_with_activity_mode, DownloadRequest, FastSha1, TransferConfig, TransferError,
-    UploadOutcome, UploadRequest, DEFAULT_HASH_BUFFER_BYTES,
+    upload_file_smart_with_activity_mode, DownloadRequest, FastSha1, ReplacePolicy, TransferConfig,
+    TransferError, UploadOutcome, UploadRequest, DEFAULT_HASH_BUFFER_BYTES,
 };
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -466,30 +474,6 @@ pub(super) fn is_immediate_batch_abort_error(err: &ReconcileError) -> bool {
     }
 }
 
-pub(super) fn is_outage_streak_error(err: &ReconcileError) -> bool {
-    match err {
-        ReconcileError::Api(BoxApiError::Auth(auth_err))
-        | ReconcileError::Transfer(TransferError::Api(BoxApiError::Auth(auth_err))) => {
-            auth_err.is_transient()
-        }
-        ReconcileError::Api(
-            BoxApiError::Http(_)
-            | BoxApiError::RateLimited { .. }
-            | BoxApiError::Api {
-                status: 500..=599, ..
-            },
-        )
-        | ReconcileError::Transfer(TransferError::Api(
-            BoxApiError::Http(_)
-            | BoxApiError::RateLimited { .. }
-            | BoxApiError::Api {
-                status: 500..=599, ..
-            },
-        )) => true,
-        _ => false,
-    }
-}
-
 #[derive(Debug, Error)]
 pub enum ReconcileError {
     #[error("Box API error: {0}")]
@@ -521,6 +505,26 @@ pub enum ReconcileError {
 
     #[error("operation cancelled")]
     Cancelled,
+}
+
+impl ReconcileError {
+    /// See [`BoxApiError::is_box_unreachable`].
+    pub fn is_box_unreachable(&self) -> bool {
+        match self {
+            Self::Api(err) => err.is_box_unreachable(),
+            Self::Transfer(err) => err.is_box_unreachable(),
+            _ => false,
+        }
+    }
+
+    /// The error comes from the connection, the sign-in, the database or a stop request, so
+    /// trying the next folder would end the same way.
+    pub fn concerns_every_folder(&self) -> bool {
+        is_api_cancelled_error(self)
+            || self.is_box_unreachable()
+            || (is_immediate_batch_abort_error(self)
+                && !matches!(self, Self::RootSafetyFailed { .. }))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -717,6 +721,23 @@ pub enum SyncRunReport {
     },
 }
 
+/// Result of a pass over a whole folder.
+#[derive(Debug)]
+pub struct WholeRootPass {
+    pub report: SyncRunReport,
+    /// Why the folder could not be compared with Box; the comparison is still due.
+    pub comparison_error: Option<ReconcileError>,
+}
+
+impl From<SyncRunReport> for WholeRootPass {
+    fn from(report: SyncRunReport) -> Self {
+        Self {
+            report,
+            comparison_error: None,
+        }
+    }
+}
+
 impl SyncRunReport {
     pub fn empty_completed() -> Self {
         Self::Completed {
@@ -766,46 +787,100 @@ pub struct LocalScanOutput {
     pub entries: Vec<LocalSnapshotEntry>,
     pub case_collisions: Vec<CaseCollisionWarning>,
     pub invalid_names: Vec<InvalidNameWarning>,
-    /// Non-root local subdirectories or entries skipped during scan due to `PermissionDenied`.
+    /// Files and folders below the root that could not be looked at or read.
     /// Callers MUST preserve baseline items under these prefixes so unreadable directories are
     /// never mistaken for local deletions (`DeleteRemote`).
     pub unreadable_prefixes: Vec<String>,
 }
 
+/// Records what a scan could not read. The user hears of it once.
 pub(super) fn log_unreadable_scan_prefixes(store: &StateStore, root_id: i64, prefixes: &[String]) {
+    const MAX_EXAMINED: usize = 200;
     const MAX_LOGGED: usize = 16;
-    for pfx in prefixes.iter().take(MAX_LOGGED) {
-        let msg = format!(
-            "Skipped unreadable local path '{pfx}' during scan (permission denied); existing Box items under this path were preserved"
+    let Ok(Some(root)) = store.get_sync_root(root_id) else {
+        return;
+    };
+    let root_dir = effective_sync_root_path(&root);
+    if prefixes.len() > MAX_EXAMINED {
+        tracing::warn!(
+            root_id,
+            unreadable = prefixes.len(),
+            listed = MAX_EXAMINED,
+            "many places cannot be read; those not listed are tried again by the next full comparison"
         );
-        tracing::warn!(root_id, rel_path = %pfx, "{msg}");
+    }
+    let missing_disks = store.missing_disks(root_id).unwrap_or_default();
+    for (at, prefix) in prefixes.iter().take(MAX_EXAMINED).enumerate() {
+        let error = if missing_disks.contains(prefix) {
+            Some(io::Error::other(
+                "the disk that belongs there is not connected",
+            ))
+        } else {
+            look_again(&rel_path_to_local_path(root_dir, prefix))
+        };
+        let (problem, reason) = match &error {
+            Some(err) => (SkipProblem::of(err), why_not_readable(err)),
+            None => (
+                SkipProblem::NotReadable,
+                "it could not be read for a moment".to_string(),
+            ),
+        };
+        let is_new = store
+            .note_skipped_path(root_id, prefix, problem, &reason, Utc::now())
+            .unwrap_or(false);
+        if !is_new || at >= MAX_LOGGED {
+            continue;
+        }
+        let message = format!(
+            "'{prefix}' cannot be read: {reason}. Box keeps what it already has of it, and it is tried again"
+        );
+        tracing::warn!(root_id, rel_path = %prefix, "{message}");
         let _ = store.log_activity(&NewActivityEntry {
             level: ActivityLevel::Warn,
             category: "scan_skipped_unreadable".to_string(),
             sync_root_id: Some(root_id),
             box_id: None,
-            rel_path: Some(pfx.clone()),
-            message: msg,
+            rel_path: Some(prefix.clone()),
+            message,
             details_json: None,
         });
     }
-    if prefixes.len() > MAX_LOGGED {
-        let extra = prefixes.len() - MAX_LOGGED;
-        let msg = format!(
-            "Skipped {extra} additional unreadable local path(s) during scan (permission denied)"
-        );
-        tracing::warn!(root_id, extra, "{msg}");
-        let _ = store.log_activity(&NewActivityEntry {
-            level: ActivityLevel::Warn,
-            category: "scan_skipped_unreadable".to_string(),
-            sync_root_id: Some(root_id),
-            box_id: None,
-            rel_path: None,
-            message: msg,
-            details_json: None,
-        });
+}
+
+/// Reads the entry at `path` once more, and the list of names if it is a folder.
+fn look_again(path: &Path) -> Option<io::Error> {
+    let path = to_os_fs_path(path);
+    let is_folder = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta.is_dir(),
+        Err(err) => return Some(err),
+    };
+    if !is_folder {
+        return None;
     }
-    let _ = store.record_unreadable_scan_dirs_pass(root_id, prefixes, Utc::now());
+    match fs::read_dir(&path) {
+        Ok(mut names) => names.find_map(Result::err),
+        Err(err) => Some(err),
+    }
+}
+
+/// The error if nobody can say what stands at `rel_path` now. Then it does not count as deleted.
+pub(super) fn unknown_state(root_dir: &Path, rel_path: &str) -> Option<io::Error> {
+    fs::symlink_metadata(to_os_fs_path(&rel_path_to_local_path(root_dir, rel_path)))
+        .err()
+        .filter(|err| !means_nothing_is_there(err))
+}
+
+/// In words for the user.
+pub(super) fn why_not_readable(err: &io::Error) -> String {
+    if is_transient_lock_error(err) {
+        "another program is using it".to_string()
+    } else if is_disk_fault(err) {
+        format!("the disk reports a fault ({err})")
+    } else if err.kind() == io::ErrorKind::PermissionDenied {
+        "OpenBoxSync has no permission to read it".to_string()
+    } else {
+        err.to_string()
+    }
 }
 
 pub(super) fn format_tagged_filename(
@@ -852,6 +927,17 @@ pub fn format_conflict_filename(name: &str, date: NaiveDate, host: &str) -> Stri
     format_tagged_filename(name, "conflicted copy", date, host, None)
 }
 
+/// The names a conflicted copy of `name` may take, in the order they are tried.
+pub fn conflict_filename_candidates<'a>(
+    name: &'a str,
+    date: NaiveDate,
+    host: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    std::iter::once(None)
+        .chain((2usize..=10_000).map(Some))
+        .map(move |index| format_tagged_filename(name, "conflicted copy", date, host, index))
+}
+
 /// Formats a conflict relative path inside the same parent directory.
 pub fn format_conflict_rel_path(rel_path: &str, date: NaiveDate, host: &str) -> String {
     let norm = normalize_rel_path(rel_path);
@@ -877,8 +963,7 @@ pub fn unique_conflict_rel_path(
         None => (None, norm.as_str()),
     };
 
-    for idx in std::iter::once(None).chain((2usize..=10_000).map(Some)) {
-        let candidate_name = format_tagged_filename(base_name, "conflicted copy", date, host, idx);
+    for candidate_name in conflict_filename_candidates(base_name, date, host) {
         let candidate_rel = match parent_opt {
             Some(parent) => format!("{parent}/{candidate_name}"),
             None => candidate_name,
@@ -961,8 +1046,12 @@ pub fn is_low_freq_scan_due(root: &SyncRoot, now: DateTime<Utc>, policy: &Reconc
     let Ok(last) = DateTime::parse_from_rfc3339(raw) else {
         return true;
     };
-    let elapsed = now.signed_duration_since(last.with_timezone(&Utc));
-    elapsed.to_std().unwrap_or(Duration::ZERO) >= policy.low_freq_scan_interval
+    match now.signed_duration_since(last.with_timezone(&Utc)).to_std() {
+        Ok(elapsed) => elapsed >= policy.low_freq_scan_interval,
+        // The clock was wrong during the last scan or is wrong now. Waiting for that moment to
+        // pass could mean no scan for years; one scan too many sets the record straight.
+        Err(_) => last.signed_duration_since(now) > ChronoDuration::hours(1),
+    }
 }
 
 /// Hook invoked synchronously around local disk mutations made by the sync engine inside
@@ -979,7 +1068,7 @@ pub struct SyncEngine {
     pub executor: TwoLaneExecutor,
     pub transfer_config: TransferConfig,
     pub policy: ReconcilePolicy,
-    pub mount_table_override: Option<MountTable>,
+    pub mount_table_override: Option<SharedMounts>,
     pub local_write_hook: Option<LocalWriteHook>,
     pub enforce_windows_filename_rules: bool,
     pub backup_subtree_checkpoint_threshold: usize,
@@ -1030,8 +1119,12 @@ impl SyncEngine {
         self
     }
 
-    pub fn with_mount_table(mut self, mount_table: MountTable) -> Self {
-        self.mount_table_override = Some(mount_table);
+    pub fn with_mount_table(self, mount_table: MountTable) -> Self {
+        self.with_shared_mounts(Arc::new(Mutex::new(mount_table)))
+    }
+
+    pub fn with_shared_mounts(mut self, mounts: SharedMounts) -> Self {
+        self.mount_table_override = Some(mounts);
         self
     }
 
@@ -1073,8 +1166,25 @@ impl SyncEngine {
         &self.policy
     }
 
-    pub fn set_mount_table_override(&mut self, mount_table: Option<MountTable>) {
-        self.mount_table_override = mount_table;
+    /// The mounts are looked at again, because nothing may be deleted for a disk that just went
+    /// away. An error if that is the disk of the folder itself.
+    pub(in crate::reconciler) fn missing_disks_now(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+    ) -> Result<Vec<String>, ReconcileError> {
+        self.verify_sync_root_marker(root, root_dir)?;
+        if let Ok(mounts) = self.mounts_now() {
+            self.store.note_mounted_disks(&mounts)?;
+        }
+        Ok(self.store.missing_disks(root.id)?)
+    }
+
+    pub(in crate::reconciler) fn mounts_now(&self) -> io::Result<MountTable> {
+        match &self.mount_table_override {
+            Some(mounts) => Ok(mounts.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+            None => MountTable::from_proc_mountinfo(),
+        }
     }
 
     /// Computes the effective per-scan mass-deletion limit for `root`, honoring one-shot
@@ -1104,10 +1214,7 @@ impl SyncEngine {
     }
 
     pub(super) fn root_supports_posix_inodes(&self, root_dir: &Path) -> bool {
-        if let Some(ref mt) = self.mount_table_override {
-            return mt.supports_reliable_posix_inodes(root_dir);
-        }
-        MountTable::from_proc_mountinfo()
+        self.mounts_now()
             .ok()
             .is_none_or(|mt| mt.supports_reliable_posix_inodes(root_dir))
     }

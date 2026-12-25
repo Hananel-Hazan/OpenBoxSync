@@ -662,6 +662,11 @@ pub fn metadata_device_id(path: &Path, meta: &fs::Metadata) -> Option<i64> {
     file_identity_for_path(path, Some(meta)).map(|id| id.dev)
 }
 
+/// Not needed here: the device id already is the serial number of the volume.
+pub fn volume_uuid(_dir: &Path) -> Option<String> {
+    None
+}
+
 fn query_windows_volume_fs_type(root_wide_null: &[u16]) -> Option<String> {
     let mut fs_name_buf = [0u16; 64];
     let ok = unsafe {
@@ -1227,4 +1232,9 @@ pub fn probe_cfapi_available() -> bool {
             false
         }
     })
+}
+
+/// Not asked on Windows: the caller finds out when writing.
+pub fn free_bytes(_path: &std::path::Path) -> Option<u64> {
+    None
 }

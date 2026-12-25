@@ -1,6 +1,8 @@
 mod boot;
+mod connection;
 mod recovery;
 mod shutdown;
+mod sign_in;
 mod status;
 mod workers;
 

@@ -8,9 +8,9 @@
 
 use crate::auth::oauth2::{sanitize_oauth_input, DEFAULT_TOKEN_URL};
 use crate::auth::{
-    expired_refresh_cooldown, post_token_form_with_retry, proactive_refresh_cooldown, AuthError,
-    AuthProvider, BoxCloudEndpoints, BoxCloudPreset, DEFAULT_TOKEN_RETRY_BASE_DELAY,
-    STILL_VALID_FALLBACK_MIN_SECS,
+    expired_refresh_cooldown, parse_token_answer, post_token_form_with_retry,
+    proactive_refresh_cooldown, AuthError, AuthProvider, BoxCloudEndpoints, BoxCloudPreset,
+    DEFAULT_TOKEN_RETRY_BASE_DELAY, STILL_VALID_FALLBACK_MIN_SECS,
 };
 use crate::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
 use crate::paths::{read_secret_file, write_secret_file_atomic};
@@ -345,14 +345,17 @@ impl CcgAuthProvider {
             format_server_token_error,
         )
         .await?;
-        let parsed: ServerTokenResponse = serde_json::from_str(&body)?;
+        let parsed: ServerTokenResponse = parse_token_answer(&body)?;
         let stored = StoredServerToken {
             access_token: parsed.access_token,
             expires_in: parsed.expires_in,
             obtained_at: Utc::now().timestamp(),
             token_type: parsed.token_type,
         };
-        stored.save(&self.tokens_path)?;
+        // Only spares the next start a request.
+        if let Err(err) = stored.save(&self.tokens_path) {
+            tracing::warn!(error = %err, "could not save the Box access token");
+        }
         let out = stored.access_token.clone();
         state.token = Some(stored);
         state.refresh_cooldown_until = None;
@@ -366,10 +369,10 @@ impl AuthProvider for CcgAuthProvider {
         "box-ccg"
     }
 
-    fn as_user_id(&self) -> Option<&str> {
+    fn as_user_id(&self) -> Option<String> {
         self.config
             .as_user_id
-            .as_deref()
+            .clone()
             .filter(|s| !s.trim().is_empty())
     }
 
@@ -853,14 +856,17 @@ impl JwtAuthProvider {
             format_server_token_error,
         )
         .await?;
-        let parsed: ServerTokenResponse = serde_json::from_str(&body)?;
+        let parsed: ServerTokenResponse = parse_token_answer(&body)?;
         let stored = StoredServerToken {
             access_token: parsed.access_token,
             expires_in: parsed.expires_in,
             obtained_at: Utc::now().timestamp(),
             token_type: parsed.token_type,
         };
-        stored.save(&self.tokens_path)?;
+        // Only spares the next start a request.
+        if let Err(err) = stored.save(&self.tokens_path) {
+            tracing::warn!(error = %err, "could not save the Box access token");
+        }
         let out = stored.access_token.clone();
         state.token = Some(stored);
         state.refresh_cooldown_until = None;
@@ -874,10 +880,10 @@ impl AuthProvider for JwtAuthProvider {
         "box-jwt"
     }
 
-    fn as_user_id(&self) -> Option<&str> {
+    fn as_user_id(&self) -> Option<String> {
         self.config
             .as_user_id
-            .as_deref()
+            .clone()
             .filter(|s| !s.trim().is_empty())
     }
 
@@ -1547,7 +1553,7 @@ mod tests {
 
         let loaded = CcgConfig::load(&cfg_path).unwrap();
         let provider = CcgAuthProvider::new(loaded, tok_path.clone()).unwrap();
-        assert_eq!(provider.as_user_id(), Some("424242"));
+        assert_eq!(provider.as_user_id().as_deref(), Some("424242"));
 
         // First call mints token; second call reuses cached token (expect(1) proves single POST).
         let t1 = provider.access_token().await.unwrap();
@@ -1642,7 +1648,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let tok_path = tmp.path().join("auth").join("jwt_tokens.json");
         let provider = JwtAuthProvider::new(cfg, tok_path).unwrap();
-        assert_eq!(provider.as_user_id(), Some("user-111"));
+        assert_eq!(provider.as_user_id().as_deref(), Some("user-111"));
         let assertion = provider.build_signed_assertion(1_700_000_000).unwrap();
         assert_eq!(assertion.split('.').count(), 3);
 

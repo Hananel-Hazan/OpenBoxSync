@@ -1,6 +1,6 @@
 //! Ignore rules, local background probes, alert email, config profile, diagnostics, and activity history IPC.
 
-use super::{IpcBridge, UiEvent, LONG_IPC_TIMEOUT, MAX_SYNC_BUSY_RETRIES};
+use super::{IpcBridge, UiEvent, MAX_SYNC_BUSY_RETRIES};
 use openboxsync_core::db::StateStore;
 use openboxsync_core::ipc::{
     apply_offline_ignore_mutation, build_ignore_rules_snapshot, evaluate_ignore_path_test,
@@ -395,12 +395,11 @@ impl IpcBridge {
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
         self.rt.spawn(async move {
-            let res = match IpcClient::send_with_timeout(
+            let res = match IpcClient::send(
                 &sock,
                 &IpcRequest::ConfigureAlertEmail {
                     config: Box::new(config),
                 },
-                LONG_IPC_TIMEOUT,
             )
             .await
             {
@@ -424,20 +423,17 @@ impl IpcBridge {
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
         self.rt.spawn(async move {
-            let res = match IpcClient::send_with_timeout(
-                &sock,
-                &IpcRequest::SendAlertVerificationCode { recipient },
-                LONG_IPC_TIMEOUT,
-            )
-            .await
-            {
-                Ok(IpcResponse::Ok(IpcPayload::AlertVerificationSent { message, .. })) => {
-                    Ok(message)
-                }
-                Ok(IpcResponse::Error { message, .. }) => Err(message),
-                Ok(other) => Err(format!("Unexpected response: {other:?}")),
-                Err(e) => Err(e.to_string()),
-            };
+            let res =
+                match IpcClient::send(&sock, &IpcRequest::SendAlertVerificationCode { recipient })
+                    .await
+                {
+                    Ok(IpcResponse::Ok(IpcPayload::AlertVerificationSent { message, .. })) => {
+                        Ok(message)
+                    }
+                    Ok(IpcResponse::Error { message, .. }) => Err(message),
+                    Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                    Err(e) => Err(e.to_string()),
+                };
             let _ = tx.send(UiEvent::AlertVerificationSent(res));
             if let Some(ctx) = ctx_cell.get() {
                 ctx.request_repaint();
@@ -471,13 +467,7 @@ impl IpcBridge {
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
         self.rt.spawn(async move {
-            let res = match IpcClient::send_with_timeout(
-                &sock,
-                &IpcRequest::SendTestAlertEmail,
-                LONG_IPC_TIMEOUT,
-            )
-            .await
-            {
+            let res = match IpcClient::send(&sock, &IpcRequest::SendTestAlertEmail).await {
                 Ok(IpcResponse::Ok(IpcPayload::Ack { message, .. })) => Ok(message),
                 Ok(IpcResponse::Error { message, .. }) => Err(message),
                 Ok(other) => Err(format!("Unexpected response: {other:?}")),
@@ -495,13 +485,7 @@ impl IpcBridge {
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
         self.rt.spawn(async move {
-            let res = match IpcClient::send_with_timeout(
-                &sock,
-                &IpcRequest::SendBackupReport,
-                LONG_IPC_TIMEOUT,
-            )
-            .await
-            {
+            let res = match IpcClient::send(&sock, &IpcRequest::SendBackupReport).await {
                 Ok(IpcResponse::Ok(IpcPayload::BackupReportSent { message, .. })) => Ok(message),
                 Ok(IpcResponse::Error { message, .. }) => Err(message),
                 Ok(other) => Err(format!("Unexpected response: {other:?}")),
@@ -522,18 +506,15 @@ impl IpcBridge {
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
         self.rt.spawn(async move {
-            let res = match IpcClient::send_with_timeout(
-                &sock,
-                &IpcRequest::UpdateWeeklyReportSchedule { schedule },
-                LONG_IPC_TIMEOUT,
-            )
-            .await
-            {
-                Ok(IpcResponse::Ok(IpcPayload::AlertEmailStatus(dto))) => Ok(dto),
-                Ok(IpcResponse::Error { message, .. }) => Err(message),
-                Ok(other) => Err(format!("Unexpected response: {other:?}")),
-                Err(e) => Err(e.to_string()),
-            };
+            let res =
+                match IpcClient::send(&sock, &IpcRequest::UpdateWeeklyReportSchedule { schedule })
+                    .await
+                {
+                    Ok(IpcResponse::Ok(IpcPayload::AlertEmailStatus(dto))) => Ok(dto),
+                    Ok(IpcResponse::Error { message, .. }) => Err(message),
+                    Ok(other) => Err(format!("Unexpected response: {other:?}")),
+                    Err(e) => Err(e.to_string()),
+                };
             let _ = tx.send(UiEvent::AlertEmailConfigured {
                 send_code_after: false,
                 result: res,
@@ -761,13 +742,12 @@ impl IpcBridge {
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
         self.rt.spawn(async move {
-            let res = match IpcClient::send_with_timeout(
+            let res = match IpcClient::send(
                 &sock,
                 &IpcRequest::ExportDiagnosticBundle {
                     output_path: output_path.display().to_string(),
                     include_perf,
                 },
-                LONG_IPC_TIMEOUT,
             )
             .await
             {

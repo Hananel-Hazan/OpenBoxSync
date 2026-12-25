@@ -866,7 +866,11 @@ impl OpenBoxSyncUiApp {
 
             if let Some(ref st) = self.state.daemon_status {
                 let (short_lbl, tone) =
-                    friendly_short_status(st.phase, st.active_transfers.len());
+                    friendly_short_status(
+                        st.phase,
+                        st.active_transfers.len(),
+                        st.last_error.is_some(),
+                    );
                 let (dot_color, _) = palette.tone_colors(tone);
                 ui.horizontal(|ui| {
                     status_dot(ui, dot_color);

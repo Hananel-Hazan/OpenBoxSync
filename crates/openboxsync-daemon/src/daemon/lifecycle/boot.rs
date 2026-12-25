@@ -1,6 +1,9 @@
 use super::compute_active_phase;
+use super::connection::{local_write_hook, open_online_cache, EngineParts};
 use super::workers::{spawn_background_workers, WorkerSpawnInputs};
 use crate::daemon::*;
+use openboxsync_core::db::safe_copy::{restore_safe_copy, META_RECORDS_RESTORED};
+use openboxsync_core::db::DbError;
 
 /// Resolves the on-demand `openboxsync-ui` helper binary path:
 /// `$APPDIR/usr/bin/openboxsync-ui`, sibling `openboxsync-ui` next to `current_exe`, or `PATH` fallback.
@@ -73,6 +76,7 @@ fn publish_system_boot_status(config: &DaemonConfig) {
         circuit_breaker_deletes: None,
         circuit_breaker_limit: None,
         circuit_breaker_paused_roots: Vec::new(),
+        waiting_folders: 0,
         pause_reason: None,
         alert_email_verified: prev_pub.as_ref().and_then(|p| p.alert_email_verified),
         open_alert_incidents: prev_pub.as_ref().map_or(0, |p| p.open_alert_incidents),
@@ -131,64 +135,6 @@ fn init_transfer_settings_and_limiter(
         initial_low_freq_ms,
         bandwidth_limiter,
     ))
-}
-
-struct InitialEngineAndHydration {
-    engine: Option<Arc<SyncEngine>>,
-    hydration: Option<Arc<HydrationCacheManager>>,
-}
-
-fn build_initial_engine_and_hydration(
-    config: &DaemonConfig,
-    store: &Arc<StateStore>,
-    auth: Option<&Arc<dyn AuthProvider>>,
-    executor: &TwoLaneExecutor,
-    bandwidth_limiter: &Arc<BandwidthLimiter>,
-    shutdown_cancel: &CancelSignal,
-) -> Result<InitialEngineAndHydration, DaemonError> {
-    let (effective_api_url, effective_upload_url) =
-        resolve_configured_api_urls(&config.paths, &config.api_base_url, &config.upload_base_url);
-    match auth {
-        Some(provider) => {
-            let api_cfg = BoxApiConfig {
-                api_base_url: effective_api_url,
-                upload_base_url: effective_upload_url,
-                ..BoxApiConfig::default()
-            };
-            let client = BoxApiClient::new(Arc::clone(provider), api_cfg)?
-                .with_bandwidth_limiter(Arc::clone(bandwidth_limiter))
-                .with_shutdown_cancel(shutdown_cancel.clone());
-            restore_upload_write_pacing_from_store(store, &client);
-            client.set_cached_max_upload_size_bytes(
-                openboxsync_core::box_api::load_cached_user_account_limits(store)
-                    .and_then(|l| l.max_upload_size_bytes),
-            );
-            let hyd = HydrationCacheManager::open(
-                config.paths.clone(),
-                Arc::clone(store),
-                Arc::new(client.clone()),
-                config.hydration_config.clone(),
-            )?;
-            let mut eng = SyncEngine::new(
-                client,
-                Arc::clone(store),
-                executor.clone(),
-                TransferConfig::default(),
-                config.reconcile_policy.clone(),
-            );
-            if !config.use_live_mount_table {
-                eng = eng.with_mount_table(config.startup_env.mount_table.clone());
-            }
-            Ok(InitialEngineAndHydration {
-                engine: Some(Arc::new(eng)),
-                hydration: Some(hyd),
-            })
-        }
-        None => Ok(InitialEngineAndHydration {
-            engine: None,
-            hydration: None,
-        }),
-    }
 }
 
 struct InitialStartupState {
@@ -315,15 +261,27 @@ async fn notify_startup_state_and_upgrade_notice(
             mounts = ?mounts,
             "sync root drive(s) not mounted yet; waiting automatically for mount"
         );
-        notifier
-            .notify(
-                "OpenBoxSync — Waiting for Drive",
-                &format!(
-                    "Waiting for {mount_list} to be mounted. Syncing will resume automatically once connected."
-                ),
-                NotificationUrgency::Low,
-            )
-            .await;
+        if is_other_drive_connected(recovery_issues) {
+            notifier
+                .notify(
+                    "OpenBoxSync — A Different Drive Is Connected",
+                    &format!(
+                        "The drive at {mount_list} is not the one that was backed up. Connect the old drive, or open OpenBoxSync to go on with the new one."
+                    ),
+                    NotificationUrgency::Critical,
+                )
+                .await;
+        } else {
+            notifier
+                .notify(
+                    "OpenBoxSync — Waiting for Drive",
+                    &format!(
+                        "Waiting for {mount_list} to be mounted. Syncing will resume automatically once connected."
+                    ),
+                    NotificationUrgency::Low,
+                )
+                .await;
+        }
         if should_relaunch_upgraded_ui {
             controller.spawn_ui_helper("");
         }
@@ -358,6 +316,38 @@ async fn notify_startup_state_and_upgrade_notice(
         controller.spawn_ui_helper("--setup");
     } else if should_relaunch_upgraded_ui {
         controller.spawn_ui_helper("");
+    }
+
+    if let Ok(Some(made)) = controller.store.get_meta(META_RECORDS_RESTORED) {
+        let _ = controller.store.delete_meta(META_RECORDS_RESTORED);
+        let edits = config.paths.recovered_edits_dir();
+        let mut message = format!(
+            "The program's own records were damaged, for example by a power cut. It goes on with \
+             the copy from {made} and compares all folders with Box."
+        );
+        if edits.is_dir() {
+            message.push_str(&format!(
+                " Edits of online-only files that may not be on Box are in {}.",
+                edits.display()
+            ));
+        }
+        tracing::warn!("{message}");
+        let _ = controller.store.log_activity(&NewActivityEntry {
+            level: ActivityLevel::Warn,
+            category: "records_restored".to_string(),
+            sync_root_id: None,
+            box_id: None,
+            rel_path: None,
+            message: message.clone(),
+            details_json: None,
+        });
+        notifier
+            .notify(
+                "OpenBoxSync Repaired Its Records",
+                &message,
+                NotificationUrgency::Critical,
+            )
+            .await;
     }
 
     // Sweep any leftover `.prev` rollback backup or dead `.new.<pid>` staging artifacts now that
@@ -397,10 +387,35 @@ async fn notify_startup_state_and_upgrade_notice(
     }
 }
 
-pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
+/// Starts the program. Records damaged by a power cut or a failing disk are replaced by their last
+/// good copy, so that nobody has to set everything up again.
+pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
     config.paths.ensure_dirs_for_mode(config.system_mode)?;
+    let run_lock = become_the_only_run(&config.paths).await?;
+    let mut daemon = Box::pin(start_as_the_only_run(config)).await?;
+    daemon.run_lock = run_lock;
+    Ok(daemon)
+}
 
-    // Bind exclusive `run.sock` FIRST so duplicate invocations never disturb a live daemon's FUSE mounts.
+async fn start_as_the_only_run(config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
+    match Box::pin(start_with_records(config.clone(), true)).await {
+        Err(err) if err.is_damaged_records() => {
+            tracing::error!(error = %err, "the program's own records are damaged");
+        }
+        other => return other,
+    }
+    match restore_safe_copy(&config.paths.db_path())? {
+        Some(made) => tracing::warn!(%made, "restored the records from their last good copy"),
+        None => tracing::error!("there is no good copy of the records"),
+    }
+    Box::pin(start_with_records(config, false)).await
+}
+
+async fn start_with_records(
+    mut config: DaemonConfig,
+    may_restore: bool,
+) -> Result<DaemonHandle, DaemonError> {
+    // Bind `run.sock` FIRST: earlier versions know a running program only by its socket.
     let socket_path = config.paths.socket_path();
     let listener = bind_ipc_listener(&socket_path).await?;
 
@@ -410,6 +425,9 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     if config.system_mode {
         publish_system_boot_status(&config);
     }
+
+    #[cfg(target_os = "linux")]
+    openboxsync_core::startup::release_online_folders_of_killed_run(&config.paths);
 
     let store = Arc::new(StateStore::open_in_app_paths_for_mode(
         &config.paths,
@@ -436,32 +454,56 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         }
     }
 
-    let auth: Option<Arc<dyn AuthProvider>> = match config.auth_override.clone() {
-        Some(a) => Some(a),
-        None => resolve_auth_provider(&config.paths),
-    };
+    store.note_mounted_disks(&config.startup_env.mount_table)?;
+    let given_mounts = Arc::new(StdMutex::new(config.startup_env.mount_table.clone()));
+
+    let sign_in = watch::Sender::new(SignIn::default());
+    let auth = config
+        .auth_override
+        .clone()
+        .or_else(|| resolve_auth_provider(&config.paths))
+        .map(|provider| Arc::new(WatchedAuthProvider::new(provider, sign_in.clone())));
 
     let executor = TwoLaneExecutor::new(QueueConfig::default());
     let shutdown_cancel = CancelSignal::new();
-    let InitialEngineAndHydration {
-        mut engine,
-        hydration,
-    } = build_initial_engine_and_hydration(
-        &config,
-        &store,
-        auth.as_ref(),
-        &executor,
-        &bandwidth_limiter,
-        &shutdown_cancel,
-    )?;
+    let mut engine = None;
+    let mut hydration = None;
+    if let Some(auth) = &auth {
+        let (api_url, upload_url) = resolve_configured_api_urls(
+            &config.paths,
+            &config.api_base_url,
+            &config.upload_base_url,
+        );
+        let parts = EngineParts {
+            api_url,
+            upload_url,
+            store: &store,
+            executor: &executor,
+            bandwidth_limiter: &bandwidth_limiter,
+            shutdown_cancel: &shutdown_cancel,
+            policy: &config.reconcile_policy,
+            mounts: (!config.use_live_mount_table).then(|| Arc::clone(&given_mounts)),
+        };
+        let built = parts.build(Arc::clone(auth))?;
+        // If this fails it is tried again and reported once the program is up.
+        hydration = open_online_cache(&config.paths, &store, &built, &config.hydration_config).ok();
+        engine = Some(Arc::new(built));
+    }
 
     let aborter_ref: Option<&dyn openboxsync_core::startup::UploadSessionAborter> = engine
         .as_ref()
         .map(|e| &e.client as &dyn openboxsync_core::startup::UploadSessionAborter);
-    let auth_ref = auth.as_deref();
+    let auth_ref = auth.as_deref().map(|a| a as &dyn AuthProvider);
 
     let report =
         StartupValidator::validate(&store, &config.startup_env, auth_ref, aborter_ref).await?;
+    if let StartupMode::PausedNeedsRecovery(issues) = &report.mode {
+        for issue in issues {
+            if let (RecoveryIssue::DbIntegrityFailed(lines), true) = (issue, may_restore) {
+                return Err(DbError::IntegrityFailed(lines.clone()).into());
+            }
+        }
+    }
     if report.previous_run_unclean {
         tracing::warn!(
             deep_integrity_check = report.deep_integrity_check_ran,
@@ -497,7 +539,8 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
     }
 
     let (trigger_tx, trigger_rx) = mpsc::unbounded_channel::<WatchTrigger>();
-    let watcher = ActiveFolderWatcher::start(config.settle_debounce, trigger_tx)?;
+    let watcher =
+        ActiveFolderWatcher::start(config.settle_debounce, trigger_tx, Arc::clone(&store))?;
 
     let init_state = evaluate_initial_phase_and_circuit_breakers(
         &store,
@@ -518,17 +561,8 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
 
     let watcher_arc = Arc::new(StdMutex::new(watcher));
     if let Some(ref mut eng_arc) = engine {
-        let watcher_for_hook = Arc::clone(&watcher_arc);
-        let write_hook: openboxsync_core::reconciler::LocalWriteHook =
-            Arc::new(move |root_id: i64, rel_path: Option<&str>, ttl: Duration| {
-                let guard = watcher_for_hook.lock().unwrap_or_else(|e| e.into_inner());
-                match rel_path {
-                    Some(rel) => guard.suppress_rel_path(root_id, rel, ttl),
-                    None => guard.suppress_root(root_id, ttl),
-                }
-            });
         if let Some(eng_mut) = Arc::get_mut(eng_arc) {
-            eng_mut.set_local_write_hook(Some(write_hook));
+            eng_mut.set_local_write_hook(Some(local_write_hook(Arc::clone(&watcher_arc))));
         }
     }
 
@@ -552,6 +586,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         env: config.startup_env.clone(),
         store,
         auth: Arc::new(Mutex::new(auth.clone())),
+        sign_in,
         engine: Arc::new(Mutex::new(engine)),
         hydration: Arc::new(Mutex::new(hydration)),
         mount_manager: Arc::clone(&mount_manager),
@@ -559,7 +594,10 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         api_base_url: config.api_base_url.clone(),
         upload_base_url: config.upload_base_url.clone(),
         use_live_mount_table: config.use_live_mount_table,
-        mount_table_override: Arc::new(StdMutex::new(None)),
+        given_mounts,
+        waiting_folders: StdMutex::default(),
+        folder_check: Mutex::default(),
+        looking_at_folders: Arc::default(),
         executor,
         watcher: watcher_arc,
         notifier: Arc::clone(&notifier),
@@ -610,6 +648,8 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         alert_wake: Arc::new(Notify::new()),
         next_weekly_report_check_epoch: AtomicI64::new(0),
         alert_transport_override: config.alert_transport_override.clone(),
+        own_records_watch: Default::default(),
+        online_cache_reported: AtomicBool::new(false),
         enforce_headless_alert_email_on_setup,
         last_box_user_login: Arc::new(StdMutex::new(None)),
         last_public_upload_sample: Arc::new(StdMutex::new(None)),
@@ -624,8 +664,13 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         share_capabilities: Arc::new(StdMutex::new(sharing::ShareCapabilityCache::default())),
         fair_backup_scheduler: StdMutex::new(scheduler::FairBackupSchedulerState::default()),
         consecutive_root_failures: StdMutex::new(HashMap::new()),
+        box_was_unreachable: AtomicBool::new(false),
+        folders_with_unqueued_changes: StdMutex::new(HashSet::new()),
         pending_rejection_retry_roots: StdMutex::new(HashMap::new()),
         last_user_limits_check_epoch: AtomicI64::new(0),
+        refusal_retry_wait: StdMutex::default(),
+        #[cfg(target_os = "linux")]
+        kept_offline: Default::default(),
     });
 
     let mut tasks = Vec::new();
@@ -666,6 +711,13 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         }
     }
 
+    if !report.waiting_folders.is_empty() {
+        tracing::warn!(waiting = ?report.waiting_folders, "some folders wait; the others are synced");
+        controller
+            .hold_folders(report.waiting_folders, &config.startup_env.mount_table)
+            .await;
+    }
+
     if !*shutdown_rx.borrow()
         && !matches!(
             init_state.phase,
@@ -690,6 +742,9 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         controller.mount_manager.mark_initial_mounts_ready();
     }
 
+    if !controller.waiting_folders().is_empty() {
+        controller.notify_about_waiting_folders().await;
+    }
     notify_startup_state_and_upgrade_notice(
         &controller,
         &notifier,
@@ -729,6 +784,7 @@ pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, Daem
         mount_event_tx,
         mount_monitor,
         tasks,
+        run_lock: None,
     })
 }
 
@@ -797,7 +853,7 @@ pub fn resolve_auth_provider(paths: &AppPaths) -> Option<Arc<dyn AuthProvider>> 
     }
 }
 
-fn restore_upload_write_pacing_from_store(store: &StateStore, client: &BoxApiClient) {
+pub(super) fn restore_upload_write_pacing_from_store(store: &StateStore, client: &BoxApiClient) {
     let Ok(Some(raw)) = store.get_meta(UPLOAD_WRITE_PACING_STATE_META_KEY) else {
         return;
     };
@@ -862,63 +918,11 @@ impl DaemonController {
 
         let (effective_api_url, effective_upload_url) =
             resolve_configured_api_urls(&self.paths, &self.api_base_url, &self.upload_base_url);
-        let api_cfg = BoxApiConfig {
-            api_base_url: effective_api_url.clone(),
-            upload_base_url: effective_upload_url,
-            ..BoxApiConfig::default()
-        };
-        let client = BoxApiClient::new(Arc::clone(&provider), api_cfg)
-            .map_err(|e| ("http_client_error", e.to_string()))?
-            .with_bandwidth_limiter(Arc::clone(&self.bandwidth_limiter))
-            .with_shutdown_cancel(self.shutdown_cancel.clone());
-        restore_upload_write_pacing_from_store(&self.store, &client);
-        client.set_cached_max_upload_size_bytes(
-            openboxsync_core::box_api::load_cached_user_account_limits(&self.store)
-                .and_then(|l| l.max_upload_size_bytes),
-        );
-        let new_hydration = HydrationCacheManager::open(
-            self.paths.clone(),
-            Arc::clone(&self.store),
-            Arc::new(client.clone()),
-            self.hydration_config.clone(),
-        )
-        .map_err(|e| ("hydration_init_failed", e.to_string()))?;
-        let mut eng = SyncEngine::new(
-            client,
-            Arc::clone(&self.store),
-            self.executor.clone(),
-            TransferConfig::default(),
-            self.reconcile_policy.clone(),
-        );
-        if !self.use_live_mount_table {
-            eng = eng.with_mount_table(self.env.mount_table.clone());
-        }
-        {
-            let watcher_for_hook = Arc::clone(&self.watcher);
-            eng = eng.with_local_write_hook(Arc::new(
-                move |root_id: i64, rel_path: Option<&str>, ttl: Duration| {
-                    let guard = watcher_for_hook.lock().unwrap_or_else(|e| e.into_inner());
-                    match rel_path {
-                        Some(rel) => guard.suppress_rel_path(root_id, rel, ttl),
-                        None => guard.suppress_root(root_id, ttl),
-                    }
-                },
-            ));
-        }
-        let new_engine = Arc::new(eng);
-
-        {
-            let mut a_guard = self.auth.lock().await;
-            *a_guard = Some(Arc::clone(&provider));
-        }
-        {
-            let mut e_guard = self.engine.lock().await;
-            *e_guard = Some(new_engine);
-        }
-        {
-            let mut h_guard = self.hydration.lock().await;
-            *h_guard = Some(new_hydration);
-        }
+        let provider = self
+            .use_sign_in(provider, &effective_api_url, effective_upload_url)
+            .await
+            .map_err(|e| ("http_client_error", e.to_string()))?;
+        self.ensure_online_cache().await;
 
         let token = match provider.access_token().await {
             Ok(t) => t,
@@ -943,8 +947,13 @@ impl DaemonController {
             }
         };
 
-        let probe_res =
-            probe_box_api_with_as_user(&effective_api_url, &token, provider.as_user_id()).await;
+        let mut probe_failure = None;
+        let probe_res = probe_box_api_with_as_user(
+            &effective_api_url,
+            &token,
+            provider.as_user_id().as_deref(),
+        )
+        .await;
         let (user_name, user_login, enterprise, auth_health) = match probe_res {
             Ok(rep) => {
                 if !rep.user.login.trim().is_empty() {
@@ -982,7 +991,18 @@ impl DaemonController {
                     AuthHealth::Healthy,
                 )
             }
-            Err(err) => (None, None, None, AuthHealth::NeedsReauth(err.to_string())),
+            Err(err) => {
+                probe_failure = Some(err.to_string());
+                // Without an answer from Box, the token it has just accepted counts.
+                let auth_health = if err.is_transient() {
+                    AuthHealth::Healthy
+                } else {
+                    // Makes `follow_sign_in` ask again later, so that this does not last for ever.
+                    self.sign_in.send_replace(SignIn::Refused(err.to_string()));
+                    AuthHealth::NeedsReauth(err.to_string())
+                };
+                (None, None, None, auth_health)
+            }
         };
 
         {
@@ -1005,11 +1025,12 @@ impl DaemonController {
         if let Err(err) = self.sync_online_only_mounts().await {
             tracing::warn!(error = %err, "failed syncing OnlineOnly mounts after auth reload");
         }
+        self.ops.wake();
         self.refresh_tray().await;
         self.reconcile_alert_incidents().await;
         let status = self.build_status().await;
 
-        if let AuthHealth::NeedsReauth(msg) = auth_health {
+        if let Some(msg) = probe_failure {
             return Err(("auth_probe_failed", msg));
         }
 
@@ -1118,6 +1139,7 @@ impl DaemonController {
         if let Err(err) = self.sync_online_only_mounts().await {
             tracing::warn!(error = %err, "failed syncing OnlineOnly mounts after setup");
         }
+        self.ops.wake();
         self.refresh_tray().await;
         Ok("Setup completed".to_string())
     }

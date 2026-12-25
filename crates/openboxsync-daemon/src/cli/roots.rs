@@ -4,7 +4,7 @@
 use super::{
     build_offline_box_client, decode_and_resolve_cli_path, fetch_box_folder_name_or_fallback,
     handle_root_ipc_response, offline_root_summary, resolve_abs_path, resolve_root_by_id_or_path,
-    resolve_subtree_root_and_rel, DirtyPolicyCliArg, SyncModeCliArg, LONG_IPC_TIMEOUT,
+    resolve_subtree_root_and_rel, DirtyPolicyCliArg, SyncModeCliArg,
 };
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
@@ -707,6 +707,12 @@ async fn run_roots_set_mode(
         );
     }
     let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
+    openboxsync_core::startup::bring_marker_into_folder(
+        &root,
+        mode,
+        paths.root(),
+        &MountTable::from_proc_mountinfo().unwrap_or_default(),
+    )?;
     let updated = store.update_sync_root_mode(root.id, mode)?;
     if root.sync_mode == SyncMode::BackupUploadOnly && mode != SyncMode::BackupUploadOnly {
         let _ = store.set_root_oversized_file_policy(
@@ -726,12 +732,7 @@ async fn run_roots_set_mode(
         ReconcilePolicy::default().max_local_deletes_per_batch,
     );
     if mode == SyncMode::BackupUploadOnly {
-        let marker = openboxsync_core::startup::RootMarker {
-            version: 1,
-            uuid: updated.root_marker_uuid.clone(),
-            box_folder_id: updated.box_folder_id.clone(),
-            created_at: openboxsync_core::db::format_utc(chrono::Utc::now()),
-        };
+        let marker = openboxsync_core::startup::RootMarker::of(&updated);
         openboxsync_core::startup::write_detached_backup_marker(
             paths.root(),
             effective_sync_root_path(&updated),
@@ -773,7 +774,7 @@ async fn run_roots_set_priority(
     }
     let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
     store.set_root_scan_priority(root.id, prio)?;
-    let dedup_key = format!("low_freq_scan:root={}", root.id);
+    let dedup_key = openboxsync_daemon::ops::low_freq_scan_key(root.id);
     let _ = store
         .update_queued_pending_operation_priority(&dedup_key, prio.to_background_op_priority());
     if sp_args.json {
@@ -1146,12 +1147,9 @@ pub async fn run_include_subtree_command(paths: &AppPaths, args: IncludeSubtreeA
         box_item_id: args.box_item_id,
         hydrate: args.sync,
     };
-    let resp = if args.sync {
-        IpcClient::send_with_timeout(&sock, &req, LONG_IPC_TIMEOUT).await
-    } else {
-        IpcClient::send(&sock, &req).await
-    }
-    .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
+    let resp = IpcClient::send(&sock, &req)
+        .await
+        .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -1209,7 +1207,7 @@ pub async fn run_rename_root_command(paths: &AppPaths, args: RenameRootArgs) -> 
         new_name: args.new_name,
         new_parent_path,
     };
-    let resp = IpcClient::send_with_timeout(&sock, &req, LONG_IPC_TIMEOUT)
+    let resp = IpcClient::send(&sock, &req)
         .await
         .with_context(|| format!("failed to contact OpenBoxSync daemon at {}", sock.display()))?;
     if args.json {

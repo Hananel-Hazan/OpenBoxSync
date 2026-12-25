@@ -1,6 +1,7 @@
 use super::config::AlertEmailConfig;
 use super::transport::{
-    build_transport, AlertDeliveryError, AlertEmailMessage, AlertEmailTransport,
+    build_transport, AlertDeliveryError, AlertDeliveryErrorKind, AlertEmailMessage,
+    AlertEmailTransport,
 };
 use super::{redact_sensitive_text, sanitize_single_line, sanitize_single_line_display};
 use crate::db::StateStore;
@@ -43,6 +44,7 @@ pub enum AlertIncidentKind {
     BackupSlaOverdue,
     UnreadableScanDirs,
     ChronicSkippedLiveFiles,
+    BlockedBoxChanges,
     DaemonUnreachable,
 }
 
@@ -61,6 +63,7 @@ impl AlertIncidentKind {
             Self::BackupSlaOverdue => "backup_sla_overdue",
             Self::UnreadableScanDirs => "unreadable_scan_dirs",
             Self::ChronicSkippedLiveFiles => "chronic_skipped_live_files",
+            Self::BlockedBoxChanges => "blocked_box_changes",
             Self::DaemonUnreachable => "daemon_unreachable",
         }
     }
@@ -79,6 +82,7 @@ impl AlertIncidentKind {
             "backup_sla_overdue" => Some(Self::BackupSlaOverdue),
             "unreadable_scan_dirs" => Some(Self::UnreadableScanDirs),
             "chronic_skipped_live_files" => Some(Self::ChronicSkippedLiveFiles),
+            "blocked_box_changes" => Some(Self::BlockedBoxChanges),
             "daemon_unreachable" => Some(Self::DaemonUnreachable),
             _ => None,
         }
@@ -98,7 +102,8 @@ impl AlertIncidentKind {
             | Self::SyncFailurePersistent
             | Self::BackupSlaOverdue
             | Self::UnreadableScanDirs
-            | Self::ChronicSkippedLiveFiles => AlertIncidentSeverity::Warning,
+            | Self::ChronicSkippedLiveFiles
+            | Self::BlockedBoxChanges => AlertIncidentSeverity::Warning,
         }
     }
 
@@ -121,8 +126,9 @@ impl AlertIncidentKind {
             Self::OnlineOnlyDirtyUploadFailed => "Online-Only Local Edit Upload Failed",
             Self::SyncFailurePersistent => "Repeated Sync Failures",
             Self::BackupSlaOverdue => "Scheduled Backup Overdue",
-            Self::UnreadableScanDirs => "Unreadable Local Directories During Scan",
-            Self::ChronicSkippedLiveFiles => "Live Files Repeatedly Skipped While Changing",
+            Self::UnreadableScanDirs => "Local Files That Cannot Be Read",
+            Self::ChronicSkippedLiveFiles => "Files That Change During Every Upload",
+            Self::BlockedBoxChanges => "Files From Box That Could Not Be Brought Here",
             Self::DaemonUnreachable => "OpenBoxSync Daemon Down / Unreachable",
         }
     }
@@ -266,6 +272,7 @@ impl AlertIncident {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertIncidentDto {
     pub incident_key: String,
+    #[serde(deserialize_with = "kind_or_general")]
     pub kind: AlertIncidentKind,
     pub title: String,
     pub severity: AlertIncidentSeverity,
@@ -284,6 +291,14 @@ pub struct AlertIncidentDto {
     pub snoozed_until: Option<String>,
     pub snoozed: bool,
     pub resolved_at: Option<String>,
+}
+
+/// A window that was open during an update may not know the newest kinds. The title says enough.
+fn kind_or_general<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> Result<AlertIncidentKind, D::Error> {
+    let name = String::deserialize(from)?;
+    Ok(AlertIncidentKind::parse(&name).unwrap_or(AlertIncidentKind::DaemonError))
 }
 
 impl AlertIncidentDto {
@@ -975,6 +990,20 @@ pub async fn dispatch_due_alert_emails_with_mode(
     let plan =
         evaluate_alert_dispatch_plan(&open_incidents, &pending_resolved, recent_sent, config, now);
 
+    if matches!(
+        plan,
+        AlertDispatchPlan::SendOpenDigest { .. } | AlertDispatchPlan::SendResolvedAllClear { .. }
+    ) {
+        // A mail that cannot be noted as sent would go out again at every check.
+        store.prove_writable().map_err(|err| {
+            AlertDeliveryError::new(
+                AlertDeliveryErrorKind::MailerUnavailable,
+                format!("not mailed, because it could not be noted as sent: {err}"),
+                None,
+            )
+        })?;
+    }
+
     match plan {
         AlertDispatchPlan::NothingDue => Ok(AlertDispatchOutcome::NothingDue),
         AlertDispatchPlan::DeferredByHourlyCap {
@@ -1102,6 +1131,33 @@ mod tests {
         AlertEmailConfigureRequest, AlertTransportConfig, SendmailConfig,
         DEFAULT_ALERT_REMINDER_INTERVAL_SECS,
     };
+
+    #[test]
+    fn test_a_kind_from_a_newer_version_is_shown_as_a_general_problem() {
+        let update = AlertIncidentUpdate::new(
+            "key".to_string(),
+            AlertIncidentKind::BlockedBoxChanges,
+            None,
+            "summary",
+            "details".to_string(),
+        );
+        let store = crate::db::StateStore::open_in_memory().unwrap();
+        let alert = store.upsert_open_alert_incident(&update, Utc::now());
+        let mut sent =
+            serde_json::to_value(AlertIncidentDto::from_incident(alert.unwrap(), Utc::now()))
+                .unwrap();
+        let read = |sent| serde_json::from_value::<AlertIncidentDto>(sent).unwrap();
+        assert_eq!(
+            read(sent.clone()).kind,
+            AlertIncidentKind::BlockedBoxChanges
+        );
+        sent["kind"] = "something_new".into();
+        assert_eq!(read(sent.clone()).kind, AlertIncidentKind::DaemonError);
+        assert_eq!(
+            read(sent).title,
+            AlertIncidentKind::BlockedBoxChanges.title()
+        );
+    }
 
     fn verified_cfg() -> AlertEmailConfig {
         let now = Utc::now();

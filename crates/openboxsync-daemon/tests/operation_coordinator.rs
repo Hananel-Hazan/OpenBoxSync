@@ -92,6 +92,18 @@ fn make_daemon_cfg(paths: AppPaths, env: StartupEnvironment, mock_uri: &str) -> 
     cfg
 }
 
+/// Box has nothing new to tell: every start asks for the changes it may have missed.
+async fn mock_no_box_changes(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "next_stream_position": "777",
+            "entries": []
+        })))
+        .mount(server)
+        .await;
+}
+
 /// Responds slowly on the first request (simulating a long Box folder crawl), then fast on resume.
 struct SlowOnceFolderResponder {
     hits: Arc<AtomicUsize>,
@@ -315,6 +327,7 @@ async fn test_durable_operation_queue_and_dirty_uploads_survive_daemon_restart()
     let store = StateStore::open_in_app_paths(&paths).unwrap();
     store.set_initialized(true).unwrap();
     store.set_machine_id("machine-restart").unwrap();
+    store.set_event_stream_position("777").unwrap();
     let mounts = MountTable::from_mount_points(["/"]);
     let disk_root = initialize_sync_root(
         &store,
@@ -461,9 +474,14 @@ async fn test_durable_operation_queue_and_dirty_uploads_survive_daemon_restart()
             last_error: None,
         })
         .unwrap();
+    // Synced completely before: only then is a start a comparison with the known state.
+    store
+        .update_sync_root_last_full_scan(disk_root.id, Utc::now())
+        .unwrap();
     drop(store);
 
     let server = MockServer::start().await;
+    mock_no_box_changes(&server).await;
     Mock::given(method("GET"))
         .and(path("/2.0/files/file-del-restart"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -648,6 +666,7 @@ async fn test_circuit_breaker_persists_across_restart_and_resolves_via_skip_and_
     let store = StateStore::open_in_app_paths(&paths).unwrap();
     store.set_initialized(true).unwrap();
     store.set_machine_id("machine-cb").unwrap();
+    store.set_event_stream_position("777").unwrap();
     let mounts = MountTable::from_mount_points(["/"]);
     let root = initialize_sync_root(
         &store,
@@ -735,9 +754,14 @@ async fn test_circuit_breaker_persists_across_restart_and_resolves_via_skip_and_
         sample_paths: vec!["BulkFolder/f00.txt".to_string()],
     };
     save_circuit_breaker_report(&store, &persisted_cb).unwrap();
+    // Synced completely before: only then is a start a comparison with the known state.
+    store
+        .update_sync_root_last_full_scan(root.id, Utc::now())
+        .unwrap();
     drop(store);
 
     let server = MockServer::start().await;
+    mock_no_box_changes(&server).await;
     Mock::given(method("GET"))
         .and(path("/2.0/folders/fld-bulk"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -802,7 +826,17 @@ async fn test_circuit_breaker_persists_across_restart_and_resolves_via_skip_and_
     let st_after = daemon.status().await;
     assert!(!st_after.paused);
     assert!(st_after.circuit_breaker.is_none());
-    assert_eq!(st_after.phase, DaemonPhase::Idle);
+    // The comparison every start begins with had to wait for this answer and runs now.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let st = daemon.status().await;
+        if st.phase == DaemonPhase::Idle && st.queued_operations_total == 0 {
+            assert!(st.circuit_breaker.is_none());
+            break;
+        }
+        assert!(Instant::now() < deadline, "did not become idle: {st:?}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     // 3. Test `SkipCircuitBreakerPaths`: re-seed a tripped report for another missing folder,
     //    skip it via IPC -> adds exclusion rule, clears tracked items & report, zero Box deletes!
@@ -903,6 +937,10 @@ async fn test_unrelated_mount_table_change_does_not_preempt_active_sync() {
         None,
     )
     .unwrap();
+    // Synced completely before: only then is a start a comparison with the known state.
+    store
+        .update_sync_root_last_full_scan(root.id, Utc::now())
+        .unwrap();
     drop(store);
 
     let server = MockServer::start().await;
@@ -1885,4 +1923,23 @@ async fn test_operation_coordinator_submit_and_wait_never_loses_wakeup_or_leaks_
         !ops.has_live_waiter(&claimed.dedup_key),
         "dropping submit_and_wait future must clean up waiter map entry via RAII guard"
     );
+}
+
+#[test]
+fn test_failed_work_is_tried_quickly_first_and_then_at_least_hourly() {
+    let waits = |one_folder: bool| -> Vec<i64> {
+        (1..=14)
+            .map(|attempts| {
+                let next = OperationCoordinator::compute_retry_not_before(attempts, one_folder);
+                ((next - chrono::Utc::now()).num_milliseconds() + 999) / 1000
+            })
+            .collect()
+    };
+    assert_eq!(
+        waits(true),
+        [5, 10, 20, 40, 60, 60, 60, 60, 300, 600, 1200, 2400, 3600, 3600]
+    );
+    // Changes from Box concern every folder, so they never wait long.
+    assert_eq!(waits(false)[..5], [5, 10, 20, 40, 60]);
+    assert!(waits(false)[5..].iter().all(|secs| *secs == 60));
 }

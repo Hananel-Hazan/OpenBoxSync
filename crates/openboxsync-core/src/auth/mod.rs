@@ -2,6 +2,7 @@ pub mod box_cli;
 pub mod oauth2;
 pub mod probe;
 pub mod server_auth;
+pub mod sign_in;
 
 use crate::auth::oauth2::{
     sanitize_oauth_input, OAuth2ClientConfig, DEFAULT_AUTHORIZE_URL, DEFAULT_REDIRECT_URI,
@@ -61,6 +62,47 @@ pub(crate) fn expired_refresh_cooldown(base_delay: Duration) -> Duration {
     base_delay
         .saturating_mul(4)
         .clamp(Duration::from_millis(20), Duration::from_secs(3))
+}
+
+fn is_answer_of_box(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|answer| answer.get("error").is_some() || answer.get("code").is_some())
+}
+
+/// Reads the answer to a token request. A page instead of a token did not come from Box.
+pub(crate) fn parse_token_answer<T: serde::de::DeserializeOwned>(
+    body: &str,
+) -> Result<T, AuthError> {
+    serde_json::from_str(body)
+        .map_err(|err| AuthError::Http(format!("unexpected answer to a token request: {err}")))
+}
+
+/// Whether the text of a failed command says that Box could not be reached.
+fn says_box_is_unreachable(text: &str) -> bool {
+    const SIGNS: [&str; 20] = [
+        "enotfound",
+        "eai_again",
+        "econnrefused",
+        "econnreset",
+        "econnaborted",
+        "etimedout",
+        "enetunreach",
+        "enetdown",
+        "ehostunreach",
+        "ehostdown",
+        "epipe",
+        "socket hang up",
+        "getaddrinfo",
+        "network",
+        "timed out",
+        "timeout",
+        "service unavailable",
+        "bad gateway",
+        "internal server error",
+        "too many requests",
+    ];
+    let text = text.to_ascii_lowercase();
+    SIGNS.iter().any(|sign| text.contains(sign))
 }
 
 /// Posts a form-encoded Box OAuth/CCG/JWT token request with bounded exponential backoff,
@@ -126,6 +168,13 @@ where
             continue;
         }
 
+        // Hotel networks and company gateways answer in the name of Box with pages of their own.
+        if !matches!(code, 400 | 401) && !is_answer_of_box(&body) {
+            return Err(AuthError::Http(format!(
+                "unexpected answer to a token request (HTTP {code}): {}",
+                format_error(&body)
+            )));
+        }
         return Err(AuthError::TokenRefreshFailed {
             status: code,
             message: format_error(&body),
@@ -672,12 +721,14 @@ impl AuthError {
         explain_auth_error(&self.to_string(), redirect_uri)
     }
 
-    /// Returns `true` when the failure is a transient Box server overload (`408`/`429`/`5xx`)
-    /// or transport error rather than revoked/invalid credentials (`400`/`401`/`403`).
+    /// Returns `true` when trying again later can help: Box was overloaded (`408`/`429`/`5xx`) or
+    /// could not be reached, or something on this computer was in the way (full disk, a lock).
+    /// Otherwise the user has to sign in again (`400`/`401`/`403`).
     pub fn is_transient(&self) -> bool {
         match self {
             Self::TokenRefreshFailed { status, .. } => is_transient_token_http_status(*status),
-            Self::Http(_) => true,
+            Self::Http(_) | Self::Io(_) | Self::LoginTimedOut(_) => true,
+            Self::CliFailed(text) => says_box_is_unreachable(text),
             _ => false,
         }
     }
@@ -707,7 +758,7 @@ pub trait AuthProvider: Send + Sync {
 
     /// Optional Box User ID to impersonate via the `As-User` HTTP header when using an
     /// enterprise-authorized Service Account (`CCG` or `JWT` with `Perform Actions as Users` scope).
-    fn as_user_id(&self) -> Option<&str> {
+    fn as_user_id(&self) -> Option<String> {
         None
     }
 }

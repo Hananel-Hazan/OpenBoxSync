@@ -5,6 +5,8 @@ use crate::daemon::*;
 /// asynchronously via `DurableOpPayload::ApplyIgnoreRuleEffects` so UI ignore edits
 /// always return immediately even on 200K+ item roots.
 const INLINE_IGNORE_UNTRACK_ITEM_LIMIT: usize = 50_000;
+/// A sync that the user started is not interrupted, and may take long.
+const RUNNING_SYNC_WAIT: Duration = Duration::from_secs(5);
 
 struct IgnoreMutationApplied {
     is_relaxing: bool,
@@ -436,7 +438,14 @@ impl DaemonController {
         &self,
         mutation: IgnoreRuleMutation,
     ) -> IpcResponse {
-        match self.update_ignore_rules(mutation).await {
+        // A running comparison knows only the rules it started with. It would take the files that
+        // now leave the database for new ones and ask Box about them. It starts again afterwards.
+        self.ops.preempt_if_lower_priority_active(
+            OP_PRIORITY_INTERACTIVE,
+            PreemptReason::HigherPriority,
+        );
+        let sync_guard = tokio::time::timeout(RUNNING_SYNC_WAIT, self.sync_lock.lock()).await;
+        match self.update_ignore_rules(mutation, sync_guard.ok()).await {
             Ok(dto) => IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(Box::new(dto))),
             Err(err) => ipc_err(err),
         }
@@ -537,9 +546,11 @@ impl DaemonController {
         })
     }
 
+    /// `sync_guard` keeps other syncs away while the rules and the database change.
     pub(in crate::daemon) async fn update_ignore_rules(
         &self,
         mutation: IgnoreRuleMutation,
+        sync_guard: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> Result<IgnoreRulesUpdateResultDto, (&'static str, String)> {
         let _ignore_guard = self.ignore_mutation_lock.lock().await;
         let store = Arc::clone(&self.store);
@@ -635,6 +646,9 @@ impl DaemonController {
         .await
         .map_err(|e| ("internal_error", e.to_string()))??;
 
+        // The syncs queued below need it.
+        drop(sync_guard);
+
         self.mount_manager
             .invalidate_for_ignore_change(work.target_root_id)
             .await;
@@ -655,44 +669,43 @@ impl DaemonController {
                 queued_rescans += 1;
             }
         }
-        if self.ensure_sync_allowed().await.is_ok() {
-            if let Some((bi_rid, bi_rname)) = work.boxignore_upload_root {
-                if self
-                    .ops
-                    .enqueue_local_watch_sync_with_boxignore(
-                        bi_rid,
-                        Vec::new(),
-                        Vec::new(),
-                        vec![String::new()],
-                        false,
-                        false,
-                        Some(&bi_rname),
-                    )
-                    .is_ok()
-                {
-                    queued_rescans += 1;
-                }
+        // Queued even while syncing is paused: nothing would ask for these passes again.
+        if let Some((bi_rid, bi_rname)) = work.boxignore_upload_root {
+            if self
+                .ops
+                .enqueue_local_watch_sync_with_boxignore(
+                    bi_rid,
+                    Vec::new(),
+                    Vec::new(),
+                    vec![String::new()],
+                    false,
+                    false,
+                    Some(&bi_rname),
+                )
+                .is_ok()
+            {
+                queued_rescans += 1;
             }
-            for (rid, rname, prefixes, shallow_root) in work.rescans_to_enqueue {
-                if self
-                    .ops
-                    .enqueue_local_watch_sync_with_shallow(
-                        rid,
-                        prefixes,
-                        Vec::new(),
-                        shallow_root,
-                        false,
-                        Some(&rname),
-                    )
-                    .is_ok()
-                {
-                    queued_rescans += 1;
-                }
+        }
+        for (rid, rname, prefixes, shallow_root) in work.rescans_to_enqueue {
+            if self
+                .ops
+                .enqueue_local_watch_sync_with_shallow(
+                    rid,
+                    prefixes,
+                    Vec::new(),
+                    shallow_root,
+                    false,
+                    Some(&rname),
+                )
+                .is_ok()
+            {
+                queued_rescans += 1;
             }
-            for (rid, rname) in work.cloud_syncs_to_enqueue {
-                if self.ops.enqueue_background_sync_now(rid, &rname).is_ok() {
-                    queued_rescans += 1;
-                }
+        }
+        for (rid, rname) in work.cloud_syncs_to_enqueue {
+            if self.ops.enqueue_background_sync_now(rid, &rname).is_ok() {
+                queued_rescans += 1;
             }
         }
 
@@ -826,20 +839,18 @@ impl DaemonController {
         .map_err(|e| e.to_string())??;
 
         let _ = self.reconcile_circuit_breaker_state().await;
-        if self.ensure_sync_allowed().await.is_ok() {
-            for (rid, rname, prefixes, shallow_root) in rescans_to_enqueue {
-                if prefixes.is_empty() {
-                    let _ = self.ops.enqueue_background_sync_now(rid, &rname);
-                } else {
-                    let _ = self.ops.enqueue_local_watch_sync_with_shallow(
-                        rid,
-                        prefixes,
-                        Vec::new(),
-                        shallow_root,
-                        false,
-                        Some(&rname),
-                    );
-                }
+        for (rid, rname, prefixes, shallow_root) in rescans_to_enqueue {
+            if prefixes.is_empty() {
+                let _ = self.ops.enqueue_background_sync_now(rid, &rname);
+            } else {
+                let _ = self.ops.enqueue_local_watch_sync_with_shallow(
+                    rid,
+                    prefixes,
+                    Vec::new(),
+                    shallow_root,
+                    false,
+                    Some(&rname),
+                );
             }
         }
         if untracked_files + untracked_folders > 0 {

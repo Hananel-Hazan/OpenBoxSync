@@ -113,6 +113,18 @@ fn make_test_daemon_config(
     cfg
 }
 
+/// Box has nothing new to tell: every start asks for the changes it may have missed.
+async fn mock_no_box_changes(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "next_stream_position": "777",
+            "entries": []
+        })))
+        .mount(server)
+        .await;
+}
+
 #[tokio::test]
 async fn test_headless_tarball_and_windows_zip_self_update_and_automatic_rollback() {
     let tmp = TempDir::new().unwrap();
@@ -762,6 +774,7 @@ async fn test_activity_history_filters_search_and_targeted_retry_without_full_re
     let store = StateStore::open_in_app_paths(&paths).unwrap();
     store.set_initialized(true).unwrap();
     store.set_machine_id("test-machine-ops-4b").unwrap();
+    store.set_event_stream_position("777").unwrap();
 
     let root_dir = tmp.path().join("WorkBox");
     fs::create_dir_all(&root_dir).unwrap();
@@ -776,7 +789,7 @@ async fn test_activity_history_filters_search_and_targeted_retry_without_full_re
     )
     .unwrap();
 
-    // Seed upload, download, skipped, rejected upload, and open alert incident.
+    // Seed upload, download and skipped entries.
     store
         .log_activity(&NewActivityEntry {
             level: ActivityLevel::Info,
@@ -810,6 +823,24 @@ async fn test_activity_history_filters_search_and_targeted_retry_without_full_re
             details_json: None,
         })
         .unwrap();
+    // Synced completely before: only then is a start a comparison with the known state.
+    store
+        .update_sync_root_last_full_scan(root.id, Utc::now())
+        .unwrap();
+
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    let api_server = MockServer::start().await;
+    mock_no_box_changes(&api_server).await;
+    let cfg = make_test_daemon_config(paths.clone(), real_home, &api_server.uri());
+    let daemon = start_daemon(cfg).await.unwrap();
+    // The comparison every start begins with must not merge with the targeted retry below.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !store.list_pending_operations(1).unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "start did not settle");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Recorded only now: the comparison forgets upload problems of files that no longer exist.
     store
         .upsert_rejected_upload(&NewRejectedUpload {
             sync_root_id: root.id,
@@ -855,12 +886,6 @@ async fn test_activity_history_filters_search_and_targeted_retry_without_full_re
             Utc::now(),
         )
         .unwrap();
-
-    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
-    fs::create_dir_all(real_home.path()).unwrap();
-    let api_server = MockServer::start().await;
-    let cfg = make_test_daemon_config(paths.clone(), real_home, &api_server.uri());
-    let daemon = start_daemon(cfg).await.unwrap();
     // Pause syncing so queued targeted retry ops stay inspectable in SQLite `pending_operations`!
     let _ = IpcClient::send(&daemon.socket_path, &IpcRequest::Pause)
         .await
@@ -1153,4 +1178,18 @@ fn test_cli_config_diagnostics_and_activity_subcommands() {
     );
     let act_json: serde_json::Value = serde_json::from_slice(&act.stdout).unwrap();
     assert_eq!(act_json["total_matching"], json!(1));
+}
+
+/// As in `openboxsync ... | head`, which stops reading once it has enough.
+#[test]
+fn test_output_that_nobody_reads_any_more_is_no_error() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let ended = std::process::Command::new(env!("CARGO_BIN_EXE_openboxsync"))
+        .arg("--smoke-check")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&ended.stderr), "");
+    assert!(ended.status.success());
 }

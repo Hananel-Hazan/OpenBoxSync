@@ -250,6 +250,13 @@ impl SyncEngine {
                     trust_inodes,
                 )
                 .await?;
+            if !direct_scan.unreadable_prefixes.is_empty() {
+                log_unreadable_scan_prefixes(
+                    &self.store,
+                    root.id,
+                    &direct_scan.unreadable_prefixes,
+                );
+            }
             let root_existing_rejected: Vec<RejectedUpload> = self
                 .store
                 .list_rejected_uploads_for_root(root.id)?
@@ -609,6 +616,8 @@ impl SyncEngine {
             let _ = self.store.delete_meta(&ckpt_key)?;
             self.store
                 .update_sync_root_last_full_scan(root.id, Utc::now())?;
+            self.store
+                .forget_solved_skipped_paths(root.id, &[], &checkpoint.started_at)?;
             tracing::info!(
                 root = %root.name,
                 total_units = checkpoint.completed_units.len(),
@@ -823,6 +832,7 @@ impl SyncEngine {
         keep_deleted_on_box: bool,
         remaining_delete_budget: &mut StreamingDeleteBudget,
     ) -> Result<SyncRunReport, ReconcileError> {
+        self.verify_sync_root_marker(pass.root, pass.root_dir)?;
         if let Some(tracked) = self.store.get_tracked_item_by_rel_path(pass.root.id, pfx)? {
             match tracked.item_type {
                 ItemType::Folder => {
@@ -1153,6 +1163,9 @@ impl SyncEngine {
                 let os_path = to_os_fs_path(&full_path);
 
                 match fs::symlink_metadata(&os_path) {
+                    Err(err) if !means_nothing_is_there(&err) => {
+                        log_unreadable_scan_prefixes(&self.store, root.id, &[pfx]);
+                    }
                     Err(_) => {
                         let rep = self
                             .reconcile_scoped_missing_backup_prefix(

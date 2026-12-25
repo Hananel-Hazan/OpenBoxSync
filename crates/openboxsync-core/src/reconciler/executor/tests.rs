@@ -1493,3 +1493,63 @@ mod safe_namemap_reconciler_tests {
         );
     }
 }
+
+/// If the record went first and the power was cut, the file could come back untracked and be
+/// uploaded again as new, undoing the deletion on Box.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_local_deletion_reaches_the_disk_before_its_record_is_dropped() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    let sync_dir = tmp.path().join("Box");
+    let docs = sync_dir.join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    let root = crate::startup::initialize_sync_root(
+        &store,
+        &MountTable::from_mount_points(["/"]),
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+    fs::write(docs.join("a.txt"), b"a").unwrap();
+    let now = format_utc(Utc::now());
+    store
+        .upsert_tracked_item(&TrackedItem {
+            box_id: "a".to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some("docs".to_string()),
+            item_type: ItemType::File,
+            rel_path: "docs/a.txt".to_string(),
+            name: "a.txt".to_string(),
+            size: 1,
+            sha1: Some("86f7e437faa5a7fce15d1ddcb9eaeaea377667b8".to_string()),
+            etag: Some("0".to_string()),
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now,
+            remote_name: None,
+        })
+        .unwrap();
+    let engine = make_engine("http://127.0.0.1:9".to_string(), Arc::clone(&store));
+    let synced = || crate::platform::fs_safety::synced_dirs::count(&docs);
+    assert_eq!(synced(), 0);
+    let delete = SyncAction::DeleteLocal {
+        box_id: "a".to_string(),
+        rel_path: "docs/a.txt".to_string(),
+        item_type: ItemType::File,
+    };
+    engine
+        .execute_plan(&root, &sync_dir, false, 0, vec![delete])
+        .await
+        .unwrap();
+    assert!(!docs.join("a.txt").exists());
+    assert_eq!(synced(), 1);
+    assert!(store.get_tracked_item_by_box_id("a").unwrap().is_none());
+}

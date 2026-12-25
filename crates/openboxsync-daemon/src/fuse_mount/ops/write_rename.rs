@@ -5,19 +5,35 @@ use super::super::protocol::{
     RENAME_NOREPLACE,
 };
 use super::super::VIRTUAL_NOINDEX_FILENAME;
+use super::replaced_files::{GoneFile, OldFileOnBox};
 use super::{OnlineOnlyFs, OpenFileHandle, EVICTED_NODE_ERRNO, FAST_INLINE_FLUSH_BUDGET};
-use openboxsync_core::hydration::RemoteFileSpec;
+use openboxsync_core::box_api::BoxApiError;
+use openboxsync_core::db::{DbError, DirtyStagingFile};
+use openboxsync_core::hydration::{HydrationError, RemoteFileSpec};
 use openboxsync_core::startup::{LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME};
 use openboxsync_core::transfers::parse_rfc3339_to_system_time;
 use openboxsync_core::virtual_fs::{
     current_unix_ns, join_rel, normalize_rel, InodeRecord, NodeBacking,
 };
 use std::fs::{self, OpenOptions};
+use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::UNIX_EPOCH;
 use tokio::sync::Mutex;
+
+enum RenameError {
+    Errno(i32),
+    /// The unsent copy that was to be renamed is gone: the file is an ordinary one on Box now.
+    UploadJustFinished,
+}
+
+impl From<i32> for RenameError {
+    fn from(errno: i32) -> Self {
+        Self::Errno(errno)
+    }
+}
 
 struct RenameCtx {
     src_rec: InodeRecord,
@@ -39,15 +55,37 @@ impl OnlineOnlyFs {
         new_name: &str,
         flags: u32,
     ) -> Result<(), i32> {
+        const ATTEMPTS: usize = 3;
+        for _ in 0..ATTEMPTS {
+            let renamed = self
+                .try_rename(old_parent_ino, old_name, new_parent_ino, new_name, flags)
+                .await;
+            match renamed {
+                Ok(()) => return Ok(()),
+                Err(RenameError::Errno(errno)) => return Err(errno),
+                Err(RenameError::UploadJustFinished) => self.refresh_overlay(),
+            }
+        }
+        Err(libc::EIO)
+    }
+
+    async fn try_rename(
+        self: &Arc<Self>,
+        old_parent_ino: u64,
+        old_name: &str,
+        new_parent_ino: u64,
+        new_name: &str,
+        flags: u32,
+    ) -> Result<(), RenameError> {
         if (flags & RENAME_EXCHANGE) != 0 {
-            return Err(libc::EINVAL);
+            return Err(libc::EINVAL.into());
         }
         if old_name.is_empty()
             || new_name.is_empty()
             || old_name.contains('/')
             || new_name.contains('/')
         {
-            return Err(libc::EINVAL);
+            return Err(libc::EINVAL.into());
         }
         if (old_parent_ino == FUSE_ROOT_ID
             && (old_name == VIRTUAL_NOINDEX_FILENAME
@@ -58,7 +96,7 @@ impl OnlineOnlyFs {
                     || new_name == ROOT_MARKER_FILENAME
                     || new_name == LEGACY_ROOT_MARKER_FILENAME))
         {
-            return Err(libc::EACCES);
+            return Err(libc::EACCES.into());
         }
         if old_parent_ino == new_parent_ino && old_name == new_name {
             return Ok(());
@@ -76,7 +114,7 @@ impl OnlineOnlyFs {
             let old_p = meta.get(old_parent_ino).ok_or(EVICTED_NODE_ERRNO)?;
             let new_p = meta.get(new_parent_ino).ok_or(EVICTED_NODE_ERRNO)?;
             if !old_p.is_dir() || !new_p.is_dir() {
-                return Err(libc::ENOTDIR);
+                return Err(libc::ENOTDIR.into());
             }
             let src_rel = join_rel(&old_p.rel_path, old_name);
             let dst_rel = join_rel(&new_p.rel_path, new_name);
@@ -99,20 +137,20 @@ impl OnlineOnlyFs {
             let dst_p_box = match &new_p.backing {
                 NodeBacking::RemoteFolder { box_id, .. } => box_id.clone(),
                 NodeBacking::LocalScratchFolder { .. } => String::new(),
-                _ => return Err(libc::ENOTDIR),
+                _ => return Err(libc::ENOTDIR.into()),
             };
             (src, new_p.rel_path.clone(), dst_p_box, dst)
         };
 
         if let Some(ref dst_rec) = dst_rec_opt {
             if (flags & RENAME_NOREPLACE) != 0 {
-                return Err(libc::EEXIST);
+                return Err(libc::EEXIST.into());
             }
             if src_rec.is_dir() && !dst_rec.is_dir() {
-                return Err(libc::ENOTDIR);
+                return Err(libc::ENOTDIR.into());
             }
             if !src_rec.is_dir() && dst_rec.is_dir() {
-                return Err(libc::EISDIR);
+                return Err(libc::EISDIR.into());
             }
         }
 
@@ -124,7 +162,7 @@ impl OnlineOnlyFs {
         self.cancel_pending_new_flush(&src_rec.rel_path);
         self.cancel_pending_new_flush(&dst_rel);
 
-        let dst_target_spec = dst_rec_opt
+        let mut dst_target_spec = dst_rec_opt
             .as_ref()
             .and_then(|d| d.remote_file_spec(self.root.id))
             .or_else(|| {
@@ -142,6 +180,14 @@ impl OnlineOnlyFs {
                 })
             });
 
+        if dst_rec_opt.is_none() && !dst_is_ignored && !src_rec.is_dir() {
+            dst_target_spec = self.take_back_replaced(&dst_rel, &dst_parent_box_id).await;
+        }
+        let taken_back = match &dst_rec_opt {
+            None => dst_target_spec.clone(),
+            Some(_) => None,
+        };
+
         let ctx = RenameCtx {
             src_rec,
             new_parent_ino,
@@ -154,7 +200,7 @@ impl OnlineOnlyFs {
         };
 
         if let NodeBacking::LocalScratchFolder { modified_ns } = ctx.src_rec.backing {
-            return self.rename_local_scratch_folder(&ctx, modified_ns).await;
+            return Ok(self.rename_local_scratch_folder(&ctx, modified_ns).await?);
         }
         if let NodeBacking::LocalScratchFile {
             ref scratch_path,
@@ -162,9 +208,9 @@ impl OnlineOnlyFs {
             modified_ns,
         } = ctx.src_rec.backing
         {
-            return self
+            return Ok(self
                 .rename_local_scratch_file(&ctx, scratch_path, size, modified_ns)
-                .await;
+                .await?);
         }
         if !ctx.src_rec.is_dir()
             && self
@@ -172,18 +218,47 @@ impl OnlineOnlyFs {
                 .get_dirty_by_rel(&ctx.src_rec.rel_path)
                 .is_some()
         {
-            return self.rename_dirty_staged_file(&ctx).await;
+            let renamed = self.rename_dirty_staged_file(&ctx).await;
+            if let (Err(RenameError::UploadJustFinished), Some(spec)) = (&renamed, taken_back) {
+                // For the next attempt.
+                let gone = GoneFile {
+                    parent_box_id: ctx.dst_parent_box_id,
+                    on_box: OldFileOnBox::StillThere(spec),
+                    scratch_copy: None,
+                };
+                self.just_gone.note(&ctx.dst_rel, gone);
+            }
+            return renamed;
         }
         if let Some(src_spec) = ctx.src_rec.remote_file_spec(self.root.id) {
-            return self.rename_remote_file(&ctx, src_spec).await;
+            if ctx.dst_is_ignored {
+                // Such a file stays on this computer only, so its content has to be here first.
+                let copy = self
+                    .hydration
+                    .open_writable_existing(&src_spec, false)
+                    .await;
+                let copied = copy.and_then(|copy| copy.sync_and_close());
+                self.refresh_overlay();
+                copied.map_err(hydration_err_to_errno)?;
+                let renamed = self.rename_dirty_staged_file(&ctx).await;
+                let (root_id, rel) = (self.root.id, &ctx.src_rec.rel_path);
+                if renamed.is_err() && self.hydration.writer_count_for_path(root_id, rel) == 0 {
+                    // It was not edited, so there is nothing to upload.
+                    let id = Some(src_spec.box_file_id.as_str());
+                    let _ = self.hydration.discard_dirty_staging(root_id, rel, id).await;
+                    self.refresh_overlay();
+                }
+                return renamed;
+            }
+            return Ok(self.rename_remote_file(&ctx, src_spec).await?);
         }
         if let NodeBacking::RemoteFolder { box_id, etag, .. } = &ctx.src_rec.backing {
-            return self
+            return Ok(self
                 .rename_remote_folder(&ctx, box_id, etag.as_deref())
-                .await;
+                .await?);
         }
 
-        Err(libc::EINVAL)
+        Err(libc::EINVAL.into())
     }
 
     async fn rename_local_scratch_folder(
@@ -223,6 +298,7 @@ impl OnlineOnlyFs {
             .create_folder(&ctx.dst_parent_box_id, &ctx.new_name)
             .await
             .map_err(box_api_err_to_errno)?;
+        self.tell_listings_in_flight(&created.id, Some(&created));
         let mut meta = self.meta.lock().await;
         meta.rebind_inode_on_rename(
             ctx.src_rec.ino,
@@ -389,7 +465,10 @@ impl OnlineOnlyFs {
         Ok(())
     }
 
-    async fn rename_dirty_staged_file(self: &Arc<Self>, ctx: &RenameCtx) -> Result<(), i32> {
+    async fn rename_dirty_staged_file(
+        self: &Arc<Self>,
+        ctx: &RenameCtx,
+    ) -> Result<(), RenameError> {
         if ctx.dst_is_ignored {
             let scr_path = self
                 .hydration
@@ -408,39 +487,58 @@ impl OnlineOnlyFs {
             let Some(src_d) = src_d else {
                 let rm_scr = scr_path.clone();
                 let _ = tokio::task::spawn_blocking(move || fs::remove_file(&rm_scr)).await;
-                return Err(libc::ENOENT);
+                return Err(RenameError::UploadJustFinished);
             };
             let src_staging = src_d.staging_path.clone();
             let dst_scr = scr_path.clone();
-            let copy_res = tokio::task::spawn_blocking(move || fs::copy(&src_staging, &dst_scr))
+            let copy = move || {
+                fs::copy(&src_staging, &dst_scr)?;
+                fs::File::open(&dst_scr)?.sync_all()
+            };
+            let copy_res = tokio::task::spawn_blocking(copy)
                 .await
                 .map_err(|e| std::io::Error::other(e.to_string()))
                 .and_then(|r| r);
             if let Err(err) = copy_res {
-                let rm_scr = scr_path.clone();
-                let _ = tokio::task::spawn_blocking(move || fs::remove_file(&rm_scr)).await;
-                return Err(io_err_to_errno(err));
+                self.hydration.remove_scratch_file(&scr_path).await;
+                if err.kind() == io::ErrorKind::NotFound {
+                    return Err(RenameError::UploadJustFinished);
+                }
+                return Err(io_err_to_errno(err).into());
             }
+            // From here on this may be the only copy.
+            self.hydration
+                .note_scratch_origin(&scr_path, &ctx.src_rec.rel_path)
+                .await;
+            let on_box = match self.take_off_box(ctx, &src_d).await {
+                Ok(on_box) => on_box,
+                Err(err) => {
+                    self.hydration.remove_scratch_file(&scr_path).await;
+                    return Err(err);
+                }
+            };
             if let Err(errno) = self
                 .demote_open_handles_to_local_scratch(ctx.src_rec.ino, &scr_path)
                 .await
             {
-                let rm_scr = scr_path.clone();
-                let _ = tokio::task::spawn_blocking(move || fs::remove_file(&rm_scr)).await;
-                return Err(errno);
+                if let OldFileOnBox::InTrash(spec) = &on_box {
+                    if let Ok(entry) = self.client.restore_file(&spec.box_file_id).await {
+                        self.tell_listings_in_flight(&entry.id, Some(&entry));
+                    }
+                }
+                self.hydration.remove_scratch_file(&scr_path).await;
+                return Err(errno.into());
             }
-            if let Ok(Some(discarded)) = self
+            let _ = self
                 .hydration
                 .discard_dirty_staging(self.root.id, &ctx.src_rec.rel_path, None)
-                .await
-            {
-                if let Some(ref bid) = discarded.box_file_id {
-                    let _ = self
-                        .client
-                        .delete_file(bid, discarded.base_etag.as_deref())
-                        .await;
-                }
-            }
+                .await;
+            let gone = GoneFile {
+                parent_box_id: src_d.parent_box_id.clone(),
+                on_box,
+                scratch_copy: Some(scr_path.clone()),
+            };
+            self.just_gone.note(&ctx.src_rec.rel_path, gone);
             self.refresh_overlay();
             let meta_path = scr_path.clone();
             let scr_len = tokio::task::spawn_blocking(move || {
@@ -466,7 +564,7 @@ impl OnlineOnlyFs {
         self.retarget_open_writers(ctx.src_rec.ino, &ctx.dst_rel, ctx.dst_target_spec.is_none())
             .await;
 
-        let (rebound, superseded_remote_id) = self
+        let (mut rebound, superseded_remote_id) = self
             .hydration
             .rebind_dirty_staging_target(
                 self.root.id,
@@ -476,20 +574,16 @@ impl OnlineOnlyFs {
                 ctx.dst_target_spec.as_ref(),
             )
             .await
-            .map_err(hydration_err_to_errno)?;
+            .map_err(|err| match err {
+                HydrationError::Db(DbError::NotFound(_)) => RenameError::UploadJustFinished,
+                err => hydration_err_to_errno(err).into(),
+            })?;
         self.refresh_overlay();
 
         if ctx.dst_target_spec.is_none() {
-            if let Some(ref existing_bid) = rebound.box_file_id {
-                let _ = self
-                    .client
-                    .move_or_rename_file(
-                        existing_bid,
-                        Some(&ctx.dst_parent_box_id),
-                        Some(&ctx.new_name),
-                        None,
-                    )
-                    .await;
+            // Sent together with the content when Box is out of reach now.
+            if let Ok(Some(moved)) = self.hydration.send_move_of_edit(&mut rebound).await {
+                self.tell_listings_in_flight(&moved.id, Some(&moved));
             }
         }
 
@@ -527,7 +621,9 @@ impl OnlineOnlyFs {
         .await;
 
         if let Some(old_bid) = superseded_remote_id {
-            let _ = self.client.delete_file(&old_bid, None).await;
+            if self.client.delete_file(&old_bid, None).await.is_ok() {
+                self.tell_listings_in_flight(&old_bid, None);
+            }
         }
         if self
             .hydration
@@ -539,6 +635,58 @@ impl OnlineOnlyFs {
                 .await;
         }
         Ok(())
+    }
+
+    /// Deletes a file on Box that is getting a name here that is never synced.
+    async fn take_off_box(
+        &self,
+        ctx: &RenameCtx,
+        src: &DirtyStagingFile,
+    ) -> Result<OldFileOnBox, RenameError> {
+        let Some(box_file_id) = src.box_file_id.clone() else {
+            return Ok(OldFileOnBox::Never);
+        };
+        let spec = RemoteFileSpec {
+            sync_root_id: self.root.id,
+            box_file_id,
+            parent_box_id: src.parent_box_id.clone(),
+            rel_path: ctx.src_rec.rel_path.clone(),
+            size: src.size.max(0) as u64,
+            sha1: src.base_sha1.clone(),
+            etag: src.base_etag.clone(),
+            content_modified_at: src.content_modified_at.clone(),
+        };
+        let deleted = self
+            .client
+            .delete_file(&spec.box_file_id, spec.etag.as_deref())
+            .await;
+        match deleted {
+            Ok(()) => {
+                self.tell_listings_in_flight(&spec.box_file_id, None);
+                Ok(OldFileOnBox::InTrash(spec))
+            }
+            Err(BoxApiError::NotFound(_)) => {
+                self.tell_listings_in_flight(&spec.box_file_id, None);
+                Ok(OldFileOnBox::Never)
+            }
+            // Then the rename only makes a copy. The old file stays on Box, or gets a new version
+            // when the program saves under its name now.
+            Err(err) if err.is_box_unreachable() => Ok(OldFileOnBox::StillThere(spec)),
+            Err(err) => {
+                let now = self
+                    .store
+                    .get_dirty_staging_by_rel_path(self.root.id, &spec.rel_path);
+                let is_still_unsent = now
+                    .ok()
+                    .flatten()
+                    .is_some_and(|now| now.id == src.id && now.base_etag == src.base_etag);
+                if is_still_unsent {
+                    Err(box_api_err_to_errno(err).into())
+                } else {
+                    Err(RenameError::UploadJustFinished)
+                }
+            }
+        }
     }
 
     async fn rename_remote_file_overwrite(
@@ -618,6 +766,7 @@ impl OnlineOnlyFs {
             let _ = self
                 .store
                 .delete_rejected_upload(self.root.id, &ctx.dst_rel);
+            self.tell_listings_in_flight(&up.entry.id, Some(&up.entry));
             self.update_inode_from_uploaded_entry(&ctx.dst_rel, &up.entry)
                 .await;
         } else {
@@ -660,10 +809,13 @@ impl OnlineOnlyFs {
                 return Err(libc::EIO);
             }
         }
-        let _ = self
+        let deleted = self
             .client
             .delete_file(&src_spec.box_file_id, src_spec.etag.as_deref())
             .await;
+        if deleted.is_ok() {
+            self.tell_listings_in_flight(&src_spec.box_file_id, None);
+        }
         let _ = self
             .hydration
             .unpin_item(self.root.id, &src_spec.box_file_id)
@@ -718,6 +870,7 @@ impl OnlineOnlyFs {
             )
             .await
             .map_err(box_api_err_to_errno)?;
+        self.tell_listings_in_flight(&moved.id, Some(&moved));
 
         // Keep `pinned_items.rel_path` synchronized when a pinned clean RemoteFile is renamed/moved!
         if self
@@ -774,6 +927,7 @@ impl OnlineOnlyFs {
             )
             .await
             .map_err(box_api_err_to_errno)?;
+        self.tell_listings_in_flight(&moved.id, Some(&moved));
 
         let _ = self
             .hydration
@@ -838,33 +992,37 @@ impl OnlineOnlyFs {
             reopened.push((fh, f));
         }
 
+        let mut writers = Vec::new();
         for (fh, file) in reopened {
-            if let Some(handle) = handles.get_mut(&fh) {
-                match handle {
-                    OpenFileHandle::WritableStaging { writer, .. } => {
-                        if let Some(w) = writer.lock().await.take() {
-                            w.close_discarded();
-                        }
-                    }
-                    OpenFileHandle::LazyReadWriteCloud {
-                        spec,
-                        promoted_writer,
-                        ..
-                    } => {
-                        if let Some(w) = promoted_writer.lock().await.take() {
-                            w.close_discarded();
-                        }
-                        self.hydration
-                            .unregister_open_cloud_reader(&spec.box_file_id);
-                    }
-                    OpenFileHandle::ReadOnlyLocalDirty { .. } => {}
-                    _ => continue,
+            let Some(handle) = handles.get_mut(&fh) else {
+                continue;
+            };
+            match handle {
+                OpenFileHandle::WritableStaging { writer, .. } => {
+                    writers.push(Arc::clone(writer));
                 }
-                *handle = OpenFileHandle::LocalScratch {
-                    ino: target_ino,
-                    file: Arc::new(StdMutex::new(file)),
-                    flushed: Arc::new(AtomicBool::new(false)),
-                };
+                OpenFileHandle::LazyReadWriteCloud {
+                    spec,
+                    promoted_writer,
+                    ..
+                } => {
+                    writers.push(Arc::clone(promoted_writer));
+                    self.hydration
+                        .unregister_open_cloud_reader(&spec.box_file_id);
+                }
+                OpenFileHandle::ReadOnlyLocalDirty { .. } => {}
+                _ => continue,
+            }
+            *handle = OpenFileHandle::LocalScratch {
+                ino: target_ino,
+                file: Arc::new(StdMutex::new(file)),
+                flushed: Arc::new(AtomicBool::new(false)),
+            };
+        }
+        drop(handles);
+        for writer in writers {
+            if let Some(w) = writer.lock().await.take() {
+                w.close_discarded();
             }
         }
         Ok(())
@@ -889,25 +1047,30 @@ impl OnlineOnlyFs {
         dst_parent_box_id: &str,
         dst_target_spec: Option<&RemoteFileSpec>,
     ) {
-        let mut handles = self.file_handles.lock().await;
-        for handle in handles.values_mut() {
-            if let OpenFileHandle::LocalScratch { ino, .. } = handle {
-                if *ino == old_ino {
-                    let opened_res = if let Some(spec) = dst_target_spec {
-                        self.hydration.open_writable_existing(spec, false).await
-                    } else {
-                        self.hydration
-                            .open_writable_new(self.root.id, dst_parent_box_id, dst_rel, false)
-                            .await
-                    };
-                    if let Ok(w) = opened_res {
-                        *handle = OpenFileHandle::WritableStaging {
-                            ino: new_ino,
-                            writer: Arc::new(Mutex::new(Some(w))),
-                            is_new_unlinked_box_id: dst_target_spec.is_none(),
-                        };
-                    }
-                }
+        let scratch: Vec<u64> = {
+            let handles = self.file_handles.lock().await;
+            let of_file = handles.iter().filter(|(_, handle)| {
+                matches!(handle, OpenFileHandle::LocalScratch { ino, .. } if *ino == old_ino)
+            });
+            of_file.map(|(&fh, _)| fh).collect()
+        };
+        for fh in scratch {
+            let opened_res = if let Some(spec) = dst_target_spec {
+                self.hydration.open_writable_existing(spec, false).await
+            } else {
+                self.hydration
+                    .open_writable_new(self.root.id, dst_parent_box_id, dst_rel, false)
+                    .await
+            };
+            let Ok(w) = opened_res else {
+                continue;
+            };
+            if let Some(handle) = self.file_handles.lock().await.get_mut(&fh) {
+                *handle = OpenFileHandle::WritableStaging {
+                    ino: new_ino,
+                    writer: Arc::new(Mutex::new(Some(w))),
+                    is_new_unlinked_box_id: dst_target_spec.is_none(),
+                };
             }
         }
         self.refresh_overlay();
@@ -920,8 +1083,7 @@ impl OnlineOnlyFs {
             return;
         }
         let old_slash = format!("{old_norm}/");
-        let mut handles = self.file_handles.lock().await;
-        for handle in handles.values_mut() {
+        for handle in self.open_handles(|_| true).await {
             match handle {
                 OpenFileHandle::WritableStaging { writer, .. }
                 | OpenFileHandle::LazyReadWriteCloud {
@@ -1000,8 +1162,8 @@ impl OnlineOnlyFs {
         new_rel_path: &str,
         still_unlinked_box_id: bool,
     ) {
-        let mut handles = self.file_handles.lock().await;
-        for handle in handles.values_mut() {
+        let mut writers = Vec::new();
+        for handle in self.file_handles.lock().await.values_mut() {
             match handle {
                 OpenFileHandle::WritableStaging {
                     ino,
@@ -1009,22 +1171,19 @@ impl OnlineOnlyFs {
                     is_new_unlinked_box_id,
                 } if *ino == src_ino => {
                     *is_new_unlinked_box_id = still_unlinked_box_id;
-                    let mut w_guard = writer.lock().await;
-                    if let Some(ref mut w) = *w_guard {
-                        w.update_rel_path(new_rel_path);
-                    }
+                    writers.push(Arc::clone(writer));
                 }
                 OpenFileHandle::LazyReadWriteCloud {
                     ino,
                     promoted_writer,
                     ..
-                } if *ino == src_ino => {
-                    let mut w_guard = promoted_writer.lock().await;
-                    if let Some(ref mut w) = *w_guard {
-                        w.update_rel_path(new_rel_path);
-                    }
-                }
+                } if *ino == src_ino => writers.push(Arc::clone(promoted_writer)),
                 _ => {}
+            }
+        }
+        for writer in writers {
+            if let Some(w) = writer.lock().await.as_mut() {
+                w.update_rel_path(new_rel_path);
             }
         }
     }

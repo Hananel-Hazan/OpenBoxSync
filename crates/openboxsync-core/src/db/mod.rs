@@ -1,10 +1,19 @@
 pub mod alerts;
+pub mod blocked_changes;
 pub mod config_snapshot;
+pub mod disks_below;
+pub mod folder_listings;
 pub mod hydration;
 pub mod ignore;
+pub mod kept_folders;
+pub mod safe_copy;
 pub mod schema;
+pub mod skipped_paths;
 pub mod split_backups;
 pub mod tracked;
+pub mod unconfirmed_moves;
+pub mod unconfirmed_transfers;
+pub mod withdrawn_uploads;
 pub mod wrapped_backups;
 
 pub use self::alerts::{
@@ -31,13 +40,17 @@ pub use self::split_backups::{
 pub use self::tracked::{
     DiskRootBadgeBatchSnapshot, FolderSubtreeRelocation, TrackedItem, TransferSession,
 };
+pub use self::unconfirmed_moves::UnconfirmedMove;
+pub use self::unconfirmed_transfers::UnconfirmedTransfer;
+pub use self::withdrawn_uploads::WithdrawnUpload;
 pub use self::wrapped_backups::{UpsertWrappedBackup, WrappedBackupRecord};
+use std::sync::atomic::AtomicBool;
 
 use self::schema::{
-    migrate_v1_sync_roots_if_needed, migrate_v2_lean_indexes_if_needed,
-    migrate_v3_rejected_uploads_if_needed, migrate_v4_alert_incident_fingerprints_if_needed,
-    migrate_v5_tracked_remote_name_if_needed, migrate_v6_drop_redundant_indexes_if_needed,
-    normalize_db_path, reclaim_space_conn, SCHEMA_SQL,
+    add_unsent_move_mark_if_needed, migrate_v1_sync_roots_if_needed,
+    migrate_v2_lean_indexes_if_needed, migrate_v3_rejected_uploads_if_needed,
+    migrate_v4_alert_incident_fingerprints_if_needed, migrate_v5_tracked_remote_name_if_needed,
+    migrate_v6_drop_redundant_indexes_if_needed, normalize_db_path, reclaim_space_conn, SCHEMA_SQL,
 };
 use crate::ignore::IgnoreFilter;
 use crate::paths::{ensure_dir_0700, AppPaths};
@@ -155,6 +168,11 @@ impl SyncMode {
     /// Returns `true` when this sync mode watches local filesystem mutations via `inotify`.
     pub fn uses_inotify(self) -> bool {
         matches!(self, Self::ActiveTwoWay)
+    }
+
+    /// Changes made on Box are brought to files on this computer.
+    pub fn brings_box_changes(self) -> bool {
+        matches!(self, Self::ActiveTwoWay | Self::LowFreqClone)
     }
 
     /// Returns `true` when this sync mode strictly reads local files and never mutates local disk.
@@ -383,6 +401,15 @@ pub struct SyncRoot {
     pub updated_at: String,
 }
 
+impl SyncRoot {
+    /// Changes made on Box may have been missed (first sync unfinished, or the folder was
+    /// switched off, held or could not be updated for a while), and Box reports every change only
+    /// once. Comparing this folder with what is recorded here is therefore not enough.
+    pub fn must_compare_with_box(&self) -> bool {
+        self.last_full_scan_at.is_none() && self.sync_mode.brings_box_changes()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NewSyncRoot {
     pub box_folder_id: String,
@@ -407,6 +434,8 @@ pub const OP_PRIORITY_HEAVY_BACKGROUND_NORMAL: i32 = 4;
 pub const OP_PRIORITY_HEAVY_BACKGROUND_LOW: i32 = 5;
 /// Upper bound of runnable background operation priorities when unpaused.
 pub const OP_PRIORITY_BACKGROUND_MAX: i32 = OP_PRIORITY_HEAVY_BACKGROUND_LOW;
+/// The longest time a failed background operation waits for its next try.
+pub const LONGEST_OPERATION_WAIT_SECS: i64 = 60 * 60;
 
 /// User-configurable scan priority for scheduled `LowFreqClone` / `BackupUploadOnly` sync roots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
@@ -449,6 +478,11 @@ impl RootScanPriority {
 pub const DEFAULT_SMART_DELETE_MAX_FILES: usize = 2_000;
 /// Default maximum percentage of tracked items for size-aware [`BackupDeletePolicy::MirrorWithSmartGuard`].
 pub const DEFAULT_SMART_DELETE_MAX_PERCENT: u8 = 5;
+
+/// `meta` key holding the permanent id of the drive a backup source is on.
+pub fn root_volume_uuid_key(root_id: i64) -> String {
+    format!("root_volume_uuid:{root_id}")
+}
 
 /// Per-root local deletion handling policy for `BackupUploadOnly` roots (persisted in SQLite `meta`
 /// under `backup_delete_policy:<root_id>`).
@@ -916,6 +950,31 @@ fn acquire_shared_table_hints(
     created
 }
 
+/// See [`StateStore::lock_conn_durable`]. Returns the connection to `synchronous = NORMAL` on drop.
+pub(super) struct DurableConn<'a>(MutexGuard<'a, Connection>);
+
+impl std::ops::Deref for DurableConn<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for DurableConn<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.0
+    }
+}
+
+impl Drop for DurableConn<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.execute_batch("PRAGMA synchronous = NORMAL;") {
+            tracing::warn!(error = %err, "could not restore normal database sync mode");
+        }
+    }
+}
+
 /// Self-cleaning SQLite state store backed by `WAL` + `auto_vacuum = INCREMENTAL` with a dedicated
 /// read-only WAL reader pool so interactive queries never stall behind background writes.
 /// Never stores unselected remote Box items or unpinned clean `OnlineOnly` items.
@@ -923,6 +982,8 @@ pub struct StateStore {
     pub(super) conn: Mutex<Connection>,
     pub(super) read_conns: Vec<Mutex<Connection>>,
     pub(super) next_read_conn: AtomicUsize,
+    /// The run that the records name has not ended.
+    run_goes_on: AtomicBool,
     pub(super) db_path: Option<PathBuf>,
     _shared_hints: Arc<SharedTableHints>,
     pub(super) may_have_dirty_staging: Arc<AtomicTableNonEmptyHint>,
@@ -965,6 +1026,20 @@ impl StateStore {
         Self::open_with_parent_mode(path, false)
     }
 
+    /// Folders of the online-only roots in the database at `path`, read without waiting for a run
+    /// that still holds a lock on it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn peek_online_only_dirs(path: &Path) -> Result<Vec<PathBuf>, DbError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(local_override_path, local_path) FROM sync_roots
+             WHERE sync_mode = 'online_only';",
+        )?;
+        let dirs = stmt.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?;
+        Ok(dirs.collect::<Result<_, _>>()?)
+    }
+
     /// Opens an ephemeral in-memory SQLite state store with the full schema (zero disk footprint),
     /// used by standalone restore operations and unit tests.
     pub fn open_in_memory() -> Result<Self, DbError> {
@@ -987,6 +1062,7 @@ impl StateStore {
             conn: Mutex::new(conn),
             read_conns: Vec::new(),
             next_read_conn: AtomicUsize::new(0),
+            run_goes_on: AtomicBool::new(false),
             db_path: None,
             may_have_dirty_staging: Arc::clone(&shared.may_have_dirty_staging),
             may_have_any_dirty_staging: Arc::clone(&shared.may_have_any_dirty_staging),
@@ -1021,6 +1097,8 @@ impl StateStore {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         }
 
+        safe_copy::refuse_blank_records(&conn, path)?;
+
         // auto_vacuum must be configured BEFORE creating tables (or followed by VACUUM if tables exist).
         let current_auto_vacuum: i64 =
             conn.query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))?;
@@ -1052,6 +1130,7 @@ impl StateStore {
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_v2_lean_indexes_if_needed(&mut conn)?;
         migrate_v3_rejected_uploads_if_needed(&mut conn)?;
+        add_unsent_move_mark_if_needed(&conn)?;
         migrate_v4_alert_incident_fingerprints_if_needed(&mut conn)?;
         migrate_v6_drop_redundant_indexes_if_needed(&mut conn)?;
         conn.execute_batch(
@@ -1181,6 +1260,7 @@ impl StateStore {
             conn: Mutex::new(conn),
             read_conns,
             next_read_conn: AtomicUsize::new(0),
+            run_goes_on: AtomicBool::new(false),
             db_path: Some(path.to_path_buf()),
             may_have_dirty_staging: Arc::clone(&shared.may_have_dirty_staging),
             may_have_any_dirty_staging: Arc::clone(&shared.may_have_any_dirty_staging),
@@ -1251,6 +1331,18 @@ impl StateStore {
 
     pub(super) fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Writer connection whose commits are on disk when they return.
+    ///
+    /// Everything else uses `synchronous = NORMAL`, where a power cut can undo the last few seconds
+    /// of commits. That is harmless for state a scan rebuilds, but not for a row that is the only
+    /// link to a user's unsent edit, that must be gone before its file is deleted, or that explains
+    /// what a transfer cut off by the power cut did.
+    pub(super) fn lock_conn_durable(&self) -> Result<DurableConn<'_>, DbError> {
+        let conn = self.lock_conn();
+        conn.execute_batch("PRAGMA synchronous = FULL;")?;
+        Ok(DurableConn(conn))
     }
 
     /// Acquires a dedicated read-only WAL connection (`SQLITE_OPEN_READ_ONLY`) using non-blocking
@@ -1440,6 +1532,18 @@ impl StateStore {
         Ok(())
     }
 
+    /// Writes something small. Another program that is just writing is no failure.
+    pub fn prove_writable(&self) -> Result<(), DbError> {
+        match self.set_meta("last_write_check", "ok") {
+            Err(DbError::Sqlite(err))
+                if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
     pub fn delete_meta(&self, key: &str) -> Result<bool, DbError> {
         let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM meta WHERE key = ?1;", [key])?;
@@ -1555,16 +1659,23 @@ impl StateStore {
         let started_at = self.get_meta("daemon_last_started_at")?;
         let last_clean_shutdown_at = self.get_meta("daemon_last_clean_shutdown_at")?;
         Ok(PreviousDaemonRun {
-            unclean_shutdown: run_state.as_deref() == Some("running"),
+            unclean_shutdown: run_state.as_deref() == Some("running")
+                && !self.run_goes_on.load(Ordering::Relaxed),
             previous_pid,
             started_at,
             last_clean_shutdown_at,
         })
     }
 
+    /// The recorded run is alive, so checks made during it must not take it for a crashed one.
+    pub fn note_run_goes_on(&self) {
+        self.run_goes_on.store(true, Ordering::Relaxed);
+    }
+
     /// Marks the daemon as actively running in SQLite `meta` so an ungraceful exit is detected
     /// on the next startup.
     pub fn mark_daemon_started(&self, pid: u32) -> Result<(), DbError> {
+        self.note_run_goes_on();
         let now = format_utc(Utc::now());
         self.set_meta("daemon_run_state", "running")?;
         self.set_meta("daemon_last_pid", &pid.to_string())?;
@@ -1632,7 +1743,37 @@ impl StateStore {
     }
 
     pub fn set_event_stream_position(&self, pos: &str) -> Result<(), DbError> {
-        self.set_meta("event_stream_position", pos)
+        self.set_meta("event_stream_position", pos)?;
+        self.note_event_stream_read(Utc::now())
+    }
+
+    /// The position in Box's list of changes, unless it was last read so long ago that Box can
+    /// have dropped changes made since then. Box keeps them for at least two weeks.
+    pub fn usable_event_stream_position(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<String>, DbError> {
+        let last_read = self.get_meta(EVENT_STREAM_READ_AT)?;
+        let is_too_old = last_read
+            .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+            .is_some_and(|at| now.signed_duration_since(at) > chrono::Duration::days(10));
+        if is_too_old {
+            tracing::info!("Box may have dropped changes since the last sync; comparing in full");
+            return Ok(None);
+        }
+        self.event_stream_position()
+    }
+
+    /// The list of changes was read up to its end. Written at most once an hour.
+    pub fn note_event_stream_read(&self, now: DateTime<Utc>) -> Result<(), DbError> {
+        let is_recent = self
+            .get_meta(EVENT_STREAM_READ_AT)?
+            .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+            .is_some_and(|at| now.signed_duration_since(at).abs() < chrono::Duration::hours(1));
+        if is_recent {
+            return Ok(());
+        }
+        self.set_meta(EVENT_STREAM_READ_AT, &format_utc(now))
     }
 
     pub fn systemd_service_enabled(&self) -> Result<bool, DbError> {
@@ -1970,16 +2111,32 @@ impl StateStore {
         Ok(out)
     }
 
+    /// Switches a folder on or off. Nobody follows the changes of a folder that is off, so it is
+    /// compared in full when it is on again (see [`SyncRoot::must_compare_with_box`]).
     pub fn set_sync_root_enabled(&self, id: i64, enabled: bool) -> Result<(), DbError> {
         let conn = self.lock_conn();
         let now = format_utc(Utc::now());
         let changed = conn.execute(
-            "UPDATE sync_roots SET enabled = ?1, updated_at = ?2 WHERE id = ?3;",
+            "UPDATE sync_roots
+             SET enabled = ?1,
+                 last_full_scan_at = CASE WHEN ?1 = 0 THEN NULL ELSE last_full_scan_at END,
+                 updated_at = ?2
+             WHERE id = ?3;",
             params![if enabled { 1 } else { 0 }, now, id],
         )?;
         if changed == 0 {
             return Err(DbError::NotFound(format!("sync_root {id}")));
         }
+        Ok(())
+    }
+
+    /// Makes the next pass over this folder compare all of it with Box. Kept on disk, so it also
+    /// happens after a restart.
+    pub fn request_full_comparison(&self, sync_root_id: i64) -> Result<(), DbError> {
+        self.lock_conn().execute(
+            "UPDATE sync_roots SET last_full_scan_at = NULL, updated_at = ?1 WHERE id = ?2;",
+            params![format_utc(Utc::now()), sync_root_id],
+        )?;
         Ok(())
     }
 
@@ -2490,6 +2647,21 @@ impl StateStore {
         Ok(found.is_some())
     }
 
+    /// The operation failed and waits for the time of its next try.
+    pub fn is_operation_waiting_after_failure(&self, dedup_key: &str) -> Result<bool, DbError> {
+        if !self.may_have_pending_operations.may_have() {
+            return Ok(false);
+        }
+        Ok(self.lock_read_conn().query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM pending_operations
+                 WHERE dedup_key = ?1 AND status = 'queued' AND not_before > ?2
+             );",
+            params![dedup_key, format_utc(Utc::now())],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Rotates a running operation that yielded cooperatively at a checkpoint boundary to the
     /// tail of its priority queue (`status = 'queued'`, fresh tail `id`, `attempts = 0`) so
     /// waiting sibling roots get fair execution time before this operation resumes from its
@@ -2604,6 +2776,9 @@ impl StateStore {
     /// `min_priority..=max_priority` (`not_before <= now`), preferring previously preempted work
     /// within the same priority tier. Used by weighted fair backup scheduling to grant a bounded
     /// lower-priority time-slice without mutating stored priorities in SQLite.
+    ///
+    /// No wait is ever set longer than [`LONGEST_OPERATION_WAIT_SECS`], so a later `not_before`
+    /// only means that the clock was put back since; such an operation is runnable.
     pub fn claim_next_pending_operation_in_priority_range(
         &self,
         min_priority: i32,
@@ -2617,6 +2792,8 @@ impl StateStore {
         let claimed = {
             let tx = conn.transaction()?;
             let now_str = format_utc(now);
+            let longest_wait_end =
+                format_utc(now + chrono::Duration::seconds(LONGEST_OPERATION_WAIT_SECS));
 
             let next_id: Option<i64> = tx
                 .query_row(
@@ -2624,12 +2801,12 @@ impl StateStore {
                      WHERE priority >= ?1
                        AND priority <= ?2
                        AND status IN ('queued', 'preempted')
-                       AND (not_before IS NULL OR not_before <= ?3)
+                       AND (not_before IS NULL OR not_before <= ?3 OR not_before > ?4)
                      ORDER BY priority ASC,
                               CASE status WHEN 'preempted' THEN 0 ELSE 1 END ASC,
                               id ASC
                      LIMIT 1;",
-                    params![min_priority, max_priority, now_str],
+                    params![min_priority, max_priority, now_str, longest_wait_end],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -2733,6 +2910,19 @@ impl StateStore {
             )?;
         }
         Ok(())
+    }
+
+    /// Ends the wait of every operation that failed earlier, because what stopped them is over.
+    /// Returns how many there were.
+    pub fn end_waits_of_pending_operations(&self) -> Result<usize, DbError> {
+        if !self.may_have_pending_operations.may_have() {
+            return Ok(0);
+        }
+        Ok(self.lock_conn().execute(
+            "UPDATE pending_operations SET not_before = NULL, updated_at = ?1
+             WHERE status = 'queued' AND not_before IS NOT NULL;",
+            [format_utc(Utc::now())],
+        )?)
     }
 
     /// Removes a completed (or permanently terminated) operation from `pending_operations` so the
@@ -2978,6 +3168,8 @@ pub(super) fn utf8_prefix_upper_bound(prefix: &str) -> Option<String> {
     }
     None
 }
+
+const EVENT_STREAM_READ_AT: &str = "event_stream_read_at";
 
 pub fn format_utc(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Micros, true)

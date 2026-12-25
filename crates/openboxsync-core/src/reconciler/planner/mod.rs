@@ -10,9 +10,10 @@ pub(super) use self::folder_moves::{
     detect_local_folder_subtree_moves, DetectedFolderSubtreeMove, FolderMoveDetectParams,
 };
 pub(super) use self::step3b_verify::ChangedFilesVerifyContext;
-pub(super) use self::three_way::remote_snapshot_from_tracked;
 pub use self::three_way::{reconcile_three_way, reconcile_three_way_with_inode_policy};
+pub(super) use self::three_way::{remote_changed, remote_snapshot_from_tracked};
 
+use super::executor::leave_out_unreadable;
 use super::scanner::LocalScanNameConfig;
 use super::*;
 
@@ -193,9 +194,9 @@ impl SyncEngine {
             root_id,
             root_dir,
             trust_inodes,
-            baseline,
+            mut baseline,
             local_entries,
-            remote_entries,
+            mut remote_entries,
             mut shared_sha1_cache,
             policy,
             cancel,
@@ -203,11 +204,42 @@ impl SyncEngine {
         check_cancelled(cancel)?;
         let root_dir = root_dir.to_path_buf();
         let cancel_bg = cancel.cloned();
+        let store = Arc::clone(&self.store);
         let res = tokio::task::spawn_blocking(move || {
-            let outcome = reconcile_three_way_with_inode_policy(
+            let known_paths;
+            let entries = match &local_entries {
+                Some(entries) => entries,
+                None => {
+                    let unreadable;
+                    (known_paths, unreadable) = snapshot_known_paths(
+                        &root_dir,
+                        trust_inodes,
+                        &baseline,
+                        &remote_entries,
+                        store.missing_disks(root_id)?,
+                    );
+                    leave_out_unreadable(
+                        &store,
+                        root_id,
+                        &mut baseline,
+                        &mut remote_entries,
+                        &unreadable,
+                    )?;
+                    &known_paths
+                }
+            };
+            let policy = match &local_entries {
+                Some(_) => policy,
+                // Nothing is deleted on Box here, so there is nothing to ask the person about.
+                None => ReconcilePolicy {
+                    max_local_deletes_per_batch: usize::MAX,
+                    ..policy
+                },
+            };
+            let mut outcome = reconcile_three_way_with_inode_policy(
                 root_id,
                 &baseline,
-                local_entries.as_deref(),
+                entries,
                 &remote_entries,
                 &policy,
                 trust_inodes,
@@ -229,10 +261,13 @@ impl SyncEngine {
                         .clone()
                 },
             );
-            (outcome, baseline, local_entries, remote_entries)
+            if let (None, ReconcileOutcome::Planned { actions }) = (&local_entries, &mut outcome) {
+                actions.retain(changes_this_computer);
+            }
+            Ok::<_, ReconcileError>((outcome, baseline, local_entries, remote_entries))
         })
         .await
-        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))?;
+        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))??;
         check_cancelled(cancel)?;
         Ok(res)
     }
@@ -240,7 +275,7 @@ impl SyncEngine {
     pub(super) fn record_circuit_breaker_trip(
         &self,
         input: CircuitBreakerTripInput<'_>,
-    ) -> SyncRunReport {
+    ) -> Result<SyncRunReport, ReconcileError> {
         let CircuitBreakerTripInput {
             root,
             detected_file_deletes,
@@ -251,6 +286,8 @@ impl SyncEngine {
             folder_summaries,
             sample_paths,
         } = input;
+        // Nobody should be asked about files that are only out of sight with their drive.
+        self.verify_sync_root_marker(root, effective_sync_root_path(root))?;
         let report = CircuitBreakerReport {
             sync_root_id: root.id,
             root_name: root.name.clone(),
@@ -265,6 +302,10 @@ impl SyncEngine {
             sample_paths: sample_paths.clone(),
         };
         let _ = save_circuit_breaker_report(&self.store, &report);
+        // Until a person decides, neither this change nor any later one is synced.
+        if root.sync_mode.brings_box_changes() {
+            let _ = self.store.request_full_comparison(root.id);
+        }
         let _ = self.store.log_activity(&NewActivityEntry {
             level: ActivityLevel::Error,
             category: "circuit_breaker".to_string(),
@@ -276,12 +317,12 @@ impl SyncEngine {
             ),
             details_json: serde_json::to_string(&report).ok(),
         });
-        SyncRunReport::CircuitBreakerTripped {
+        Ok(SyncRunReport::CircuitBreakerTripped {
             sync_root_id: root.id,
             detected_file_deletes,
             limit,
             sample_paths,
-        }
+        })
     }
 }
 
@@ -318,6 +359,92 @@ pub(super) fn parent_rel_of(rel_path: &str) -> &str {
         Some((parent, _)) => parent,
         None => "",
     }
+}
+
+/// Between its daily scans a clone folder takes only what changed on Box. Its own changes wait for
+/// the next scan.
+fn changes_this_computer(action: &SyncAction) -> bool {
+    !matches!(
+        action,
+        SyncAction::CreateRemoteFolder { .. }
+            | SyncAction::RemoteMoveRename { .. }
+            | SyncAction::UploadNewFile { .. }
+            | SyncAction::UploadFileVersion { .. }
+            | SyncAction::DeleteRemote { .. }
+    )
+}
+
+/// Looks only at the places that the plan is about, without a scan. Also returns those that cannot
+/// be looked at now.
+fn snapshot_known_paths(
+    root_dir: &Path,
+    trust_inodes: bool,
+    baseline: &[TrackedItem],
+    remote: &[RemoteSnapshotEntry],
+    missing_disks: Vec<String>,
+) -> (Vec<LocalSnapshotEntry>, Vec<String>) {
+    let rel_paths: BTreeSet<&str> = baseline
+        .iter()
+        .map(|item| item.rel_path.as_str())
+        .chain(remote.iter().map(|item| item.rel_path.as_str()))
+        .filter(|rel_path| !is_equal_or_under_any_prefix(rel_path, &missing_disks))
+        .collect();
+    let mut real_folders: HashMap<&str, bool> = HashMap::from([("", true)]);
+    let mut entries = Vec::with_capacity(rel_paths.len());
+    let mut unreadable = missing_disks.clone();
+    for rel_path in rel_paths {
+        if !is_in_real_folder(root_dir, rel_path, &mut real_folders, &mut unreadable) {
+            continue;
+        }
+        let path = rel_path_to_local_path(root_dir, rel_path);
+        let entry = match fs::symlink_metadata(to_os_fs_path(&path)) {
+            Ok(meta) if meta.is_dir() || meta.is_file() => {
+                snapshot_single_local_with_inodes(&path, rel_path, trust_inodes)
+            }
+            Ok(_) => continue,
+            Err(err) => Err(err),
+        };
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(err) if means_nothing_is_there(&err) || is_impossible_name(&err) => {}
+            Err(_) => unreadable.push(rel_path.to_string()),
+        }
+    }
+    (entries, unreadable)
+}
+
+/// Nothing can stand where this disk allows no such name.
+fn is_impossible_name(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::InvalidFilename | io::ErrorKind::InvalidInput
+    )
+}
+
+/// Whether every folder above `rel_path` is a folder and not a link to somewhere else. Adds those
+/// that cannot be looked at to `unreadable`.
+fn is_in_real_folder<'a>(
+    root_dir: &Path,
+    rel_path: &'a str,
+    known: &mut HashMap<&'a str, bool>,
+    unreadable: &mut Vec<String>,
+) -> bool {
+    let parent = parent_rel_of(rel_path);
+    if let Some(&is_real) = known.get(parent) {
+        return is_real;
+    }
+    let is_real = is_in_real_folder(root_dir, parent, known, unreadable)
+        && match fs::symlink_metadata(to_os_fs_path(&rel_path_to_local_path(root_dir, parent))) {
+            Ok(meta) => meta.is_dir(),
+            Err(err) => {
+                if !means_nothing_is_there(&err) && !is_impossible_name(&err) {
+                    unreadable.push(parent.to_string());
+                }
+                false
+            }
+        };
+    known.insert(parent, is_real);
+    is_real
 }
 
 pub(super) fn coalesce_rel_prefixes(prefixes: &[String]) -> Option<Vec<String>> {
