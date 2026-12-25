@@ -461,7 +461,7 @@ pub fn resolve_self_update_target(
     }
     if allow_standalone_current_exe {
         if let Ok(exe) = env::current_exe() {
-            if exe.is_file() {
+            if exe.is_file() && !crate::startup::is_runtime_copy_executable(&exe, None) {
                 let resolved = crate::platform::strip_windows_extended_prefix_path(
                     &canonicalize_if_symlink(&exe),
                 );

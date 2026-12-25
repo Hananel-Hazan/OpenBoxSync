@@ -294,6 +294,8 @@ async fn restore_wrapped_gzip_file(
     let gz_tmp_path = parent.join(format!(".openboxsync-restore-{nonce}.gz.tmp"));
     let out_tmp_path = parent.join(format!(".openboxsync-restore-{nonce}.out.tmp"));
     let gz_guard = RestoreTempFileGuard::new(gz_tmp_path.clone());
+    let _gz_part_guard =
+        RestoreTempFileGuard::new(crate::transfers::boxpart_path_for(&gz_tmp_path));
 
     let req = DownloadRequest {
         sync_root_id: params.ephemeral_root_id,
@@ -380,6 +382,7 @@ async fn restore_wrapped_gzip_file(
                     let _ = dst_file.set_modified(sys_time);
                 }
             }
+            dst_file.sync_all()?;
             // Drop `dst_file` before rename so Windows never hits ERROR_SHARING_VIOLATION.
         }
 
@@ -417,6 +420,9 @@ async fn restore_wrapped_gzip_file(
         }
 
         rename_with_lock_retry(out_guard.path(), &target_owned)?;
+        if let Some(parent) = target_owned.parent() {
+            crate::platform::sync_dir(parent);
+        }
         let _ = out_guard.disarm();
         Ok(total_written)
     })

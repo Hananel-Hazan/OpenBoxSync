@@ -45,6 +45,7 @@ pub enum AlertIncidentKind {
     UnreadableScanDirs,
     ChronicSkippedLiveFiles,
     BlockedBoxChanges,
+    SafeCopyFailed,
     DaemonUnreachable,
 }
 
@@ -64,6 +65,7 @@ impl AlertIncidentKind {
             Self::UnreadableScanDirs => "unreadable_scan_dirs",
             Self::ChronicSkippedLiveFiles => "chronic_skipped_live_files",
             Self::BlockedBoxChanges => "blocked_box_changes",
+            Self::SafeCopyFailed => "safe_copy_failed",
             Self::DaemonUnreachable => "daemon_unreachable",
         }
     }
@@ -83,6 +85,7 @@ impl AlertIncidentKind {
             "unreadable_scan_dirs" => Some(Self::UnreadableScanDirs),
             "chronic_skipped_live_files" => Some(Self::ChronicSkippedLiveFiles),
             "blocked_box_changes" => Some(Self::BlockedBoxChanges),
+            "safe_copy_failed" => Some(Self::SafeCopyFailed),
             "daemon_unreachable" => Some(Self::DaemonUnreachable),
             _ => None,
         }
@@ -103,7 +106,8 @@ impl AlertIncidentKind {
             | Self::BackupSlaOverdue
             | Self::UnreadableScanDirs
             | Self::ChronicSkippedLiveFiles
-            | Self::BlockedBoxChanges => AlertIncidentSeverity::Warning,
+            | Self::BlockedBoxChanges
+            | Self::SafeCopyFailed => AlertIncidentSeverity::Warning,
         }
     }
 
@@ -129,6 +133,7 @@ impl AlertIncidentKind {
             Self::UnreadableScanDirs => "Local Files That Cannot Be Read",
             Self::ChronicSkippedLiveFiles => "Files That Change During Every Upload",
             Self::BlockedBoxChanges => "Files From Box That Could Not Be Brought Here",
+            Self::SafeCopyFailed => "Daily Safety Backup of Local Records Failed",
             Self::DaemonUnreachable => "OpenBoxSync Daemon Down / Unreachable",
         }
     }

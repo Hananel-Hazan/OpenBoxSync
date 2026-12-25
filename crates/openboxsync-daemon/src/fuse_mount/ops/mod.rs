@@ -114,6 +114,8 @@ pub(crate) enum OpenFileHandle {
     LazyReadWriteCloud {
         ino: u64,
         spec: RemoteFileSpec,
+        /// The `foreign_versions` of the node when it was opened.
+        opened_version: u32,
         promoted_writer: Arc<Mutex<Option<WritableStagingHandle>>>,
     },
     ReadOnlyLocalDirty {
@@ -131,6 +133,7 @@ pub(crate) enum OpenFileHandle {
     LocalScratch {
         ino: u64,
         file: Arc<StdMutex<fs::File>>,
+        writable: bool,
         flushed: Arc<AtomicBool>,
     },
 }
@@ -233,7 +236,7 @@ pub(crate) struct OnlineOnlyFs {
     pub(crate) root_marker_bytes: Arc<Vec<u8>>,
     pub(crate) initial_root_boxignore: Option<String>,
     pub(crate) cached_ignore: StdRwLock<Arc<IgnoreFilter>>,
-    pub(crate) overlay: OnlineOverlayIndex,
+    pub(crate) overlay: Arc<OnlineOverlayIndex>,
     pub(crate) meta: Mutex<MetadataTable>,
     /// Shares the pin registry of `meta` so operations can protect nodes without holding its lock.
     pub(crate) pins: NodePins,
@@ -267,8 +270,9 @@ impl OnlineOnlyFs {
         } = init;
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
-        let meta = MetadataTable::new(&root.box_folder_id, config.max_metadata_entries);
-        let overlay = OnlineOverlayIndex::load_from_store(&store, root.id);
+        let mut meta = MetadataTable::new(&root.box_folder_id, config.max_metadata_entries);
+        let overlay = Arc::new(OnlineOverlayIndex::load_from_store(&store, root.id));
+        meta.set_overlay(Arc::clone(&overlay));
         let initial_ignore = resolve_online_ignore_filter(
             &store,
             root.id,
@@ -314,6 +318,13 @@ impl OnlineOnlyFs {
     /// a listing that is on the wire may have been made before the change and must not undo it.
     /// `now` is the item as it is now, or `None` when it was deleted.
     pub(super) fn tell_listings_in_flight(&self, box_id: &str, now: Option<&BoxEntry>) {
+        // When `now` is `Some` with `parent == None`, Box omitted the parent folder from the
+        // response; never treat that as a deletion from every in-flight folder listing.
+        if let Some(entry) = now {
+            if entry.parent.is_none() {
+                return;
+            }
+        }
         for (folder_box_id, listing) in self.lock_listings().iter_mut() {
             let here = now.filter(|e| e.parent.as_ref().is_some_and(|p| p.id == *folder_box_id));
             listing

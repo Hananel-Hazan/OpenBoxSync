@@ -13,8 +13,10 @@ use crate::hydration::RemoteFileSpec;
 use crate::ignore::IgnoreFilter;
 use crate::ipc::PathBadgeStatus;
 use crate::virtual_fs::node_pins::NodePins;
+use crate::virtual_fs::overlay_index::OnlineOverlayIndex;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Canonical virtual root node ID (`1`, matching Linux `FUSE_ROOT_ID`).
@@ -85,6 +87,13 @@ impl InodeRecord {
     fn sha1_on_box(&self) -> Option<&str> {
         match &self.backing {
             NodeBacking::RemoteFile { sha1, .. } => sha1.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn etag_on_box(&self) -> Option<&str> {
+        match &self.backing {
+            NodeBacking::RemoteFile { etag, .. } => etag.as_deref(),
             _ => None,
         }
     }
@@ -165,6 +174,9 @@ pub struct MetadataTable {
     pub pending_eviction_invals: Vec<(u64, String)>,
     /// Nodes and folder listings in active use, which eviction must leave in place.
     pub pins: NodePins,
+    /// Optional reference to the mount's overlay index so eviction never drops dirty `RemoteFile`
+    /// inodes whose staged edits have not yet finished uploading.
+    overlay: Option<Arc<OnlineOverlayIndex>>,
 }
 
 impl MetadataTable {
@@ -210,7 +222,12 @@ impl MetadataTable {
             unlinked_inos_by_rel: HashMap::new(),
             pending_eviction_invals: Vec::new(),
             pins: NodePins::default(),
+            overlay: None,
         }
+    }
+
+    pub fn set_overlay(&mut self, overlay: Arc<OnlineOverlayIndex>) {
+        self.overlay = Some(overlay);
     }
 
     pub fn take_pending_eviction_invals(&mut self) -> Vec<(u64, String)> {
@@ -287,8 +304,37 @@ impl MetadataTable {
         rel_path: String,
         backing: NodeBacking,
     ) -> (u64, Vec<(u64, String)>) {
+        self.upsert_node_with_invals_inner(parent_ino, name, rel_path, backing, false)
+    }
+
+    /// Same as [`Self::upsert_node_with_invals`] for this mount's own finished uploads, so our own
+    /// upload never bumps `foreign_versions` or marks `size_is_news`.
+    pub fn upsert_own_upload_with_invals(
+        &mut self,
+        parent_ino: u64,
+        name: String,
+        rel_path: String,
+        backing: NodeBacking,
+    ) -> (u64, Vec<(u64, String)>) {
+        self.upsert_node_with_invals_inner(parent_ino, name, rel_path, backing, true)
+    }
+
+    fn upsert_node_with_invals_inner(
+        &mut self,
+        parent_ino: u64,
+        name: String,
+        rel_path: String,
+        backing: NodeBacking,
+        is_own_upload: bool,
+    ) -> (u64, Vec<(u64, String)>) {
         let len_before = self.inodes.len();
-        let ino = self.upsert_node_deferring_eviction(parent_ino, name, rel_path, backing);
+        let ino = self.upsert_node_deferring_eviction_inner(
+            parent_ino,
+            name,
+            rel_path,
+            backing,
+            is_own_upload,
+        );
         let invals = if self.inodes.len() > len_before {
             self.evict_excess_except(|r| r.ino == ino)
         } else {
@@ -305,6 +351,17 @@ impl MetadataTable {
         name: String,
         rel_path: String,
         backing: NodeBacking,
+    ) -> u64 {
+        self.upsert_node_deferring_eviction_inner(parent_ino, name, rel_path, backing, false)
+    }
+
+    fn upsert_node_deferring_eviction_inner(
+        &mut self,
+        parent_ino: u64,
+        name: String,
+        rel_path: String,
+        backing: NodeBacking,
+        is_own_upload: bool,
     ) -> u64 {
         self.negative_cache.remove(&(parent_ino, name.clone()));
         let norm_rel = normalize_rel(&rel_path);
@@ -368,12 +425,24 @@ impl MetadataTable {
                 rec.rel_path = norm_rel;
                 let size_before = rec.size_on_box();
                 let sha1_before = rec.sha1_on_box().map(str::to_string);
+                let etag_before = rec.etag_on_box().map(str::to_string);
                 rec.backing = backing;
-                let is_new_size = size_before.is_some() && size_before != rec.size_on_box();
-                rec.size_is_news |= is_new_size;
-                let sha1_now = rec.sha1_on_box();
-                if is_new_size || (sha1_before.is_some() && sha1_now != sha1_before.as_deref()) {
-                    rec.foreign_versions = rec.foreign_versions.wrapping_add(1);
+                if !is_own_upload {
+                    let is_new_size = size_before.is_some() && size_before != rec.size_on_box();
+                    rec.size_is_news |= is_new_size;
+                    let sha1_now = rec.sha1_on_box();
+                    let etag_now = rec.etag_on_box();
+                    let content_changed = match (sha1_before.as_deref(), sha1_now) {
+                        (Some(before), Some(now)) => !before.eq_ignore_ascii_case(now),
+                        _ => {
+                            etag_before.is_some()
+                                && etag_now.is_some()
+                                && etag_now != etag_before.as_deref()
+                        }
+                    };
+                    if is_new_size || content_changed {
+                        rec.foreign_versions = rec.foreign_versions.wrapping_add(1);
+                    }
                 }
                 rec.last_used_seq = seq;
             }
@@ -746,14 +815,26 @@ impl MetadataTable {
         }
 
         let parent_inos_in_use: HashSet<u64> = self.inodes.values().map(|r| r.parent_ino).collect();
+        let dirty_sets = self
+            .overlay
+            .as_ref()
+            .and_then(|ov| ov.dirty_protection_sets());
 
         let pins = self.pins.lock();
         let mut candidates: Vec<(u8, u64, u64)> = self
             .inodes
             .values()
             .filter(|r| {
+                let is_dirty = dirty_sets.as_ref().is_some_and(|(rels, bids)| {
+                    rels.contains(&r.rel_path)
+                        || match &r.backing {
+                            NodeBacking::RemoteFile { box_id, .. } => bids.contains(box_id),
+                            _ => false,
+                        }
+                });
                 r.ino != VIRTUAL_ROOT_NODE_ID
                     && !is_protected(r)
+                    && !is_dirty
                     && !pins.protects(r.ino, r.parent_ino)
                     && r.open_handles == 0
                     && !parent_inos_in_use.contains(&r.ino)
@@ -796,6 +877,12 @@ impl MetadataTable {
         self.dir_cache
             .get(&folder_ino)
             .is_some_and(CachedDirListing::is_current)
+    }
+
+    pub fn is_waiting_for_box(&self, folder_ino: u64) -> bool {
+        self.dir_cache
+            .get(&folder_ino)
+            .is_some_and(CachedDirListing::is_waiting_for_box)
     }
 
     /// Keeps showing the old listing, if there is one, and asks Box again after `wait`.

@@ -697,6 +697,7 @@ impl StateStore {
                 dirty_state = excluded.dirty_state,
                 rejection_reason = excluded.rejection_reason,
                 last_error = excluded.last_error,
+                unsent_move = 0,
                 updated_at = excluded.updated_at;",
             params![
                 entry.sync_root_id,
@@ -1033,8 +1034,8 @@ impl StateStore {
                  local_mtime_ns = ?2,
                  content_modified_at = ?3,
                  dirty_state = ?4,
-                 rejection_reason = NULL,
-                 last_error = NULL,
+                 rejection_reason = CASE WHEN ?4 IN ('rejected', 'conflict') THEN rejection_reason ELSE NULL END,
+                 last_error = CASE WHEN ?4 IN ('rejected', 'conflict') THEN last_error ELSE NULL END,
                  updated_at = ?5
              WHERE id = ?6;",
             params![
@@ -1115,6 +1116,7 @@ impl StateStore {
                  dirty_state = ?2,
                  rejection_reason = ?3,
                  last_error = ?4,
+                 unsent_move = 0,
                  updated_at = ?5
              WHERE id = ?6;",
             params![
@@ -1169,6 +1171,8 @@ impl StateStore {
             if let Some((sync_root_id, rel_path, parent_box_id)) = &removed {
                 if !is_withdrawn {
                     confirm_transfers_conn(&tx, *sync_root_id, rel_path)?;
+                }
+                if !is_unwanted {
                     let name = leaf_name(rel_path);
                     forget_withdrawn_upload_conn(&tx, *sync_root_id, parent_box_id, name)?;
                 }
@@ -1191,13 +1195,17 @@ impl StateStore {
             return Ok(false);
         }
         let norm_rel = rel_path.trim_matches('/');
-        let conn = self.lock_conn_durable()?;
-        let changed = conn.execute(
+        let mut conn = self.lock_conn_durable()?;
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
             "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1 AND rel_path = ?2;",
             params![sync_root_id, norm_rel],
         )?;
         if changed > 0 {
-            confirm_transfers_conn(&conn, sync_root_id, norm_rel)?;
+            confirm_transfers_conn(&tx, sync_root_id, norm_rel)?;
+        }
+        tx.commit()?;
+        if changed > 0 {
             self.refresh_dirty_staging_hints_under_writer_lock(&conn);
         }
         Ok(changed > 0)
@@ -1310,7 +1318,7 @@ impl StateStore {
         let changed = self.lock_conn_durable()?.execute(
             "UPDATE dirty_staging_files
              SET parent_box_id = ?1, box_file_id = ?2, base_etag = ?3, base_sha1 = ?4,
-                 updated_at = ?5
+                 unsent_move = 0, updated_at = ?5
              WHERE id = ?6 AND rel_path = ?7 AND staging_path = ?8;",
             params![
                 edit.parent_box_id,
@@ -1369,16 +1377,20 @@ impl StateStore {
             .optional()?;
 
         withdraw_upload_conn(&tx, id)?;
-        let new_name = leaf_name(norm_rel);
-        forget_withdrawn_upload_conn(&tx, sync_root_id, new_parent_box_id, new_name)?;
 
         let mut superseded_staging_path = None;
+        let mut other_withdrawn = false;
         if let Some((other_id, other_stg, other_state)) = existing_at_dst {
+            other_withdrawn = withdraw_upload_conn(&tx, other_id)?;
             tx.execute("DELETE FROM dirty_staging_files WHERE id = ?1;", [other_id])?;
             if other_stg != own_staging_path && other_state != DirtyStagingState::Uploading.as_str()
             {
                 superseded_staging_path = Some(other_stg);
             }
+        }
+        if !other_withdrawn {
+            let new_name = leaf_name(norm_rel);
+            forget_withdrawn_upload_conn(&tx, sync_root_id, new_parent_box_id, new_name)?;
         }
 
         tx.execute(
@@ -1433,20 +1445,59 @@ impl StateStore {
         Ok(exists != 0)
     }
 
-    /// Atomically rewrites `dirty_staging_files` (and `rejected_uploads`) `rel_path` prefixes
-    /// when a folder is renamed or moved inside an `OnlineOnly` root, returning `(old_rel, new_rel)`
-    /// pairs for every rebound dirty staging row.
+    /// Updates an existing dirty staging row's Box target/base metadata after an earlier in-flight
+    /// upload of that file completed, preserving `unsent_move` so a concurrent rename/move is still
+    /// propagated to Box on the next flush.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_dirty_staging_uploaded_base(
+        &self,
+        id: i64,
+        box_file_id: &str,
+        base_etag: Option<&str>,
+        base_sha1: Option<&str>,
+        size: u64,
+        local_mtime_ns: i64,
+        content_modified_at: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let conn = self.lock_conn();
+        let _act_hint = self.may_have_dirty_staging.begin_write_guard();
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE dirty_staging_files
+             SET box_file_id = ?1,
+                 base_etag = ?2,
+                 base_sha1 = ?3,
+                 size = ?4,
+                 local_mtime_ns = ?5,
+                 content_modified_at = ?6,
+                 dirty_state = 'pending_upload',
+                 rejection_reason = NULL,
+                 last_error = NULL,
+                 updated_at = ?7
+             WHERE id = ?8;",
+            params![
+                box_file_id,
+                base_etag,
+                base_sha1,
+                size as i64,
+                local_mtime_ns,
+                content_modified_at,
+                now,
+                id,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically rewrites `dirty_staging_files`, `rejected_uploads`, and `unconfirmed_transfers`
+    /// `rel_path` prefixes when a folder is renamed or moved inside an `OnlineOnly` root, returning
+    /// `(old_rel, new_rel)` pairs for every rebound dirty staging row.
     pub fn rebind_dirty_staging_prefix(
         &self,
         sync_root_id: i64,
         old_prefix: &str,
         new_prefix: &str,
     ) -> Result<Vec<(String, String)>, DbError> {
-        let check_dirty = self.may_have_any_dirty_staging.may_have();
-        let check_rejected = self.may_have_rejected_uploads.may_have();
-        if !check_dirty && !check_rejected {
-            return Ok(Vec::new());
-        }
         let Some((old_norm, lower, upper)) = rel_path_prefix_bounds(old_prefix) else {
             return Ok(Vec::new());
         };
@@ -1454,13 +1505,28 @@ impl StateStore {
         if old_norm == new_norm {
             return Ok(Vec::new());
         }
+        let check_dirty = self.may_have_any_dirty_staging.may_have();
+        let check_rejected = self.may_have_rejected_uploads.may_have();
+        let check_unconfirmed = {
+            let rconn = self.lock_read_conn();
+            let exists: i64 = rconn
+                .prepare_cached(
+                    "SELECT EXISTS(
+                    SELECT 1 FROM unconfirmed_transfers
+                    WHERE sync_root_id = ?1
+                      AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
+                 );",
+                )?
+                .query_row(params![sync_root_id, old_norm, lower, upper], |r| r.get(0))?;
+            exists != 0
+        };
+        if !check_dirty && !check_rejected && !check_unconfirmed {
+            return Ok(Vec::new());
+        }
 
         let mut conn = self.lock_conn_durable()?;
         let check_dirty = self.may_have_any_dirty_staging.may_have();
         let check_rejected = self.may_have_rejected_uploads.may_have();
-        if !check_dirty && !check_rejected {
-            return Ok(Vec::new());
-        }
         let tx = conn.transaction()?;
         let now = format_utc(Utc::now());
 
@@ -1574,6 +1640,51 @@ impl StateStore {
                      SET rel_path = ?1, updated_at = ?2
                      WHERE id = ?3;",
                     params![new_rel, now, row_id],
+                )?;
+            }
+        }
+
+        if check_unconfirmed {
+            let mut unconfirmed_matches: Vec<(String, String, String)> = Vec::new();
+            {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT rel_path, direction, sha1 FROM unconfirmed_transfers
+                     WHERE sync_root_id = ?1
+                       AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4))
+                     ORDER BY rel_path ASC;",
+                )?;
+                let mut rows = stmt.query(params![sync_root_id, old_norm, lower, upper])?;
+                while let Some(row) = rows.next()? {
+                    unconfirmed_matches.push((row.get(0)?, row.get(1)?, row.get(2)?));
+                }
+            }
+            for (old_rel, direction, sha1) in unconfirmed_matches {
+                let new_rel = if old_rel == old_norm {
+                    new_norm.clone()
+                } else {
+                    let tail = old_rel
+                        .strip_prefix(old_norm)
+                        .and_then(|s| s.strip_prefix('/'))
+                        .unwrap_or("");
+                    if new_norm.is_empty() {
+                        tail.to_string()
+                    } else {
+                        format!("{new_norm}/{tail}")
+                    }
+                };
+                if new_rel.is_empty() || new_rel == old_rel {
+                    continue;
+                }
+                tx.execute(
+                    "DELETE FROM unconfirmed_transfers
+                     WHERE sync_root_id = ?1 AND rel_path = ?2 AND direction = ?3 AND sha1 = ?4;",
+                    params![sync_root_id, new_rel, direction, sha1],
+                )?;
+                tx.execute(
+                    "UPDATE unconfirmed_transfers
+                     SET rel_path = ?1
+                     WHERE sync_root_id = ?2 AND rel_path = ?3 AND direction = ?4 AND sha1 = ?5;",
+                    params![new_rel, sync_root_id, old_rel, direction, sha1],
                 )?;
             }
         }

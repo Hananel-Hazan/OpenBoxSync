@@ -290,7 +290,15 @@ pub(crate) fn resolve_current_executable() -> Result<PathBuf> {
     if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(appimage));
     }
-    std::env::current_exe().context("failed to determine current OpenBoxSync executable path")
+    let exe = std::env::current_exe()
+        .context("failed to determine current OpenBoxSync executable path")?;
+    if openboxsync_core::startup::is_runtime_copy_executable(&exe, None) {
+        bail!(
+            "cannot use ephemeral runtime copy '{}' as a permanent executable target",
+            exe.display()
+        );
+    }
+    Ok(exe)
 }
 
 pub(crate) fn build_offline_box_client(

@@ -772,25 +772,34 @@ impl StateStore {
         &self,
         limits: &crate::box_api::BoxUserAccountLimits,
     ) -> Result<Vec<(i64, Vec<String>)>, DbError> {
+        if !self.may_have_rejected_uploads.may_have() {
+            return Ok(Vec::new());
+        }
         let mut free = match (limits.space_amount_bytes, limits.space_used_bytes) {
             (Some(amount), Some(used)) => amount.saturating_sub(used),
             _ => u64::MAX,
         };
         let largest = limits.max_upload_size_bytes.unwrap_or(u64::MAX);
+        let now = format_utc(Utc::now());
         let mut conn = self.lock_conn();
-        let _hint = self.may_have_dirty_staging.begin_write_guard();
         let tx = conn.transaction()?;
         let mut taken: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        let mut requeued_dirty = 0usize;
         {
             let mut refused = tx.prepare(
-                "SELECT id, sync_root_id, rel_path, size FROM rejected_uploads
-                 WHERE reason IN ('storage_quota_exceeded', 'file_size_limit_exceeded')
-                 ORDER BY size, id;",
+                "SELECT r.id, r.sync_root_id, r.rel_path, r.size
+                 FROM rejected_uploads r
+                 INNER JOIN sync_roots s ON s.id = r.sync_root_id AND s.enabled = 1
+                 WHERE r.reason IN ('storage_quota_exceeded', 'file_size_limit_exceeded')
+                 ORDER BY r.size, r.id;",
             )?;
             let mut forget = tx.prepare("DELETE FROM rejected_uploads WHERE id = ?1;")?;
             let mut queue_edit = tx.prepare(
                 "UPDATE dirty_staging_files
-                 SET dirty_state = 'pending_upload', rejection_reason = NULL, last_error = NULL
+                 SET dirty_state = 'pending_upload',
+                     rejection_reason = NULL,
+                     last_error = NULL,
+                     updated_at = ?3
                  WHERE sync_root_id = ?1 AND rel_path = ?2 AND dirty_state = 'rejected';",
             )?;
             let mut rows = refused.query([])?;
@@ -803,10 +812,12 @@ impl StateStore {
                 }
                 free -= size;
                 forget.execute([id])?;
-                queue_edit.execute(params![root_id, rel_path])?;
+                requeued_dirty += queue_edit.execute(params![root_id, rel_path, &now])?;
                 taken.entry(root_id).or_default().push(rel_path);
             }
         }
+        let _dirty_hint =
+            (requeued_dirty > 0).then(|| self.may_have_dirty_staging.begin_write_guard());
         tx.commit()?;
         if !taken.is_empty() {
             self.refresh_rejected_uploads_hint_under_writer_lock(&conn);

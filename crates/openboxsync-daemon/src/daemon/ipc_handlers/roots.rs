@@ -668,8 +668,14 @@ impl DaemonController {
                 .prepare_existing_root_mode_or_move(&existing, &existing_roots, sync_mode, new_eff)
                 .await?;
 
-            bring_marker_into_folder(&existing, sync_mode, self.paths.root(), &mount_table)
-                .map_err(|e| ("root_update_failed", e.to_string()))?;
+            bring_marker_into_folder(
+                &self.store,
+                &existing,
+                sync_mode,
+                self.paths.root(),
+                &mount_table,
+            )
+            .map_err(|e| ("root_update_failed", e.to_string()))?;
 
             if !existing.enabled {
                 self.store

@@ -42,14 +42,16 @@ pub enum IpcServerError {
 /// disk that has no locks, where the socket has to do.
 pub async fn become_the_only_run(
     paths: &AppPaths,
+    mut shutdown_rx: Option<&mut watch::Receiver<bool>>,
 ) -> Result<Option<AdvisoryFileLock>, IpcServerError> {
     let lock_path = paths.run_lock_path();
     let start = Instant::now();
     loop {
         match AdvisoryFileLock::try_acquire_exclusive(&lock_path) {
-            Ok(Some(lock)) => {
-                // Tells a later start whether this run was killed.
-                let _ = std::fs::write(&lock_path, std::process::id().to_string());
+            Ok(Some(mut lock)) => {
+                // Tells a later start whether this run was killed (written via the locked handle
+                // so Windows never hits ERROR_LOCK_VIOLATION and Unix has zero path race).
+                let _ = lock.write_pid();
                 return Ok(Some(lock));
             }
             Ok(None) => {}
@@ -58,6 +60,12 @@ pub async fn become_the_only_run(
                 return Ok(None);
             }
             Err(err) => return Err(err.into()),
+        }
+        if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(IpcServerError::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "daemon startup cancelled by shutdown signal while waiting for run.lock",
+            )));
         }
         let holder = std::fs::read_to_string(&lock_path).ok();
         let holder = holder.and_then(|pid| pid.trim().parse().ok());
@@ -74,7 +82,19 @@ pub async fn become_the_only_run(
         if start.elapsed() >= LONGEST_SHUTDOWN {
             return Err(IpcServerError::PreviousRunNotEnded);
         }
-        tokio::time::sleep(IPC_BIND_RETRY_INTERVAL).await;
+        if let Some(rx) = shutdown_rx.as_deref_mut() {
+            tokio::select! {
+                _ = rx.wait_for(|v| *v) => {
+                    return Err(IpcServerError::Io(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "daemon startup cancelled by shutdown signal while waiting for run.lock",
+                    )));
+                }
+                () = tokio::time::sleep(IPC_BIND_RETRY_INTERVAL) => {}
+            }
+        } else {
+            tokio::time::sleep(IPC_BIND_RETRY_INTERVAL).await;
+        }
     }
 }
 

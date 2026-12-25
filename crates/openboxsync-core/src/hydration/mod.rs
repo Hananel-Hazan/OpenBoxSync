@@ -71,6 +71,9 @@ pub struct HydrationCacheManager {
     pub(super) next_dirty_seq: AtomicU64,
     pub(super) write_staging_lock: AsyncMutex<()>,
     pub(super) migration_lock: Arc<RwLock<()>>,
+    /// Per-`box_file_id` async lock serializing `send_move_of_edit` calls so concurrent rename/flush
+    /// tasks never issue duplicate moves or race `note_move_sent` on the same Box file.
+    pub(super) edit_move_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     upload_observers: Mutex<HashMap<i64, Weak<dyn UploadObserver>>>,
 }
 
@@ -117,6 +120,7 @@ impl HydrationCacheManager {
             next_dirty_seq: AtomicU64::new(1),
             write_staging_lock: AsyncMutex::new(()),
             migration_lock: Arc::new(RwLock::new(())),
+            edit_move_locks: Mutex::new(HashMap::new()),
             upload_observers: Mutex::new(HashMap::new()),
         });
 
@@ -138,6 +142,20 @@ impl HydrationCacheManager {
             .unwrap_or_else(|e| e.into_inner())
             .get(&sync_root_id)
             .and_then(Weak::upgrade)
+    }
+
+    pub(super) fn edit_move_lock(&self, box_file_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self
+            .edit_move_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() > 64 {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            map.entry(box_file_id.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
     }
 
     pub fn config(&self) -> &HydrationConfig {

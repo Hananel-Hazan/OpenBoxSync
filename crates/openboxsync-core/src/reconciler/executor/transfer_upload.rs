@@ -17,6 +17,7 @@ use super::transfer_waf::{
     is_box_waf_forbidden_error, retry_reactive_invalid_name_new_file,
     run_waf_gzip_backup_upload_action, WafReplaceTarget, WafUploadParams,
 };
+use crate::db::UploadOutcomeCommit;
 use crate::reconciler::planner::parent_rel_of;
 use crate::reconciler::*;
 use crate::safe_namemap::is_reserved_namemap_filename;
@@ -323,7 +324,16 @@ async fn handle_upload_new_file_conflict_409(
                     .remote_name
                     .is_some()
                     .then(|| (parent_id.clone(), parent_rel_of(&rel_path).to_string()));
-                ctx.store.upsert_tracked_item(&tracked)?;
+                ctx.store.commit_upload_outcome(&UploadOutcomeCommit {
+                    tracked: &tracked,
+                    wrapped_backup: None,
+                    delete_old_box_id: None,
+                    clear_rejected_rel_path: Some(&rel_path),
+                    pending_namemap_parent: namemap_dirty_parent
+                        .as_ref()
+                        .map(|(pid, prel)| (pid.as_str(), prel.as_str())),
+                    activity: None,
+                })?;
                 return Ok(TransferOutcomeKind::AdoptedExisting {
                     namemap_dirty_parent,
                 });
@@ -350,7 +360,6 @@ async fn handle_upload_new_file_conflict_409(
                 .await;
                 return match retry_res {
                     Ok((up, _)) => {
-                        let _ = ctx.store.delete_rejected_upload(ctx.root_id, &rel_path);
                         let uploaded_snap =
                             snapshot_from_upload_outcome(&up, &local, ctx.trust_inodes);
                         let tracked = tracked_from_box_entry(
@@ -365,7 +374,16 @@ async fn handle_upload_new_file_conflict_409(
                             .remote_name
                             .is_some()
                             .then(|| (parent_id.clone(), parent_rel_of(&rel_path).to_string()));
-                        ctx.store.upsert_tracked_item(&tracked)?;
+                        ctx.store.commit_upload_outcome(&UploadOutcomeCommit {
+                            tracked: &tracked,
+                            wrapped_backup: None,
+                            delete_old_box_id: None,
+                            clear_rejected_rel_path: Some(&rel_path),
+                            pending_namemap_parent: namemap_dirty_parent
+                                .as_ref()
+                                .map(|(pid, prel)| (pid.as_str(), prel.as_str())),
+                            activity: None,
+                        })?;
                         Ok(TransferOutcomeKind::Uploaded {
                             namemap_dirty_parent,
                         })
@@ -799,7 +817,6 @@ async fn handle_upload_version_not_found_404(
     .await;
     match fresh_res {
         Ok((up, _)) => {
-            let _ = ctx.store.delete_rejected_upload(ctx.root_id, &rel_path);
             let uploaded_snap = snapshot_from_upload_outcome(&up, &local, ctx.trust_inodes);
             let tracked = tracked_from_box_entry(
                 ctx.root_id,
@@ -813,7 +830,16 @@ async fn handle_upload_version_not_found_404(
                 .remote_name
                 .is_some()
                 .then(|| (parent_id.clone(), parent_rel_of(&rel_path).to_string()));
-            ctx.store.upsert_tracked_item(&tracked)?;
+            ctx.store.commit_upload_outcome(&UploadOutcomeCommit {
+                tracked: &tracked,
+                wrapped_backup: None,
+                delete_old_box_id: None,
+                clear_rejected_rel_path: Some(&rel_path),
+                pending_namemap_parent: namemap_dirty_parent
+                    .as_ref()
+                    .map(|(pid, prel)| (pid.as_str(), prel.as_str())),
+                activity: None,
+            })?;
             Ok(TransferOutcomeKind::Uploaded {
                 namemap_dirty_parent,
             })
@@ -1017,7 +1043,6 @@ async fn handle_upload_version_precondition_412(
         .await;
         return match retry_res {
             Ok((up, _)) => {
-                let _ = ctx.store.delete_rejected_upload(ctx.root_id, &rel_path);
                 let uploaded_snap = snapshot_from_upload_outcome(&up, &local, ctx.trust_inodes);
                 let tracked = tracked_from_box_entry(
                     ctx.root_id,
@@ -1031,7 +1056,16 @@ async fn handle_upload_version_precondition_412(
                     .remote_name
                     .is_some()
                     .then(|| (parent_id.clone(), parent_rel_of(&rel_path).to_string()));
-                ctx.store.upsert_tracked_item(&tracked)?;
+                ctx.store.commit_upload_outcome(&UploadOutcomeCommit {
+                    tracked: &tracked,
+                    wrapped_backup: None,
+                    delete_old_box_id: None,
+                    clear_rejected_rel_path: Some(&rel_path),
+                    pending_namemap_parent: namemap_dirty_parent
+                        .as_ref()
+                        .map(|(pid, prel)| (pid.as_str(), prel.as_str())),
+                    activity: None,
+                })?;
                 Ok(TransferOutcomeKind::Uploaded {
                     namemap_dirty_parent,
                 })

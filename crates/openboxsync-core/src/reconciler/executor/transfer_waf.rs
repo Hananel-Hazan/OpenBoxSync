@@ -6,7 +6,7 @@ use crate::box_api::{
     is_waf_upload_rejection_message, BOX_EDGE_WAF_BLOCKED_AFTER_WRAP_MESSAGE,
     BOX_EDGE_WAF_BLOCKED_CODE,
 };
-use crate::db::{ActivityLevel, NewActivityEntry, UpsertWrappedBackup};
+use crate::db::{ActivityLevel, NewActivityEntry, UploadOutcomeCommit, UpsertWrappedBackup};
 use crate::reconciler::planner::parent_rel_of;
 use crate::reconciler::*;
 use crate::safe_namemap::{
@@ -188,7 +188,12 @@ fn gzip_uses_stored_block(path: &Path) -> bool {
 }
 
 fn create_private_temp_file(dir: &Path) -> io::Result<(WafTempFileGuard, std::fs::File)> {
-    let _ = std::fs::create_dir_all(dir);
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let path = dir.join(format!("openboxsync-waf-{nonce}.gz.tmp"));
     let mut opts = std::fs::OpenOptions::new();
@@ -211,10 +216,12 @@ async fn prepare_gzip_wrapped_temp_file(
 ) -> Result<PreparedGzipBackup, TransferError> {
     let local_owned = local_path.to_path_buf();
     let rel_owned = rel_path.to_string();
-    let tmp_dir = store
-        .db_dir()
-        .map(|d| d.join("tmp"))
-        .unwrap_or_else(std::env::temp_dir);
+    let Some(db_dir) = store.db_dir() else {
+        return Err(TransferError::Io(io::Error::other(
+            "state store has no backing directory for private temporary files",
+        )));
+    };
+    let tmp_dir = db_dir.join("tmp");
 
     tokio::task::spawn_blocking(move || -> Result<PreparedGzipBackup, TransferError> {
         let (mut src, before_snap) =
@@ -230,9 +237,7 @@ async fn prepare_gzip_wrapped_temp_file(
         };
         advise_std_file_sequential(&src);
 
-        let (temp_guard, writer) = create_private_temp_file(&tmp_dir)
-            .or_else(|_| create_private_temp_file(&std::env::temp_dir()))
-            .map_err(TransferError::Io)?;
+        let (temp_guard, writer) = create_private_temp_file(&tmp_dir).map_err(TransferError::Io)?;
 
         let mut sha256_ctx = ring_digest::Context::new(&ring_digest::SHA256);
         let mut sha1_ctx = FastSha1::new();
@@ -476,35 +481,6 @@ pub(super) async fn run_waf_gzip_backup_upload_action(
 
     match upload_res {
         Ok((up, _)) => {
-            if let Some((old_box_id, old_etag)) = old_normal_to_trash {
-                let del_res = match ctx.client.delete_file(old_box_id, old_etag).await {
-                    Err(BoxApiError::PreconditionFailed { .. }) => {
-                        ctx.client.delete_file(old_box_id, None).await
-                    }
-                    other => other,
-                };
-                match del_res {
-                    Ok(()) | Err(BoxApiError::NotFound(_)) => {}
-                    Err(BoxApiError::Forbidden { message, .. }) => {
-                        tracing::warn!(
-                            root_id = ctx.root_id,
-                            rel_path,
-                            old_box_id,
-                            message = %message,
-                            "uploaded gzip-wrapped backup replacement, but Box refused to trash previous normal file (HTTP 403)"
-                        );
-                    }
-                    Err(err) => return Err(ReconcileError::Api(err)),
-                }
-                if up.entry.id != old_box_id {
-                    let _ = ctx.store.delete_tracked_item(old_box_id)?;
-                }
-            } else if let Some(old_wrapped_id) = existing_file_id {
-                if up.entry.id != old_wrapped_id {
-                    let _ = ctx.store.delete_tracked_item(old_wrapped_id)?;
-                }
-            }
-
             let mut local_snap = local.clone();
             local_snap.size = prepared.original_size;
             local_snap.mtime_ns = prepared.source_mtime_ns;
@@ -524,17 +500,18 @@ pub(super) async fn run_waf_gzip_backup_upload_action(
             tracked.sha1 = Some(prepared.original_sha1.clone());
             tracked.remote_name = Some(wrapped_box_name.clone());
 
-            ctx.store.upsert_tracked_item(&tracked)?;
-            ctx.store.upsert_wrapped_backup(&UpsertWrappedBackup {
+            let delete_old_box_id = old_normal_to_trash
+                .map(|(old_id, _)| old_id)
+                .or(existing_file_id)
+                .filter(|&old_id| old_id != tracked.box_id);
+            let wrapped_record = UpsertWrappedBackup {
                 box_id: &tracked.box_id,
                 sync_root_id: ctx.root_id,
                 content_encoding: BackupContentEncoding::Gzip.as_str(),
                 original_size: prepared.original_size,
                 original_sha256: &prepared.original_sha256,
                 original_sha1: Some(&prepared.original_sha1),
-            })?;
-            let _ = ctx.store.delete_rejected_upload(ctx.root_id, rel_path);
-
+            };
             let activity = NewActivityEntry {
                 level: ActivityLevel::Info,
                 category: ACTIVITY_CATEGORY_FILE_UPLOADED.to_string(),
@@ -547,7 +524,50 @@ pub(super) async fn run_waf_gzip_backup_upload_action(
                 ),
                 details_json: None,
             };
-            let _ = ctx.store.log_activity(&activity);
+
+            // Commit the new wrapped item, wrapped metadata, old-item replacement, rejected-upload
+            // cleanup, and pending namemap parent atomically BEFORE attempting best-effort remote
+            // cleanup of any superseded normal Box file so a transient trash failure can never
+            // leave an orphaned wrapped file on Box without local tracking state.
+            ctx.store.commit_upload_outcome(&UploadOutcomeCommit {
+                tracked: &tracked,
+                wrapped_backup: Some(&wrapped_record),
+                delete_old_box_id,
+                clear_rejected_rel_path: Some(rel_path),
+                pending_namemap_parent: Some((parent_id, parent_rel)),
+                activity: Some(&activity),
+            })?;
+
+            if let Some((old_box_id, old_etag)) = old_normal_to_trash {
+                let del_res = match ctx.client.delete_file(old_box_id, old_etag).await {
+                    Err(BoxApiError::PreconditionFailed { .. }) => {
+                        ctx.client.delete_file(old_box_id, None).await
+                    }
+                    other => other,
+                };
+                match del_res {
+                    Ok(()) | Err(BoxApiError::NotFound(_)) => {}
+                    Err(BoxApiError::Forbidden { message, .. }) => {
+                        tracing::warn!(
+                            root_id = ctx.root_id,
+                            rel_path,
+                            old_box_id,
+                            message = %message,
+                            "uploaded gzip-wrapped backup replacement, but Box refused to trash previous normal file (HTTP 403)"
+                        );
+                    }
+                    Err(BoxApiError::Cancelled) => return Err(ReconcileError::Cancelled),
+                    Err(err) => {
+                        tracing::warn!(
+                            root_id = ctx.root_id,
+                            rel_path,
+                            old_box_id,
+                            error = %err,
+                            "persisted gzip-wrapped backup replacement, but trashing previous normal file failed transiently"
+                        );
+                    }
+                }
+            }
 
             Ok(TransferOutcomeKind::Uploaded {
                 namemap_dirty_parent: Some((parent_id.to_string(), parent_rel.to_string())),

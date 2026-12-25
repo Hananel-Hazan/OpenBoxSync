@@ -3,7 +3,7 @@
 use super::unfinished_transfers::{file_name_of, unless_absent, MAY_STILL_ARRIVE};
 use super::*;
 use crate::db::{FolderSubtreeRelocation, TransferDirection, UnconfirmedMove};
-use crate::platform::file_identity_for_path;
+use crate::platform::{file_identity_for_path, to_os_fs_path};
 
 impl SyncEngine {
     pub(super) async fn settle_unfinished_moves(
@@ -48,6 +48,16 @@ impl SyncEngine {
             let source = rel_path_to_local_path(root_dir, &mv.from_rel_path);
             if is_still_there(&source, &item, trust_inodes) {
                 return Ok(false);
+            }
+            // Note: do NOT reject when `to_rel_path` is absent — the user may have intentionally
+            // deleted or renamed `to_rel_path` after the unrecorded local move completed. Only
+            // reject if `to_rel_path` exists with an incompatible type (e.g. symlink or file/dir
+            // mismatch). Failed renames are forgotten immediately in `local_moves.rs`.
+            let dest = rel_path_to_local_path(root_dir, &mv.to_rel_path);
+            if let Ok(dest_meta) = fs::symlink_metadata(to_os_fs_path(&dest)) {
+                if dest_meta.file_type().is_symlink() || dest_meta.is_dir() != is_folder {
+                    return Ok(false);
+                }
             }
         }
         let request = async {
@@ -123,12 +133,15 @@ impl SyncEngine {
 
 /// Whether `path` is still the tracked item, and not something the user has put there since.
 fn is_still_there(path: &Path, item: &TrackedItem, trust_inodes: bool) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let os_path = to_os_fs_path(path);
+    let Ok(meta) = fs::symlink_metadata(&os_path) else {
         return false;
     };
-    match item.local_ino {
-        Some(ino) if trust_inodes => {
-            file_identity_for_path(path, Some(&meta)).is_none_or(|now| now.ino == ino)
+    match (item.local_dev, item.local_ino) {
+        (Some(dev), Some(ino)) if trust_inodes => file_identity_for_path(&os_path, Some(&meta))
+            .is_none_or(|now| now.dev == dev && now.ino == ino),
+        (None, Some(ino)) if trust_inodes => {
+            file_identity_for_path(&os_path, Some(&meta)).is_none_or(|now| now.ino == ino)
         }
         _ => true,
     }

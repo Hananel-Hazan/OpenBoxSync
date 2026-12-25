@@ -90,4 +90,8 @@ impl AuthProvider for WatchedAuthProvider {
     fn as_user_id(&self) -> Option<String> {
         self.current().as_user_id()
     }
+
+    async fn flush_unsaved_tokens(&self) {
+        self.current().flush_unsaved_tokens().await;
+    }
 }

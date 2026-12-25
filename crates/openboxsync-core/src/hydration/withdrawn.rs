@@ -86,7 +86,18 @@ impl HydrationCacheManager {
         parent_box_id: &str,
         entry: &BoxEntry,
     ) -> Result<bool, HydrationError> {
-        // Hidden first, so that nobody opens it now and saves into a file that is about to go.
+        // Check before hiding so an already-recreated or edited live file is never stripped from
+        // the mount metadata table or listings in flight.
+        let edited = self
+            .store
+            .get_dirty_staging_by_box_id(sync_root_id, &entry.id)?;
+        let is_withdrawn =
+            self.store
+                .is_withdrawn_upload(sync_root_id, parent_box_id, &entry.name)?;
+        if edited.is_some() || !is_withdrawn {
+            return Ok(false);
+        }
+        // Hidden next, so that nobody opens it now and saves into a file that is about to go.
         if let Some(observer) = self.upload_observer(sync_root_id) {
             if !observer.hide_withdrawn(entry).await {
                 return Ok(false);

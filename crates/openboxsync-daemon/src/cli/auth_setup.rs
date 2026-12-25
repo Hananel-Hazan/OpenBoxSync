@@ -150,8 +150,12 @@ async fn build_native_provider(
             if args.api_base_url != DEFAULT_BOX_API_BASE_URL {
                 cfg.api_base_url = args.api_base_url.clone();
             }
+            if let Some(ref redir) = args.redirect_uri {
+                cfg.redirect_uri = redir.clone();
+            }
             if explicit_preset.is_some()
                 || args.token_url.is_some()
+                || args.redirect_uri.is_some()
                 || args.api_base_url != DEFAULT_BOX_API_BASE_URL
             {
                 new_settings = Some((cfg.clone(), cfg.cloud_preset));
@@ -162,6 +166,9 @@ async fn build_native_provider(
     };
     if let Some(ref redir) = args.redirect_uri {
         config.redirect_uri = redir.clone();
+        if let Some((ref mut settings, _)) = new_settings {
+            settings.redirect_uri = redir.clone();
+        }
     }
 
     let native = NativeOAuth2Provider::new(config, paths.oauth_tokens_path())?;
@@ -176,8 +183,14 @@ async fn build_native_provider(
         }
     }
     if let Some((settings, preset)) = new_settings {
-        settings.save(&client_path)?;
-        AuthModeConfig::native(preset, &settings.endpoints()).save(&paths.auth_mode_path())?;
+        openboxsync_core::auth::oauth2::save_oauth_config_under_lock(
+            &paths.oauth_tokens_path(),
+            &client_path,
+            &paths.auth_mode_path(),
+            &settings,
+            preset,
+        )
+        .await?;
     }
     Ok(Box::new(native))
 }

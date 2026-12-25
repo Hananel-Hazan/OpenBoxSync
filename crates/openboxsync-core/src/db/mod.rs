@@ -39,6 +39,7 @@ pub use self::split_backups::{
 };
 pub use self::tracked::{
     DiskRootBadgeBatchSnapshot, FolderSubtreeRelocation, TrackedItem, TransferSession,
+    UploadOutcomeCommit,
 };
 pub use self::unconfirmed_moves::UnconfirmedMove;
 pub use self::unconfirmed_transfers::UnconfirmedTransfer;
@@ -1026,18 +1027,52 @@ impl StateStore {
         Self::open_with_parent_mode(path, false)
     }
 
+    /// Formats a SQLite read-only `?immutable=1` URI, percent-encoding `%`, `?`, and `#` so
+    /// directory names like `#GitRepos` are never truncated by SQLite URI parsing.
+    #[cfg(target_os = "linux")]
+    fn sqlite_immutable_uri(path: &Path) -> String {
+        let raw = path.to_string_lossy();
+        let mut encoded = String::with_capacity(raw.len() + 24);
+        encoded.push_str("file:");
+        for ch in raw.chars() {
+            match ch {
+                '%' => encoded.push_str("%25"),
+                '?' => encoded.push_str("%3F"),
+                '#' => encoded.push_str("%23"),
+                _ => encoded.push(ch),
+            }
+        }
+        encoded.push_str("?immutable=1");
+        encoded
+    }
+
     /// Folders of the online-only roots in the database at `path`, read without waiting for a run
-    /// that still holds a lock on it.
+    /// that still holds a lock on it. Falls back to SQLite `?immutable=1` URI mode when WAL/SHM
+    /// locking is wedged by a deadlocked predecessor process.
     #[cfg(target_os = "linux")]
     pub(crate) fn peek_online_only_dirs(path: &Path) -> Result<Vec<PathBuf>, DbError> {
+        let query_dirs = |conn: &Connection| -> Result<Vec<PathBuf>, DbError> {
+            let mut stmt = conn.prepare(
+                "SELECT COALESCE(local_override_path, local_path) FROM sync_roots
+                 WHERE sync_mode = 'online_only';",
+            )?;
+            let dirs = stmt.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?;
+            Ok(dirs.collect::<Result<_, _>>()?)
+        };
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(path, flags)?;
-        let mut stmt = conn.prepare(
-            "SELECT COALESCE(local_override_path, local_path) FROM sync_roots
-             WHERE sync_mode = 'online_only';",
+        if let Ok(conn) = Connection::open_with_flags(path, flags) {
+            if let Ok(dirs) = query_dirs(&conn) {
+                return Ok(dirs);
+            }
+        }
+        let uri = Self::sqlite_immutable_uri(path);
+        let conn = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
         )?;
-        let dirs = stmt.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?;
-        Ok(dirs.collect::<Result<_, _>>()?)
+        query_dirs(&conn)
     }
 
     /// Opens an ephemeral in-memory SQLite state store with the full schema (zero disk footprint),
@@ -1092,6 +1127,9 @@ impl StateStore {
         }
 
         let mut conn = Connection::open(path)?;
+        // Set `busy_timeout` immediately before any reads/pragmas (`refuse_blank_records`,
+        // `auto_vacuum`, `VACUUM`) so brief contention with another process never fails early.
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         #[cfg(unix)]
         if path.exists() {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
@@ -2652,12 +2690,18 @@ impl StateStore {
         if !self.may_have_pending_operations.may_have() {
             return Ok(false);
         }
+        let now = Utc::now();
+        let max_not_before =
+            format_utc(now + chrono::Duration::seconds(LONGEST_OPERATION_WAIT_SECS));
         Ok(self.lock_read_conn().query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM pending_operations
-                 WHERE dedup_key = ?1 AND status = 'queued' AND not_before > ?2
+                 WHERE dedup_key = ?1
+                   AND status = 'queued'
+                   AND not_before > ?2
+                   AND not_before <= ?3
              );",
-            params![dedup_key, format_utc(Utc::now())],
+            params![dedup_key, format_utc(now), max_not_before],
             |r| r.get(0),
         )?)
     }

@@ -149,7 +149,7 @@ impl Refresh<'_> {
     async fn folder(&self, folder: &PinnedItem) -> Result<(), HydrationError> {
         let items = match self.client.list_all_folder_items(&folder.box_id).await {
             Ok(items) => items,
-            Err(BoxApiError::NotFound(_)) => return self.forget_gone(folder.clone()),
+            Err(BoxApiError::NotFound(_)) => return self.forget_gone(folder.clone()).await,
             Err(err) => return Err(err.into()),
         };
         let store = &self.ctrl.store;
@@ -193,20 +193,20 @@ impl Refresh<'_> {
                 && pin.box_id != folder.box_id
                 && !on_box.contains(pin.box_id.as_str())
             {
-                self.forget_gone(pin)?;
+                self.forget_gone(pin).await?;
             }
         }
         result
     }
 
-    fn forget_gone(&self, pin: PinnedItem) -> Result<(), HydrationError> {
+    async fn forget_gone(&self, pin: PinnedItem) -> Result<(), HydrationError> {
         let gone = if pin.item_type == ItemType::Folder {
             let store = &self.ctrl.store;
             store.list_pinned_items_by_prefix(self.root.id, &pin.rel_path)?
         } else {
             vec![pin]
         };
-        self.hyd.forget_kept_items(&gone)
+        self.hyd.forget_kept_items(&gone).await
     }
 
     async fn files(&self, compare_all: bool) -> Result<(), HydrationError> {
@@ -218,7 +218,7 @@ impl Refresh<'_> {
             let entry = match self.client.get_file_info(&pin.box_id).await {
                 Ok(entry) => entry,
                 Err(BoxApiError::NotFound(_)) => {
-                    self.forget_gone(pin)?;
+                    self.forget_gone(pin).await?;
                     continue;
                 }
                 Err(err) => {
@@ -312,7 +312,7 @@ impl Refresh<'_> {
         }
         let pin = self.hyd.pin_file_offline(spec).await?;
         if folder.map_or(Ok(false), |id| self.pin(id).map(|p| p.is_none()))? {
-            self.hyd.forget_kept_items(&[pin])?;
+            self.hyd.forget_kept_items(&[pin]).await?;
         }
         Ok(())
     }

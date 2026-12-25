@@ -97,6 +97,39 @@ impl OnlineOverlayIndex {
         }
     }
 
+    /// Returns `true` if `rel_path` or `box_id` currently has an active dirty staging entry in
+    /// the in-memory overlay (zero SQLite queries).
+    pub fn is_dirty_record(&self, box_id: Option<&str>, rel_path: &str) -> bool {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if guard.dirty_by_rel.is_empty() && guard.dirty_by_box_id.is_empty() {
+            return false;
+        }
+        if let Some(bid) = box_id.filter(|id| !id.is_empty()) {
+            if guard.dirty_by_box_id.contains_key(bid) {
+                return true;
+            }
+        }
+        guard.dirty_by_rel.contains_key(rel_path)
+    }
+
+    /// Snapshots active dirty `rel_path` and `box_file_id` sets in one lock for batch eviction
+    /// checks (returns `None` when there are zero dirty files on this root).
+    pub fn dirty_protection_sets(
+        &self,
+    ) -> Option<(
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    )> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if guard.dirty_by_rel.is_empty() && guard.dirty_by_box_id.is_empty() {
+            return None;
+        }
+        Some((
+            guard.dirty_by_rel.keys().cloned().collect(),
+            guard.dirty_by_box_id.keys().cloned().collect(),
+        ))
+    }
+
     pub fn load_from_store(store: &StateStore, root_id: i64) -> Self {
         let idx = Self::new(root_id);
         idx.refresh_from_store(store);

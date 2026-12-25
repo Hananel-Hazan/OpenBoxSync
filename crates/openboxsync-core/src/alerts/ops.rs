@@ -338,7 +338,7 @@ pub async fn run_watchdog_email_check(
     transport_override: Option<Arc<dyn AlertEmailTransport>>,
     now: DateTime<Utc>,
 ) -> Option<AlertDispatchOutcome> {
-    let standby = standby_records_path();
+    let standby = standby_records_path(paths.root());
     run_watchdog_email_check_with_standby(
         paths,
         system_mode,
@@ -380,9 +380,25 @@ async fn run_watchdog_email_check_with_standby(
             let outcome = check.run(&store, "").await;
             if let Some(path) = standby.filter(|p| verdict.healthy && p.exists()) {
                 if let Some(records) = open_standby_records(path) {
-                    let _ = check.run(&records, "").await;
+                    let out = check.run(&records, "").await;
+                    let still_pending = records
+                        .list_open_alert_incidents()
+                        .map_or(true, |v| !v.is_empty())
+                        || records
+                            .list_pending_resolved_alert_notifications()
+                            .map_or(true, |v| !v.is_empty());
+                    let all_clear_done = matches!(
+                        out,
+                        Some(AlertDispatchOutcome::SentResolvedAllClear { .. })
+                            | Some(AlertDispatchOutcome::NothingDue)
+                    ) && !still_pending;
                     drop(records);
-                    remove_database_files(path);
+                    // Only remove the standby watchdog DB once All-Clear actually dispatched (or
+                    // nothing remained pending); retain it across transient SMTP errors or rate
+                    // limits so All-Clear is retried on a subsequent watchdog tick.
+                    if all_clear_done {
+                        remove_database_files(path);
+                    }
                 }
             }
             outcome
@@ -609,21 +625,21 @@ mod tests {
                 .await
                 .unwrap();
         };
-        check(Some(verified_config()), 0).await;
+        check(Ok(Some(verified_config())), 0).await;
         assert_eq!(mails.count(), 0);
 
         refuse_writes(&db, true);
-        // The mail settings are on the same disk.
+        // The mail settings are on the same disk (simulated I/O error).
         for _ in 0..5 {
-            check(None, 60).await;
+            check(Err(()), 60).await;
         }
         assert_eq!(mails.count(), 1);
         assert!(mails.last().contains("cannot write its own records"));
 
         refuse_writes(&db, false);
-        check(None, 60).await;
+        check(Err(()), 60).await;
         assert_eq!(mails.count(), 2, "all clear");
-        check(None, 60).await;
+        check(Err(()), 60).await;
         assert_eq!(mails.count(), 2);
     }
 
@@ -706,5 +722,122 @@ mod tests {
             assert!(report.await.is_err());
         }
         assert_eq!(mails.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_own_records_watch_drops_cached_smtp_on_ok_none_and_standby_kept_on_failed_all_clear(
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("state.db");
+        let store = StateStore::open(&db).unwrap();
+        let mails = Arc::new(Mailbox::default());
+        let mut watch = super::super::OwnRecordsWatch::default();
+        let mut now = Utc::now();
+
+        // Prime cached config.
+        let transport: Arc<dyn AlertEmailTransport> = mails.clone();
+        watch
+            .check(
+                &store,
+                Ok(Some(verified_config())),
+                "server",
+                true,
+                Some(transport.clone()),
+                now,
+            )
+            .await
+            .unwrap();
+        // Explicitly disabling email alerts (`Ok(None)`) MUST drop the cached SMTP credentials!
+        now += chrono::Duration::minutes(60);
+        watch
+            .check(
+                &store,
+                Ok(None),
+                "server",
+                true,
+                Some(transport.clone()),
+                now,
+            )
+            .await
+            .unwrap();
+        // Subsequent I/O failure (`Err(())`) must NOT revive previously cached credentials.
+        refuse_writes(&db, true);
+        now += chrono::Duration::minutes(60);
+        watch
+            .check(&store, Err(()), "server", true, Some(transport), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            mails.count(),
+            0,
+            "cached SMTP config must be cleared after explicit Ok(None)"
+        );
+
+        // Standby watchdog DB must NOT be removed if the All-Clear email fails to send.
+        struct FailingTransport;
+        #[async_trait::async_trait]
+        impl AlertEmailTransport for FailingTransport {
+            fn kind_label(&self) -> &'static str {
+                "failing-test"
+            }
+
+            async fn send_email(
+                &self,
+                _message: &AlertEmailMessage,
+            ) -> Result<(), AlertDeliveryError> {
+                Err(AlertDeliveryError::new(
+                    AlertDeliveryErrorKind::PortBlockedOrUnreachable,
+                    "smtp down",
+                    None,
+                ))
+            }
+        }
+
+        let paths = AppPaths::from_root(tmp.path().join("wd-state"));
+        paths.ensure_dirs().unwrap();
+        save_alert_email_config(&paths, &verified_config()).unwrap();
+        std::fs::create_dir(paths.db_path()).unwrap();
+        let standby = tmp.path().join("shm/wd-retry.db");
+        let bad = HealthCheckVerdict {
+            healthy: false,
+            exit_code: HEALTH_EXIT_DAEMON_UNREACHABLE,
+            status_code: "daemon_unreachable".to_string(),
+            reason: "not running".to_string(),
+        };
+        let good = HealthCheckVerdict {
+            healthy: true,
+            exit_code: 0,
+            status_code: "healthy".to_string(),
+            reason: "ok".to_string(),
+        };
+        let mails2 = Arc::new(Mailbox::default());
+        run_watchdog_email_check_with_standby(
+            &paths,
+            true,
+            &bad,
+            Some(mails2.clone() as Arc<dyn AlertEmailTransport>),
+            now,
+            Some(&standby),
+        )
+        .await;
+        assert_eq!(mails2.count(), 1);
+        assert!(standby.exists());
+
+        // Recovery succeeds on disk, but All-Clear email fails -> standby must stay on disk!
+        std::fs::remove_dir(paths.db_path()).unwrap();
+        now += chrono::Duration::minutes(15);
+        run_watchdog_email_check_with_standby(
+            &paths,
+            true,
+            &good,
+            Some(Arc::new(FailingTransport)),
+            now,
+            Some(&standby),
+        )
+        .await;
+        assert!(
+            standby.exists(),
+            "standby DB must remain until All-Clear actually sends"
+        );
     }
 }

@@ -642,10 +642,9 @@ impl DaemonController {
         }
         let paths = self.paths.clone();
         let config =
-            tokio::task::spawn_blocking(move || load_alert_email_config(&paths).ok().flatten())
+            tokio::task::spawn_blocking(move || load_alert_email_config(&paths).map_err(|_| ()))
                 .await
-                .ok()
-                .flatten();
+                .unwrap_or(Err(()));
         let host = local_hostname_label();
         let transport = self.alert_transport_override.clone();
         let outcome = watch
@@ -1731,7 +1730,10 @@ pub fn sweep_stale_rejected_uploads_detailed_sync_with_cursor(
     if remaining == 0 {
         cursor.store(0, Ordering::Relaxed);
     } else {
-        cursor.store((start + to_visit) % remaining, Ordering::Relaxed);
+        cursor.store(
+            (start + to_visit).saturating_sub(cleared) % remaining,
+            Ordering::Relaxed,
+        );
     }
 
     report

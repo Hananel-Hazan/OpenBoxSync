@@ -275,7 +275,8 @@ pub(super) fn partition_plan_actions(actions: Vec<SyncAction>) -> PartitionedPla
             a @ (SyncAction::UploadNewFile { .. }
             | SyncAction::UploadFileVersion { .. }
             | SyncAction::DownloadFile { .. }
-            | SyncAction::ResolveSmallConflict { .. }) => transfers.push(a),
+            | SyncAction::ResolveSmallConflict { .. }
+            | SyncAction::SettleOwnUpload { .. }) => transfers.push(a),
             a @ SyncAction::DeleteLocal { .. } => delete_locals.push(a),
             a @ SyncAction::DeleteRemote { .. } => delete_remotes.push(a),
         }
@@ -340,7 +341,8 @@ pub(super) fn partition_plan_actions(actions: Vec<SyncAction>) -> PartitionedPla
                 | SyncAction::UploadFileVersion { local, .. } => {
                     non_delete_rel_paths.push(local.rel_path.clone());
                 }
-                SyncAction::ResolveSmallConflict { rel_path, .. } => {
+                SyncAction::ResolveSmallConflict { rel_path, .. }
+                | SyncAction::SettleOwnUpload { rel_path, .. } => {
                     non_delete_rel_paths.push(rel_path.clone());
                 }
                 SyncAction::DownloadFile { remote } => {

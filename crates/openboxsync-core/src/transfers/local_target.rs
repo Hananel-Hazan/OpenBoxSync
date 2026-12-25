@@ -150,9 +150,16 @@ impl SyncedVersions {
     }
 }
 
+/// How [`keep_under_second_name`] preserved the existing file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeptSecondNameKind {
+    HardLinked,
+    Renamed,
+}
+
 /// Gives the file a second name. The first one stays in place where the disk allows it, so a crash
 /// before it is replaced loses nothing.
-pub(crate) fn keep_under_second_name(path: &Path, second: &Path) -> io::Result<()> {
+pub(crate) fn keep_under_second_name(path: &Path, second: &Path) -> io::Result<KeptSecondNameKind> {
     let (path, second) = (to_os_fs_path(path), to_os_fs_path(second));
     if let Some(parent) = second.parent() {
         fs::create_dir_all(parent)?;
@@ -164,9 +171,10 @@ pub(crate) fn keep_under_second_name(path: &Path, second: &Path) -> io::Result<(
         ));
     }
     if fs::hard_link(&path, &second).is_ok() {
-        return Ok(());
+        return Ok(KeptSecondNameKind::HardLinked);
     }
-    rename_with_lock_retry(&path, &second)
+    rename_with_lock_retry(&path, &second)?;
+    Ok(KeptSecondNameKind::Renamed)
 }
 
 #[cfg(test)]

@@ -74,6 +74,32 @@ pub async fn probe_box_api(
     probe_box_api_with_as_user(api_base_url, access_token, None).await
 }
 
+/// Calls `GET /2.0/users/me` with an optional enterprise `As-User` header to verify that a token
+/// is live and accepted by Box (1 lightweight round-trip, no folder `"0"` dependency).
+pub async fn probe_box_user_with_as_user(
+    api_base_url: &str,
+    access_token: &str,
+    as_user_id: Option<&str>,
+) -> Result<BoxUserSummary, AuthError> {
+    let base = api_base_url.trim_end_matches('/');
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| AuthError::Http(e.to_string()))?;
+
+    get_json(
+        &client,
+        &format!(
+            "{base}/2.0/users/me?fields=id,name,login,enterprise,max_upload_size,space_amount,space_used"
+        ),
+        access_token,
+        as_user_id,
+    )
+    .await
+}
+
 /// Calls `GET /2.0/users/me` and `GET /2.0/folders/0` with an optional enterprise `As-User` header.
 pub async fn probe_box_api_with_as_user(
     api_base_url: &str,
@@ -160,7 +186,7 @@ async fn get_json<T: DeserializeOwned>(
         });
     }
 
-    Ok(serde_json::from_str(&body)?)
+    crate::auth::parse_token_answer(&body)
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use crate::paths::{
 use crate::platform::fs_safety::FileIdentity;
 use std::ffi::{CStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Seek, SeekFrom, Write};
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -298,6 +298,17 @@ impl Drop for AdvisoryFileLock {
 }
 
 impl AdvisoryFileLock {
+    /// Writes the current process ID through the already-locked handle (avoiding Windows
+    /// `ERROR_LOCK_VIOLATION` on a second open and Unix path-recreation races).
+    pub fn write_pid(&mut self) -> io::Result<()> {
+        let pid = std::process::id().to_string();
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(pid.as_bytes())?;
+        self.file.flush()?;
+        Ok(())
+    }
+
     pub fn try_acquire_exclusive(lock_path: &Path) -> io::Result<Option<Self>> {
         if let Some(parent) = lock_path.parent() {
             ensure_dir_0700(parent)?;

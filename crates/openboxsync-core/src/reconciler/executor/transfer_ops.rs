@@ -8,7 +8,7 @@ use super::context::{
 use super::error_policy::{is_equal_or_under_any_prefix_ci, record_upload_rejection};
 use super::gone_folders::SendingInto;
 use super::namemap_ops::reserved_namemap_conflict_message;
-use super::own_upload::settle_own_earlier_upload;
+use super::own_upload::{flag_large_conflict, keep_both_versions, settle_own_earlier_upload};
 use super::transfer_download::{execute_download_file, resolve_small_conflict_transfer};
 use super::transfer_upload::{execute_upload_file_version, execute_upload_new_file};
 use crate::reconciler::planner::{
@@ -109,6 +109,36 @@ pub(in crate::reconciler) async fn execute_single_transfer_action(
             }
             let result =
                 resolve_small_conflict_transfer(ctx, &rel_path, &conflict_rel_path, &remote).await;
+            set_aside_if_only_this_file_failed(ctx, &remote, result)
+        }
+        SyncAction::SettleOwnUpload {
+            rel_path,
+            remote,
+            local_size,
+            ..
+        } => {
+            if let Some(outcome) = settle_own_earlier_upload(ctx, &rel_path, &remote).await? {
+                return Ok(outcome);
+            }
+            // Could not settle as our own earlier upload (e.g., another collaborator uploaded a
+            // newer version or the local file changed/vanished). Flag as a large conflict instead
+            // of ever silently downloading/duplicating a `>= 500 MB` file.
+            let local_path = rel_path_to_local_path(ctx.root_dir, &rel_path);
+            let current_local_size = tokio::fs::symlink_metadata(to_os_fs_path(&local_path))
+                .await
+                .map_or(local_size, |meta| meta.len());
+            let effective_local_size = current_local_size.max(local_size);
+            if effective_local_size.max(remote.size) >= ctx.policy.large_conflict_threshold_bytes {
+                flag_large_conflict(
+                    ctx.store,
+                    ctx.root_id,
+                    &rel_path,
+                    &remote,
+                    current_local_size,
+                )?;
+                return Ok(TransferOutcomeKind::LargeConflictFlagged);
+            }
+            let result = keep_both_versions(ctx, &rel_path, &remote).await;
             set_aside_if_only_this_file_failed(ctx, &remote, result)
         }
         _ => unreachable!("non-transfer action dispatched to transfer lane"),
@@ -344,7 +374,8 @@ impl SyncEngine {
                     .await?
                 }
                 SyncAction::DownloadFile { ref remote }
-                | SyncAction::ResolveSmallConflict { ref remote, .. } => {
+                | SyncAction::ResolveSmallConflict { ref remote, .. }
+                | SyncAction::SettleOwnUpload { ref remote, .. } => {
                     // Box refused the new name, so its content does not belong there either.
                     let is_name_refused = moved_on_box.contains(&remote.box_id)
                         && self
@@ -483,7 +514,8 @@ impl SyncEngine {
                         SyncAction::DownloadFile { remote } => {
                             self.executor.lane_for_size(remote.size)
                         }
-                        SyncAction::ResolveSmallConflict { remote, .. } => {
+                        SyncAction::ResolveSmallConflict { remote, .. }
+                        | SyncAction::SettleOwnUpload { remote, .. } => {
                             self.executor.lane_for_size(remote.size)
                         }
                         _ => TransferLane::Fast,
@@ -514,7 +546,8 @@ impl SyncEngine {
                         SyncAction::DownloadFile { remote } => {
                             self.executor.lane_for_size(remote.size)
                         }
-                        SyncAction::ResolveSmallConflict { remote, .. } => {
+                        SyncAction::ResolveSmallConflict { remote, .. }
+                        | SyncAction::SettleOwnUpload { remote, .. } => {
                             self.executor.lane_for_size(remote.size)
                         }
                         _ => TransferLane::Fast,
@@ -591,7 +624,8 @@ impl SyncEngine {
                         SyncAction::DownloadFile { remote } => {
                             format!("Downloading {}", remote.rel_path)
                         }
-                        SyncAction::ResolveSmallConflict { rel_path, .. } => {
+                        SyncAction::ResolveSmallConflict { rel_path, .. }
+                        | SyncAction::SettleOwnUpload { rel_path, .. } => {
                             format!("Resolving {rel_path}")
                         }
                         _ => "Syncing file".to_string(),

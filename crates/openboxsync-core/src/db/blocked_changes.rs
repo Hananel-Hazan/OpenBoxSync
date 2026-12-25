@@ -88,10 +88,12 @@ impl StateStore {
     ) -> Result<Vec<BlockedChange>, DbError> {
         let now = Utc::now();
         let wait = Duration::seconds(BLOCKED_CHANGE_RETRY_SECS);
-        // A time in the future only means that the clock was put back since.
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        // Select and mark `is_being_retried = 1` inside one transaction so a concurrent
+        // `note_blocked_change` can never be clobbered between read and write.
         let to_retry: Vec<BlockedChange> = {
-            let conn = self.lock_read_conn();
-            let mut stmt = conn.prepare_cached(&format!(
+            let mut stmt = tx.prepare_cached(&format!(
                 "SELECT {COLUMNS},
                         is_being_retried = 1 OR last_tried_at <= ?1 OR last_tried_at > ?2
                  FROM blocked_changes
@@ -109,17 +111,15 @@ impl StateStore {
             .collect::<Result<_, _>>()?
         };
         if !to_retry.is_empty() {
-            let mut conn = self.lock_conn();
-            let tx = conn.transaction()?;
+            let mut upd = tx.prepare_cached(
+                "UPDATE blocked_changes SET is_being_retried = 1
+                 WHERE sync_root_id = ?1 AND box_id = ?2;",
+            )?;
             for change in &to_retry {
-                tx.prepare_cached(
-                    "UPDATE blocked_changes SET is_being_retried = 1
-                     WHERE sync_root_id = ?1 AND box_id = ?2;",
-                )?
-                .execute(params![change.sync_root_id, change.box_id])?;
+                upd.execute(params![change.sync_root_id, change.box_id])?;
             }
-            tx.commit()?;
         }
+        tx.commit()?;
         Ok(to_retry)
     }
 

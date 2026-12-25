@@ -231,7 +231,7 @@ impl DaemonController {
                 root.enabled
                     && root.sync_mode != SyncMode::OnlineOnly
                     && !waiting.contains(&root.id)
-                    && is_folder_gone(root, state_root.as_deref())
+                    && is_folder_gone(store, root, state_root.as_deref())
             })
         };
         let _one_at_a_time = self.folder_check.lock().await;

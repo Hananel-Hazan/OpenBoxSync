@@ -329,6 +329,12 @@ impl DaemonController {
         if st.paused {
             return Err(("paused", "Sync is currently paused".to_string()));
         }
+        if st.phase == DaemonPhase::AuthRequired {
+            return Err((
+                "auth_required",
+                "Box sign-in is required before syncing can continue".to_string(),
+            ));
+        }
         if st.phase == DaemonPhase::NeedsFirstRunSetup {
             return Err((
                 "setup_required",

@@ -223,8 +223,14 @@ impl IpcBridge {
                     .login_with_listener(listener, &state, &expected_path, timeout, Some(cancel_rx))
                     .await?;
                 // Not earlier: a sign-in that is given up must leave the working one as it is.
-                cfg.save(&paths.oauth_client_path())?;
-                AuthModeConfig::native(preset, &cfg.endpoints()).save(&paths.auth_mode_path())?;
+                openboxsync_core::auth::oauth2::save_oauth_config_under_lock(
+                    &paths.oauth_tokens_path(),
+                    &paths.oauth_client_path(),
+                    &paths.auth_mode_path(),
+                    &cfg,
+                    preset,
+                )
+                .await?;
 
                 let (effective_api, _) =
                     resolve_configured_api_urls(&paths, &api_base, DEFAULT_BOX_UPLOAD_BASE_URL);

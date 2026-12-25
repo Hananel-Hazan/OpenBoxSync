@@ -365,9 +365,21 @@ impl HydrationCacheManager {
                 let stg_dir_io = stg_dir.clone();
                 let stg_path_io = stg_path.clone();
                 let new_stg_io = new_stg.clone();
+                let existing_has_box_id = existing.box_file_id.is_some();
                 let (file_len, mtime_ns) =
                     tokio::task::spawn_blocking(move || -> io::Result<(u64, i64)> {
-                        if truncate || !stg_path_io.exists() {
+                        if truncate {
+                            write_cache_file_atomic(&stg_dir_io, &new_stg_io, &[], strict_perms)?;
+                        } else if !stg_path_io.exists() {
+                            if existing_has_box_id {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    format!(
+                                        "missing dirty staging file for existing cloud file: {}",
+                                        stg_path_io.display()
+                                    ),
+                                ));
+                            }
                             write_cache_file_atomic(&stg_dir_io, &new_stg_io, &[], strict_perms)?;
                         } else {
                             copy_file_atomic(&stg_dir_io, &stg_path_io, &new_stg_io, strict_perms)?;
@@ -398,9 +410,19 @@ impl HydrationCacheManager {
             } else {
                 let stg_dir_io = stg_dir.clone();
                 let stg_path_io = stg_path.clone();
+                let existing_has_box_id = existing.box_file_id.is_some();
                 let (file_len, mtime_ns) =
                     tokio::task::spawn_blocking(move || -> io::Result<(u64, i64)> {
                         if !stg_path_io.exists() {
+                            if !truncate && existing_has_box_id {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    format!(
+                                        "missing dirty staging file for existing cloud file: {}",
+                                        stg_path_io.display()
+                                    ),
+                                ));
+                            }
                             write_cache_file_atomic(&stg_dir_io, &stg_path_io, &[], strict_perms)?;
                         } else if truncate {
                             let f = OpenOptions::new()

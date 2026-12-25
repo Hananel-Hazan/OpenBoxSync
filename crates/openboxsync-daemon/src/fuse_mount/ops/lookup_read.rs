@@ -449,7 +449,9 @@ impl OnlineOnlyFs {
                     match outcome {
                         Some(DirFetchOutcome::Ready) => {
                             let meta = self.meta.lock().await;
-                            if meta.has_current_listing(folder_ino) {
+                            if meta.has_current_listing(folder_ino)
+                                || meta.is_waiting_for_box(folder_ino)
+                            {
                                 return Ok((folder_rel_path, false));
                             }
                             continue;

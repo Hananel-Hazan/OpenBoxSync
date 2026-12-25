@@ -233,6 +233,12 @@ pub(in crate::reconciler) fn transform_actions_for_backup_upload_only(
                 remote,
                 ..
             }
+            | SyncAction::SettleOwnUpload {
+                box_id,
+                rel_path,
+                remote,
+                ..
+            }
             | SyncAction::FlagLargeConflict {
                 box_id,
                 rel_path,

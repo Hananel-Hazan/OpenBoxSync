@@ -1809,3 +1809,153 @@ async fn test_an_upload_is_announced_before_the_unsent_copy_goes_away() {
     let none_left = mgr.open_writable_unsent(root.id, "new.txt", false).await;
     assert!(none_left.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn test_hydration_rescue_missing_stg_rejected_preservation_and_block0_etag_cache() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (app_paths, store, root, _) = setup_env(&tmp);
+    store.set_initialized(true).unwrap();
+
+    // 1. Pre-populate a read-only scratch file with a 250-byte original filename:
+    //    `HydrationCacheManager::open()` must truncate the rescued name safely and handle read-only.
+    let cache_dir = app_paths.default_hydration_cache_dir();
+    let scr_dir = cache_dir.join("scratch");
+    fs::create_dir_all(&scr_dir).unwrap();
+    let scr_file = scr_dir.join("1_abcdef123456.scr");
+    fs::write(&scr_file, b"important-readonly-scratch").unwrap();
+    let long_name = format!("{}.docx", "a".repeat(250));
+    fs::write(scr_file.with_extension("origin"), &long_name).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&scr_file, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    // 2. Plant a Rejected dirty staging row whose mtime differs from SQLite:
+    //    startup reconciliation must preserve `DirtyStagingState::Rejected` and `rejection_reason`.
+    let stg_dir = cache_dir.join("staging");
+    fs::create_dir_all(&stg_dir).unwrap();
+    let rej_stg = stg_dir.join("1_rejected.stg");
+    fs::write(&rej_stg, b"too-large-file").unwrap();
+    let rej_row = store
+        .upsert_dirty_staging_file(&openboxsync_core::db::NewDirtyStagingFile {
+            sync_root_id: root.id,
+            rel_path: "huge.bin".to_string(),
+            parent_box_id: root.box_folder_id.clone(),
+            box_file_id: Some("bf-rej".to_string()),
+            base_etag: Some("1".to_string()),
+            base_sha1: None,
+            content_modified_at: None,
+            staging_path: rej_stg.to_string_lossy().into_owned(),
+            size: 1, // deliberately stale size so reconcile updates metadata
+            local_mtime_ns: 1,
+            dirty_state: DirtyStagingState::Rejected,
+            rejection_reason: Some(UploadRejectionReason::FileSizeLimitExceeded),
+            last_error: Some("too large".to_string()),
+        })
+        .unwrap();
+
+    // 3. Plant an existing-cloud dirty row whose `.stg` file was deleted from disk:
+    //    `open_writable_unsent(..., truncate=false)` must return `NotFound` instead of creating a 0-byte wipe!
+    let missing_stg = stg_dir.join("1_missing_cloud.stg");
+    store
+        .upsert_dirty_staging_file(&openboxsync_core::db::NewDirtyStagingFile {
+            sync_root_id: root.id,
+            rel_path: "cloud_doc.txt".to_string(),
+            parent_box_id: root.box_folder_id.clone(),
+            box_file_id: Some("bf-cloud-1".to_string()),
+            base_etag: Some("e1".to_string()),
+            base_sha1: None,
+            content_modified_at: None,
+            staging_path: missing_stg.to_string_lossy().into_owned(),
+            size: 100,
+            local_mtime_ns: 100,
+            dirty_state: DirtyStagingState::PendingUpload,
+            rejection_reason: None,
+            last_error: None,
+        })
+        .unwrap();
+
+    let mgr = HydrationCacheManager::open(
+        app_paths.clone(),
+        Arc::clone(&store),
+        make_client(&server),
+        HydrationConfig::default(),
+    )
+    .expect("open must rescue long read-only scratch file without failing");
+
+    let rescued: Vec<_> = fs::read_dir(app_paths.recovered_edits_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(rescued.len(), 1);
+    let rescued_name = rescued[0].file_name().to_string_lossy().into_owned();
+    assert!(
+        rescued_name.len() <= 200 && rescued_name.ends_with(".docx"),
+        "unexpected rescued name: {rescued_name}"
+    );
+    assert_eq!(
+        fs::read(rescued[0].path()).unwrap(),
+        b"important-readonly-scratch"
+    );
+
+    let after_rej = store.get_dirty_staging_by_id(rej_row.id).unwrap().unwrap();
+    assert_eq!(after_rej.dirty_state, DirtyStagingState::Rejected);
+    assert_eq!(
+        after_rej.rejection_reason,
+        Some(UploadRejectionReason::FileSizeLimitExceeded)
+    );
+
+    let open_missing = mgr
+        .open_writable_unsent(root.id, "cloud_doc.txt", false)
+        .await;
+    assert!(
+        matches!(open_missing, Err(HydrationError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound),
+        "non-truncating open of missing .stg with box_file_id must fail with NotFound"
+    );
+    assert!(
+        !missing_stg.exists(),
+        "must not synthesize 0-byte .stg that would truncate cloud file"
+    );
+
+    // 4. Block-0 mid-read ETag switch (same size) must cache under observed ETag so subsequent
+    //    128 KiB reads within block 0 hit cache with ZERO extra HTTP fetches (no 32x storm!).
+    let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_ref = Arc::clone(&hits);
+    let payload_ref = payload.clone();
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-storm/content"))
+        .respond_with(move |_req: &Request| {
+            hits_ref.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"etag-v2\"")
+                .set_body_bytes(payload_ref.clone())
+        })
+        .mount(&server)
+        .await;
+    let spec = RemoteFileSpec {
+        sync_root_id: root.id,
+        box_file_id: "f-storm".to_string(),
+        parent_box_id: root.box_folder_id.clone(),
+        rel_path: "storm.bin".to_string(),
+        size: payload.len() as u64,
+        sha1: None,
+        etag: Some("etag-v1".to_string()),
+        content_modified_at: None,
+    };
+    for chunk_idx in 0..4u64 {
+        let off = chunk_idx * 128 * 1024;
+        let got = mgr
+            .read_vec_for_caller_with_overlay(&spec, off, 128 * 1024, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(got, &payload[off as usize..(off as usize + 128 * 1024)]);
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "4 slices of block 0 after same-size ETag switch must trigger only 1 HTTP fetch, not 4"
+    );
+}

@@ -811,7 +811,7 @@ impl OnlineOnlyFs {
                                 }
                             })
                             .unwrap_or_else(|| self.root.box_folder_id.clone());
-                        let (ino, ev_invals) = meta.upsert_node_with_invals(
+                        let (ino, ev_invals) = meta.upsert_own_upload_with_invals(
                             existing_rec.parent_ino,
                             existing_rec.name,
                             existing_rec.rel_path,
@@ -880,7 +880,7 @@ impl OnlineOnlyFs {
                 if !meta.by_rel_path.contains_key(&effective_rel) {
                     neg_invals.extend(meta.invalidate_folder_by_ino(parent_ino));
                 } else {
-                    let (ino, ev_invals) = meta.upsert_node_with_invals(
+                    let (ino, ev_invals) = meta.upsert_own_upload_with_invals(
                         parent_ino,
                         child_name,
                         effective_rel,

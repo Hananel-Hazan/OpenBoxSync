@@ -1,6 +1,7 @@
 use super::alerts::NewActivityEntry;
 use super::schema::reclaim_space_conn;
 use super::unconfirmed_transfers::confirm_transfers_conn;
+use super::wrapped_backups::UpsertWrappedBackup;
 use super::{
     format_utc, root_volume_uuid_key, DbError, DeselectReport, ItemType, StateStore, SyncState,
     TransferDirection,
@@ -74,6 +75,21 @@ pub struct FolderSubtreeRelocation<'a> {
     pub new_remote_name: Option<&'a str>,
 }
 
+/// Atomic SQLite commit payload for completing a single upload outcome (normal, mapped, or
+/// gzip-wrapped): optionally deletes a superseded `box_id`, upserts `tracked_items`, optionally
+/// records `wrapped_backup_items`, clears `rejected_uploads`, persists any pending
+/// `.openboxsync-namemap.json` parent folder dirty flag, and optionally appends an `activity_log`
+/// entry — all inside one WAL transaction so a crash can never leave partial state.
+#[derive(Debug, Clone)]
+pub struct UploadOutcomeCommit<'a> {
+    pub tracked: &'a TrackedItem,
+    pub wrapped_backup: Option<&'a UpsertWrappedBackup<'a>>,
+    pub delete_old_box_id: Option<&'a str>,
+    pub clear_rejected_rel_path: Option<&'a str>,
+    pub pending_namemap_parent: Option<(&'a str, &'a str)>,
+    pub activity: Option<&'a NewActivityEntry>,
+}
+
 /// Pre-fetched SQLite state for evaluating an entire batch of `QueryPathBadges` paths on one
 /// `ActiveTwoWay` or `LowFreqClone` sync root inside a single SQLite mutex acquisition.
 #[derive(Debug, Default)]
@@ -90,12 +106,131 @@ impl StateStore {
     // --- tracked_items ---
 
     pub fn upsert_tracked_item(&self, item: &TrackedItem) -> Result<(), DbError> {
-        let conn = self.lock_conn();
+        let mut conn = self.lock_conn();
         let _mapped_guard = item
             .remote_name
             .is_some()
             .then(|| self.may_have_mapped_names.begin_write_guard());
-        upsert_tracked_item_conn(&conn, item)?;
+        let tx = conn.transaction()?;
+        upsert_tracked_item_conn(&tx, item)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically persists a completed upload outcome (`tracked_items`, optional superseded
+    /// `box_id` deletion, optional `wrapped_backup_items`, optional `rejected_uploads` clear,
+    /// optional `pending_namemap_parents` dirty parent marker, and optional `activity_log` row)
+    /// inside a single SQLite WAL transaction.
+    pub fn commit_upload_outcome(&self, commit: &UploadOutcomeCommit<'_>) -> Result<(), DbError> {
+        let mut conn = self.lock_conn();
+        let _mapped_guard = commit
+            .tracked
+            .remote_name
+            .is_some()
+            .then(|| self.may_have_mapped_names.begin_write_guard());
+        let _wrapped_guard = commit
+            .wrapped_backup
+            .is_some()
+            .then(|| self.may_have_wrapped_backups.begin_write_guard());
+        let tx = conn.transaction()?;
+
+        if let Some(old_box_id) = commit.delete_old_box_id {
+            if !old_box_id.is_empty() && old_box_id != commit.tracked.box_id {
+                tx.execute("DELETE FROM tracked_items WHERE box_id = ?1;", [old_box_id])?;
+            }
+        }
+
+        upsert_tracked_item_conn(&tx, commit.tracked)?;
+
+        if let Some(wrapped) = commit.wrapped_backup {
+            let now = format_utc(Utc::now());
+            tx.execute(
+                "INSERT INTO wrapped_backup_items (
+                    box_id, sync_root_id, content_encoding, original_size,
+                    original_sha256, original_sha1, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(box_id) DO UPDATE SET
+                    sync_root_id = excluded.sync_root_id,
+                    content_encoding = excluded.content_encoding,
+                    original_size = excluded.original_size,
+                    original_sha256 = excluded.original_sha256,
+                    original_sha1 = excluded.original_sha1,
+                    updated_at = excluded.updated_at;",
+                params![
+                    wrapped.box_id,
+                    wrapped.sync_root_id,
+                    wrapped.content_encoding,
+                    wrapped.original_size as i64,
+                    wrapped.original_sha256,
+                    wrapped.original_sha1,
+                    now,
+                ],
+            )?;
+        }
+
+        let mut cleared_rejected = false;
+        if let Some(rel_path) = commit.clear_rejected_rel_path {
+            if self.may_have_rejected_uploads.may_have() {
+                cleared_rejected = tx.execute(
+                    "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    params![commit.tracked.sync_root_id, rel_path],
+                )? > 0;
+            }
+        }
+
+        if let Some((parent_box_id, parent_rel)) = commit.pending_namemap_parent {
+            let key = format!("pending_namemap_parents:{}", commit.tracked.sync_root_id);
+            let existing_raw: Option<String> = tx
+                .query_row("SELECT value FROM meta WHERE key = ?1;", [&key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let mut changed = existing_raw.is_none();
+            let mut map: std::collections::BTreeMap<String, String> = existing_raw
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            if map
+                .insert(parent_box_id.to_string(), parent_rel.to_string())
+                .as_deref()
+                != Some(parent_rel)
+            {
+                changed = true;
+            }
+            if changed {
+                if let Ok(json) = serde_json::to_string(&map) {
+                    let now = format_utc(Utc::now());
+                    tx.execute(
+                        "INSERT INTO meta (key, value, updated_at) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;",
+                        params![key, json, now],
+                    )?;
+                }
+            }
+        }
+
+        if let Some(entry) = commit.activity {
+            let now = format_utc(Utc::now());
+            tx.execute(
+                "INSERT INTO activity_log (
+                    created_at, level, category, sync_root_id, box_id, rel_path, message, details_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+                params![
+                    now,
+                    entry.level.as_str(),
+                    entry.category,
+                    entry.sync_root_id,
+                    entry.box_id,
+                    entry.rel_path,
+                    entry.message,
+                    entry.details_json,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        if cleared_rejected {
+            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
+        }
         Ok(())
     }
 

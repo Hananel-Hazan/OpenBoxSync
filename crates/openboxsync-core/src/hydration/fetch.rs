@@ -303,7 +303,11 @@ impl HydrationCacheManager {
         loop {
             // Fast path: check if block is already on disk in the LRU pool, or wait if in-flight.
             enum LookupAction {
-                Hit { path: PathBuf, refresh_mtime: bool },
+                Hit {
+                    hit_key: BlockKey,
+                    path: PathBuf,
+                    refresh_mtime: bool,
+                },
                 Wait(watch::Receiver<Option<Result<Bytes, ()>>>),
                 Fetch(InFlightBlockTx),
             }
@@ -314,14 +318,16 @@ impl HydrationCacheManager {
             let mig_guard = Arc::clone(&self.migration_lock).read_owned().await;
             let action = {
                 let mut pool = self.lock_pool();
-                if let Some(existing_path) = pool.blocks.get(&key).map(|e| e.path.clone()) {
+                if let Some(hit_key) = pool.resolve_block0_hit_key(&key) {
+                    let existing_path = pool.blocks.get(&hit_key).expect("resolved").path.clone();
                     pool.next_seq = pool.next_seq.wrapping_add(1);
                     let seq = pool.next_seq;
-                    let entry = pool.blocks.get_mut(&key).expect("checked above");
+                    let entry = pool.blocks.get_mut(&hit_key).expect("checked above");
                     let prev_idle = entry.touch(Instant::now());
                     entry.lru_seq = seq;
                     entry.active_readers += 1;
                     LookupAction::Hit {
+                        hit_key,
                         path: existing_path,
                         refresh_mtime: prev_idle >= Duration::from_secs(30),
                     }
@@ -337,12 +343,13 @@ impl HydrationCacheManager {
 
             match action {
                 LookupAction::Hit {
+                    hit_key,
                     path,
                     refresh_mtime,
                 } => {
                     let reader_guard = OwnedActiveBlockReaderGuard {
                         pool: Arc::clone(&self.pool),
-                        key: key.clone(),
+                        key: hit_key.clone(),
                     };
                     let failed_path = path.clone();
                     let read_res = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
@@ -367,8 +374,12 @@ impl HydrationCacheManager {
                             // Backing `.blk` file was removed externally; drop stale pool entry
                             // only if it still points to `failed_path`, then re-fetch.
                             let mut pool = self.lock_pool();
-                            if pool.blocks.get(&key).is_some_and(|e| e.path == failed_path) {
-                                let _ = pool.remove_block(&key);
+                            if pool
+                                .blocks
+                                .get(&hit_key)
+                                .is_some_and(|e| e.path == failed_path)
+                            {
+                                let _ = pool.remove_block(&hit_key);
                             }
                             continue;
                         }
@@ -554,7 +565,10 @@ impl HydrationCacheManager {
                 // Never stitch block N of v2 onto blocks 0..N-1 of v1, and never re-download
                 // O(N^2) bytes from offset 0 on every chunk when a remote file changed mid-stream.
                 // The reader was told the old size, so a version of another size would arrive cut.
-                if block_start > 0 || size_of_whole_file(&resp) != Some(spec.size) {
+                if block_start > 0
+                    || resp_etag.is_none()
+                    || size_of_whole_file(&resp) != Some(spec.size)
+                {
                     return Err(changed_while_reading(spec, block_start));
                 }
                 if let Some(ref actual) = resp_etag {
@@ -675,6 +689,9 @@ impl HydrationCacheManager {
                     etag_tag: effective_etag_tag,
                     block_idx: key.block_idx,
                 };
+                let stale_block0_etag = (store_key.block_idx == 0
+                    && store_key.etag_tag != key.etag_tag)
+                    .then(|| key.etag_tag.clone());
 
                 let write_res = tokio::task::spawn_blocking(move || -> io::Result<()> {
                     let _mig = mig_guard;
@@ -702,6 +719,12 @@ impl HydrationCacheManager {
                             pool.reserved_bytes = pool.reserved_bytes.saturating_sub(data_len);
                             pool.next_seq = pool.next_seq.wrapping_add(1);
                             let seq = pool.next_seq;
+                            if let Some(old_tag) = stale_block0_etag {
+                                pool.observed_etags.insert(
+                                    (store_key.box_file_id.clone(), old_tag),
+                                    store_key.etag_tag.clone(),
+                                );
+                            }
                             if let Some(prev) = pool.insert_block(
                                 store_key,
                                 CachedBlockEntry {

@@ -389,9 +389,9 @@ async fn notify_startup_state_and_upgrade_notice(
 
 /// Starts the program. Records damaged by a power cut or a failing disk are replaced by their last
 /// good copy, so that nobody has to set everything up again.
-pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
+pub async fn start_daemon(mut config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
     config.paths.ensure_dirs_for_mode(config.system_mode)?;
-    let run_lock = become_the_only_run(&config.paths).await?;
+    let run_lock = become_the_only_run(&config.paths, config.external_shutdown_rx.as_mut()).await?;
     let mut daemon = Box::pin(start_as_the_only_run(config)).await?;
     daemon.run_lock = run_lock;
     Ok(daemon)
@@ -690,17 +690,20 @@ async fn start_with_records(
 
     if let Some(mut ext_rx) = config.external_shutdown_rx.take() {
         if *ext_rx.borrow() {
+            controller.shutdown_cancel.cancel();
             controller.ops.cancel_active_for_shutdown();
             controller.executor.resume();
             let _ = shutdown_tx.send(true);
         } else {
             let tx_ext = shutdown_tx.clone();
+            let cancel_ext = controller.shutdown_cancel.clone();
             let ops_ext = Arc::clone(&controller.ops);
             let exec_ext = controller.executor.clone();
             let mut int_rx = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
                 tokio::select! {
                     _ = ext_rx.wait_for(|v| *v) => {
+                        cancel_ext.cancel();
                         ops_ext.cancel_active_for_shutdown();
                         exec_ext.resume();
                         let _ = tx_ext.send(true);

@@ -10,7 +10,7 @@ use crate::paths::{ensure_dir_0700, write_file_atomic_preserve_dir, AppPaths, Re
 use crate::platform::FuseConnection;
 use crate::platform::{
     file_identity_for_path, metadata_device_id, read_host_machine_id_platform,
-    remove_file_with_lock_retry, rename_with_lock_retry, volume_uuid,
+    remove_file_with_lock_retry, rename_with_lock_retry, to_os_fs_path, volume_uuid,
 };
 use crate::reconciler::clear_backup_scan_checkpoint;
 use crate::transfers::metadata_mtime_ns;
@@ -260,11 +260,12 @@ pub fn read_root_marker_for_root(
     read_root_marker_for_root_with_source(root, root_dir, state_root).map(|(m, _)| m)
 }
 
-/// Whether the folder is certainly no longer there, or is another one now. A drive that cannot be
-/// read is no answer.
-pub fn is_folder_gone(root: &SyncRoot, state_root: Option<&Path>) -> bool {
+/// Whether the folder is certainly no longer there, or is another one now (including a swapped
+/// backup drive whose permanent volume UUID no longer matches). A drive that cannot be read is no
+/// answer.
+pub fn is_folder_gone(store: &StateStore, root: &SyncRoot, state_root: Option<&Path>) -> bool {
     let dir = effective_sync_root_path(root);
-    match fs::metadata(dir) {
+    match fs::metadata(to_os_fs_path(dir)) {
         Ok(found) if found.is_dir() => {}
         Ok(_) => return true,
         Err(err) => {
@@ -274,8 +275,16 @@ pub fn is_folder_gone(root: &SyncRoot, state_root: Option<&Path>) -> bool {
             )
         }
     }
-    match read_root_marker_for_root(root, dir, state_root) {
-        Ok(marker) => marker.uuid != root.root_marker_uuid,
+    match read_root_marker_for_root_with_source(root, dir, state_root) {
+        Ok((marker, source)) => {
+            if marker.uuid != root.root_marker_uuid {
+                return true;
+            }
+            if source == RootMarkerSource::Detached {
+                return matches!(drive_identity(store, root, dir), Ok(DriveIdentity::Other));
+            }
+            false
+        }
         Err(MarkerError::Missing | MarkerError::Invalid(_)) => true,
         Err(MarkerError::Io(_)) => false,
     }
@@ -284,6 +293,7 @@ pub fn is_folder_gone(root: &SyncRoot, state_root: Option<&Path>) -> bool {
 /// Call it before a backup becomes a folder that also receives changes. Nothing is written into the
 /// folder of a backup, so its marker is kept elsewhere, but all other modes need it in the folder.
 pub fn bring_marker_into_folder(
+    store: &StateStore,
     root: &SyncRoot,
     new_mode: SyncMode,
     state_root: &Path,
@@ -293,7 +303,7 @@ pub fn bring_marker_into_folder(
         return Ok(());
     }
     let dir = effective_sync_root_path(root);
-    if is_root_mount_missing(root, dir, mounts) || is_folder_gone(root, Some(state_root)) {
+    if is_root_mount_missing(root, dir, mounts) || is_folder_gone(store, root, Some(state_root)) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
@@ -303,7 +313,16 @@ pub fn bring_marker_into_folder(
         ));
     }
     match read_root_marker(dir) {
-        Ok(_) => Ok(()),
+        Ok(marker) if marker.uuid == root.root_marker_uuid => Ok(()),
+        Ok(marker) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} already carries another synced folder's marker ({} != expected {})",
+                dir.display(),
+                marker.uuid,
+                root.root_marker_uuid
+            ),
+        )),
         Err(MarkerError::Missing) => write_root_marker(dir, &RootMarker::of(root)).map(|_| ()),
         Err(err) => Err(io::Error::other(err)),
     }
@@ -1107,24 +1126,62 @@ fn drive_identity(
     })
 }
 
-/// Must run before `dir` takes the place of the folder `root` was synced with so far.
+fn persist_root_volume_uuid(
+    store: &StateStore,
+    root_id: i64,
+    sync_mode: SyncMode,
+    dir: &Path,
+) -> Result<(), StartupError> {
+    if sync_mode == SyncMode::OnlineOnly {
+        return Ok(());
+    }
+    let key = root_volume_uuid_key(root_id);
+    if let Some(uuid) = volume_uuid(dir) {
+        store.set_meta(&key, &uuid)?;
+    } else {
+        let _ = store.delete_meta(&key);
+    }
+    Ok(())
+}
+
+/// Checks whether `dir` already proves to be the exact folder/drive `root` was synced with,
+/// BEFORE any caller writes a fresh marker into `dir`.
+fn is_same_synced_dir(
+    store: &StateStore,
+    root: &SyncRoot,
+    dir: &Path,
+) -> Result<bool, StartupError> {
+    match root.sync_mode {
+        SyncMode::OnlineOnly => Ok(true),
+        SyncMode::ActiveTwoWay | SyncMode::LowFreqClone => {
+            Ok(read_root_marker(dir).is_ok_and(|m| m.uuid == root.root_marker_uuid))
+        }
+        SyncMode::BackupUploadOnly => Ok(normalize_lexical_path(dir)
+            == normalize_lexical_path(effective_sync_root_path(root))
+            && drive_identity(store, root, dir)? == DriveIdentity::Same),
+    }
+}
+
+/// Runs AFTER all fallible marker/mount/path updates succeed when `dir` takes the place of the
+/// folder `root` was synced with so far.
 ///
-/// Unless `dir` proves to be that same folder, the files missing in it were not deleted by the
-/// user: the drive was replaced, or the root now points to an empty place. Taking the old record at
-/// its word would delete them on Box.
+/// Unless `already_same_dir` was true before any new marker was written, the files missing in `dir`
+/// were not deleted by the user: the drive was replaced, or the root now points to an empty place.
+/// Taking the old record at its word would delete them on Box.
 fn forget_files_of_previous_dir(
     store: &StateStore,
     root: &SyncRoot,
     dir: &Path,
+    already_same_dir: bool,
 ) -> Result<(), StartupError> {
+    if already_same_dir {
+        return Ok(());
+    }
     match root.sync_mode {
         SyncMode::OnlineOnly => {}
         // A file that differs from the record may as well be an older copy, so it is compared with
         // Box like any unknown file instead of replacing what is there.
         SyncMode::ActiveTwoWay | SyncMode::LowFreqClone => {
-            if read_root_marker(dir).is_ok_and(|m| m.uuid == root.root_marker_uuid) {
-                return Ok(());
-            }
             let unproven = store.tracked_box_ids_where(root.id, |item| {
                 !is_as_recorded(item, &dir.join(&item.rel_path))
             })?;
@@ -1133,13 +1190,8 @@ fn forget_files_of_previous_dir(
         // Here the disk always wins. What is there stays recorded, which spares reading a large
         // drive again.
         SyncMode::BackupUploadOnly => {
-            if dir == effective_sync_root_path(root)
-                && drive_identity(store, root, dir)? == DriveIdentity::Same
-            {
-                return Ok(());
-            }
             let missing = store.tracked_box_ids_where(root.id, |item| {
-                fs::symlink_metadata(dir.join(&item.rel_path)).is_err_and(|e| {
+                fs::symlink_metadata(to_os_fs_path(&dir.join(&item.rel_path))).is_err_and(|e| {
                     matches!(
                         e.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
@@ -1198,7 +1250,7 @@ pub fn refresh_healthy_roots_for_new_machine(
             Ok(marker) if marker.uuid == root.root_marker_uuid => {}
             _ => continue,
         }
-        forget_files_of_previous_dir(store, &root, root_dir)?;
+        let same_dir = is_same_synced_dir(store, &root, root_dir)?;
         let (expected_mount_point, expected_device_id) =
             capture_mount_and_device(mount_table, root_dir)?;
         store.update_sync_root_marker(
@@ -1207,6 +1259,8 @@ pub fn refresh_healthy_roots_for_new_machine(
             expected_mount_point.as_deref(),
             expected_device_id,
         )?;
+        forget_files_of_previous_dir(store, &root, root_dir, same_dir)?;
+        persist_root_volume_uuid(store, root.id, root.sync_mode, root_dir)?;
         refresh_root_tracked_inodes(store, mount_table, root.id, false)?;
         refreshed += 1;
     }
@@ -1363,7 +1417,7 @@ where
     let mut new_dir_existed_empty = false;
     let mut pending_old_dir_cleanup: Option<PathBuf> = None;
 
-    if root.sync_mode == SyncMode::BackupUploadOnly {
+    let same_dir_before_write = if root.sync_mode == SyncMode::BackupUploadOnly {
         if !new_dir.is_dir() {
             return Err(StartupError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1373,9 +1427,10 @@ where
                 ),
             )));
         }
+        let same = is_same_synced_dir(store, &root, new_dir)?;
         let marker = RootMarker::of(&root);
-        forget_files_of_previous_dir(store, &root, new_dir)?;
         write_detached_backup_marker(app_paths.root(), new_dir, &marker)?;
+        same
     } else {
         if normalize_lexical_path(&old_dir) != new_dir_lex {
             if is_path_inside(new_dir, &old_dir) {
@@ -1460,7 +1515,7 @@ where
             fs::create_dir_all(new_dir)?;
         }
 
-        forget_files_of_previous_dir(store, &root, new_dir)?;
+        let same = is_same_synced_dir(store, &root, new_dir)?;
         match read_root_marker(new_dir) {
             Ok(m) if m.uuid == root.root_marker_uuid => {}
             _ => {
@@ -1473,7 +1528,8 @@ where
                 }
             }
         }
-    }
+        same
+    };
 
     let (expected_mount_point, expected_device_id) =
         match capture_mount_and_device(mount_table, new_dir) {
@@ -1524,6 +1580,8 @@ where
         }
         return Err(err);
     }
+    forget_files_of_previous_dir(store, &root, new_dir, same_dir_before_write)?;
+    persist_root_volume_uuid(store, updated.id, updated.sync_mode, new_dir)?;
 
     if let Some(old_to_remove) = pending_old_dir_cleanup {
         fs::remove_dir_all(&old_to_remove)?;
@@ -1648,7 +1706,7 @@ pub fn relink_or_recreate_root_marker(
             ),
         )));
     }
-    let marker_uuid = if root.sync_mode == SyncMode::BackupUploadOnly {
+    let (marker_uuid, same_dir_before_write) = if root.sync_mode == SyncMode::BackupUploadOnly {
         if !target_dir.is_dir() {
             return Err(StartupError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1658,22 +1716,23 @@ pub fn relink_or_recreate_root_marker(
                 ),
             )));
         }
+        let same = is_same_synced_dir(store, &root, &target_dir)?;
         let marker = RootMarker::of(&root);
-        forget_files_of_previous_dir(store, &root, &target_dir)?;
         write_detached_backup_marker(app_paths.root(), &target_dir, &marker)?;
-        marker.uuid
+        (marker.uuid, same)
     } else {
         fs::create_dir_all(&target_dir)?;
-        forget_files_of_previous_dir(store, &root, &target_dir)?;
+        let same = is_same_synced_dir(store, &root, &target_dir)?;
 
-        match read_root_marker(&target_dir) {
+        let uuid = match read_root_marker(&target_dir) {
             Ok(existing) if existing.box_folder_id == root.box_folder_id => existing.uuid,
             _ => {
                 let marker = RootMarker::of(&root);
                 write_root_marker(&target_dir, &marker)?;
                 marker.uuid
             }
-        }
+        };
+        (uuid, same)
     };
 
     let (expected_mount_point, expected_device_id) =
@@ -1706,6 +1765,8 @@ pub fn relink_or_recreate_root_marker(
         expected_mount_point.as_deref(),
         expected_device_id,
     )?;
+    forget_files_of_previous_dir(store, &root, &target_dir, same_dir_before_write)?;
+    persist_root_volume_uuid(store, updated.id, updated.sync_mode, &target_dir)?;
     refresh_root_tracked_inodes(store, mount_table, updated.id, false)?;
     if let Some(old_enc) = old_enclosing_for_relink {
         if new_path.is_some()
@@ -1785,12 +1846,15 @@ pub fn initialize_sync_root(
         name: name.to_string(),
         sync_mode,
         local_path: local_path.to_string_lossy().into_owned(),
-        local_override_path: local_override_path.map(|p| p.to_string_lossy().into_owned()),
+        local_override_path: local_override_path
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned()),
         root_marker_uuid: marker.uuid,
         expected_mount_point,
         expected_device_id,
         enabled: true,
     })?;
+    persist_root_volume_uuid(store, root.id, sync_mode, effective_dir)?;
 
     Ok(root)
 }
@@ -2044,9 +2108,33 @@ impl MountTable {
 
     /// Paths, relative to `folder`, of the disks and network shares mounted somewhere below it.
     pub fn disks_below(&self, folder: &Path) -> BTreeSet<String> {
-        // Their content is made up by a program, or is gone after a restart anyway.
-        const NO_DISKS: [&str; 7] = [
-            "autofs", "nsfs", "overlay", "proc", "squashfs", "sysfs", "tmpfs",
+        // Their content is made up by a program/kernel pseudo-FS, or is gone after a restart anyway.
+        const NO_DISKS: &[&str] = &[
+            "autofs",
+            "binfmt_misc",
+            "bpf",
+            "cgroup",
+            "cgroup2",
+            "configfs",
+            "debugfs",
+            "devpts",
+            "devtmpfs",
+            "efivarfs",
+            "fusectl",
+            "hugetlbfs",
+            "mqueue",
+            "nsfs",
+            "overlay",
+            "proc",
+            "pstore",
+            "ramfs",
+            "rpc_pipefs",
+            "securityfs",
+            "selinuxfs",
+            "squashfs",
+            "sysfs",
+            "tmpfs",
+            "tracefs",
         ];
         let folders = [
             normalize_lexical_path(folder),
@@ -2054,21 +2142,17 @@ impl MountTable {
         ];
         let is_disk = |entry: &&MountEntry| {
             let fstype = entry.fstype.as_deref().unwrap_or_default();
-            !NO_DISKS.contains(&fstype) && !fstype.eq_ignore_ascii_case(FUSE_OPENBOXSYNC_FSTYPE)
+            !NO_DISKS.iter().any(|v| fstype.eq_ignore_ascii_case(v))
+                && !fstype.eq_ignore_ascii_case(FUSE_OPENBOXSYNC_FSTYPE)
         };
         self.entries
             .iter()
             .filter(is_disk)
             .filter_map(|entry| {
-                let below = folders.iter().find_map(|folder| {
-                    normalize_lexical_path(&entry.mount_point)
-                        .strip_prefix(folder)
-                        .ok()
-                        .map(Path::to_path_buf)
-                })?;
-                let rel_path = below
-                    .to_string_lossy()
-                    .replace(std::path::MAIN_SEPARATOR, "/");
+                let norm_mount = normalize_lexical_path(&entry.mount_point);
+                let rel_path = folders
+                    .iter()
+                    .find_map(|base| strip_mount_prefix_rel(&norm_mount, base))?;
                 (!rel_path.is_empty()).then_some(rel_path)
             })
             .collect()
@@ -2289,6 +2373,47 @@ fn mount_points_equal(a: &Path, b: &Path) -> bool {
     #[cfg(not(windows))]
     {
         a == b
+    }
+}
+
+fn strip_mount_prefix_rel(mount_point: &Path, base: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let norm_mp = crate::platform::strip_windows_extended_prefix_path(mount_point);
+        let norm_base = crate::platform::strip_windows_extended_prefix_path(base);
+        let mp_raw: Vec<String> = norm_mp
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let mp_lc: Vec<String> = mp_raw
+            .iter()
+            .map(|s| s.replace('/', "\\").to_ascii_lowercase())
+            .collect();
+        let base_lc: Vec<String> = norm_base
+            .components()
+            .map(|c| {
+                c.as_os_str()
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        if base_lc.is_empty()
+            || mp_lc.len() <= base_lc.len()
+            || mp_lc[..base_lc.len()] != base_lc[..]
+        {
+            return None;
+        }
+        let rel = mp_raw[base_lc.len()..].join("/");
+        (!rel.is_empty()).then_some(rel)
+    }
+    #[cfg(not(windows))]
+    {
+        let below = mount_point.strip_prefix(base).ok()?;
+        let rel = below
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        (!rel.is_empty()).then_some(rel)
     }
 }
 
@@ -2559,6 +2684,32 @@ pub fn heal_autostart_entry(
     heal_autostart_entry_with_state_root(real_home, enabled, current_exec, None)
 }
 
+/// Returns `true` when `exec_path` points to the ephemeral AppImage runtime copy inside
+/// `<state_root>/runtime/` (which must never be persisted into autostart, desktop shortcuts, or
+/// self-update targets).
+pub fn is_runtime_copy_executable(exec_path: &Path, state_root: Option<&Path>) -> bool {
+    let norm_exec = normalize_lexical_path(exec_path);
+    if let Some(sr) = state_root {
+        let runtime_dir = normalize_lexical_path(&sr.join("runtime"));
+        if norm_exec.starts_with(&runtime_dir) {
+            return true;
+        }
+    }
+    if let Some(parent) = norm_exec.parent() {
+        if parent.file_name().and_then(|n| n.to_str()) == Some("runtime") {
+            if let Some(grandparent) = parent.parent() {
+                if grandparent.join("state.sqlite").exists()
+                    || grandparent.join("run.lock").exists()
+                    || grandparent.join("auth").is_dir()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn heal_autostart_entry_with_state_root(
     real_home: &RealUserHome,
     enabled: bool,
@@ -2569,7 +2720,8 @@ pub fn heal_autostart_entry_with_state_root(
         return Ok(AutostartAction::DisabledNoOp);
     }
 
-    let Some(exec_path) = current_exec else {
+    let Some(exec_path) = current_exec.filter(|p| !is_runtime_copy_executable(p, state_root))
+    else {
         return Ok(AutostartAction::SkippedNoExecPath);
     };
 
@@ -2676,7 +2828,8 @@ pub fn heal_desktop_shortcut_entry_with_state_root(
         return Ok(AutostartAction::DisabledNoOp);
     }
 
-    let Some(exec_path) = current_exec else {
+    let Some(exec_path) = current_exec.filter(|p| !is_runtime_copy_executable(p, state_root))
+    else {
         return Ok(AutostartAction::SkippedNoExecPath);
     };
 
@@ -2843,7 +2996,10 @@ pub fn sweep_stale_boxparts_with_ignores(
                 }
             };
             let file_name = entry.file_name();
-            let is_boxpart = file_name.to_str().is_some_and(|n| n.ends_with(".boxpart"));
+            let is_boxpart = file_name.to_str().is_some_and(|n| {
+                n.ends_with(".boxpart")
+                    || (n.starts_with("openboxsync-waf-") && n.ends_with(".gz.tmp"))
+            });
             let path = entry.path();
 
             // Zero-`lstat` fast path using `readdir` `d_type`: skip non-`.boxpart` regular files,
@@ -2957,7 +3113,11 @@ impl StartupEnvironment {
         let current_exec = env::var_os("APPIMAGE")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| env::current_exe().ok());
+            .or_else(|| {
+                env::current_exe()
+                    .ok()
+                    .filter(|exe| !is_runtime_copy_executable(exe, Some(app_paths.root())))
+            });
 
         Ok(Self {
             app_paths,
@@ -3009,14 +3169,22 @@ pub enum RecoveryIssue {
     },
 }
 
-/// Returns `true` when `issues` is non-empty and consists exclusively of unmounted-drive issues
-/// (`RecoveryIssue::SyncRootUnmounted`), indicating the daemon can calmly wait for the drive to
-/// mount and auto-resume rather than escalating to a critical manual recovery lock.
+/// Returns `true` when `issues` is non-empty and consists exclusively of missing-drive issues
+/// (`RecoveryIssue::SyncRootUnmounted { other_drive: false, .. }`), indicating the daemon can
+/// calmly wait for the drive to mount and auto-resume rather than escalating to a critical manual
+/// recovery lock. A replaced drive (`other_drive: true`) will never come back on its own and MUST
+/// trigger recovery.
 pub fn is_waiting_for_drive_only(issues: &[RecoveryIssue]) -> bool {
     !issues.is_empty()
-        && issues
-            .iter()
-            .all(|issue| matches!(issue, RecoveryIssue::SyncRootUnmounted { .. }))
+        && issues.iter().all(|issue| {
+            matches!(
+                issue,
+                RecoveryIssue::SyncRootUnmounted {
+                    other_drive: false,
+                    ..
+                }
+            )
+        })
 }
 
 pub fn concerns_a_single_folder(issue: &RecoveryIssue) -> bool {
@@ -4822,6 +4990,45 @@ mod tests {
         assert_eq!(
             fs::read(pre_empty.join("sub/data.txt")).unwrap(),
             b"important-payload"
+        );
+    }
+
+    #[test]
+    fn test_is_waiting_for_drive_only_rejects_other_drive_and_waf_tmp_swept() {
+        let issues_other = vec![RecoveryIssue::SyncRootUnmounted {
+            root_id: 1,
+            path: PathBuf::from("/mnt/ext/Ext"),
+            expected_mount_point: Some(PathBuf::from("/mnt/ext")),
+            other_drive: true,
+        }];
+        assert!(
+            !is_waiting_for_drive_only(&issues_other),
+            "other_drive=true must require recovery and never be classified as waiting_for_drive_only"
+        );
+        let issues_missing = vec![RecoveryIssue::SyncRootUnmounted {
+            root_id: 1,
+            path: PathBuf::from("/mnt/ext/Ext"),
+            expected_mount_point: Some(PathBuf::from("/mnt/ext")),
+            other_drive: false,
+        }];
+        assert!(is_waiting_for_drive_only(&issues_missing));
+
+        let tmp = TempDir::new().unwrap();
+        let waf_tmp = tmp.path().join("openboxsync-waf-12345.gz.tmp");
+        fs::write(&waf_tmp, b"partial-gzip").unwrap();
+        let swept = sweep_stale_boxparts_with_ignores(
+            &[tmp.path().to_path_buf()],
+            &[],
+            &[],
+            &HashSet::new(),
+            SystemTime::now(),
+            Duration::ZERO,
+        );
+        assert_eq!(swept.removed_files.len(), 1);
+        assert!(swept.errors.is_empty());
+        assert!(
+            !waf_tmp.exists(),
+            "stale openboxsync-waf-*.gz.tmp must be swept"
         );
     }
 }

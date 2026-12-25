@@ -3,7 +3,7 @@ use crate::db::{
     format_utc, ActivityLevel, NewActivityEntry, StateStore, TransferDirection, TransferSession,
     UnconfirmedTransfer,
 };
-use crate::platform::{file_identity_for_path, rename_with_lock_retry, to_os_fs_path};
+use crate::platform::{file_identity_for_path, rename_with_lock_retry, sync_dir, to_os_fs_path};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
@@ -17,8 +17,9 @@ use tokio::io::AsyncWriteExt;
 use super::pool::format_human_bytes;
 use super::small::compute_file_sha1;
 use super::{
-    keep_under_second_name, DownloadOutcome, DownloadRequest, FastSha1, ReplacePolicy,
-    SyncedVersions, TransferError, ACTIVITY_CATEGORY_FILE_DOWNLOADED, DEFAULT_HASH_BUFFER_BYTES,
+    keep_under_second_name, DownloadOutcome, DownloadRequest, FastSha1, KeptSecondNameKind,
+    ReplacePolicy, SyncedVersions, TransferError, ACTIVITY_CATEGORY_FILE_DOWNLOADED,
+    DEFAULT_HASH_BUFFER_BYTES,
 };
 
 /// Computes the sibling `.boxpart` temporary path in the target file's parent directory
@@ -164,23 +165,71 @@ pub async fn download_file_resumable(
         local_ino: ino,
         noted_at: Utc::now(),
     };
-    store.note_unconfirmed_transfer(&unconfirmed)?;
-    let placed = tokio::task::spawn_blocking(move || {
-        let kept_edit = must_keep_edit()?;
-        if let (true, ReplacePolicy::KeepEditAs(copy)) = (kept_edit, &replace) {
-            keep_under_second_name(&target_os_path, copy)?;
-        }
-        rename_with_lock_retry(&boxpart_path, &target_os_path)?;
-        let (mtime_ns, dev, ino) = mtime_and_identity(&target_os_path)?;
-        Ok((mtime_ns, dev, ino, kept_edit))
-    })
-    .await
-    .map_err(|e| TransferError::Io(io::Error::other(e.to_string())))?;
-    if matches!(placed, Err(TransferError::LocalTargetChanged { .. })) {
-        // The downloaded part stays for a day, because the version on Box is still wanted.
-        store.forget_unconfirmed_transfer(&unconfirmed)?;
+    struct PlacedDownload {
+        mtime_ns: Option<i64>,
+        dev: Option<i64>,
+        ino: Option<i64>,
+        kept_edit: bool,
     }
-    let (local_mtime_ns, local_dev, local_ino, kept_edit) = placed?;
+    store.note_unconfirmed_transfer(&unconfirmed)?;
+    let placed =
+        tokio::task::spawn_blocking(move || -> Result<PlacedDownload, (TransferError, bool)> {
+            let kept_edit = must_keep_edit().map_err(|e| (e, false))?;
+            let mut hard_linked_copy: Option<PathBuf> = None;
+            if let (true, ReplacePolicy::KeepEditAs(copy)) = (kept_edit, &replace) {
+                let kind = keep_under_second_name(&target_os_path, copy)
+                    .map_err(|e| (TransferError::Io(e), false))?;
+                if kind == KeptSecondNameKind::HardLinked {
+                    hard_linked_copy = Some(to_os_fs_path(copy));
+                }
+            }
+            if let Err(err) = rename_with_lock_retry(&boxpart_path, &target_os_path) {
+                if let Some(copy_path) = hard_linked_copy {
+                    let _ = fs::remove_file(&copy_path);
+                }
+                return Err((TransferError::Io(err), false));
+            }
+            if let Some(parent) = target_os_path.parent() {
+                sync_dir(parent);
+            }
+            if let (true, ReplacePolicy::KeepEditAs(copy)) = (kept_edit, &replace) {
+                if let Some(copy_parent) = copy.parent() {
+                    if target_os_path.parent() != Some(copy_parent) {
+                        sync_dir(copy_parent);
+                    }
+                }
+            }
+            let (mtime_ns, dev, ino) =
+                mtime_and_identity(&target_os_path).map_err(|e| (TransferError::Io(e), true))?;
+            Ok(PlacedDownload {
+                mtime_ns,
+                dev,
+                ino,
+                kept_edit,
+            })
+        })
+        .await
+        .map_err(|e| (TransferError::Io(io::Error::other(e.to_string())), false));
+    let PlacedDownload {
+        mtime_ns: local_mtime_ns,
+        dev: local_dev,
+        ino: local_ino,
+        kept_edit,
+    } = match placed {
+        Ok(Ok(ok)) => ok,
+        Ok(Err((err, rename_landed))) => {
+            if !rename_landed {
+                // Placement did not land: forget the unconfirmed transfer note on all placement
+                // errors (not only `LocalTargetChanged`).
+                let _ = store.forget_unconfirmed_transfer(&unconfirmed);
+            }
+            return Err(err);
+        }
+        Err((err, _)) => {
+            let _ = store.forget_unconfirmed_transfer(&unconfirmed);
+            return Err(err);
+        }
+    };
 
     let _ = store.delete_transfer_session(&session_id);
     let _ = store.log_activity(&NewActivityEntry {

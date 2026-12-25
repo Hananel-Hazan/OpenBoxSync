@@ -294,10 +294,27 @@ pub struct CcgAuthProvider {
     state: Arc<Mutex<ServerTokenState>>,
 }
 
+fn load_server_token_tolerating_corrupt(
+    path: &Path,
+) -> Result<Option<StoredServerToken>, AuthError> {
+    match StoredServerToken::load(path) {
+        Ok(tok) => Ok(tok),
+        Err(AuthError::Json(err)) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "ignoring corrupt or truncated cached server token file; minting fresh token"
+            );
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 impl CcgAuthProvider {
     pub fn new(config: CcgConfig, tokens_path: PathBuf) -> Result<Self, AuthError> {
         config.validate()?;
-        let initial = StoredServerToken::load(&tokens_path)?;
+        let initial = load_server_token_tolerating_corrupt(&tokens_path)?;
         let http = reqwest::Client::builder()
             .use_rustls_tls()
             .connect_timeout(std::time::Duration::from_secs(15))
@@ -762,7 +779,7 @@ pub struct JwtAuthProvider {
 impl JwtAuthProvider {
     pub fn new(config: JwtServerConfig, tokens_path: PathBuf) -> Result<Self, AuthError> {
         let signing_key = config.validate_and_load_key()?;
-        let initial = StoredServerToken::load(&tokens_path)?;
+        let initial = load_server_token_tolerating_corrupt(&tokens_path)?;
         let http = reqwest::Client::builder()
             .use_rustls_tls()
             .connect_timeout(std::time::Duration::from_secs(15))

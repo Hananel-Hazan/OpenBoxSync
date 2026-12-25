@@ -370,7 +370,10 @@ impl SyncEngine {
                     .unwrap_or_else(|| ctx.root.box_folder_id.clone()),
                 noted_at: Utc::now(),
             })?;
-            rename_with_lock_retry_async(&src, &dst).await?;
+            if let Err(err) = rename_with_lock_retry_async(&src, &dst).await {
+                let _ = self.store.forget_unconfirmed_move(ctx.root.id, &box_id);
+                return Err(err.into());
+            }
             is_renamed = true;
             if item_type == ItemType::Folder {
                 moved_local_prefixes.push((eff_from_rel.clone(), to_rel_path.clone(), true));

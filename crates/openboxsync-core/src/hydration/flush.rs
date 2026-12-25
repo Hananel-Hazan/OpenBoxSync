@@ -146,9 +146,6 @@ impl HydrationCacheManager {
             Ok(up) => {
                 let entry = up.entry.clone();
                 let observer = self.upload_observer(sync_root_id);
-                if let Some(observer) = &observer {
-                    observer.uploaded(&norm_rel, &entry).await;
-                }
                 let parent_box_id = snapshot.dirty.parent_box_id.clone();
                 let outcome = DirtyFlushOutcome::Uploaded {
                     entry: up.entry.clone(),
@@ -156,16 +153,28 @@ impl HydrationCacheManager {
                     parts_reused: up.parts_reused,
                     parts_uploaded: up.parts_uploaded,
                 };
-                let is_wanted = self
-                    .finalize_uploaded_dirty_row(snapshot, &norm_rel, up)
+                let finalized = self
+                    .finalize_uploaded_dirty_row(snapshot, &norm_rel, up, observer.as_deref())
                     .await;
-                if matches!(is_wanted, Ok(false)) {
-                    self.withdraw_finished_upload(sync_root_id, &norm_rel, &parent_box_id, &entry)
+                match finalized {
+                    Ok((false, _)) => {
+                        self.withdraw_finished_upload(
+                            sync_root_id,
+                            &norm_rel,
+                            &parent_box_id,
+                            &entry,
+                        )
                         .await;
-                } else if let Some(observer) = &observer {
-                    observer.upload_settled(&norm_rel, &entry).await;
+                        Ok(outcome)
+                    }
+                    Ok((true, final_rel_path)) => {
+                        if let Some(observer) = &observer {
+                            observer.upload_settled(&final_rel_path, &entry).await;
+                        }
+                        Ok(outcome)
+                    }
+                    Err(err) => Err(err),
                 }
-                is_wanted.map(|_| outcome)
             }
             Err(TransferError::Api(BoxApiError::Forbidden { message, .. })) => {
                 self.handle_forbidden_dirty_upload(snapshot, &message).await
@@ -266,7 +275,17 @@ impl HydrationCacheManager {
         let Some(box_file_id) = edit.box_file_id.clone() else {
             return Ok(None);
         };
+        let move_lock = self.edit_move_lock(&box_file_id);
+        let _move_guard = move_lock.lock().await;
         if !self.store.has_unsent_move(edit.id)? {
+            return Ok(None);
+        }
+        if let Some(latest) = self.store.get_dirty_staging_by_id(edit.id)? {
+            if latest.box_file_id.as_deref() != Some(box_file_id.as_str()) {
+                return Ok(None);
+            }
+            *edit = latest;
+        } else {
             return Ok(None);
         }
         let (folder, name) = (&edit.parent_box_id, rel_leaf_name(&edit.rel_path));
@@ -275,8 +294,12 @@ impl HydrationCacheManager {
             .move_or_rename_file(&box_file_id, Some(folder), Some(name), None)
             .await?;
         // The move itself made a new version tag. Other content stays a conflict.
-        if moved.sha1.is_some() && moved.sha1 == edit.base_sha1 {
-            edit.base_etag.clone_from(&moved.etag);
+        if let (Some(moved_sha1), Some(base_sha1)) =
+            (moved.sha1.as_deref(), edit.base_sha1.as_deref())
+        {
+            if moved_sha1.eq_ignore_ascii_case(base_sha1) {
+                edit.base_etag.clone_from(&moved.etag);
+            }
         }
         self.store.note_move_sent(edit)?;
         Ok(Some(moved))
@@ -297,7 +320,14 @@ impl HydrationCacheManager {
             .get_dirty_staging_by_box_id(new_file.sync_root_id, box_file_id);
         match owner {
             Ok(Some(mut owner)) if owner.id != new_file.id => {
-                matches!(self.send_move_of_edit(&mut owner).await, Ok(Some(_)))
+                if let Ok(Some(moved)) = self.send_move_of_edit(&mut owner).await {
+                    if let Some(observer) = self.upload_observer(owner.sync_root_id) {
+                        observer.uploaded(&owner.rel_path, &moved).await;
+                    }
+                    true
+                } else {
+                    false
+                }
             }
             _ => false,
         }
@@ -449,14 +479,16 @@ impl HydrationCacheManager {
             })
     }
 
-    /// Returns `false` when Box now has a new file that the user has renamed or deleted here in the
-    /// meantime.
+    /// Finalizes SQLite staging state after an upload completes, notifies `observer.uploaded` with
+    /// the final `rel_path` before releasing `write_staging_lock` (only when the upload is still
+    /// wanted), and returns `(is_wanted, final_rel_path)`.
     async fn finalize_uploaded_dirty_row(
         &self,
         snapshot: DirtyUploadSnapshot,
         norm_rel: &str,
         up: UploadOutcome,
-    ) -> Result<bool, HydrationError> {
+        observer: Option<&dyn super::UploadObserver>,
+    ) -> Result<(bool, String), HydrationError> {
         let DirtyUploadSnapshot {
             dirty,
             stg_path,
@@ -476,6 +508,7 @@ impl HydrationCacheManager {
         // have their live staging file unlinked or SQLite dirty row deleted out from under them.
         let mut should_reclaim_space = false;
         let mut is_wanted = true;
+        let mut final_rel_path = norm_rel.to_string();
         {
             let _mig_guard = self.migration_lock.read().await;
             let _stg_guard = self.write_staging_lock.lock().await;
@@ -493,6 +526,9 @@ impl HydrationCacheManager {
             });
             match current_by_rel.filter(|_| !is_renamed) {
                 Some(cur) if cur.id == dirty.id && cur.staging_path == dirty.staging_path => {
+                    if let Some(obs) = observer {
+                        obs.uploaded(&final_rel_path, &up.entry).await;
+                    }
                     let cur_writers = self.writer_count(dirty.sync_root_id, norm_rel);
                     let cur_seq = self.dirty_seq(dirty.sync_root_id, norm_rel);
                     let cur_meta = fs::metadata(&stg_path).ok();
@@ -569,9 +605,25 @@ impl HydrationCacheManager {
                     // An atomic save (`adopt_scratch_into_dirty_staging`), copy-on-write edit
                     // fork, or rename replaced the staging file at `norm_rel` while our upload
                     // was in flight. Preserve the newer staging file, update its Box target
-                    // metadata so the next upload cleanly versions on top of `up.entry`, and
-                    // only unlink our old `stg_path` if no SQLite row references it!
-                    self.retarget_dirty_row_to_uploaded(cur, &up)?;
+                    // metadata ONLY when it does not already point to a different Box file ID,
+                    // and unlink our old `stg_path` only if no SQLite row references it.
+                    if cur
+                        .box_file_id
+                        .as_deref()
+                        .is_some_and(|id| id != up.entry.id)
+                    {
+                        is_wanted = !self.is_withdrawn(&dirty)?;
+                        if is_wanted {
+                            if let Some(obs) = observer {
+                                obs.uploaded(&final_rel_path, &up.entry).await;
+                            }
+                        }
+                    } else {
+                        if let Some(obs) = observer {
+                            obs.uploaded(&final_rel_path, &up.entry).await;
+                        }
+                        self.retarget_dirty_row_to_uploaded(cur, &up)?;
+                    }
                     self.remove_staging_path_if_unreferenced(&dirty.staging_path);
                 }
                 None => {
@@ -583,6 +635,10 @@ impl HydrationCacheManager {
                         if same_box_destination {
                             // Enclosing folder rename: Box kept the exact same `parent_box_id`
                             // and filename, so `up.entry` landed at the right remote path!
+                            final_rel_path = rebound.rel_path.clone();
+                            if let Some(obs) = observer {
+                                obs.uploaded(&final_rel_path, &up.entry).await;
+                            }
                             let _ = self
                                 .store
                                 .delete_rejected_upload(rebound.sync_root_id, &rebound.rel_path);
@@ -680,15 +736,29 @@ impl HydrationCacheManager {
                             // File was renamed/moved to a different filename or folder while
                             // uploading: NEVER unlink `stg_path` if `rebound` still owns it!
                             if rebound.box_file_id.as_deref() == Some(up.entry.id.as_str()) {
+                                final_rel_path = rebound.rel_path.clone();
+                                if let Some(obs) = observer {
+                                    obs.uploaded(&final_rel_path, &up.entry).await;
+                                }
                                 self.retarget_dirty_row_to_uploaded(rebound, &up)?;
                             } else {
                                 is_wanted = !self.is_withdrawn(&dirty)?;
+                                if is_wanted {
+                                    if let Some(obs) = observer {
+                                        obs.uploaded(&final_rel_path, &up.entry).await;
+                                    }
+                                }
                             }
                             self.remove_staging_path_if_unreferenced(&dirty.staging_path);
                         }
                     } else {
                         // Row was deleted/unlinked while uploading.
                         is_wanted = !self.is_withdrawn(&dirty)?;
+                        if is_wanted {
+                            if let Some(obs) = observer {
+                                obs.uploaded(&final_rel_path, &up.entry).await;
+                            }
+                        }
                         self.remove_staging_path_if_unreferenced(&dirty.staging_path);
                     }
                     self.clear_dirty_seq_if_idle(dirty.sync_root_id, norm_rel);
@@ -704,7 +774,7 @@ impl HydrationCacheManager {
             .await;
         }
 
-        Ok(is_wanted)
+        Ok((is_wanted, final_rel_path))
     }
 
     fn is_withdrawn(&self, sent: &DirtyStagingFile) -> Result<bool, HydrationError> {
@@ -731,21 +801,15 @@ impl HydrationCacheManager {
             .as_ref()
             .and_then(metadata_mtime_ns)
             .unwrap_or(row.local_mtime_ns);
-        self.store.upsert_dirty_staging_file(&NewDirtyStagingFile {
-            sync_root_id: row.sync_root_id,
-            rel_path: row.rel_path,
-            parent_box_id: row.parent_box_id,
-            box_file_id: Some(up.entry.id.clone()),
-            base_etag: up.entry.etag.clone(),
-            base_sha1: Some(up.file_sha1_hex.clone()),
-            content_modified_at: format_mtime_ns_rfc3339(new_mtime),
-            staging_path: row.staging_path,
-            size: new_size,
-            local_mtime_ns: new_mtime,
-            dirty_state: DirtyStagingState::PendingUpload,
-            rejection_reason: None,
-            last_error: None,
-        })?;
+        self.store.update_dirty_staging_uploaded_base(
+            row.id,
+            &up.entry.id,
+            up.entry.etag.as_deref(),
+            Some(&up.file_sha1_hex),
+            new_size,
+            new_mtime,
+            format_mtime_ns_rfc3339(new_mtime).as_deref(),
+        )?;
         Ok(())
     }
 

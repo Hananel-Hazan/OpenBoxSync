@@ -125,6 +125,7 @@ impl OnlineOnlyFs {
                 OpenFileHandle::LocalScratch {
                     ino,
                     file: Arc::new(StdMutex::new(file)),
+                    writable: true,
                     flushed: Arc::new(AtomicBool::new(false)),
                 },
             );
@@ -273,6 +274,9 @@ impl OnlineOnlyFs {
             let meta = self.meta.lock().await;
             meta.get(ino).cloned().ok_or(libc::EBADF)?
         };
+        if rec.unlinked {
+            return Err(libc::ENOENT);
+        }
         self.cancel_pending_new_flush(&rec.rel_path);
         let (writer, _) = self.open_local_copy(rec, false).await?;
         Ok(writer)
@@ -310,6 +314,7 @@ impl OnlineOnlyFs {
                 ino,
                 spec,
                 promoted_writer,
+                ..
             } => {
                 let mut guard = promoted_writer.lock().await;
                 if guard.is_none() {
@@ -337,7 +342,50 @@ impl OnlineOnlyFs {
                     padding: 0,
                 })
             }
-            OpenFileHandle::LocalScratch { ino, file, flushed } => {
+            OpenFileHandle::LocalScratch {
+                ino,
+                file,
+                writable,
+                flushed,
+            } => {
+                if !writable {
+                    return Err(libc::EBADF);
+                }
+                let is_still_scratch = {
+                    let meta = self.meta.lock().await;
+                    meta.get(ino)
+                        .is_some_and(|r| matches!(r.backing, NodeBacking::LocalScratchFile { .. }))
+                };
+                if !is_still_scratch {
+                    // A `dup()` close may have fired `FUSE_FLUSH` before a rename promoted the
+                    // scratch file to dirty staging while this FD stayed open: lazily promote to
+                    // `WritableStaging` so writes land in the live staging file.
+                    let rec = {
+                        let meta = self.meta.lock().await;
+                        meta.get(ino).cloned().ok_or(libc::EBADF)?
+                    };
+                    if rec.unlinked {
+                        return Err(libc::ENOENT);
+                    }
+                    self.cancel_pending_new_flush(&rec.rel_path);
+                    let (reopened, is_new) = self.open_local_copy(rec, false).await?;
+                    let written = reopened
+                        .write_at(offset, data)
+                        .map_err(hydration_err_to_errno)?;
+                    if let Some(slot) = self.file_handles.lock().await.get_mut(&fh) {
+                        *slot = OpenFileHandle::WritableStaging {
+                            ino,
+                            writer: Arc::new(Mutex::new(Some(reopened))),
+                            is_new_unlinked_box_id: is_new,
+                        };
+                    } else {
+                        reopened.close_discarded();
+                    }
+                    return Ok(FuseWriteOut {
+                        size: written as u32,
+                        padding: 0,
+                    });
+                }
                 flushed.store(false, Ordering::SeqCst);
                 let new_len = {
                     let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
@@ -405,6 +453,7 @@ impl OnlineOnlyFs {
                         ino: h_ino,
                         spec,
                         promoted_writer,
+                        ..
                     }) => {
                         let mut guard = promoted_writer.lock().await;
                         if guard.is_none() {
@@ -427,11 +476,52 @@ impl OnlineOnlyFs {
                             handled_via_fh = true;
                         }
                     }
-                    Some(OpenFileHandle::LocalScratch { file, flushed, .. }) => {
-                        flushed.store(false, Ordering::SeqCst);
-                        let f = file.lock().unwrap_or_else(|e| e.into_inner());
-                        f.set_len(new_size).map_err(io_err_to_errno)?;
-                        handled_via_fh = true;
+                    Some(OpenFileHandle::LocalScratch {
+                        ino: h_ino,
+                        file,
+                        writable,
+                        flushed,
+                    }) => {
+                        if !writable {
+                            return Err(libc::EBADF);
+                        }
+                        let is_still_scratch = {
+                            let meta = self.meta.lock().await;
+                            meta.get(h_ino).is_some_and(|r| {
+                                matches!(r.backing, NodeBacking::LocalScratchFile { .. })
+                            })
+                        };
+                        if !is_still_scratch {
+                            let rec = {
+                                let meta = self.meta.lock().await;
+                                meta.get(h_ino).cloned().ok_or(libc::EBADF)?
+                            };
+                            if rec.unlinked {
+                                return Err(libc::ENOENT);
+                            }
+                            self.cancel_pending_new_flush(&rec.rel_path);
+                            let (reopened, is_new) =
+                                self.open_local_copy(rec, new_size == 0).await?;
+                            if new_size > 0 {
+                                reopened.set_len(new_size).map_err(hydration_err_to_errno)?;
+                            }
+                            if let Some(slot) = self.file_handles.lock().await.get_mut(&setattr.fh)
+                            {
+                                *slot = OpenFileHandle::WritableStaging {
+                                    ino: h_ino,
+                                    writer: Arc::new(Mutex::new(Some(reopened))),
+                                    is_new_unlinked_box_id: is_new,
+                                };
+                            } else {
+                                reopened.close_discarded();
+                            }
+                            handled_via_fh = true;
+                        } else {
+                            flushed.store(false, Ordering::SeqCst);
+                            let f = file.lock().unwrap_or_else(|e| e.into_inner());
+                            f.set_len(new_size).map_err(io_err_to_errno)?;
+                            handled_via_fh = true;
+                        }
                     }
                     _ => {}
                 }
@@ -642,7 +732,12 @@ impl OnlineOnlyFs {
                     }
                 }
             }
-            OpenFileHandle::LocalScratch { file, flushed, .. } => {
+            OpenFileHandle::LocalScratch {
+                file,
+                writable,
+                flushed,
+                ..
+            } if writable => {
                 let f = file.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = f.sync_data();
                 flushed.store(true, Ordering::SeqCst);
@@ -667,9 +762,17 @@ impl OnlineOnlyFs {
             let rel = rec.rel_path.clone();
             let nlookup = rec.nlookup;
             meta.clear_unlinked_ino_rel(ino, &rel);
-            // A new file of this name may be on its way: its writer comes before its node.
+            // A new file of this name may be on its way (or its inode may have been evicted while
+            // still dirty in SQLite/overlay): never discard a recreated file's dirty staging row!
             let rel_recreated = meta.by_rel_path.get(&rel).is_some_and(|&cur| cur != ino)
-                || self.hydration.writer_count_for_path(self.root.id, &rel) > 0;
+                || self.hydration.writer_count_for_path(self.root.id, &rel) > 0
+                || self.overlay.get_dirty_by_rel(&rel).is_some()
+                || self
+                    .store
+                    .get_dirty_staging_by_rel_path(self.root.id, &rel)
+                    .ok()
+                    .flatten()
+                    .is_some();
             let box_id_rebound = match &backing {
                 NodeBacking::RemoteFile { box_id, .. } => {
                     meta.by_box_id.get(box_id).is_some_and(|&cur| cur != ino)
@@ -731,6 +834,7 @@ impl OnlineOnlyFs {
                 ino,
                 spec,
                 promoted_writer,
+                ..
             } => {
                 self.hydration
                     .unregister_open_cloud_reader(&spec.box_file_id);
@@ -1310,6 +1414,161 @@ mod tests {
                 ("renamed folder 2", 0),
                 ("saved, then renamed 2", 5),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unlinked_reopen_returns_enoent_and_recreated_dirty_survives_old_release() {
+        let (server, _on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (store, root_id) = (Arc::clone(&parts.store), parts.root.id);
+        let (folder, _running) = unmounted_folder(parts);
+
+        // 1. Create and unlink while open -> reopening unlinked inode must return ENOENT.
+        let created = folder
+            .op_create(
+                FUSE_ROOT_ID,
+                "victim.txt",
+                (libc::O_RDWR | libc::O_TRUNC) as u32,
+            )
+            .await
+            .unwrap();
+        folder
+            .op_write(created.open.fh, 0, b"old-data")
+            .await
+            .unwrap();
+        folder.op_unlink(FUSE_ROOT_ID, "victim.txt").await.unwrap();
+        assert_eq!(
+            folder
+                .reopen_writable_staging_for_ino(created.entry.nodeid)
+                .await
+                .err(),
+            Some(libc::ENOENT)
+        );
+
+        // 2. Recreate a new dirty file at the same `rel_path`, evict its inode from `meta`, then
+        //    release the OLD unlinked handle: the recreated dirty staging row must survive!
+        save_new(&folder, "victim.txt", b"new-precious").await;
+        let new_ino = folder.meta.lock().await.by_rel_path["victim.txt"];
+        folder.meta.lock().await.remove_inode_completely(new_ino);
+        folder.op_release(created.open.fh).await.unwrap();
+        let row = store
+            .get_dirty_staging_by_rel_path(root_id, "victim.txt")
+            .unwrap()
+            .expect("recreated dirty staging row must not be discarded by old unlinked release");
+        assert_eq!(fs::read(&row.staging_path).unwrap(), b"new-precious");
+    }
+
+    #[tokio::test]
+    async fn test_dup_flushed_local_scratch_rename_then_write_promotes_without_loss() {
+        let (server, on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (folder, _running) = unmounted_folder(parts);
+
+        // Create an ignored scratch file (`.goutputstream-dup`), write, simulate dup `close()`
+        // firing `op_flush` while the original FD remains open, rename to synced `final.txt`,
+        // then write MORE bytes through the still-open FD and release!
+        let scr = folder
+            .op_create(
+                FUSE_ROOT_ID,
+                ".goutputstream-dup",
+                (libc::O_RDWR | libc::O_TRUNC) as u32,
+            )
+            .await
+            .unwrap();
+        folder.op_write(scr.open.fh, 0, b"part1-").await.unwrap();
+        folder.op_flush(scr.open.fh).await.unwrap();
+        folder
+            .op_rename(
+                FUSE_ROOT_ID,
+                ".goutputstream-dup",
+                FUSE_ROOT_ID,
+                "final.txt",
+                0,
+            )
+            .await
+            .unwrap();
+        folder.op_write(scr.open.fh, 6, b"part2").await.unwrap();
+        folder.op_release(scr.open.fh).await.unwrap();
+
+        let _ = folder.flush_and_sync_inode_metadata("final.txt").await;
+        let on_box = on_box.lock().unwrap();
+        let file = on_box
+            .files
+            .values()
+            .find(|f| f.name == "final.txt")
+            .expect("final.txt uploaded to Box");
+        assert_eq!(file.bytes.as_slice(), b"part1-part2");
+    }
+
+    #[tokio::test]
+    async fn test_own_upload_preserves_foreign_versions_and_tell_listings_keeps_parentless_entry() {
+        let (server, on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (folder, _running) = unmounted_folder(parts);
+
+        // 1. Our own upload must NOT bump `foreign_versions` on the inode.
+        save_new(&folder, "doc.txt", b"v1").await;
+        assert!(folder.flush_and_sync_inode_metadata("doc.txt").await);
+        let ino = folder.meta.lock().await.by_rel_path["doc.txt"];
+        let v_before = folder.meta.lock().await.get(ino).unwrap().foreign_versions;
+        let fh = folder
+            .op_open(ino, (libc::O_WRONLY | libc::O_TRUNC) as u32, 0)
+            .await
+            .unwrap()
+            .fh;
+        folder.op_write(fh, 0, b"v2-longer").await.unwrap();
+        folder.op_release(fh).await.unwrap();
+        let _ = folder.flush_and_sync_inode_metadata("doc.txt").await;
+        assert_eq!(
+            on_box
+                .lock()
+                .unwrap()
+                .files
+                .values()
+                .find(|f| f.name == "doc.txt")
+                .unwrap()
+                .bytes
+                .as_slice(),
+            b"v2-longer"
+        );
+        let v_after = folder.meta.lock().await.get(ino).unwrap().foreign_versions;
+        assert_eq!(
+            v_before, v_after,
+            "own upload must not bump foreign_versions"
+        );
+
+        // 2. `tell_listings_in_flight` must NOT insert `None` (deleted) when `entry.parent` is `None`.
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        folder.lock_listings().insert(
+            folder.root.box_folder_id.clone(),
+            super::super::ListingInFlight {
+                outcome: Arc::new(tx),
+                changed_meanwhile: std::collections::HashMap::new(),
+            },
+        );
+        let parentless = openboxsync_core::box_api::BoxEntry {
+            id: "f-no-parent".to_string(),
+            item_type: "file".to_string(),
+            name: "orphan.txt".to_string(),
+            etag: Some("1".to_string()),
+            sha1: None,
+            size: Some(3),
+            modified_at: None,
+            content_modified_at: None,
+            item_status: Some("active".to_string()),
+            parent: None,
+            path_collection: None,
+        };
+        folder.tell_listings_in_flight("f-no-parent", Some(&parentless));
+        assert!(
+            !folder.lock_listings()[&folder.root.box_folder_id]
+                .changed_meanwhile
+                .contains_key("f-no-parent"),
+            "parent: None entry must not be recorded as deleted in listings_in_flight"
         );
     }
 }

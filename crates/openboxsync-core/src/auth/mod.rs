@@ -79,7 +79,7 @@ pub(crate) fn parse_token_answer<T: serde::de::DeserializeOwned>(
 
 /// Whether the text of a failed command says that Box could not be reached.
 fn says_box_is_unreachable(text: &str) -> bool {
-    const SIGNS: [&str; 20] = [
+    const SIGNS: &[&str] = &[
         "enotfound",
         "eai_again",
         "econnrefused",
@@ -93,7 +93,11 @@ fn says_box_is_unreachable(text: &str) -> bool {
         "epipe",
         "socket hang up",
         "getaddrinfo",
-        "network",
+        "network is unreachable",
+        "network unreachable",
+        "network is down",
+        "network error",
+        "network timeout",
         "timed out",
         "timeout",
         "service unavailable",
@@ -168,8 +172,9 @@ where
             continue;
         }
 
-        // Hotel networks and company gateways answer in the name of Box with pages of their own.
-        if !matches!(code, 400 | 401) && !is_answer_of_box(&body) {
+        // Hotel networks and company gateways answer in the name of Box with pages of their own
+        // (including HTTP 400 HTML pages). Require Box's JSON error shape on HTTP 400 as well.
+        if code != 401 && !is_answer_of_box(&body) {
             return Err(AuthError::Http(format!(
                 "unexpected answer to a token request (HTTP {code}): {}",
                 format_error(&body)
@@ -761,6 +766,10 @@ pub trait AuthProvider: Send + Sync {
     fn as_user_id(&self) -> Option<String> {
         None
     }
+
+    /// Best-effort flush of any rotated tokens kept in memory after a transient disk write error
+    /// (called on clean shutdown so rotated single-use refresh tokens are not lost).
+    async fn flush_unsaved_tokens(&self) {}
 }
 
 #[cfg(test)]

@@ -61,14 +61,30 @@ async fn acquire_oauth2_tokens_lock(tokens_path: &Path) -> Result<AdvisoryFileLo
 
 /// Waits up to `timeout` for a token renewal in progress to finish and be saved. Box has already
 /// invalidated the previous refresh token by then, so exiting before the save would leave the user
-/// signed out. Returns `false` if the renewal is still running.
+/// signed out. Returns `false` if the renewal is still running or lock acquisition failed.
 pub async fn wait_for_token_renewal(tokens_path: &Path, timeout: Duration) -> bool {
     if !oauth2_tokens_lock_path(tokens_path).exists() {
         return true;
     }
-    tokio::time::timeout(timeout, acquire_oauth2_tokens_lock(tokens_path))
-        .await
-        .is_ok()
+    matches!(
+        tokio::time::timeout(timeout, acquire_oauth2_tokens_lock(tokens_path)).await,
+        Ok(Ok(_))
+    )
+}
+
+/// Persists `oauth_client.json` and `auth_mode.json` while holding `<tokens_path>.lock` so a
+/// concurrent daemon token refresh never observes a half-switched client/mode pair.
+pub async fn save_oauth_config_under_lock(
+    tokens_path: &Path,
+    client_path: &Path,
+    auth_mode_path: &Path,
+    config: &OAuth2ClientConfig,
+    preset: BoxCloudPreset,
+) -> Result<(), AuthError> {
+    let _file_lock = acquire_oauth2_tokens_lock(tokens_path).await?;
+    config.save(client_path)?;
+    crate::auth::AuthModeConfig::native(preset, &config.endpoints()).save(auth_mode_path)?;
+    Ok(())
 }
 
 /// Trims leading/trailing whitespace and removes matching surrounding quotes (`"..."`, `'...'`, `` `...` ``)
@@ -427,7 +443,7 @@ impl UnsavedTokens {
 
 impl NativeOAuth2Provider {
     pub fn new(config: OAuth2ClientConfig, tokens_path: PathBuf) -> Result<Self, AuthError> {
-        let initial = StoredOAuth2Tokens::load(&tokens_path)?;
+        let initial = load_tokens_tolerating_corrupt(&tokens_path)?;
         let http = reqwest::Client::builder()
             .use_rustls_tls()
             .connect_timeout(std::time::Duration::from_secs(15))
@@ -461,10 +477,18 @@ impl NativeOAuth2Provider {
     /// The newest tokens if they were not on the disk so far, after trying to save them once more.
     /// Tokens that got there meanwhile are of a newer sign-in and are never written over.
     fn unsaved_tokens(&self, holds_file_lock: bool) -> Option<StoredOAuth2Tokens> {
+        self.unsaved_tokens_inner(holds_file_lock, false)
+    }
+
+    fn unsaved_tokens_inner(
+        &self,
+        holds_file_lock: bool,
+        force_save: bool,
+    ) -> Option<StoredOAuth2Tokens> {
         let mut unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
         let waiting = unsaved.as_mut()?;
         let tokens = waiting.tokens.clone();
-        let is_time_to_try = waiting.next_try <= tokio::time::Instant::now();
+        let is_time_to_try = force_save || waiting.next_try <= tokio::time::Instant::now();
         if !is_time_to_try && !holds_file_lock {
             return Some(tokens);
         }
@@ -815,11 +839,14 @@ impl NativeOAuth2Provider {
     ) -> Result<String, AuthError> {
         let file_lock = acquire_oauth2_tokens_lock(&self.tokens_path).await?;
 
-        // Re-read tokens from disk under the cross-process lock: a peer process may have
-        // already rotated the single-use refresh token while we were waiting.
-        if let Some(newest) = self.unsaved_tokens(true) {
-            state.tokens = Some(newest);
-        } else if let Some(disk_tokens) = StoredOAuth2Tokens::load(&self.tokens_path)? {
+        // Re-read tokens from unsaved in-memory buffer or disk under the cross-process lock:
+        // a peer process or earlier refresh may have already rotated the single-use refresh token.
+        let candidate_tokens = if let Some(newest) = self.unsaved_tokens(true) {
+            Some(newest)
+        } else {
+            load_tokens_tolerating_corrupt(&self.tokens_path)?
+        };
+        if let Some(disk_tokens) = candidate_tokens {
             let rotated_on_disk = state.tokens.as_ref().is_none_or(|cur| {
                 cur.refresh_token != disk_tokens.refresh_token
                     || cur.access_token != disk_tokens.access_token
@@ -835,7 +862,7 @@ impl NativeOAuth2Provider {
                 state.refresh_cooldown_until = None;
                 return Ok(access);
             }
-            // Refresh using the newest on-disk refresh token rather than a stale in-memory copy.
+            // Refresh using the newest available refresh token rather than a stale in-memory copy.
             state.tokens = Some(disk_tokens);
         }
 
@@ -965,16 +992,20 @@ impl AuthProvider for NativeOAuth2Provider {
 
     async fn force_refresh(&self) -> Result<String, AuthError> {
         let mut guard = self.state.lock().await;
-        if guard.tokens.is_none() {
-            guard.tokens = StoredOAuth2Tokens::load(&self.tokens_path)?;
+        if let Some(newest) = self.unsaved_tokens(false) {
+            guard.tokens = Some(newest);
+        } else if guard.tokens.is_none() {
+            guard.tokens = load_tokens_tolerating_corrupt(&self.tokens_path)?;
         }
         self.refresh_locked(&mut guard, None).await
     }
 
     async fn force_refresh_if_matches(&self, failed_token: &str) -> Result<String, AuthError> {
         let mut guard = self.state.lock().await;
-        if guard.tokens.is_none() {
-            guard.tokens = StoredOAuth2Tokens::load(&self.tokens_path)?;
+        if let Some(newest) = self.unsaved_tokens(false) {
+            guard.tokens = Some(newest);
+        } else if guard.tokens.is_none() {
+            guard.tokens = load_tokens_tolerating_corrupt(&self.tokens_path)?;
         }
         if let Some(ref current) = guard.tokens {
             if current.access_token != failed_token
@@ -991,7 +1022,39 @@ impl AuthProvider for NativeOAuth2Provider {
         if guard.tokens.is_some() {
             return true;
         }
-        self.tokens_path.exists()
+        StoredOAuth2Tokens::load(&self.tokens_path)
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    async fn flush_unsaved_tokens(&self) {
+        let has_unsaved = self
+            .unsaved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !has_unsaved {
+            return;
+        }
+        if let Ok(_lock) = acquire_oauth2_tokens_lock(&self.tokens_path).await {
+            let _ = self.unsaved_tokens_inner(true, true);
+        }
+    }
+}
+
+fn load_tokens_tolerating_corrupt(path: &Path) -> Result<Option<StoredOAuth2Tokens>, AuthError> {
+    match StoredOAuth2Tokens::load(path) {
+        Ok(tokens) => Ok(tokens),
+        Err(AuthError::Json(err)) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "ignoring corrupt or truncated OAuth2 token file; re-login or refresh required"
+            );
+            Ok(None)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -1990,5 +2053,85 @@ mod tests {
             let err = provider.access_token().await.unwrap_err();
             assert_eq!(!err.is_transient(), refused, "{status}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_corrupt_token_file_tolerated_and_400_non_box_html_is_transient() {
+        let server = MockServer::start().await;
+        let tmp = TempDir::new().unwrap();
+        let tokens_path = tmp.path().join("auth").join("oauth2_tokens.json");
+        std::fs::create_dir_all(tokens_path.parent().unwrap()).unwrap();
+        // Truncated/corrupt JSON must not prevent constructing `NativeOAuth2Provider` for re-login.
+        std::fs::write(&tokens_path, b"{truncated-json").unwrap();
+        let provider = NativeOAuth2Provider::new(test_config(&server), tokens_path.clone())
+            .expect("corrupt token file must not block NativeOAuth2Provider::new");
+        assert!(!provider.is_authenticated().await);
+
+        // Non-Box HTML 400 (e.g. corporate proxy) must be transient (not sign-out refusal).
+        expired_tokens("refresh-400").save(&tokens_path).unwrap();
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string("<html>Bad Request from proxy</html>"),
+            )
+            .mount(&server)
+            .await;
+        let p2 = NativeOAuth2Provider::new(test_config(&server), tokens_path)
+            .unwrap()
+            .with_retry_base_delay(Duration::from_millis(1));
+        let err = p2.access_token().await.unwrap_err();
+        assert!(
+            err.is_transient(),
+            "non-Box HTML 400 must be transient: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_force_refresh_consults_unsaved_tokens_and_flush_persists_on_shutdown() {
+        let server = MockServer::start().await;
+        let tmp = TempDir::new().unwrap();
+        let tokens_path = tmp.path().join("auth").join("oauth2_tokens.json");
+        expired_tokens("refresh-0").save(&tokens_path).unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let blocked = tokens_path.clone();
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(move |_req: &Request| {
+                let n = hits_clone.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let _ = std::fs::remove_file(&blocked);
+                    let _ = std::fs::create_dir(&blocked);
+                }
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": format!("rotated-access-{n}"),
+                    "refresh_token": format!("rotated-refresh-{n}"),
+                    "expires_in": 3600,
+                    "token_type": "bearer"
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let provider = NativeOAuth2Provider::new(test_config(&server), tokens_path.clone())
+            .unwrap()
+            .with_retry_base_delay(Duration::from_millis(1));
+
+        let tok1 = provider.access_token().await.unwrap();
+        assert_eq!(tok1, "rotated-access-1");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let adopted = provider
+            .force_refresh_if_matches("stale-tok")
+            .await
+            .unwrap();
+        assert_eq!(adopted, "rotated-access-1");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        std::fs::remove_dir(&tokens_path).unwrap();
+        provider.flush_unsaved_tokens().await;
+        let persisted = StoredOAuth2Tokens::load(&tokens_path).unwrap().unwrap();
+        assert_eq!(persisted.access_token, "rotated-access-1");
+        assert_eq!(persisted.refresh_token, "rotated-refresh-1");
     }
 }

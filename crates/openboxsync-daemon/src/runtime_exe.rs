@@ -7,11 +7,11 @@
 //! of the executable removes that dependency.
 
 use openboxsync_core::paths::{ensure_dir_0700, AppPaths};
-use openboxsync_core::platform::rename_with_lock_retry;
+use openboxsync_core::platform::{rename_with_lock_retry, sync_dir};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,6 +39,11 @@ pub fn leave_package_mount(paths: &AppPaths) {
     let mut args = std::env::args_os();
     let arg0 = args.next().unwrap_or_else(|| OsString::from("openboxsync"));
     let err = Command::new(&copy).arg0(arg0).args(args).exec();
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        // State directory is likely mounted `noexec`; remove the unusable copy so we don't keep
+        // an extra binary around on disk.
+        let _ = fs::remove_file(&copy);
+    }
     eprintln!(
         "Warning: could not start the program from {}: {err}",
         copy.display()
@@ -57,24 +62,36 @@ fn install_copy(exe: &Path, dir: &Path) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "executable has no name"))?;
     let target = dir.join(name);
     if same_contents(exe, &target)? {
+        // Ensure `+x` (`0o700`) is intact before reusing an existing runtime copy.
+        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o700));
         return Ok(target);
     }
     ensure_dir_0700(dir)?;
-    // One fixed name, so a copy interrupted by a crash is overwritten instead of left behind.
-    let partial = dir.join("copying");
+    // Clean up any legacy fixed staging file left by earlier versions.
+    let _ = fs::remove_file(dir.join("copying"));
+    // PID-unique staging name so two concurrent starts never stomp each other's temp file.
+    let partial = dir.join(format!("openboxsync.tmp.{}", std::process::id()));
     match fs::remove_file(&partial) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
         _ => {}
     }
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o700)
-        .open(&partial)?;
-    io::copy(&mut File::open(exe)?, &mut out)?;
-    out.sync_all()?;
-    drop(out);
-    rename_with_lock_retry(&partial, &target)?;
+    let write_res = (|| -> io::Result<()> {
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&partial)?;
+        io::copy(&mut File::open(exe)?, &mut out)?;
+        out.sync_all()?;
+        drop(out);
+        rename_with_lock_retry(&partial, &target)?;
+        sync_dir(dir);
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&partial);
+        return Err(err);
+    }
     Ok(target)
 }
 

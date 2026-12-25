@@ -19,7 +19,7 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::UNIX_EPOCH;
 use tokio::sync::Mutex;
 
@@ -561,10 +561,11 @@ impl OnlineOnlyFs {
             return Ok(());
         }
 
-        self.retarget_open_writers(ctx.src_rec.ino, &ctx.dst_rel, ctx.dst_target_spec.is_none())
+        let prev_writers = self
+            .retarget_open_writers(ctx.src_rec.ino, &ctx.dst_rel, ctx.dst_target_spec.is_none())
             .await;
 
-        let (mut rebound, superseded_remote_id) = self
+        let (mut rebound, superseded_remote_id) = match self
             .hydration
             .rebind_dirty_staging_target(
                 self.root.id,
@@ -574,10 +575,16 @@ impl OnlineOnlyFs {
                 ctx.dst_target_spec.as_ref(),
             )
             .await
-            .map_err(|err| match err {
-                HydrationError::Db(DbError::NotFound(_)) => RenameError::UploadJustFinished,
-                err => hydration_err_to_errno(err).into(),
-            })?;
+        {
+            Ok(res) => res,
+            Err(err) => {
+                self.restore_retargeted_open_writers(prev_writers).await;
+                return Err(match err {
+                    HydrationError::Db(DbError::NotFound(_)) => RenameError::UploadJustFinished,
+                    err => hydration_err_to_errno(err).into(),
+                });
+            }
+        };
         self.refresh_overlay();
 
         if ctx.dst_target_spec.is_none() {
@@ -973,7 +980,10 @@ impl OnlineOnlyFs {
                 {
                     Some((fh, true))
                 }
-                OpenFileHandle::ReadOnlyLocalDirty { ino, .. } if *ino == target_ino => {
+                OpenFileHandle::ReadOnlyLocalDirty { ino, .. }
+                | OpenFileHandle::ReadOnlyCloud { ino, .. }
+                    if *ino == target_ino =>
+                {
                     Some((fh, false))
                 }
                 _ => None,
@@ -984,16 +994,16 @@ impl OnlineOnlyFs {
             return Ok(());
         }
 
-        let mut reopened: Vec<(u64, fs::File)> = Vec::with_capacity(matching.len());
+        let mut reopened: Vec<(u64, fs::File, bool)> = Vec::with_capacity(matching.len());
         for (fh, writable) in matching {
             let mut opts = OpenOptions::new();
             opts.read(true).write(writable);
             let f = opts.open(scr_path).map_err(io_err_to_errno)?;
-            reopened.push((fh, f));
+            reopened.push((fh, f, writable));
         }
 
         let mut writers = Vec::new();
-        for (fh, file) in reopened {
+        for (fh, file, writable) in reopened {
             let Some(handle) = handles.get_mut(&fh) else {
                 continue;
             };
@@ -1010,13 +1020,18 @@ impl OnlineOnlyFs {
                     self.hydration
                         .unregister_open_cloud_reader(&spec.box_file_id);
                 }
+                OpenFileHandle::ReadOnlyCloud { spec, .. } => {
+                    self.hydration
+                        .unregister_open_cloud_reader(&spec.box_file_id);
+                }
                 OpenFileHandle::ReadOnlyLocalDirty { .. } => {}
                 _ => continue,
             }
             *handle = OpenFileHandle::LocalScratch {
                 ino: target_ino,
                 file: Arc::new(StdMutex::new(file)),
-                flushed: Arc::new(AtomicBool::new(false)),
+                writable,
+                flushed: Arc::new(AtomicBool::new(!writable)),
             };
         }
         drop(handles);
@@ -1033,8 +1048,12 @@ impl OnlineOnlyFs {
         handles.values().any(|h| {
             matches!(
                 h,
-                OpenFileHandle::LocalScratch { ino, flushed, .. }
-                    if *ino == target_ino && !flushed.load(Ordering::SeqCst)
+                OpenFileHandle::LocalScratch {
+                    ino,
+                    writable: true,
+                    flushed,
+                    ..
+                } if *ino == target_ino && !flushed.load(Ordering::SeqCst)
             )
         })
     }
@@ -1047,14 +1066,40 @@ impl OnlineOnlyFs {
         dst_parent_box_id: &str,
         dst_target_spec: Option<&RemoteFileSpec>,
     ) {
-        let scratch: Vec<u64> = {
+        let scratch: Vec<(u64, bool)> = {
             let handles = self.file_handles.lock().await;
-            let of_file = handles.iter().filter(|(_, handle)| {
-                matches!(handle, OpenFileHandle::LocalScratch { ino, .. } if *ino == old_ino)
-            });
-            of_file.map(|(&fh, _)| fh).collect()
+            handles
+                .iter()
+                .filter_map(|(&fh, handle)| match handle {
+                    OpenFileHandle::LocalScratch { ino, writable, .. } if *ino == old_ino => {
+                        Some((fh, *writable))
+                    }
+                    _ => None,
+                })
+                .collect()
         };
-        for fh in scratch {
+        for (fh, writable) in scratch {
+            if !writable {
+                let staging_file = self
+                    .overlay
+                    .get_dirty_by_rel(dst_rel)
+                    .or_else(|| {
+                        self.store
+                            .get_dirty_staging_by_rel_path(self.root.id, dst_rel)
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|d| fs::File::open(&d.staging_path).ok())
+                    .map(|f| Arc::new(StdMutex::new(f)));
+                if let Some(handle) = self.file_handles.lock().await.get_mut(&fh) {
+                    *handle = OpenFileHandle::ReadOnlyLocalDirty {
+                        ino: new_ino,
+                        rel_path: Arc::new(StdRwLock::new(normalize_rel(dst_rel))),
+                        staging_file,
+                    };
+                }
+                continue;
+            }
             let opened_res = if let Some(spec) = dst_target_spec {
                 self.hydration.open_writable_existing(spec, false).await
             } else {
@@ -1161,30 +1206,80 @@ impl OnlineOnlyFs {
         src_ino: u64,
         new_rel_path: &str,
         still_unlinked_box_id: bool,
-    ) {
+    ) -> Vec<RetargetedWriterSnapshot> {
         let mut writers = Vec::new();
-        for handle in self.file_handles.lock().await.values_mut() {
+        for (&fh, handle) in self.file_handles.lock().await.iter_mut() {
             match handle {
                 OpenFileHandle::WritableStaging {
                     ino,
                     writer,
                     is_new_unlinked_box_id,
                 } if *ino == src_ino => {
+                    let prev_flag = *is_new_unlinked_box_id;
                     *is_new_unlinked_box_id = still_unlinked_box_id;
-                    writers.push(Arc::clone(writer));
+                    writers.push(RetargetedWriterSnapshot {
+                        fh,
+                        prev_is_new_unlinked: Some(prev_flag),
+                        writer: Arc::clone(writer),
+                        prev_rel_path: None,
+                    });
                 }
                 OpenFileHandle::LazyReadWriteCloud {
                     ino,
                     promoted_writer,
                     ..
-                } if *ino == src_ino => writers.push(Arc::clone(promoted_writer)),
+                } if *ino == src_ino => {
+                    writers.push(RetargetedWriterSnapshot {
+                        fh,
+                        prev_is_new_unlinked: None,
+                        writer: Arc::clone(promoted_writer),
+                        prev_rel_path: None,
+                    });
+                }
                 _ => {}
             }
         }
-        for writer in writers {
-            if let Some(w) = writer.lock().await.as_mut() {
+        for snap in &mut writers {
+            if let Some(w) = snap.writer.lock().await.as_mut() {
+                snap.prev_rel_path = Some(w.rel_path().to_string());
                 w.update_rel_path(new_rel_path);
             }
         }
+        writers
     }
+
+    async fn restore_retargeted_open_writers(&self, prev_writers: Vec<RetargetedWriterSnapshot>) {
+        if prev_writers.is_empty() {
+            return;
+        }
+        {
+            let mut handles = self.file_handles.lock().await;
+            for snap in &prev_writers {
+                if let (
+                    Some(prev_is_new),
+                    Some(OpenFileHandle::WritableStaging {
+                        is_new_unlinked_box_id,
+                        ..
+                    }),
+                ) = (snap.prev_is_new_unlinked, handles.get_mut(&snap.fh))
+                {
+                    *is_new_unlinked_box_id = prev_is_new;
+                }
+            }
+        }
+        for snap in prev_writers {
+            if let Some(old_rel) = snap.prev_rel_path {
+                if let Some(w) = snap.writer.lock().await.as_mut() {
+                    w.update_rel_path(&old_rel);
+                }
+            }
+        }
+    }
+}
+
+struct RetargetedWriterSnapshot {
+    fh: u64,
+    prev_is_new_unlinked: Option<bool>,
+    writer: Arc<Mutex<Option<openboxsync_core::hydration::WritableStagingHandle>>>,
+    prev_rel_path: Option<String>,
 }

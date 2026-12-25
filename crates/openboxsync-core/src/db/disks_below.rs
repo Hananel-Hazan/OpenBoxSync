@@ -2,12 +2,14 @@
 //! are not deleted, only out of sight. Nothing at all is synced in its place until it is mounted
 //! again: what is written there now would be hidden behind the disk then.
 
+use super::tracked::rel_path_prefix_bounds;
 use super::{format_utc, DbError, StateStore, SyncMode};
 use crate::platform::{rel_path_to_local_path, to_os_fs_path};
 use crate::startup::{effective_sync_root_path, MountTable};
 use chrono::Utc;
 use rusqlite::params;
 use std::collections::BTreeSet;
+use std::path::Path;
 
 pub(crate) fn is_same_or_below(rel_path: &str, folder: &str) -> bool {
     rel_path
@@ -25,6 +27,23 @@ pub fn missing_disks_at<'a>(
         .filter(move |disk| is_same_or_below(rel_path, disk) || is_same_or_below(disk, rel_path))
 }
 
+/// Returns `true` when `path` is backed by a Linux `autofs` mount according to `/proc/self/mountinfo`
+/// (checked purely via mountinfo without issuing any `stat` that would trigger an automount).
+#[cfg(target_os = "linux")]
+fn is_autofs_mount(path: &Path) -> bool {
+    let Ok(table) = MountTable::from_proc_mountinfo() else {
+        return false;
+    };
+    table
+        .fstype_for(path)
+        .is_some_and(|fs| fs.eq_ignore_ascii_case("autofs"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_autofs_mount(_path: &Path) -> bool {
+    false
+}
+
 impl StateStore {
     /// Call this at the start and after every change of the mounts.
     pub fn note_mounted_disks(&self, mounts: &MountTable) -> Result<(), DbError> {
@@ -34,38 +53,65 @@ impl StateStore {
             }
             let mounted = mounts.disks_below(effective_sync_root_path(&root));
             let known = self.disks_below(root.id)?;
-            let new = mounted
+            let newly_mounted: Vec<&String> = mounted
                 .iter()
-                .filter(|disk| !known.contains(&((*disk).clone(), true)));
-            for disk in new {
-                self.lock_conn().execute(
+                .filter(|disk| !known.contains(&((*disk).clone(), true)))
+                .collect();
+            let now_str = format_utc(Utc::now());
+            for disk in &newly_mounted {
+                let mut conn = self.lock_conn();
+                let tx = conn.transaction()?;
+                tx.execute(
                     "INSERT OR REPLACE INTO disks_below_roots (sync_root_id, rel_path, is_mounted)
                      VALUES (?1, ?2, 1);",
-                    params![root.id, disk],
+                    params![root.id, *disk],
                 )?;
-                // What could not be done without the disk is worth another try now.
-                self.lock_conn().execute(
-                    "UPDATE skipped_paths SET try_again_at = ?3
-                     WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                    params![root.id, disk, format_utc(Utc::now())],
-                )?;
+                // Reset `skipped_paths` for the mount folder itself AND all tracked descendants
+                // below it so everything skipped while the disk was away retries promptly.
+                if let Some((norm, lower, upper)) = rel_path_prefix_bounds(disk) {
+                    tx.execute(
+                        "UPDATE skipped_paths SET try_again_at = ?5
+                         WHERE sync_root_id = ?1
+                           AND (rel_path = ?2 OR (rel_path >= ?3 AND rel_path < ?4));",
+                        params![root.id, norm, lower, upper, now_str],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE skipped_paths SET try_again_at = ?3
+                         WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                        params![root.id, *disk, now_str],
+                    )?;
+                }
+                tx.commit()?;
+            }
+            if !newly_mounted.is_empty() {
                 self.retry_blocked_changes_of(root.id)?;
             }
-            for (disk, _) in known.iter().filter(|(disk, _)| !mounted.contains(disk)) {
-                // A disk without synced files is of no interest once it is gone.
-                self.lock_conn().execute(
-                    "DELETE FROM disks_below_roots
-                     WHERE sync_root_id = ?1 AND rel_path = ?2 AND NOT EXISTS (
-                         SELECT 1 FROM tracked_items
-                         WHERE sync_root_id = ?1 AND rel_path > ?2 || '/' AND rel_path < ?2 || '0'
-                     );",
-                    params![root.id, disk],
-                )?;
-                self.lock_conn().execute(
-                    "UPDATE disks_below_roots SET is_mounted = 0
-                     WHERE sync_root_id = ?1 AND rel_path = ?2 AND is_mounted = 1;",
-                    params![root.id, disk],
-                )?;
+            let unmounted: Vec<&String> = known
+                .iter()
+                .filter(|(disk, _)| !mounted.contains(disk))
+                .map(|(disk, _)| disk)
+                .collect();
+            if !unmounted.is_empty() {
+                let mut conn = self.lock_conn();
+                let tx = conn.transaction()?;
+                for disk in unmounted {
+                    // A disk without synced files is of no interest once it is gone.
+                    tx.execute(
+                        "DELETE FROM disks_below_roots
+                         WHERE sync_root_id = ?1 AND rel_path = ?2 AND NOT EXISTS (
+                             SELECT 1 FROM tracked_items
+                             WHERE sync_root_id = ?1 AND rel_path > ?2 || '/' AND rel_path < ?2 || '0'
+                         );",
+                        params![root.id, disk],
+                    )?;
+                    tx.execute(
+                        "UPDATE disks_below_roots SET is_mounted = 0
+                         WHERE sync_root_id = ?1 AND rel_path = ?2 AND is_mounted = 1;",
+                        params![root.id, disk],
+                    )?;
+                }
+                tx.commit()?;
             }
         }
         Ok(())
@@ -101,25 +147,227 @@ impl StateStore {
         Ok(missing)
     }
 
-    /// Whether everything that belongs directly into `folder` can be seen there.
+    /// Whether the tracked files that belong below `folder` actually exist on disk there.
+    ///
+    /// Never returns vacuous `Ok(true)` when there are 0 tracked files (e.g. only empty subdir
+    /// stubs), never triggers `autofs` automounts, and runs all filesystem `stat` calls strictly
+    /// outside SQLite locks.
     fn is_content_there(&self, sync_root_id: i64, folder: &str) -> Result<bool, DbError> {
         let Some(root) = self.get_sync_root(sync_root_id)? else {
             return Ok(false);
         };
-        let root_dir = effective_sync_root_path(&root);
-        let conn = self.lock_read_conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT rel_path FROM tracked_items
-             WHERE sync_root_id = ?1 AND rel_path > ?2 || '/' AND rel_path < ?2 || '0'
-               AND instr(substr(rel_path, length(?2) + 2), '/') = 0;",
-        )?;
-        let mut rows = stmt.query(params![sync_root_id, folder])?;
-        while let Some(row) = rows.next()? {
-            let path = rel_path_to_local_path(root_dir, &row.get::<_, String>(0)?);
-            if std::fs::symlink_metadata(to_os_fs_path(&path)).is_err() {
-                return Ok(false);
-            }
+        let Some((_, lower, upper)) = rel_path_prefix_bounds(folder) else {
+            return Ok(false);
+        };
+        let root_dir = effective_sync_root_path(&root).to_path_buf();
+        let folder_disk_path = rel_path_to_local_path(&root_dir, folder);
+        if is_autofs_mount(&folder_disk_path) {
+            return Ok(false);
         }
-        Ok(true)
+
+        const PAGE_SIZE: i64 = 512;
+        let mut cursor: Option<String> = None;
+        let mut verified_any_file = false;
+        loop {
+            let page: Vec<String> = {
+                let conn = self.lock_read_conn();
+                if let Some(ref after) = cursor {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT rel_path FROM tracked_items
+                         WHERE sync_root_id = ?1
+                           AND rel_path > ?2
+                           AND rel_path < ?3
+                           AND item_type = 'file'
+                         ORDER BY rel_path ASC
+                         LIMIT ?4;",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![sync_root_id, after, &upper, PAGE_SIZE], |row| {
+                            row.get(0)
+                        })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                } else {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT rel_path FROM tracked_items
+                         WHERE sync_root_id = ?1
+                           AND rel_path >= ?2
+                           AND rel_path < ?3
+                           AND item_type = 'file'
+                         ORDER BY rel_path ASC
+                         LIMIT ?4;",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![sync_root_id, &lower, &upper, PAGE_SIZE], |row| {
+                            row.get(0)
+                        })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                }
+            };
+            if page.is_empty() {
+                break;
+            }
+            // Stat strictly outside `lock_read_conn()`.
+            for rel_path in &page {
+                let path = rel_path_to_local_path(&root_dir, rel_path);
+                let ok = std::fs::symlink_metadata(to_os_fs_path(&path))
+                    .is_ok_and(|m| m.file_type().is_file());
+                if !ok {
+                    return Ok(false);
+                }
+                verified_any_file = true;
+            }
+            if (page.len() as i64) < PAGE_SIZE {
+                break;
+            }
+            cursor = page.into_iter().last();
+        }
+        Ok(verified_any_file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::skipped_paths::SkipProblem;
+    use crate::db::{ItemType, NewSyncRoot, SyncMode, SyncState, TrackedItem};
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_is_content_there_never_returns_vacuous_true_for_empty_or_stub_subdirs() {
+        let tmp = TempDir::new().unwrap();
+        let root_dir = tmp.path().join("Root");
+        let mount_dir = root_dir.join("mnt");
+        std::fs::create_dir_all(mount_dir.join("sub")).unwrap();
+
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "1".to_string(),
+                name: "Root".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: root_dir.to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "m1".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        assert!(!store.is_content_there(root.id, "mnt").unwrap());
+
+        store
+            .upsert_tracked_item(&TrackedItem {
+                sync_root_id: root.id,
+                box_id: "fld-1".to_string(),
+                parent_box_id: Some("1".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "mnt/sub".to_string(),
+                name: "sub".to_string(),
+                remote_name: None,
+                etag: Some("1".to_string()),
+                sha1: None,
+                size: 0,
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: None,
+                updated_at: format_utc(Utc::now()),
+            })
+            .unwrap();
+        assert!(!store.is_content_there(root.id, "mnt").unwrap());
+
+        store
+            .upsert_tracked_item(&TrackedItem {
+                sync_root_id: root.id,
+                box_id: "file-1".to_string(),
+                parent_box_id: Some("fld-1".to_string()),
+                item_type: ItemType::File,
+                rel_path: "mnt/sub/data.txt".to_string(),
+                name: "data.txt".to_string(),
+                remote_name: None,
+                etag: Some("1".to_string()),
+                sha1: Some("a".repeat(40)),
+                size: 5,
+                remote_modified_at: None,
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: None,
+                updated_at: format_utc(Utc::now()),
+            })
+            .unwrap();
+        assert!(!store.is_content_there(root.id, "mnt").unwrap());
+
+        std::fs::write(mount_dir.join("sub/data.txt"), b"hello").unwrap();
+        assert!(store.is_content_there(root.id, "mnt").unwrap());
+    }
+
+    #[test]
+    fn test_note_mounted_disks_resets_skipped_paths_for_mount_and_descendants() {
+        let tmp = TempDir::new().unwrap();
+        let root_dir = tmp.path().join("Root");
+        let mount_dir = root_dir.join("disk");
+        std::fs::create_dir_all(&mount_dir).unwrap();
+
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "1".to_string(),
+                name: "Root".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: root_dir.to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "m1".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        let now = Utc::now();
+        store
+            .note_skipped_path(root.id, "disk", SkipProblem::DiskFault, "eio", now)
+            .unwrap();
+        store
+            .note_skipped_path(
+                root.id,
+                "disk/nested/a.bin",
+                SkipProblem::DiskFault,
+                "eio",
+                now,
+            )
+            .unwrap();
+        store
+            .note_skipped_path(
+                root.id,
+                "disk_other/b.bin",
+                SkipProblem::DiskFault,
+                "eio",
+                now,
+            )
+            .unwrap();
+
+        let mounts = MountTable::from_mount_points([mount_dir]);
+        store.note_mounted_disks(&mounts).unwrap();
+        let due: Vec<String> = store
+            .take_skipped_paths_to_retry(Utc::now() + chrono::Duration::seconds(1))
+            .unwrap()
+            .into_iter()
+            .find(|(id, _)| *id == root.id)
+            .map(|(_, paths)| paths)
+            .unwrap_or_default();
+        assert!(due.contains(&"disk".to_string()), "got {due:?}");
+        assert!(
+            due.contains(&"disk/nested/a.bin".to_string()),
+            "got {due:?}"
+        );
+        assert!(
+            !due.contains(&"disk_other/b.bin".to_string()),
+            "sibling prefix must not be reset: {due:?}"
+        );
     }
 }

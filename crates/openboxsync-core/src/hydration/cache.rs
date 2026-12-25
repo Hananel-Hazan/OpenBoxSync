@@ -53,7 +53,7 @@ impl HydrationCacheManager {
         };
         for b_idx in first_block..=last_block {
             key.block_idx = b_idx;
-            if !pool.blocks.contains_key(&key) {
+            if pool.resolve_block0_hit_key(&key).is_none() {
                 return false;
             }
         }
@@ -158,10 +158,13 @@ impl HydrationCacheManager {
         let mut removed_paths = Vec::new();
         {
             let mut pool = self.lock_pool();
+            let keep_tag = keep_etag.map(|e| sanitize_etag_tag(Some(e)));
+            pool.observed_etags.retain(|(fid, _), obs_tag| {
+                fid != box_file_id || keep_tag.as_deref() == Some(obs_tag.as_str())
+            });
             if pool.blocks.is_empty() || !pool.file_clean_bytes.contains_key(box_file_id) {
                 return 0;
             }
-            let keep_tag = keep_etag.map(|e| sanitize_etag_tag(Some(e)));
             let matching_keys: Vec<BlockKey> = pool
                 .blocks
                 .iter()
@@ -464,12 +467,15 @@ impl HydrationCacheManager {
     fn rescue_edit(&self, path: &Path, name: Option<&str>) -> Result<PathBuf, HydrationError> {
         let dir = self.app_paths.recovered_edits_dir();
         fs::create_dir_all(&dir)?;
-        let saved = fs::metadata(path)?.modified()?;
-        let saved = chrono::DateTime::<chrono::Local>::from(saved).format("%Y-%m-%d %H-%M-%S");
+        let saved = fs::metadata(path)?
+            .modified()
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let saved = chrono::DateTime::<chrono::Local>::from(saved)
+            .format("%Y-%m-%d %H-%M-%S")
+            .to_string();
         let id = path.file_stem().unwrap_or_default().to_string_lossy();
         let id: String = id.chars().rev().take(6).collect();
-        let name = name.unwrap_or_default();
-        let to = dir.join(format!("saved {saved} ({id}) {name}").trim_end());
+        let to = pick_rescued_edit_path(&dir, &saved, &id, name);
         tracing::warn!(to = %to.display(), "kept an edit of an online-only file");
         move_file_durable(path, &to, false)?;
         Ok(to)
@@ -478,35 +484,58 @@ impl HydrationCacheManager {
     /// Scratch files are left over from programs that did not finish saving, or were renamed to a
     /// name that is never synced.
     fn clear_scratch_files(&self, scr_dir: &Path) -> Result<(), HydrationError> {
-        for entry in fs::read_dir(scr_dir)? {
-            let path = entry?.path();
+        let mut failed_rescue_paths: HashSet<PathBuf> = HashSet::new();
+        for entry_res in fs::read_dir(scr_dir)? {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let path = entry.path();
             let note = scratch_origin_note(&path);
             if note == path {
                 continue;
             }
-            let Ok(rel_path) = fs::read_to_string(note) else {
+            let Ok(rel_path) = fs::read_to_string(&note) else {
                 continue;
             };
             if !fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
                 continue;
             }
-            let to = self.rescue_edit(&path, Some(rel_leaf_name(&rel_path)))?;
-            let _ = self.store.log_activity(&NewActivityEntry {
-                level: ActivityLevel::Warn,
-                category: "edit_recovered".to_string(),
-                sync_root_id: None,
-                box_id: None,
-                message: format!(
-                    "'{rel_path}' was being replaced or had a name that is not synced when \
-                     OpenBoxSync ended. Its content is in {}",
-                    to.display()
-                ),
-                rel_path: Some(rel_path),
-                details_json: None,
-            });
+            match self.rescue_edit(&path, Some(rel_leaf_name(&rel_path))) {
+                Ok(to) => {
+                    let _ = self.store.log_activity(&NewActivityEntry {
+                        level: ActivityLevel::Warn,
+                        category: "edit_recovered".to_string(),
+                        sync_root_id: None,
+                        box_id: None,
+                        message: format!(
+                            "'{rel_path}' was being replaced or had a name that is not synced when \
+                             OpenBoxSync ended. Its content is in {}",
+                            to.display()
+                        ),
+                        rel_path: Some(rel_path),
+                        details_json: None,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        rel_path = %rel_path,
+                        error = %err,
+                        "failed to rescue leftover scratch edit on startup; keeping scratch file in place for next attempt"
+                    );
+                    failed_rescue_paths.insert(normalize_lex(&path));
+                    failed_rescue_paths.insert(normalize_lex(&note));
+                }
+            }
         }
-        for entry in fs::read_dir(scr_dir)? {
-            let path = entry?.path();
+        for entry_res in fs::read_dir(scr_dir)? {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let path = entry.path();
+            if failed_rescue_paths.contains(&normalize_lex(&path)) {
+                continue;
+            }
             if path.is_file() {
                 let _ = fs::remove_file(&path);
             }
@@ -616,19 +645,28 @@ impl HydrationCacheManager {
         }
 
         // A file still open for writing when the program was killed never recorded its final size
-        // and time. Its contents are on disk, so bring the record up to date and queue the upload.
+        // and time. Its contents are on disk, so bring the record up to date and queue the upload,
+        // preserving `Rejected`/`Conflict` states so startup never causes infinite re-upload loops.
         let mut locked_staging: HashSet<PathBuf> = HashSet::new();
         for row in self.store.list_all_dirty_staging_files()? {
             let path = Path::new(&row.staging_path);
             if let Ok(meta) = fs::metadata(path) {
                 let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(row.local_mtime_ns);
                 if meta.len() as i64 != row.size || mtime_ns != row.local_mtime_ns {
+                    let preserved_state = if matches!(
+                        row.dirty_state,
+                        DirtyStagingState::Rejected | DirtyStagingState::Conflict
+                    ) {
+                        row.dirty_state
+                    } else {
+                        DirtyStagingState::PendingUpload
+                    };
                     self.store.update_dirty_staging_metadata(
                         row.id,
                         meta.len(),
                         mtime_ns,
                         format_mtime_ns_rfc3339(mtime_ns).as_deref(),
-                        DirtyStagingState::PendingUpload,
+                        preserved_state,
                     )?;
                 }
             } else {
@@ -644,25 +682,38 @@ impl HydrationCacheManager {
         // Usually such a file is on Box already. After the loss of the records nobody can tell.
         let must_rescue = !self.store.is_initialized()?
             || self.store.get_meta(META_RESCUE_UNKNOWN_EDITS)?.is_some();
+        let mut had_rescue_error = false;
         let stg_dir = staging_subdir(&settings.cache_dir);
         if stg_dir.is_dir() {
-            for entry in fs::read_dir(&stg_dir)? {
-                let entry = entry?;
+            for entry_res in fs::read_dir(&stg_dir)? {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
                 let path = entry.path();
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
                 if name_str.contains(".tmp.") || name_str.ends_with(".dl.stg") {
                     let _ = fs::remove_file(&path);
                 } else if path.is_file() && !locked_staging.contains(&normalize_lex(&path)) {
-                    if must_rescue && entry.metadata()?.len() > 0 {
-                        self.rescue_edit(&path, None)?;
+                    let file_len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    if must_rescue && file_len > 0 {
+                        if let Err(err) = self.rescue_edit(&path, None) {
+                            had_rescue_error = true;
+                            tracing::warn!(
+                                path = %path.display(),
+                                error = %err,
+                                "failed to rescue orphaned staging file on startup; keeping file in place for next attempt"
+                            );
+                        }
                     } else {
                         let _ = fs::remove_file(&path);
                     }
                 }
             }
         }
-        self.store.delete_meta(META_RESCUE_UNKNOWN_EDITS)?;
+        if !had_rescue_error {
+            self.store.delete_meta(META_RESCUE_UNKNOWN_EDITS)?;
+        }
 
         let pinned_rows = self.store.list_all_pinned_items()?;
         let mut valid_pinned: HashSet<PathBuf> = HashSet::new();
@@ -1179,6 +1230,15 @@ pub(super) fn move_file_with_fallback(
             let tmp_dst = dst.with_extension(format!("tmp.{}", Uuid::new_v4()));
             let copy_res = (|| -> io::Result<()> {
                 fs::copy(src, &tmp_dst)?;
+                // `fs::copy` preserves read-only permissions from `src`; ensure `tmp_dst` is
+                // writable so setting mtime / `sync_all` succeeds on read-only rescued edits.
+                if let Ok(mut perms) = fs::metadata(&tmp_dst).map(|m| m.permissions()) {
+                    if perms.readonly() {
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perms.set_readonly(false);
+                        let _ = fs::set_permissions(&tmp_dst, perms);
+                    }
+                }
                 let f = OpenOptions::new().write(true).open(&tmp_dst)?;
                 if let Ok(mtime) = src_meta.modified() {
                     let _ = f.set_modified(mtime);
@@ -1199,7 +1259,20 @@ pub(super) fn move_file_with_fallback(
                 let _ = fs::remove_file(&tmp_dst);
                 return copy_res;
             }
-            fs::remove_file(src)?;
+            if let Err(rm_err) = fs::remove_file(src) {
+                if rm_err.kind() == io::ErrorKind::PermissionDenied {
+                    if let Ok(mut perms) = fs::metadata(src).map(|m| m.permissions()) {
+                        if perms.readonly() {
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            perms.set_readonly(false);
+                            let _ = fs::set_permissions(src, perms);
+                        }
+                    }
+                    fs::remove_file(src)?;
+                } else {
+                    return Err(rm_err);
+                }
+            }
             Ok(())
         }
         Err(err) => Err(err),
@@ -1235,10 +1308,98 @@ pub(super) fn duplicate_file_durable(src: &Path, dst: &Path, strict_perms: bool)
     Ok(())
 }
 
+fn sync_source_file_for_move(src: &Path) -> io::Result<()> {
+    match OpenOptions::new().write(true).open(src) {
+        Ok(f) => f.sync_all(),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            let f = fs::File::open(src)?;
+            match f.sync_all() {
+                Ok(()) => Ok(()),
+                Err(sync_err) if sync_err.kind() == io::ErrorKind::PermissionDenied => {
+                    let mut perms = fs::metadata(src)?.permissions();
+                    if perms.readonly() {
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perms.set_readonly(false);
+                        let _ = fs::set_permissions(src, perms);
+                        if let Ok(wf) = OpenOptions::new().write(true).open(src) {
+                            return wf.sync_all();
+                        }
+                    }
+                    Err(sync_err)
+                }
+                Err(sync_err) => Err(sync_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
+}
+
+fn pick_rescued_edit_path(dir: &Path, saved: &str, id: &str, name: Option<&str>) -> PathBuf {
+    // Keep total filename <= 200 bytes so even cross-device `.tmp.<uuid>` staging fits inside
+    // 255-byte `NAME_MAX` on ext4/tmpfs/xfs.
+    const MAX_FILENAME_BYTES: usize = 200;
+    let prefix = format!("saved {saved} ({id})");
+    let raw_name = name
+        .unwrap_or_default()
+        .trim()
+        .replace(['/', '\\', '\0'], "_");
+    let (stem, ext) = if raw_name.is_empty() {
+        ("", "")
+    } else if let Some((s, e)) = raw_name.rsplit_once('.') {
+        if !s.is_empty() && !e.is_empty() && e.len() <= 16 {
+            (s, &raw_name[s.len()..])
+        } else {
+            (raw_name.as_str(), "")
+        }
+    } else {
+        (raw_name.as_str(), "")
+    };
+
+    for attempt in 0usize..1000 {
+        let disambig = if attempt == 0 {
+            String::new()
+        } else {
+            format!(" ({attempt})")
+        };
+        let candidate = if stem.is_empty() && ext.is_empty() {
+            format!("{prefix}{disambig}")
+        } else {
+            let overhead = prefix.len() + 1 + disambig.len() + ext.len();
+            let avail_stem = MAX_FILENAME_BYTES.saturating_sub(overhead);
+            let kept_stem = truncate_utf8_bytes(stem, avail_stem).trim_end();
+            if kept_stem.is_empty() && ext.is_empty() {
+                format!("{prefix}{disambig}")
+            } else {
+                format!("{prefix} {kept_stem}{disambig}{ext}")
+            }
+        };
+        let path = dir.join(&candidate);
+        if !path.exists() {
+            return path;
+        }
+    }
+    dir.join(format!("{prefix} ({})", Uuid::new_v4()))
+}
+
 /// Moves a file holding unsent user edits: when this returns, its contents and its new name survive
 /// a power cut, so the database may start pointing at `dst`.
 pub(super) fn move_file_durable(src: &Path, dst: &Path, strict_perms: bool) -> io::Result<()> {
-    OpenOptions::new().write(true).open(src)?.sync_all()?;
+    sync_source_file_for_move(src)?;
     move_file_with_fallback(src, dst, strict_perms)?;
     if let Some(parent) = dst.parent() {
         sync_dir(parent);

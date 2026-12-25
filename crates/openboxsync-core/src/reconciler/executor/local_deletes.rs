@@ -103,6 +103,9 @@ pub(super) fn settle_folders_deleted_on_box(
             SyncAction::ResolveSmallConflict {
                 box_id, rel_path, ..
             }
+            | SyncAction::SettleOwnUpload {
+                box_id, rel_path, ..
+            }
             | SyncAction::FlagLargeConflict {
                 box_id, rel_path, ..
             } => {
@@ -377,11 +380,23 @@ impl SyncEngine {
             else {
                 continue;
             };
-            // It goes together with the last of its files.
+            // It goes together with the last of its files, so record the parent folder as blocked
+            // too rather than silently skipping it (otherwise the folder is orphaned after the
+            // child deletion later succeeds).
             if undeletable
                 .iter()
                 .any(|path| is_strict_descendant_of(path, &rel_path))
             {
+                if !box_id.is_empty() {
+                    self.set_deletion_aside(
+                        ctx,
+                        box_id,
+                        &rel_path,
+                        item_type,
+                        "a file inside this folder could not be removed yet".to_string(),
+                    )?;
+                }
+                undeletable.push(rel_path);
                 continue;
             }
             if total_local_deletes > 1 {

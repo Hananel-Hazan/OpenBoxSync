@@ -30,18 +30,24 @@ impl OwnRecordsWatch {
             .is_none_or(|at| at <= now || at > now + CHECK_EVERY)
     }
 
-    /// `config`: the mail settings, `None` when they could not be read.
+    /// `config`: `Ok(Some(cfg))` when loaded, `Ok(None)` when absent/disabled (dropping any cached
+    /// credentials), or `Err(())` when reading failed with an I/O error (retaining cached settings
+    /// so alerts still send while the state disk is failing).
     pub async fn check(
         &mut self,
         store: &StateStore,
-        config: Option<AlertEmailConfig>,
+        config: Result<Option<AlertEmailConfig>, ()>,
         host: &str,
         system_mode: bool,
         transport: Option<Arc<dyn AlertEmailTransport>>,
         now: DateTime<Utc>,
     ) -> Result<AlertDispatchOutcome, AlertDeliveryError> {
         self.next_check = Some(now + CHECK_EVERY);
-        self.config = config.or(self.config.take());
+        match config {
+            Ok(Some(cfg)) => self.config = Some(cfg),
+            Ok(None) => self.config = None,
+            Err(()) => {}
+        }
         let Some(config) = self.config.as_ref().filter(|c| c.is_verified_and_active()) else {
             return Ok(AlertDispatchOutcome::NothingDue);
         };
@@ -64,8 +70,12 @@ impl OwnRecordsWatch {
                 .await;
         if failure.is_some() {
             self.next_check = Some(now + CHECK_AGAIN_AFTER);
-        } else {
+        } else if outcome.is_ok() {
+            // Only drop the in-memory standby DB once the All-Clear email has actually been sent
+            // (or nothing remained due); if SMTP failed transiently, retain it and retry soon.
             self.standby = None;
+        } else {
+            self.next_check = Some(now + CHECK_AGAIN_AFTER);
         }
         outcome
     }
@@ -85,19 +95,23 @@ fn records_alarm(key: String, err: &DbError) -> AlertIncidentUpdate {
 }
 
 /// Where the health check, which starts anew each time, notes its mails while the usual place
-/// cannot be written: in memory, kept until the next reboot.
-pub(super) fn standby_records_path() -> Option<PathBuf> {
+/// cannot be written: in memory, kept until the next reboot. Scoped by a SHA-256 hash of
+/// `state_root` so multiple profiles/homes never collide on one `/dev/shm` database.
+pub(super) fn standby_records_path(state_root: &Path) -> Option<PathBuf> {
+    let norm = crate::startup::normalize_lexical_path(state_root);
+    let digest = ring::digest::digest(&ring::digest::SHA256, norm.to_string_lossy().as_bytes());
+    let suffix = hex::encode(&digest.as_ref()[..8]);
     #[cfg(target_os = "linux")]
     {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
         let uid = unsafe { libc::geteuid() };
         Some(PathBuf::from(format!(
-            "/dev/shm/openboxsync-{uid}/watchdog.db"
+            "/dev/shm/openboxsync-{uid}/watchdog-{suffix}.db"
         )))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Some(std::env::temp_dir().join("openboxsync-watchdog/watchdog.db"))
+        Some(std::env::temp_dir().join(format!("openboxsync-watchdog/watchdog-{suffix}.db")))
     }
 }
 

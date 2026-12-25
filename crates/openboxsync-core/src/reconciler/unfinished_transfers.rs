@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::db::{TransferDirection, UnconfirmedTransfer};
-use crate::platform::file_identity_for_path;
+use crate::platform::{file_identity_for_path, to_os_fs_path};
 use crate::transfers::boxpart_path_for;
 
 /// Box may finish a request after the program is gone, so "not done yet" is not final for this long.
@@ -227,27 +227,34 @@ pub(super) fn file_name_of(rel_path: &str) -> &str {
 /// Whether the downloaded file reached its place, even if the user has changed it or renamed it
 /// within its folder since.
 fn is_download_in_place(target: &Path, download: &UnconfirmedTransfer, trust_inodes: bool) -> bool {
+    let target_os = to_os_fs_path(target);
     if !trust_inodes {
-        let same_metadata = fs::symlink_metadata(target).is_ok_and(|meta| {
+        let same_metadata = fs::symlink_metadata(&target_os).is_ok_and(|meta| {
             meta.is_file()
                 && meta.len() == download.size
                 && metadata_mtime_ns(&meta) == download.local_mtime_ns
         });
         return same_metadata
-            && compute_sha1_hex_sync(target)
+            && compute_sha1_hex_sync(&target_os)
                 .is_ok_and(|sha1| sha1.eq_ignore_ascii_case(&download.sha1));
     }
     let Some(expected_ino) = download.local_ino else {
         return false;
     };
     let is_downloaded_file = |path: &Path| {
-        file_identity_for_path(path, None).is_some_and(|identity| identity.ino == expected_ino)
+        let os_path = to_os_fs_path(path);
+        file_identity_for_path(&os_path, None).is_some_and(|identity| {
+            identity.ino == expected_ino && download.local_dev.is_none_or(|dev| identity.dev == dev)
+        })
     };
-    if is_downloaded_file(target) {
+    if is_downloaded_file(&target_os) {
         return true;
     }
     let still_waiting = boxpart_path_for(target);
-    let Some(entries) = target.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+    let Some(entries) = target
+        .parent()
+        .and_then(|dir| fs::read_dir(to_os_fs_path(dir)).ok())
+    else {
         return false;
     };
     entries

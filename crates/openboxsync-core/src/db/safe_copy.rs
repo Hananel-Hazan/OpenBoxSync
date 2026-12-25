@@ -2,16 +2,20 @@
 //! power cut or a failing disk has damaged them. A copy that is some hours old is as good as records
 //! that a crash has left behind: everything is compared with Box in full afterwards.
 
-use super::{format_utc, DbError, StateStore};
-use crate::platform::{free_bytes, sync_dir};
+use super::{format_utc, ActivityLevel, DbError, NewActivityEntry, StateStore};
+use crate::alerts::{AlertIncidentKind, AlertIncidentUpdate};
+use crate::platform::{free_bytes, rename_with_lock_retry, sync_dir, to_os_fs_path};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const COPY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+/// Consecutive safe-copy failures before opening a persistent alert incident.
+pub const SAFE_COPY_ALERT_FAILURE_THRESHOLD: u32 = 2;
 
 /// Set while files of online-only folders may have edits that the records know nothing about.
 pub const META_RESCUE_UNKNOWN_EDITS: &str = "rescue_unknown_edits";
@@ -19,6 +23,7 @@ pub const META_RESCUE_UNKNOWN_EDITS: &str = "rescue_unknown_edits";
 pub const META_RECORDS_RESTORED: &str = "records_restored_from";
 /// The folders and rules at the time of the last copy.
 const META_COPIED_SETUP: &str = "safe_copy_setup";
+const META_SAFE_COPY_FAILURES: &str = "safe_copy_consecutive_failures";
 const RECORDS_ARE_OLDER: &str = "records_are_older:";
 
 /// Set for a folder until its restored records have been compared with the disk.
@@ -99,10 +104,35 @@ impl StateStore {
         let conn = self.lock_read_conn();
         Ok(conn.query_row(
             "SELECT COALESCE(group_concat(line, char(10)), '') FROM (
-                 SELECT concat_ws('|', id, box_folder_id, sync_mode, local_path,
-                                  local_override_path, enabled) AS line FROM sync_roots
+                 SELECT 'r|' || concat_ws('|', id, box_folder_id, sync_mode, local_path,
+                                          local_override_path, enabled) AS line FROM sync_roots
                  UNION ALL
-                 SELECT concat_ws('|', sync_root_id, rule_type, pattern) FROM exclusion_rules
+                 SELECT 'e|' || concat_ws('|', sync_root_id, rule_type, pattern) FROM exclusion_rules
+                 UNION ALL
+                 SELECT 'g|' || concat_ws('|', pattern, enabled) FROM global_ignore_rules
+                 UNION ALL
+                 SELECT 'p|' || concat_ws('|', preset_id, enabled) FROM global_ignore_presets
+                 UNION ALL
+                 SELECT 'm|' || concat_ws('|', key, value) FROM meta
+                 WHERE key LIKE 'backup_delete_policy:%'
+                    OR key LIKE 'oversized_file_policy:%'
+                    OR key LIKE 'incompatible_name_policy:%'
+                    OR key LIKE 'backup_priority:%'
+                    OR key LIKE 'backup_sla_hours:%'
+                    OR key LIKE 'hydration_%'
+                    OR key LIKE 'bandwidth_%'
+                    OR key LIKE 'pacing_%'
+                    OR key LIKE 'notification_%'
+                    OR key LIKE 'ignore_%'
+                    OR key LIKE 'low_freq_%'
+                    OR key IN (
+                        'autostart_enabled',
+                        'default_shared_link_access',
+                        'pin_tray_icon',
+                        'max_upload_kbps',
+                        'max_download_kbps',
+                        'transfer_pacing_policy_json'
+                    )
                  ORDER BY 1
              );",
             [],
@@ -119,19 +149,36 @@ impl StateStore {
             return Ok(false);
         }
         let dir = db_path.parent().unwrap_or(Path::new("."));
-        let size = fs::metadata(db_path)?.len();
-        if free_bytes(dir).is_some_and(|free| free < size * 2) {
+        let db_size = fs::metadata(to_os_fs_path(db_path))?.len();
+        let wal_size = fs::metadata(to_os_fs_path(&beside(db_path, "-wal")))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let total_size = db_size.saturating_add(wal_size);
+        if free_bytes(dir).is_some_and(|free| free < total_size.saturating_mul(2)) {
             return Err(io::Error::from(io::ErrorKind::StorageFull).into());
         }
         let setup = self.setup()?;
-        let unfinished = beside(db_path, ".copy.part");
-        let _ = fs::remove_file(&unfinished);
+        // Stage `.copy.part` inside a private `0700` directory so even in `--system` mode
+        // (`/var/lib/openboxsync` `0755`), `VACUUM INTO` never exposes a world-readable window.
+        let stage_dir = beside(db_path, &format!(".copy.stage.{}", std::process::id()));
+        let _ = fs::remove_dir_all(to_os_fs_path(&stage_dir));
+        create_private_dir(&stage_dir)?;
+        struct StageDirGuard(PathBuf);
+        impl Drop for StageDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(to_os_fs_path(&self.0));
+            }
+        }
+        let _stage_guard = StageDirGuard(stage_dir.clone());
+        let unfinished = stage_dir.join("state.sqlite.copy.part");
+
         let made = (|| {
             // Its own connection: the others stay free for the running program.
             let conn = Connection::open_with_flags(
                 db_path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
+            conn.busy_timeout(BUSY_TIMEOUT)?;
             // Damaged records must not take the place of a good copy.
             check(&conn)?;
             conn.execute("VACUUM INTO ?1;", [unfinished.to_string_lossy()])?;
@@ -145,17 +192,119 @@ impl StateStore {
             Ok(true)
         })();
         if made.is_err() {
-            let _ = fs::remove_file(&unfinished);
+            let _ = fs::remove_file(to_os_fs_path(&unfinished));
         }
         made
     }
+
+    /// Tracks repeated daily safe-copy failures so persistent disk/permission problems surface
+    /// in alerts and activity history instead of being silently swallowed in logs.
+    pub fn record_safe_copy_outcome(
+        &self,
+        outcome: Result<bool, &str>,
+        now: DateTime<Utc>,
+    ) -> Result<u32, DbError> {
+        let key = AlertIncidentKind::SafeCopyFailed.global_key();
+        match outcome {
+            Ok(_) => {
+                if self.get_meta(META_SAFE_COPY_FAILURES)?.is_some() {
+                    let _ = self.delete_meta(META_SAFE_COPY_FAILURES);
+                }
+                let _ = self.resolve_alert_incident(&key, now);
+                Ok(0)
+            }
+            Err(problem) => {
+                let prev = self
+                    .get_meta(META_SAFE_COPY_FAILURES)?
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                let count = prev.saturating_add(1);
+                let _ = self.set_meta(META_SAFE_COPY_FAILURES, &count.to_string());
+                if count >= SAFE_COPY_ALERT_FAILURE_THRESHOLD {
+                    let update = AlertIncidentUpdate::new(
+                        key,
+                        AlertIncidentKind::SafeCopyFailed,
+                        None,
+                        format!(
+                            "Could not back up local OpenBoxSync records ({count} consecutive failures)"
+                        ),
+                        format!(
+                            "Check free disk space and permissions in the state directory. Last error: {problem}"
+                        ),
+                    );
+                    let _ = self.upsert_open_alert_incident(&update, now);
+                    let _ = self.log_activity(&NewActivityEntry {
+                        level: ActivityLevel::Warn,
+                        category: "safe_copy_failed".to_string(),
+                        sync_root_id: None,
+                        box_id: None,
+                        rel_path: None,
+                        message: format!(
+                            "Daily safety backup of local records failed ({count} times in a row): {problem}"
+                        ),
+                        details_json: None,
+                    });
+                }
+                Ok(count)
+            }
+        }
+    }
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    let os_path = to_os_fs_path(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(&os_path)?;
+        fs::set_permissions(&os_path, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&os_path)?;
+    }
+    Ok(())
+}
+
+fn copy_file_private_0600(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut reader = File::open(to_os_fs_path(src))?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut writer = opts.open(to_os_fs_path(dst))?;
+    io::copy(&mut reader, &mut writer)?;
+    writer.sync_all()?;
+    Ok(())
 }
 
 fn put_in_place(from: &Path, to: &Path) -> Result<(), DbError> {
-    File::options().write(true).open(from)?.sync_all()?;
-    fs::rename(from, to)?;
+    File::options()
+        .write(true)
+        .open(to_os_fs_path(from))?
+        .sync_all()?;
+    rename_with_lock_retry(from, to)?;
     sync_dir(to.parent().unwrap_or(Path::new(".")));
     Ok(())
+}
+
+/// True only when the SQLite file itself proved structurally corrupt (as opposed to transient
+/// I/O errors while copying or preparing `.restored`).
+fn is_copy_corrupt(err: &DbError) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    match err {
+        DbError::Sqlite(e) => matches!(
+            e.sqlite_error().map(|se| se.code),
+            Some(DatabaseCorrupt | NotADatabase)
+        ),
+        DbError::IntegrityFailed(_) => true,
+        _ => false,
+    }
 }
 
 /// A power cut can leave an empty file, or a valid one without anything that was still in its write
@@ -189,56 +338,190 @@ pub(super) fn refuse_blank_records(conn: &Connection, db_path: &Path) -> Result<
 /// them open. Returns the time of the copy, or `None` if there is no usable one.
 pub fn restore_safe_copy(db_path: &Path) -> Result<Option<DateTime<Utc>>, DbError> {
     let copy = copy_path(db_path);
-    let Ok(made) = fs::metadata(&copy).and_then(|m| m.modified()) else {
+    let Ok(made) = fs::metadata(to_os_fs_path(&copy)).and_then(|m| m.modified()) else {
         return Ok(None);
     };
     let made = DateTime::<Utc>::from(made);
     let prepared = beside(db_path, ".restored");
-    // `fs::copy` keeps the permissions.
-    fs::copy(&copy, &prepared)?;
+    // Remove stale staging files and sidecars left by an interrupted earlier restore attempt.
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let _ = fs::remove_file(to_os_fs_path(&beside(&prepared, suffix)));
+    }
+    copy_file_private_0600(&copy, &prepared)?;
     if let Err(err) = prepare(&prepared, made) {
-        let _ = fs::remove_file(&prepared);
-        if !err.is_damage() {
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let _ = fs::remove_file(to_os_fs_path(&beside(&prepared, suffix)));
+        }
+        if !is_copy_corrupt(&err) {
+            // Transient I/O error on `.restored`: never destroy the `.copy` backup!
             return Err(err);
         }
         // As long as it is there, empty records count as lost and nobody could set up again.
-        fs::rename(&copy, beside(&copy, ".damaged"))?;
+        rename_with_lock_retry(&copy, &beside(&copy, ".damaged"))?;
         return Ok(None);
     }
-    // Until the last step the damaged records are found again, so a crash here changes nothing.
+    // Preserve damaged originals beside the DB WITHOUT stripping live `-wal`/`-shm` before
+    // `put_in_place` succeeds, so a failed replacement leaves the original DB untouched.
+    // Because `prepare()` sets `PRAGMA journal_mode = DELETE`, SQLite will ignore any stale
+    // `-wal` on the replaced file even if power is cut before `-wal`/`-shm` are removed below.
     let damaged = beside(db_path, ".damaged");
-    let _ = fs::remove_file(&damaged);
-    let _ = fs::hard_link(db_path, &damaged);
-    for log in ["-wal", "-shm"] {
-        let from = beside(db_path, log);
-        if from.exists() {
-            fs::rename(&from, beside(&damaged, log))?;
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(to_os_fs_path(&beside(&damaged, suffix)));
+        let src = beside(db_path, suffix);
+        if fs::symlink_metadata(to_os_fs_path(&src)).is_ok() {
+            let dst = beside(&damaged, suffix);
+            if fs::hard_link(to_os_fs_path(&src), to_os_fs_path(&dst)).is_err() {
+                let _ = copy_file_private_0600(&src, &dst);
+            }
         }
     }
     put_in_place(&prepared, db_path)?;
+    for log in ["-wal", "-shm"] {
+        let stale = beside(db_path, log);
+        if fs::symlink_metadata(to_os_fs_path(&stale)).is_ok() {
+            let _ = fs::remove_file(to_os_fs_path(&stale));
+        }
+    }
+    sync_dir(db_path.parent().unwrap_or(Path::new(".")));
     Ok(Some(made))
 }
 
 fn prepare(path: &Path, made: DateTime<Utc>) -> Result<(), DbError> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     // Everything has to be in this one file before it is moved.
     conn.query_row("PRAGMA journal_mode = DELETE;", [], |_| Ok(()))?;
     check(&conn)?;
-    conn.execute("UPDATE sync_roots SET last_full_scan_at = NULL;", [])?;
-    conn.execute(
+    let tx = conn.transaction()?;
+    let now = format_utc(Utc::now());
+    tx.execute("UPDATE sync_roots SET last_full_scan_at = NULL;", [])?;
+    tx.execute(
         "INSERT OR REPLACE INTO meta (key, value, updated_at)
          SELECT ?1 || id, '1', ?2 FROM sync_roots WHERE sync_mode <> 'online_only';",
-        [RECORDS_ARE_OLDER, &format_utc(Utc::now())],
+        [RECORDS_ARE_OLDER, &now],
     )?;
     for (key, value) in [
         (META_RESCUE_UNKNOWN_EDITS, "1".to_string()),
         (META_RECORDS_RESTORED, format_utc(made)),
     ] {
-        conn.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO meta (key, value, updated_at) VALUES (?1, ?2, ?3);",
-            [key, &value, &format_utc(Utc::now())],
+            [key, &value, &now],
         )?;
     }
+    tx.commit()?;
     conn.close().map_err(|(_, err)| err)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{NewSyncRoot, SyncMode};
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_safe_copy_setup_tracks_ignore_rules_and_failure_alert_threshold() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.sqlite");
+        let store = StateStore::open(&db_path).unwrap();
+        store.set_initialized(true).unwrap();
+        store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "100".to_string(),
+                name: "Docs".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: tmp.path().join("Docs").to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-1".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        let setup_before = store.setup().unwrap();
+        store.add_global_ignore_rule("*.scratch").unwrap();
+        let setup_after_ignore = store.setup().unwrap();
+        assert_ne!(
+            setup_before, setup_after_ignore,
+            "adding a global ignore rule must change setup fingerprint so safe copy refreshes"
+        );
+
+        store
+            .set_meta("backup_delete_policy:1", "keep_on_box")
+            .unwrap();
+        let setup_after_policy = store.setup().unwrap();
+        assert_ne!(
+            setup_after_ignore, setup_after_policy,
+            "changing policy meta key must change setup fingerprint"
+        );
+
+        // Consecutive safe-copy failure tracking: 1 failure -> 1, 2 failures -> 2 (alert threshold),
+        // success -> resets to 0.
+        let now = Utc::now();
+        assert_eq!(
+            store
+                .record_safe_copy_outcome(Err("disk full"), now)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .record_safe_copy_outcome(Err("disk full"), now)
+                .unwrap(),
+            2
+        );
+        assert_eq!(store.record_safe_copy_outcome(Ok(true), now).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_restore_safe_copy_cleans_stale_restored_wal_and_sets_private_perms() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.sqlite");
+        let store = StateStore::open(&db_path).unwrap();
+        store.set_initialized(true).unwrap();
+        store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "200".to_string(),
+                name: "Work".to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: tmp.path().join("Work").to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-2".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        assert!(store.make_safe_copy().unwrap());
+        drop(store);
+
+        let copy = beside(&db_path, ".copy");
+        assert!(copy.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "safe copy must be created 0o600");
+        }
+
+        // Plant a corrupt stale `.restored-wal` beside `.restored` before restoring:
+        // restore_safe_copy must sweep it first so SQLite never replays corrupt WAL into `.restored`.
+        let restored = beside(&db_path, ".restored");
+        fs::write(beside(&restored, "-wal"), b"garbage-stale-wal").unwrap();
+        fs::write(&db_path, b"corrupt-primary-db").unwrap();
+
+        let made = restore_safe_copy(&db_path).unwrap();
+        assert!(
+            made.is_some(),
+            "restore must succeed despite stale .restored-wal"
+        );
+        assert!(!beside(&restored, "-wal").exists());
+
+        let reopened = StateStore::open(&db_path).unwrap();
+        let roots = reopened.list_sync_roots().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].name, "Work");
+    }
 }

@@ -58,7 +58,7 @@ impl StateStore {
         reason: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, DbError> {
-        let is_known = {
+        let (changed, is_known) = {
             let conn = self.lock_conn();
             let known: Option<String> = conn
                 .prepare_cached(
@@ -66,31 +66,35 @@ impl StateStore {
                 )?
                 .query_row(params![sync_root_id, rel_path], |row| row.get(0))
                 .optional()?;
-            conn.prepare_cached(
-                "INSERT INTO skipped_paths
-                     (sync_root_id, rel_path, problem, reason, times_seen, last_seen_at,
-                      try_again_at)
-                 SELECT ?1, ?2, ?3, ?4, 1, ?5, ?6
-                 WHERE ?7 OR (SELECT COUNT(*) FROM skipped_paths WHERE sync_root_id = ?1) < ?8
-                 ON CONFLICT (sync_root_id, rel_path) DO UPDATE SET
-                     times_seen = 1 + CASE WHEN problem = excluded.problem THEN times_seen ELSE 0 END,
-                     problem = excluded.problem,
-                     reason = excluded.reason,
-                     last_seen_at = excluded.last_seen_at,
-                     try_again_at = excluded.try_again_at;",
-            )?
-            .execute(params![
-                sync_root_id,
-                rel_path,
-                problem.as_str(),
-                reason,
-                format_utc(now),
-                format_utc(now + problem.wait_before_retry()),
-                known.is_some(),
-                MAX_PER_FOLDER,
-            ])?;
-            known.as_deref() == Some(reason)
+            let changed = conn
+                .prepare_cached(
+                    "INSERT INTO skipped_paths
+                         (sync_root_id, rel_path, problem, reason, times_seen, last_seen_at,
+                          try_again_at)
+                     SELECT ?1, ?2, ?3, ?4, 1, ?5, ?6
+                     WHERE ?7 OR (SELECT COUNT(*) FROM skipped_paths WHERE sync_root_id = ?1) < ?8
+                     ON CONFLICT (sync_root_id, rel_path) DO UPDATE SET
+                         times_seen = 1 + CASE WHEN problem = excluded.problem THEN times_seen ELSE 0 END,
+                         problem = excluded.problem,
+                         reason = excluded.reason,
+                         last_seen_at = excluded.last_seen_at,
+                         try_again_at = excluded.try_again_at;",
+                )?
+                .execute(params![
+                    sync_root_id,
+                    rel_path,
+                    problem.as_str(),
+                    reason,
+                    format_utc(now),
+                    format_utc(now + problem.wait_before_retry()),
+                    known.is_some(),
+                    MAX_PER_FOLDER,
+                ])?;
+            (changed, known.as_deref() == Some(reason))
         };
+        if changed == 0 {
+            return Ok(false);
+        }
         self.update_skipped_paths_alerts(sync_root_id, now)?;
         Ok(!is_known)
     }
@@ -163,17 +167,28 @@ impl StateStore {
             }
         }
         if !by_folder.is_empty() {
-            let next = format_utc(now + SkipProblem::NotReadable.wait_before_retry());
-            let conn = self.lock_conn();
-            for (sync_root_id, rel_paths) in &by_folder {
-                for rel_path in rel_paths {
-                    conn.prepare_cached(
-                        "UPDATE skipped_paths SET try_again_at = ?3
-                         WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                    )?
-                    .execute(params![sync_root_id, rel_path, next])?;
+            let next_disk_fault = format_utc(now + SkipProblem::DiskFault.wait_before_retry());
+            let next_normal = format_utc(now + SkipProblem::NotReadable.wait_before_retry());
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction()?;
+            {
+                let mut upd = tx.prepare_cached(
+                    "UPDATE skipped_paths
+                     SET try_again_at = CASE WHEN problem = 'disk_fault' THEN ?3 ELSE ?4 END
+                     WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                )?;
+                for (sync_root_id, rel_paths) in &by_folder {
+                    for rel_path in rel_paths {
+                        upd.execute(params![
+                            sync_root_id,
+                            rel_path,
+                            &next_disk_fault,
+                            &next_normal
+                        ])?;
+                    }
                 }
             }
+            tx.commit()?;
         }
         Ok(by_folder.into_iter().collect())
     }
@@ -259,5 +274,296 @@ impl StateStore {
         let update = AlertIncidentUpdate::new(key, kind, Some(sync_root_id), title, details);
         self.upsert_open_alert_incident(&update, now)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{
+        DirtyStagingState, ItemType, NewDirtyStagingFile, NewPendingOperation, NewRejectedUpload,
+        NewSyncRoot, SyncMode, SyncState, TrackedItem, TransferDirection, UnconfirmedTransfer,
+        UploadOutcomeCommit, UploadRejectionReason, UpsertWrappedBackup,
+    };
+    use tempfile::TempDir;
+
+    fn make_root(store: &StateStore, box_id: &str, name: &str, enabled: bool) -> i64 {
+        store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: box_id.to_string(),
+                name: name.to_string(),
+                sync_mode: SyncMode::ActiveTwoWay,
+                local_path: format!("/tmp/{name}"),
+                local_override_path: None,
+                root_marker_uuid: format!("uuid-{box_id}"),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled,
+            })
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn test_skipped_paths_500_cap_and_disk_fault_24h_backoff() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let root_id = make_root(&store, "1", "Docs", true);
+        let now = Utc::now();
+
+        for i in 0..500 {
+            assert!(store
+                .note_skipped_path(
+                    root_id,
+                    &format!("f{i:04}.txt"),
+                    SkipProblem::NotReadable,
+                    "eacces",
+                    now,
+                )
+                .unwrap());
+        }
+        assert!(
+            !store
+                .note_skipped_path(
+                    root_id,
+                    "overflow.txt",
+                    SkipProblem::NotReadable,
+                    "eacces",
+                    now,
+                )
+                .unwrap(),
+            "501st skipped path must return false at 500-row cap"
+        );
+
+        let root2 = make_root(&store, "2", "Disk", true);
+        store
+            .note_skipped_path(root2, "bad.bin", SkipProblem::DiskFault, "eio", now)
+            .unwrap();
+        store
+            .note_skipped_path(root2, "perm.bin", SkipProblem::NotReadable, "eacces", now)
+            .unwrap();
+        let first_due = store
+            .take_skipped_paths_to_retry(now + Duration::hours(24))
+            .unwrap()
+            .into_iter()
+            .find(|(id, _)| *id == root2)
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        assert_eq!(first_due.len(), 2);
+        let later_due = store
+            .take_skipped_paths_to_retry(now + Duration::hours(26))
+            .unwrap()
+            .into_iter()
+            .find(|(id, _)| *id == root2)
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        assert_eq!(later_due, vec!["perm.bin".to_string()]);
+    }
+
+    #[test]
+    fn test_commit_upload_outcome_refusals_enabled_filter_and_clock_skew() {
+        let tmp = TempDir::new().unwrap();
+        let hash_dir = tmp.path().join("dir#hash");
+        std::fs::create_dir_all(&hash_dir).unwrap();
+        let db_path = hash_dir.join("state.sqlite");
+        let store = StateStore::open(&db_path).unwrap();
+        let root_en = make_root(&store, "10", "EnabledRoot", true);
+        let root_dis = make_root(&store, "20", "DisabledRoot", false);
+
+        let old_item = TrackedItem {
+            sync_root_id: root_en,
+            box_id: "old-box-1".to_string(),
+            parent_box_id: Some("10".to_string()),
+            item_type: ItemType::File,
+            rel_path: "a.pdf".to_string(),
+            name: "a.pdf".to_string(),
+            remote_name: None,
+            etag: Some("0".to_string()),
+            sha1: None,
+            size: 10,
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: None,
+            updated_at: format_utc(Utc::now()),
+        };
+        store.upsert_tracked_item(&old_item).unwrap();
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root_en,
+                rel_path: "a.pdf".to_string(),
+                item_type: ItemType::File,
+                size: 10,
+                mtime_ns: 1,
+                reason: UploadRejectionReason::FileSizeLimitExceeded,
+                message: "too big".to_string(),
+            })
+            .unwrap();
+        let new_item = TrackedItem {
+            box_id: "new-box-2".to_string(),
+            etag: Some("1".to_string()),
+            ..old_item
+        };
+        let sha_hex = "a".repeat(40);
+        let sha256_hex = "b".repeat(64);
+        let wrapped = UpsertWrappedBackup {
+            box_id: "new-box-2",
+            sync_root_id: root_en,
+            content_encoding: "gzip",
+            original_size: 10,
+            original_sha256: &sha256_hex,
+            original_sha1: Some(&sha_hex),
+        };
+        store
+            .commit_upload_outcome(&UploadOutcomeCommit {
+                tracked: &new_item,
+                delete_old_box_id: Some("old-box-1"),
+                wrapped_backup: Some(&wrapped),
+                clear_rejected_rel_path: Some("a.pdf"),
+                pending_namemap_parent: Some(("", "10")),
+                activity: None,
+            })
+            .unwrap();
+        assert!(store
+            .get_tracked_item_by_box_id("old-box-1")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_tracked_item_by_box_id("new-box-2")
+            .unwrap()
+            .is_some());
+        assert!(store
+            .get_wrapped_backup_by_box_id("new-box-2")
+            .unwrap()
+            .is_some());
+        assert!(store
+            .list_rejected_uploads_for_root(root_en)
+            .unwrap()
+            .is_empty());
+
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root_dis,
+                rel_path: "big.bin".to_string(),
+                item_type: ItemType::File,
+                size: 100,
+                mtime_ns: 1,
+                reason: UploadRejectionReason::FileSizeLimitExceeded,
+                message: "big".to_string(),
+            })
+            .unwrap();
+        let limits = crate::box_api::BoxUserAccountLimits {
+            user_id: "u1".to_string(),
+            max_upload_size_bytes: Some(1000),
+            space_amount_bytes: Some(1000),
+            space_used_bytes: Some(0),
+            fetched_at: format_utc(Utc::now()),
+        };
+        assert!(store.take_refusals_that_fit(&limits).unwrap().is_empty());
+
+        let now = Utc::now();
+        let op = store
+            .enqueue_pending_operation(&NewPendingOperation {
+                op_kind: "sync_root_now".to_string(),
+                sync_root_id: Some(root_en),
+                priority: 10,
+                dedup_key: "op-skew".to_string(),
+                label: "test".to_string(),
+                payload_json: "{}".to_string(),
+            })
+            .unwrap();
+        store
+            .requeue_pending_operation_with_backoff(op.id, "err", now + Duration::days(365))
+            .unwrap();
+        assert!(!store.is_operation_waiting_after_failure("op-skew").unwrap());
+
+        let ut = UnconfirmedTransfer {
+            direction: TransferDirection::Upload,
+            sync_root_id: root_en,
+            rel_path: "sub/doc.txt".to_string(),
+            sha1: "aabbcc".to_string(),
+            box_id: None,
+            parent_box_id: Some("10".to_string()),
+            etag: None,
+            remote_modified_at: None,
+            size: 5,
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            noted_at: now,
+        };
+        store.note_unconfirmed_transfer(&ut).unwrap();
+        let mut unnorm = ut.clone();
+        unnorm.rel_path = "/sub/doc.txt/".to_string();
+        unnorm.sha1 = "AABBCC".to_string();
+        store.forget_unconfirmed_transfer(&unnorm).unwrap();
+        assert!(store
+            .list_unconfirmed_transfers(root_en)
+            .unwrap()
+            .is_empty());
+
+        store.note_unconfirmed_transfer(&ut).unwrap();
+        let dirty = store
+            .upsert_dirty_staging_file(&NewDirtyStagingFile {
+                sync_root_id: root_en,
+                rel_path: "sub/doc.txt".to_string(),
+                parent_box_id: "10".to_string(),
+                box_file_id: Some("bf-1".to_string()),
+                base_etag: Some("e1".to_string()),
+                base_sha1: Some("aabbcc".to_string()),
+                content_modified_at: None,
+                staging_path: "/tmp/stg-1".to_string(),
+                size: 5,
+                local_mtime_ns: 1,
+                dirty_state: DirtyStagingState::PendingUpload,
+                rejection_reason: None,
+                last_error: None,
+            })
+            .unwrap();
+        let (rebound, _) = store
+            .rebind_dirty_staging_row(
+                dirty.id,
+                "sub/renamed.txt",
+                "10",
+                Some("bf-1"),
+                Some("e1"),
+                Some("aabbcc"),
+                DirtyStagingState::PendingUpload,
+            )
+            .unwrap();
+        assert!(store.has_unsent_move(rebound.id).unwrap());
+        let overwritten = store
+            .upsert_dirty_staging_file(&NewDirtyStagingFile {
+                sync_root_id: root_en,
+                rel_path: "sub/renamed.txt".to_string(),
+                parent_box_id: "10".to_string(),
+                box_file_id: Some("bf-1".to_string()),
+                base_etag: Some("e1".to_string()),
+                base_sha1: Some("aabbcc".to_string()),
+                content_modified_at: None,
+                staging_path: "/tmp/stg-2".to_string(),
+                size: 6,
+                local_mtime_ns: 2,
+                dirty_state: DirtyStagingState::PendingUpload,
+                rejection_reason: None,
+                last_error: None,
+            })
+            .unwrap();
+        assert!(!store.has_unsent_move(overwritten.id).unwrap());
+
+        store
+            .rebind_dirty_staging_prefix(root_en, "sub", "moved_sub")
+            .unwrap();
+        assert!(store
+            .is_unconfirmed_upload(root_en, "moved_sub/doc.txt", "aabbcc")
+            .unwrap());
+        assert!(!store
+            .is_unconfirmed_upload(root_en, "sub/doc.txt", "aabbcc")
+            .unwrap());
+
+        let online_dirs = StateStore::peek_online_only_dirs(&db_path).unwrap();
+        assert!(online_dirs.is_empty());
     }
 }

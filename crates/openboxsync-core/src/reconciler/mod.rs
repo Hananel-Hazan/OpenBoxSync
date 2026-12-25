@@ -648,6 +648,15 @@ pub enum SyncAction {
         conflict_rel_path: String,
         remote: Box<RemoteSnapshotEntry>,
     },
+    /// Large file whose newer remote version appears to be this computer's own earlier upload:
+    /// settle in-place if it still matches, otherwise flag as a large conflict (never silently
+    /// duplicating a `>= 500 MB` file).
+    SettleOwnUpload {
+        box_id: String,
+        rel_path: String,
+        remote: Box<RemoteSnapshotEntry>,
+        local_size: u64,
+    },
     FlagLargeConflict {
         box_id: String,
         rel_path: String,
@@ -795,22 +804,13 @@ pub struct LocalScanOutput {
 
 /// Records what a scan could not read. The user hears of it once.
 pub(super) fn log_unreadable_scan_prefixes(store: &StateStore, root_id: i64, prefixes: &[String]) {
-    const MAX_EXAMINED: usize = 200;
     const MAX_LOGGED: usize = 16;
     let Ok(Some(root)) = store.get_sync_root(root_id) else {
         return;
     };
     let root_dir = effective_sync_root_path(&root);
-    if prefixes.len() > MAX_EXAMINED {
-        tracing::warn!(
-            root_id,
-            unreadable = prefixes.len(),
-            listed = MAX_EXAMINED,
-            "many places cannot be read; those not listed are tried again by the next full comparison"
-        );
-    }
     let missing_disks = store.missing_disks(root_id).unwrap_or_default();
-    for (at, prefix) in prefixes.iter().take(MAX_EXAMINED).enumerate() {
+    for (at, prefix) in prefixes.iter().enumerate() {
         let error = if missing_disks.contains(prefix) {
             Some(io::Error::other(
                 "the disk that belongs there is not connected",

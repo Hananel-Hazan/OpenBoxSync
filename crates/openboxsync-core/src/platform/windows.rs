@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Seek, SeekFrom, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -1029,6 +1029,17 @@ fn try_lock_file_exclusive(file: &File) -> io::Result<bool> {
 }
 
 impl AdvisoryFileLock {
+    /// Writes the current process ID through the already-locked handle (avoiding Windows
+    /// `ERROR_LOCK_VIOLATION` from opening a second handle on a locked region).
+    pub fn write_pid(&mut self) -> io::Result<()> {
+        let pid = std::process::id().to_string();
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(pid.as_bytes())?;
+        self.file.flush()?;
+        Ok(())
+    }
+
     pub fn try_acquire_exclusive(lock_path: &Path) -> io::Result<Option<Self>> {
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent)?;

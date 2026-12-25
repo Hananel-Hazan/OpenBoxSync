@@ -87,7 +87,8 @@ impl OnlineOnlyFs {
                 OpenFileHandle::LocalScratch {
                     ino,
                     file: Arc::new(StdMutex::new(f)),
-                    flushed: Arc::new(AtomicBool::new(false)),
+                    writable: is_write,
+                    flushed: Arc::new(AtomicBool::new(!is_write)),
                 }
             }
             NodeBacking::LocalDirtyOnlyFile { .. } => {
@@ -156,6 +157,7 @@ impl OnlineOnlyFs {
                     OpenFileHandle::LazyReadWriteCloud {
                         ino,
                         spec,
+                        opened_version: rec.foreign_versions,
                         promoted_writer: Arc::new(Mutex::new(None)),
                     }
                 } else {
@@ -450,6 +452,7 @@ impl OnlineOnlyFs {
             OpenFileHandle::LazyReadWriteCloud {
                 ino,
                 spec,
+                opened_version,
                 promoted_writer,
             } => {
                 {
@@ -462,6 +465,17 @@ impl OnlineOnlyFs {
                         buf.truncate(n);
                         return Ok(buf);
                     }
+                }
+                let is_other_version = |rec: &InodeRecord| rec.foreign_versions != opened_version;
+                if self
+                    .meta
+                    .lock()
+                    .await
+                    .get(ino)
+                    .is_some_and(is_other_version)
+                {
+                    self.settle_size_news(ino).await;
+                    return Err(libc::EIO);
                 }
                 self.read_cloud_spec_with_progress(
                     ino,

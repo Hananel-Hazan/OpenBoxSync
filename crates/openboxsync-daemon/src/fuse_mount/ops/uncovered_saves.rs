@@ -53,6 +53,20 @@ struct PassReport {
     consecutive_failures: usize,
 }
 
+fn is_outage_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::EIO
+                | libc::ETIMEDOUT
+                | libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::ECONNREFUSED
+                | libc::ECONNRESET
+        )
+    )
+}
+
 impl PassReport {
     fn failed(&mut self, rel: &str, err: &io::Error) {
         tracing::warn!(
@@ -61,7 +75,11 @@ impl PassReport {
             "could not save a file from before the online-only folder was mounted; will retry"
         );
         self.left += 1;
-        self.consecutive_failures += 1;
+        if is_outage_error(err) {
+            self.consecutive_failures += 1;
+        } else {
+            self.consecutive_failures = 0;
+        }
     }
 }
 
@@ -349,7 +367,11 @@ impl Rescue {
                 (size == item.meta.len()).then_some(ContentId::File(path)),
             )
         } else {
-            let (ino, _pin) = self.fs.resolve_ino_for_rel_path(rel).await.os()?;
+            let (ino, _pin) = match self.fs.resolve_ino_for_rel_path(rel).await {
+                Ok(resolved) => resolved,
+                Err(libc::ENOENT) => return Ok(false),
+                Err(errno) => return Err(io::Error::from_raw_os_error(errno)),
+            };
             let meta = self.fs.meta.lock().await;
             match meta.get(ino).map(|node| &node.backing) {
                 Some(NodeBacking::RemoteFile { size, sha1, .. }) => {
@@ -418,43 +440,58 @@ enum ContentId {
 }
 
 /// Lists covered folders and files that belong on Box, every folder before its content.
+///
+/// Pre-existing subdirectories (with `ctime < managed_since_ns`) are still traversed so newer files
+/// saved inside them while unmounted are rescued; those parent directories are emitted ahead of
+/// their rescued children only when they actually contain something to rescue.
 fn list_covered_items(
     covered_root: &Path,
     ignore: &IgnoreFilter,
     managed_since_ns: i64,
 ) -> io::Result<Vec<CoveredItem>> {
     let mut items = Vec::new();
-    let mut folders = vec![(covered_root.to_path_buf(), String::new())];
-    while let Some((dir, dir_rel)) = folders.pop() {
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            if dir_rel.is_empty() && is_own_file(name) {
-                continue;
+    collect_covered_dir(covered_root, "", ignore, managed_since_ns, &mut items)?;
+    Ok(items)
+}
+
+fn collect_covered_dir(
+    dir: &Path,
+    dir_rel: &str,
+    ignore: &IgnoreFilter,
+    managed_since_ns: i64,
+    out: &mut Vec<CoveredItem>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if dir_rel.is_empty() && is_own_file(name) {
+            continue;
+        }
+        let rel = join_rel(dir_rel, name);
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if !(meta.is_dir() || meta.is_file()) || ignore.should_ignore_local(&rel, meta.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        if meta.is_dir() {
+            let mut sub_items = Vec::new();
+            collect_covered_dir(&path, &rel, ignore, managed_since_ns, &mut sub_items)?;
+            if changed_ns(&meta) >= managed_since_ns || !sub_items.is_empty() {
+                out.push(CoveredItem { path, rel, meta });
+                out.extend(sub_items);
             }
-            let rel = join_rel(&dir_rel, name);
-            let meta = match entry.metadata() {
-                Ok(meta) => meta,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
-            };
-            if !(meta.is_dir() || meta.is_file())
-                || changed_ns(&meta) < managed_since_ns
-                || ignore.should_ignore_local(&rel, meta.is_dir())
-            {
-                continue;
-            }
-            let path = entry.path();
-            if meta.is_dir() {
-                folders.push((path.clone(), rel.clone()));
-            }
-            items.push(CoveredItem { path, rel, meta });
+        } else if changed_ns(&meta) >= managed_since_ns {
+            out.push(CoveredItem { path, rel, meta });
         }
     }
-    Ok(items)
+    Ok(())
 }
 
 trait ErrnoResult<T> {
@@ -581,5 +618,40 @@ mod tests {
             ("replaced", b"newest"),
         ];
         assert_eq!(on_box, expected);
+    }
+
+    #[test]
+    fn test_list_covered_items_descends_preexisting_subdirs_and_outage_classifier() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("Online");
+        let old_dir = root.join("PreExisting");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(old_dir.join("ancient.txt"), b"old").unwrap();
+
+        // Capture timestamp AFTER `PreExisting/` and `ancient.txt` were created.
+        std::thread::sleep(Duration::from_millis(50));
+        let managed_since_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Create a brand new file inside the pre-existing `PreExisting/` directory.
+        fs::write(old_dir.join("fresh.txt"), b"new").unwrap();
+        let ignore = IgnoreFilter::default();
+        let items = list_covered_items(&root, &ignore, managed_since_ns).unwrap();
+        let rels: Vec<&str> = items.iter().map(|i| i.rel.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec!["PreExisting", "PreExisting/fresh.txt"],
+            "must descend pre-existing dir and emit parent ahead of fresh child without old files"
+        );
+
+        // Busy/permission errors are NOT outage errors; EIO/ETIMEDOUT are.
+        assert!(!is_outage_error(&busy("open elsewhere")));
+        assert!(!is_outage_error(&io::Error::from_raw_os_error(
+            libc::EACCES
+        )));
+        assert!(is_outage_error(&io::Error::from_raw_os_error(libc::EIO)));
+        assert!(is_outage_error(&io::Error::from_raw_os_error(
+            libc::ETIMEDOUT
+        )));
     }
 }

@@ -263,6 +263,10 @@ pub(super) type InFlightBlockTx = Arc<watch::Sender<Option<Result<Bytes, ()>>>>;
 pub(super) struct BlockPoolState {
     pub(super) blocks: HashMap<BlockKey, CachedBlockEntry>,
     pub(super) file_clean_bytes: HashMap<String, u64>,
+    /// Maps `(box_file_id, stale_spec_etag_tag)` -> `observed_etag_tag` when block 0 was served
+    /// under a newer same-size remote ETag, so remaining 128 KiB FUSE slices of block 0 hit the
+    /// cached block instead of triggering a 32x HTTP download storm.
+    pub(super) observed_etags: HashMap<(String, String), String>,
     pub(super) clean_bytes: u64,
     pub(super) reserved_bytes: u64,
     pub(super) next_seq: u64,
@@ -301,8 +305,32 @@ impl BlockPoolState {
         }
         if drop_entry {
             self.file_clean_bytes.remove(&key.box_file_id);
+            self.observed_etags
+                .retain(|(fid, _), _| fid != &key.box_file_id);
         }
         Some(removed)
+    }
+
+    pub(super) fn resolve_block0_hit_key(&self, key: &BlockKey) -> Option<BlockKey> {
+        if self.blocks.contains_key(key) {
+            return Some(key.clone());
+        }
+        if key.block_idx == 0 {
+            if let Some(obs_tag) = self
+                .observed_etags
+                .get(&(key.box_file_id.clone(), key.etag_tag.clone()))
+            {
+                let alias = BlockKey {
+                    box_file_id: key.box_file_id.clone(),
+                    etag_tag: obs_tag.clone(),
+                    block_idx: 0,
+                };
+                if self.blocks.contains_key(&alias) {
+                    return Some(alias);
+                }
+            }
+        }
+        None
     }
 
     #[inline]

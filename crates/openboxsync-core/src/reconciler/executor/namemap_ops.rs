@@ -1,4 +1,5 @@
 use super::error_policy::record_upload_rejection;
+use super::transfer_waf::is_box_waf_forbidden_error;
 use crate::reconciler::*;
 use crate::safe_namemap::{
     build_expected_namemap_entries, clear_pending_namemap_parents, encode_safe_box_name,
@@ -444,7 +445,23 @@ pub(in crate::reconciler) async fn flush_dirty_namemap_parents_with_handles(
                         sidecar_rejections += 1;
                     }
                 }
-                Err(SafeNameMapError::Api(BoxApiError::Forbidden { message, .. })) => {
+                Err(SafeNameMapError::Api(BoxApiError::Forbidden { code, message, .. })) => {
+                    if is_box_waf_forbidden_error(code.as_deref(), &message) {
+                        let warn_msg = format!(
+                            "Box edge security filter blocked updating OpenBoxSync name-map sidecar '{sidecar_rel}' (HTTP 403 WAF); keeping folder queued for retry."
+                        );
+                        let _ = store.log_activity(&NewActivityEntry {
+                            level: ActivityLevel::Warn,
+                            category: "upload_rejected".to_string(),
+                            sync_root_id: Some(root_id),
+                            box_id: Some(parent_box_id.clone()),
+                            rel_path: Some(sidecar_rel),
+                            message: warn_msg,
+                            details_json: None,
+                        });
+                        sidecar_rejections += 1;
+                        continue;
+                    }
                     let warn_msg = format!(
                         "Cannot update OpenBoxSync name-map sidecar '{sidecar_rel}': Box folder is read-only (HTTP 403: {message})."
                     );

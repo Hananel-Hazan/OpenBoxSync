@@ -708,6 +708,7 @@ async fn run_roots_set_mode(
     }
     let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
     openboxsync_core::startup::bring_marker_into_folder(
+        &store,
         &root,
         mode,
         paths.root(),

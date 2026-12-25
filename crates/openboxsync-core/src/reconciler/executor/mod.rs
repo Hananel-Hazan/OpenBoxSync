@@ -71,6 +71,7 @@ fn add_downloads_after_moves(
         .filter_map(|action| match action {
             SyncAction::UploadFileVersion { box_id, .. } => Some(box_id.as_str()),
             SyncAction::ResolveSmallConflict { remote, .. }
+            | SyncAction::SettleOwnUpload { remote, .. }
             | SyncAction::DownloadFile { remote } => Some(remote.box_id.as_str()),
             _ => None,
         })
@@ -207,18 +208,13 @@ impl SyncEngine {
                     box_id,
                     rel_path,
                     remote,
-                    ..
+                    local_size,
                 } if is_own_content_on_box(&self.store, root_id, &rel_path, &remote)? => {
-                    let conflict_rel_path = format_conflict_rel_path(
-                        &rel_path,
-                        self.policy.effective_date(),
-                        &self.policy.hostname,
-                    );
-                    transfers.push(SyncAction::ResolveSmallConflict {
+                    transfers.push(SyncAction::SettleOwnUpload {
                         box_id,
                         rel_path,
-                        conflict_rel_path,
                         remote,
+                        local_size,
                     });
                 }
                 other => for_user.push(other),

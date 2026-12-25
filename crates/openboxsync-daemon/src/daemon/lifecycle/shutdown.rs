@@ -175,9 +175,29 @@ impl DaemonHandle {
                     );
                 } else {
                     needs_rollback = true;
-                    // It must not go on beside the one that is started next.
+                    // Stop the unhealthy upgraded process and WAIT for it to exit so the rolled-back
+                    // daemon never races with it on `run.lock`, `run.sock`, or SQLite.
                     #[cfg(unix)]
-                    openboxsync_core::platform::ask_process_to_end(new_pid);
+                    {
+                        openboxsync_core::platform::ask_process_to_end(new_pid);
+                        let kill_deadline = Instant::now() + Duration::from_secs(5);
+                        let mut sent_sigkill = false;
+                        while openboxsync_core::updater::is_pid_currently_alive(new_pid) {
+                            if Instant::now() >= kill_deadline {
+                                break;
+                            }
+                            if !sent_sigkill
+                                && Instant::now() + Duration::from_secs(2) >= kill_deadline
+                            {
+                                sent_sigkill = true;
+                                // SAFETY: `new_pid` is the unhealthy child process we just launched.
+                                unsafe {
+                                    libc::kill(new_pid as libc::pid_t, libc::SIGKILL);
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
                     if failure_reason.is_empty() {
                         failure_reason = format!(
                             "upgraded daemon (pid {new_pid}) did not answer IPC health check within a minute"
@@ -193,22 +213,32 @@ impl DaemonHandle {
 
         if needs_rollback {
             let rolled_back = rollback_from_prev_binary(&relaunch.appimage_path).unwrap_or(false);
-            let _ = self.controller.store.log_activity(&NewActivityEntry {
-                level: ActivityLevel::Warn,
-                category: "self_update_rolled_back".to_string(),
-                sync_root_id: None,
-                box_id: None,
-                rel_path: None,
-                message: format!(
-                    "Upgraded binary failed post-start health check ({failure_reason}); {}",
-                    if rolled_back {
-                        "automatically rolled back to previous working binary"
-                    } else {
-                        "rollback backup was unavailable"
-                    }
-                ),
-                details_json: None,
-            });
+            // Re-acquire `run.lock` while logging the rollback outcome to SQLite, then release
+            // BEFORE spawning the rolled-back daemon so SQLite is never written unlocked.
+            {
+                let _reacquired_lock =
+                    openboxsync_core::platform::AdvisoryFileLock::try_acquire_exclusive(
+                        &self.controller.paths.run_lock_path(),
+                    )
+                    .ok()
+                    .flatten();
+                let _ = self.controller.store.log_activity(&NewActivityEntry {
+                    level: ActivityLevel::Warn,
+                    category: "self_update_rolled_back".to_string(),
+                    sync_root_id: None,
+                    box_id: None,
+                    rel_path: None,
+                    message: format!(
+                        "Upgraded binary failed post-start health check ({failure_reason}); {}",
+                        if rolled_back {
+                            "automatically rolled back to previous working binary"
+                        } else {
+                            "rollback backup was unavailable"
+                        }
+                    ),
+                    details_json: None,
+                });
+            }
             tracing::error!(
                 reason = %failure_reason,
                 target = %relaunch.appimage_path.display(),
@@ -298,6 +328,15 @@ impl DaemonHandle {
         self.controller
             .persist_upload_write_pacing_state(true)
             .await;
+        // Flush any rotated OAuth2 tokens that were buffered in memory after a transient disk
+        // write error before checking the token-renewal lock and closing SQLite.
+        if let Some(auth) = self.controller.current_auth().await {
+            let _ = tokio::time::timeout(
+                DAEMON_SHUTDOWN_TOKEN_RENEWAL_TIMEOUT,
+                auth.flush_unsaved_tokens(),
+            )
+            .await;
+        }
         if !openboxsync_core::auth::oauth2::wait_for_token_renewal(
             &self.controller.paths.oauth_tokens_path(),
             DAEMON_SHUTDOWN_TOKEN_RENEWAL_TIMEOUT,

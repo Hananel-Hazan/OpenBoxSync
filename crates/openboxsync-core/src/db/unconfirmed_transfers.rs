@@ -145,9 +145,9 @@ impl StateStore {
         )?
         .execute(params![
             transfer.sync_root_id,
-            transfer.rel_path,
+            transfer.rel_path.trim_matches('/'),
             transfer.direction.as_str(),
-            transfer.sha1,
+            transfer.sha1.to_ascii_lowercase(),
         ])?;
         Ok(())
     }

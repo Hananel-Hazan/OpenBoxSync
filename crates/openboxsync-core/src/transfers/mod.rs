@@ -16,7 +16,9 @@ pub use download::{
     parse_rfc3339_to_system_time,
 };
 pub use local_target::ReplacePolicy;
-pub(crate) use local_target::{keep_under_second_name, LocalTarget, SyncedVersions};
+pub(crate) use local_target::{
+    keep_under_second_name, KeptSecondNameKind, LocalTarget, SyncedVersions,
+};
 pub use pool::{
     chunk_buffer_pool_stats, clear_chunk_buffer_pool, effective_transfer_memory_budgets,
     evict_idle_chunk_buffer_pool, format_human_bytes, summarize_persisted_upload_parts,

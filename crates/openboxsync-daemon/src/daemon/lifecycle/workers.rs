@@ -517,9 +517,30 @@ pub(super) async fn spawn_background_workers(
                 _ = copy_shutdown.wait_for(|stop| *stop) => return,
                 () = tokio::time::sleep(wait) => wait = SAFE_COPY_CHECK_INTERVAL,
             }
-            let store = Arc::clone(&store);
-            match tokio::task::spawn_blocking(move || store.refresh_safe_copy()).await {
-                Ok(Ok(true)) => tracing::debug!("made a safe copy of the records"),
+            let store_for_task = Arc::clone(&store);
+            match tokio::task::spawn_blocking(move || {
+                let res = store_for_task.refresh_safe_copy();
+                let now = Utc::now();
+                match &res {
+                    Ok(made) => {
+                        let _ = store_for_task.record_safe_copy_outcome(Ok(*made), now);
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = store_for_task.record_safe_copy_outcome(Err(&msg), now);
+                    }
+                }
+                res
+            })
+            .await
+            {
+                Ok(Ok(true)) => {
+                    last_problem.clear();
+                    tracing::debug!("made a safe copy of the records");
+                }
+                Ok(Ok(false)) => {
+                    last_problem.clear();
+                }
                 Ok(Err(err)) => {
                     let problem = err.to_string();
                     if problem != last_problem {

@@ -1,9 +1,13 @@
+use super::boot::resolve_auth_provider;
 use super::compute_active_phase;
 use crate::daemon::DaemonController;
 use crate::notifications::NotificationUrgency;
+use openboxsync_core::auth::probe::probe_box_user_with_as_user;
 use openboxsync_core::auth::sign_in::SignIn;
+use openboxsync_core::auth::{resolve_configured_api_urls, AuthError, AuthProvider};
 use openboxsync_core::ipc::DaemonPhase;
 use openboxsync_core::startup::AuthHealth;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -30,10 +34,88 @@ impl DaemonController {
                 () = tokio::time::sleep(check_interval), if refused => true,
             };
             if is_time_to_ask {
-                if let Some(auth) = self.current_auth().await {
-                    // Whatever Box answers arrives through `answers`.
-                    let _ = auth.access_token().await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.wait_for(|stop| *stop) => return,
+                    () = self.reprobe_refused_sign_in() => {}
                 }
+            }
+        }
+    }
+
+    /// Reloads auth config from disk (when not overridden in tests) and verifies the token live
+    /// against Box instead of trusting a cached revoked access token.
+    async fn reprobe_refused_sign_in(&self) {
+        let raw_provider: Option<Arc<dyn AuthProvider>> = self
+            .auth_override
+            .clone()
+            .or_else(|| resolve_auth_provider(&self.paths));
+        let Some(raw_provider) = raw_provider else {
+            return;
+        };
+        let (effective_api_url, effective_upload_url) =
+            resolve_configured_api_urls(&self.paths, &self.api_base_url, &self.upload_base_url);
+
+        let token = match raw_provider.access_token().await {
+            Ok(t) => t,
+            Err(err) if err.is_transient() => return,
+            Err(err) => {
+                self.sign_in.send_if_modified(|before| {
+                    let next = SignIn::Refused(err.to_string());
+                    let changed = *before != next;
+                    *before = next;
+                    changed
+                });
+                return;
+            }
+        };
+
+        let as_user = raw_provider.as_user_id();
+        let probe_res =
+            match probe_box_user_with_as_user(&effective_api_url, &token, as_user.as_deref()).await
+            {
+                Err(AuthError::NotAuthenticated(_)) => {
+                    // Cached token was revoked on Box: attempt one forced refresh and re-probe.
+                    match raw_provider.force_refresh_if_matches(&token).await {
+                        Ok(fresh) => {
+                            probe_box_user_with_as_user(
+                                &effective_api_url,
+                                &fresh,
+                                as_user.as_deref(),
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                other => other,
+            };
+
+        match probe_res {
+            Ok(_) => {
+                if self.auth_override.is_none() {
+                    if let Err(err) = self
+                        .use_sign_in(raw_provider, &effective_api_url, effective_upload_url)
+                        .await
+                    {
+                        tracing::warn!(error = %err, "failed to switch to reloaded Box sign-in");
+                        return;
+                    }
+                }
+                self.sign_in.send_if_modified(|before| {
+                    let changed = *before != SignIn::Accepted;
+                    *before = SignIn::Accepted;
+                    changed
+                });
+            }
+            Err(err) if err.is_transient() => {}
+            Err(err) => {
+                self.sign_in.send_if_modified(|before| {
+                    let next = SignIn::Refused(err.to_string());
+                    let changed = *before != next;
+                    *before = next;
+                    changed
+                });
             }
         }
     }
@@ -54,11 +136,20 @@ impl DaemonController {
             let before = st.phase;
             if matches!(
                 before,
-                DaemonPhase::Idle | DaemonPhase::Syncing | DaemonPhase::AuthRequired
+                DaemonPhase::Idle
+                    | DaemonPhase::Syncing
+                    | DaemonPhase::AuthRequired
+                    | DaemonPhase::Error
             ) {
                 let now = compute_active_phase(&st.auth_health, initialized, st.paused);
-                if now == DaemonPhase::AuthRequired || before == DaemonPhase::AuthRequired {
+                if now == DaemonPhase::AuthRequired
+                    || before == DaemonPhase::AuthRequired
+                    || (before == DaemonPhase::Error && now == DaemonPhase::Idle)
+                {
                     st.phase = now;
+                    if now == DaemonPhase::Idle {
+                        st.last_error = None;
+                    }
                 }
             }
             let required = |phase| phase == DaemonPhase::AuthRequired;
