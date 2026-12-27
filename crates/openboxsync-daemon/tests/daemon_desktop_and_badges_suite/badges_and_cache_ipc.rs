@@ -2446,6 +2446,56 @@ class GtkBadgeExtensionFixesTest(unittest.TestCase):
         drain_idle(1)
         self.assertEqual(fi_stale.invalidated, 1, "stale batch must schedule main-loop re-invalidation")
 
+        # Worker-to-main-loop epoch bump TOCTOU: worker fetches under epoch "20" for a brand-new
+        # item NOT yet in _VISIBLE_ROOT_REFS, caches it, and queues _complete_on_main_loop(..., "20");
+        # BEFORE the idle callback runs on the GTK main loop, epoch bumps to "21" and wipes _CACHE.
+        # _complete_on_main_loop must recompute staleness on the main loop and re-invalidate the
+        # item instead of completing silently with zero emblem and zero _VISIBLE_ROOT_REFS tracking.
+        fresh_path = os.path.join(work_dir, "newly_opened_epoch_race.txt")
+        with open(fresh_path, "w", encoding="utf-8") as fh:
+            fh.write("fresh")
+        fi_fresh = _FakeFileInfo(fresh_path)
+        self.assertNotIn(fresh_path, mod._VISIBLE_ROOT_REFS)
+        mod._CACHE.put_many({fresh_path: {"path": fresh_path, "status": "offline", "sync_root_id": 1}})
+        fresh_batch = [(fresh_path, object(), _HashableHandle(101), object(), fi_fresh)]
+
+        # Simulate epoch bump "20" -> "21" occurring BEFORE _complete_on_main_loop runs.
+        self.assertTrue(mod._handle_badge_epoch_change({"badge_epoch": "21"}, invalidate_visible=True))
+        drain_idle(1)
+        self.assertEqual(fi_fresh.invalidated, 0, "untracked new item was not yet in _VISIBLE_ROOT_REFS")
+        self.assertIsNone(mod._CACHE.get(fresh_path), "epoch bump wiped cache before main-loop completion")
+
+        cb_before = len(callbacks_fired)
+        mod._BATCHER._complete_on_main_loop(fresh_batch, True, "20")
+        self.assertEqual(fi_fresh.emblems, [], "interleaved stale batch must not apply stale emblem")
+        self.assertEqual(len(callbacks_fired), cb_before + 1, "must still complete async handle")
+        drain_idle(1)
+        self.assertEqual(
+            fi_fresh.invalidated,
+            1,
+            "main-loop epoch check must schedule re-invalidation for newly opened item",
+        )
+
+        # Even if the epoch string matches ("21"), an evicted/missing cache entry when ipc_ok=True
+        # (e.g. concurrent invalidation between put_many and idle_add) must trigger re-invalidation
+        # rather than silently leaving the item unbadged.
+        fi_evicted = _FakeFileInfo(fresh_path)
+        self.assertIsNone(mod._CACHE.get(fresh_path))
+        cb_before2 = len(callbacks_fired)
+        mod._BATCHER._complete_on_main_loop(
+            [(fresh_path, object(), _HashableHandle(102), object(), fi_evicted)],
+            True,
+            "21",
+        )
+        self.assertEqual(fi_evicted.emblems, [])
+        self.assertEqual(len(callbacks_fired), cb_before2 + 1)
+        drain_idle(1)
+        self.assertEqual(
+            fi_evicted.invalidated,
+            1,
+            "ipc_ok=True with missing cache entry must re-invalidate file_info instead of dropping badge",
+        )
+
     def test_handle_value_equality_for_recreated_wrappers(self):
         batcher = mod._BATCHER
         self.assertIsNotNone(batcher)
@@ -3077,12 +3127,16 @@ int main(int argc, char **argv)
 
     OpenBoxSyncOverlayPlugin plugin(nullptr, fakeHome);
     QHash<QUrl, QStringList> lastEmitted;
+    QHash<QUrl, int> emptyEmitCount;
     QObject::connect(
         &plugin,
         &KOverlayIconPlugin::overlaysChanged,
         &app,
-        [&lastEmitted](const QUrl &url, const QStringList &overlays) {
+        [&lastEmitted, &emptyEmitCount](const QUrl &url, const QStringList &overlays) {
             lastEmitted.insert(url, overlays);
+            if (overlays.isEmpty()) {
+                emptyEmitCount[url] = emptyEmitCount.value(url, 0) + 1;
+            }
         });
 
     // Part 1: Event-driven QFileSystemWatcher on atomic rename + watcher re-arming.
@@ -3205,6 +3259,58 @@ int main(int argc, char **argv)
             stderr,
             "expected earliest cold entries to be evicted (bounded cache), only %d/100 evicted\n",
             coldEvicted);
+        return 1;
+    }
+
+    // Part 3: At the 8,192 cache cap + epoch bump (which marks all cached entries expiresAtMs=0),
+    // transitioning a badged item to "ignored" (empty overlays) must STILL emit
+    // overlaysChanged(url, {}) rather than losing prevEntry.overlays to pre-loop eviction!
+    server.setDefaultStatus(QStringLiteral("offline"));
+    const QUrl ignoreTargetUrl =
+        QUrl::fromLocalFile(tempDir.path() + QStringLiteral("/box/cap_ignore_target.dat"));
+    plugin.getOverlays(ignoreTargetUrl);
+    if (!waitUntil(3000, [&] {
+            return lastEmitted.value(ignoreTargetUrl) == QStringList{QStringLiteral("emblem-checked")};
+        })) {
+        std::fprintf(stderr, "timed out caching cap_ignore_target.dat as offline\n");
+        return 1;
+    }
+    // Refill cache into [7,944..8,045] (below 8,192 so no eviction happens yet, while
+    // m_cache.size() + kMaxLiveWatchPaths(512) > 8,192 is guaranteed on the epoch bump below!).
+    for (int start = 0; start < 1800; start += 450) {
+        const int end = qMin(1800, start + 450);
+        QUrl lastFill;
+        for (int i = start; i < end; ++i) {
+            lastFill = QUrl::fromLocalFile(
+                tempDir.path() + QStringLiteral("/box/capfill_%1.dat").arg(i));
+            plugin.getOverlays(lastFill);
+        }
+        if (!waitUntil(5000, [&] { return lastEmitted.contains(lastFill); })) {
+            std::fprintf(stderr, "timed out refilling cache at %d\n", end);
+            return 1;
+        }
+    }
+    // Keep ignoreTargetUrl among the most-recently-accessed entries so epoch bump refreshes it.
+    if (plugin.getOverlays(ignoreTargetUrl) != QStringList{QStringLiteral("emblem-checked")}) {
+        std::fprintf(stderr, "expected cap_ignore_target.dat to stay cached before epoch bump\n");
+        return 1;
+    }
+
+    const int emptyBefore = emptyEmitCount.value(ignoreTargetUrl, 0);
+    server.setDefaultStatus(QStringLiteral("ignored"));
+    if (!writeBadgesJsonAtomic(cfgDir, sockPath, 4)) {
+        std::fprintf(stderr, "failed atomic rename #3 for cap+epoch ignore test\n");
+        return 1;
+    }
+    if (!waitUntil(4000, [&] {
+            return emptyEmitCount.value(ignoreTargetUrl, 0) > emptyBefore
+                && lastEmitted.value(ignoreTargetUrl).isEmpty();
+        })) {
+        std::fprintf(
+            stderr,
+            "overlaysChanged(url, {}) did NOT fire for badged->ignored transition at 8192 cap + epoch bump (emptyCount=%d, lastLen=%lld)\n",
+            emptyEmitCount.value(ignoreTargetUrl, 0),
+            static_cast<long long>(lastEmitted.value(ignoreTargetUrl).size()));
         return 1;
     }
 

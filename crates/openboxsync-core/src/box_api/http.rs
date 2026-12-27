@@ -430,8 +430,9 @@ impl BoxApiClient {
     {
         let mut refreshed_after_401 = false;
         let mut token = self.access_token_cancellable().await?;
+        let mut attempt = start_attempt;
 
-        for attempt in start_attempt..=self.config.max_retries {
+        while attempt <= self.config.max_retries {
             if self.shutdown_cancel.is_cancelled() {
                 return Err(BoxApiError::Cancelled);
             }
@@ -504,6 +505,7 @@ impl BoxApiClient {
                             _ = self.shutdown_cancel.cancelled() => return Err(BoxApiError::Cancelled),
                             _ = tokio::time::sleep(sleep_for) => {}
                         }
+                        attempt += 1;
                         continue;
                     }
                     return Err(BoxApiError::Http(msg));
@@ -527,6 +529,8 @@ impl BoxApiClient {
             }
 
             if status == StatusCode::UNAUTHORIZED && !refreshed_after_401 {
+                // One-shot token refresh must still re-issue the request even when
+                // `attempt == self.config.max_retries` (including `max_retries == 0`).
                 refreshed_after_401 = true;
                 self.telemetry.retries_total.fetch_add(1, Ordering::Relaxed);
                 token = self.force_refresh_cancellable(&token).await?;
@@ -585,6 +589,7 @@ impl BoxApiClient {
                     _ = self.shutdown_cancel.cancelled() => return Err(BoxApiError::Cancelled),
                     _ = tokio::time::sleep(sleep_for) => {}
                 }
+                attempt += 1;
                 continue;
             }
 

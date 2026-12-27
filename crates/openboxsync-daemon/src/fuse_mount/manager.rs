@@ -2,7 +2,8 @@
 
 use super::ops::{CoveredFolder, OnlineOnlyFs, OnlineOnlyFsInit};
 use super::protocol::{
-    read_one_fuse_packet, read_pod_unaligned, FuseInHeader, FUSE_INIT, FUSE_READ_BUF_BYTES,
+    read_one_fuse_packet, read_pod_unaligned, FuseInHeader, FUSE_INIT, FUSE_INTERRUPT,
+    FUSE_READ_BUF_BYTES,
 };
 use super::{FuseMountError, OnlineOnlyMountConfig, DEFAULT_MAX_METADATA_ENTRIES};
 use crate::notifications::Notifier;
@@ -218,21 +219,30 @@ impl OnlineOnlyMountHandle {
                         checkin_fuse_read_buffer(read_buf);
                         match io_res {
                             Ok(Ok(Some(packet))) => {
-                                let is_init = packet.len() >= size_of::<FuseInHeader>() && {
-                                    let hdr: FuseInHeader = unsafe { read_pod_unaligned(&packet, 0) };
-                                    hdr.opcode == FUSE_INIT
-                                };
-                                if is_init {
+                                let header_opt = (packet.len() >= size_of::<FuseInHeader>())
+                                    .then(|| unsafe {
+                                        read_pod_unaligned::<FuseInHeader>(&packet, 0)
+                                    });
+                                if header_opt.is_some_and(|h| h.opcode == FUSE_INIT) {
                                     fs_for_loop.dispatch_packet(raw_fd, packet).await;
                                     if let Some(tx) = init_tx_opt.take() {
                                         let _ = tx.send(());
                                     }
                                     // Asynchronously warm root directory listing right after FUSE_INIT.
                                     fs_for_loop.spawn_warm_root_prefetch();
+                                } else if header_opt.is_some_and(|h| h.opcode == FUSE_INTERRUPT) {
+                                    // Handle `FUSE_INTERRUPT` synchronously on the `/dev/fuse`
+                                    // reader loop so FIFO ordering against pre-registered
+                                    // interruptible requests is never reordered across tasks.
+                                    fs_for_loop.handle_interrupt_packet(&packet);
                                 } else {
+                                    let cancel_guard = header_opt
+                                        .filter(|h| OnlineOnlyFs::is_interruptible_opcode(h.opcode))
+                                        .map(|h| fs_for_loop.pre_register_request_cancel(h.unique));
                                     let fs_task = Arc::clone(&fs_for_loop);
                                     let fd_keepalive = Arc::clone(&fd_for_loop);
                                     tokio::spawn(async move {
+                                        let _cancel_guard = cancel_guard;
                                         // `dispatch_packet` guards every reply-expecting request
                                         // with `FuseReplyGuard` + `CatchUnwindFuture`, while
                                         // `fd_keepalive` keeps `/dev/fuse` open until it finishes.
@@ -369,7 +379,7 @@ impl OnlineOnlyMountHandle {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for tx in inflight.values() {
-                let _ = tx.send(true);
+                tx.send_replace(true);
             }
         }
         fs.hydration_progress.cancel_all();

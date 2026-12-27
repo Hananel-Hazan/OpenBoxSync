@@ -222,6 +222,20 @@ impl Drop for RequestCancelGuard<'_> {
     }
 }
 
+/// Owned RAII guard paired with [`OnlineOnlyFs::pre_register_request_cancel`] so requests
+/// pre-registered on the `/dev/fuse` reader loop before `tokio::spawn` always clean up their
+/// `in_flight_requests` entry even on malformed packets (`EINVAL`), panics, or task cancellation.
+pub(crate) struct OwnedRequestCancelGuard {
+    fs: Arc<OnlineOnlyFs>,
+    unique: u64,
+}
+
+impl Drop for OwnedRequestCancelGuard {
+    fn drop(&mut self) {
+        self.fs.unregister_request_cancel(self.unique);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum OpenFileHandle {
     ReadOnlyVirtual {
@@ -372,6 +386,7 @@ pub(crate) struct OnlineOnlyFs {
     pub(crate) deferred_deletes: DeferredDeleteQueue,
     pub(crate) next_fh: AtomicU64,
     pub(crate) file_handles: Mutex<HashMap<u64, OpenFileHandle>>,
+    pub(crate) scratch_io_locks: StdMutex<HashMap<u64, Arc<Mutex<()>>>>,
     pub(crate) dir_handles: Mutex<HashMap<u64, OpenDirHandle>>,
     pub(crate) in_flight_requests: StdMutex<HashMap<u64, watch::Sender<bool>>>,
     pub(crate) hydration_progress: HydrationProgressTracker,
@@ -428,6 +443,7 @@ impl OnlineOnlyFs {
             deferred_deletes: DeferredDeleteQueue::for_fuse(),
             next_fh: AtomicU64::new(1),
             file_handles: Mutex::new(HashMap::new()),
+            scratch_io_locks: StdMutex::new(HashMap::new()),
             dir_handles: Mutex::new(HashMap::new()),
             in_flight_requests: StdMutex::new(HashMap::new()),
             hydration_progress: HydrationProgressTracker::new(),
@@ -501,12 +517,53 @@ impl OnlineOnlyFs {
         read_proc_caller_comm(pid)
     }
 
-    fn register_request_cancel(&self, unique: u64) -> watch::Receiver<bool> {
-        let (tx, rx) = watch::channel(false);
+    /// Returns `true` for FUSE opcodes whose handlers honor `FUSE_INTERRUPT` cancellation.
+    pub(crate) fn is_interruptible_opcode(opcode: u32) -> bool {
+        matches!(
+            opcode,
+            FUSE_LOOKUP | FUSE_OPENDIR | FUSE_READ | FUSE_SETXATTR
+        )
+    }
+
+    /// Pre-registers an interruptible request's `unique` ID synchronously on the `/dev/fuse`
+    /// reader loop before `tokio::spawn`, eliminating the race where a subsequent `FUSE_INTERRUPT`
+    /// executes before the spawned worker task enters its handler.
+    pub(crate) fn pre_register_request_cancel(
+        self: &Arc<Self>,
+        unique: u64,
+    ) -> OwnedRequestCancelGuard {
         let mut map = self
             .in_flight_requests
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        map.entry(unique).or_insert_with(|| watch::channel(false).0);
+        OwnedRequestCancelGuard {
+            fs: Arc::clone(self),
+            unique,
+        }
+    }
+
+    /// Processes a raw `FUSE_INTERRUPT` packet synchronously on the `/dev/fuse` reader loop so
+    /// kernel FIFO ordering between an interruptible request and its `FUSE_INTERRUPT` is preserved.
+    pub(crate) fn handle_interrupt_packet(&self, packet: &[u8]) {
+        if packet.len() < size_of::<FuseInHeader>() {
+            return;
+        }
+        let body = &packet[size_of::<FuseInHeader>()..];
+        if let Some(intr) = try_read_pod::<FuseInterruptIn>(body) {
+            self.interrupt_request(intr.unique);
+        }
+    }
+
+    fn subscribe_or_register_request_cancel(&self, unique: u64) -> watch::Receiver<bool> {
+        let mut map = self
+            .in_flight_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = map.get(&unique) {
+            return tx.subscribe();
+        }
+        let (tx, rx) = watch::channel(false);
         map.insert(unique, tx);
         rx
     }
@@ -528,8 +585,29 @@ impl OnlineOnlyFs {
             map.get(&target_unique).cloned()
         };
         if let Some(tx) = tx_opt {
-            let _ = tx.send(true);
+            // Use `send_replace` rather than `send` so an inline `FUSE_INTERRUPT` that arrives
+            // after `pre_register_request_cancel` but before the spawned worker calls `subscribe()`
+            // still updates the stored value to `true` even while receiver count is 0.
+            tx.send_replace(true);
         }
+    }
+
+    /// Returns the per-`fh` async serialization lock for `LocalScratch` writes/truncates so
+    /// rename-to-synced can quiesce concurrent `op_write`/`op_setattr` across snapshot + promotion.
+    pub(super) fn scratch_io_lock_for_fh(&self, fh: u64) -> Arc<Mutex<()>> {
+        let mut map = self
+            .scratch_io_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(map.entry(fh).or_insert_with(|| Arc::new(Mutex::new(()))))
+    }
+
+    pub(super) fn remove_scratch_io_lock(&self, fh: u64) {
+        let mut map = self
+            .scratch_io_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&fh);
     }
 
     pub(super) async fn read_std_file_slice_async(
@@ -624,6 +702,10 @@ impl OnlineOnlyFs {
             let mut handles = self.file_handles.lock().await;
             handles.drain().map(|(_, h)| h).collect()
         };
+        self.scratch_io_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let drained_dirs: Vec<OpenDirHandle> = {
             let mut dirs = self.dir_handles.lock().await;
             dirs.drain().map(|(_, h)| h).collect()
@@ -655,11 +737,26 @@ impl OnlineOnlyFs {
         }
     }
 
+    /// Returns the live `WritableStaging` writer for `fh` if a concurrent rename-to-synced
+    /// promoted `fh` while a `LocalScratch` I/O caller was waiting on `scratch_io_locks`.
+    pub(super) async fn get_promoted_writable_staging(
+        &self,
+        fh: u64,
+    ) -> Option<(u64, Arc<Mutex<Option<WritableStagingHandle>>>)> {
+        let handles = self.file_handles.lock().await;
+        match handles.get(&fh) {
+            Some(OpenFileHandle::WritableStaging { ino, writer, .. }) => {
+                Some((*ino, Arc::clone(writer)))
+            }
+            _ => None,
+        }
+    }
+
     async fn run_interruptible<T, F>(self: &Arc<Self>, unique: u64, fut: F) -> Result<T, i32>
     where
         F: std::future::Future<Output = Result<T, i32>>,
     {
-        let mut cancel_rx = self.register_request_cancel(unique);
+        let mut cancel_rx = self.subscribe_or_register_request_cancel(unique);
         let _cancel_guard = RequestCancelGuard { fs: self, unique };
         tokio::select! {
             biased;
@@ -872,13 +969,17 @@ impl OnlineOnlyFs {
             },
             FUSE_READ => match try_read_pod::<FuseReadIn>(body) {
                 Some(arg) => {
-                    let cancel_rx = self.register_request_cancel(header.unique);
+                    let cancel_rx = self.subscribe_or_register_request_cancel(header.unique);
                     let _cancel_guard = RequestCancelGuard {
                         fs: self,
                         unique: header.unique,
                     };
-                    self.op_read(arg.fh, arg.offset, arg.size, header.pid, cancel_rx)
-                        .await
+                    if *cancel_rx.borrow() {
+                        Err(libc::EINTR)
+                    } else {
+                        self.op_read(arg.fh, arg.offset, arg.size, header.pid, cancel_rx)
+                            .await
+                    }
                 }
                 None => Err(libc::EINVAL),
             },
@@ -1149,6 +1250,145 @@ mod reply_guard_tests {
         let ok_hdr: FuseOutHeader = try_read_pod(&rest).unwrap();
         assert_eq!(ok_hdr.unique, 888);
         assert_eq!(ok_hdr.error, 0);
+    }
+
+    #[tokio::test]
+    async fn test_pre_registered_interruptible_request_honors_inline_interrupt_before_dispatch() {
+        let (server, _on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (_keep_running, shutdown_rx) = watch::channel(false);
+        let folder = OnlineOnlyFs::new(OnlineOnlyFsInit {
+            root: parts.root,
+            store: parts.store,
+            client: parts.client,
+            hydration: parts.hydration,
+            notifier: Arc::new(NoopNotifier),
+            config: OnlineOnlyMountConfig::default(),
+            root_marker_bytes: Vec::new(),
+            initial_root_boxignore: None,
+            shared_global_ignore: None,
+            shutdown_rx,
+        });
+
+        assert!(OnlineOnlyFs::is_interruptible_opcode(FUSE_LOOKUP));
+        assert!(OnlineOnlyFs::is_interruptible_opcode(FUSE_OPENDIR));
+        assert!(OnlineOnlyFs::is_interruptible_opcode(FUSE_READ));
+        assert!(OnlineOnlyFs::is_interruptible_opcode(FUSE_SETXATTR));
+        assert!(!OnlineOnlyFs::is_interruptible_opcode(FUSE_GETATTR));
+
+        let (mut reader, writer) = make_pipe();
+
+        // 1. Pre-register FUSE_LOOKUP (unique = 1001), deliver FUSE_INTERRUPT(1001) inline
+        //    BEFORE `dispatch_packet` ever runs, then dispatch -> must immediately return -EINTR.
+        let lookup_guard = folder.pre_register_request_cancel(1001);
+        let mut intr_pkt = pod_to_bytes(&FuseInHeader {
+            len: (size_of::<FuseInHeader>() + size_of::<FuseInterruptIn>()) as u32,
+            opcode: FUSE_INTERRUPT,
+            unique: 1002,
+            nodeid: 0,
+            uid: 0,
+            gid: 0,
+            pid: 1,
+            total_extlen: 0,
+            padding: 0,
+        });
+        intr_pkt.extend_from_slice(&pod_to_bytes(&FuseInterruptIn { unique: 1001 }));
+        folder.handle_interrupt_packet(&intr_pkt);
+
+        let mut lookup_pkt = pod_to_bytes(&FuseInHeader {
+            len: (size_of::<FuseInHeader>() + b"hello.txt\0".len()) as u32,
+            opcode: FUSE_LOOKUP,
+            unique: 1001,
+            nodeid: FUSE_ROOT_ID,
+            uid: 0,
+            gid: 0,
+            pid: 1,
+            total_extlen: 0,
+            padding: 0,
+        });
+        lookup_pkt.extend_from_slice(b"hello.txt\0");
+        folder.dispatch_packet(writer.as_raw_fd(), lookup_pkt).await;
+        drop(lookup_guard);
+
+        let mut hdr_buf = [0u8; size_of::<FuseOutHeader>()];
+        reader.read_exact(&mut hdr_buf).unwrap();
+        let hdr: FuseOutHeader = try_read_pod(&hdr_buf).unwrap();
+        assert_eq!(hdr.unique, 1001);
+        assert_eq!(hdr.error, -libc::EINTR);
+
+        // 2. Same pre-interrupt race for FUSE_READ (unique = 1003): must return -EINTR immediately.
+        let read_guard = folder.pre_register_request_cancel(1003);
+        let mut intr_read_pkt = pod_to_bytes(&FuseInHeader {
+            len: (size_of::<FuseInHeader>() + size_of::<FuseInterruptIn>()) as u32,
+            opcode: FUSE_INTERRUPT,
+            unique: 1004,
+            nodeid: 0,
+            uid: 0,
+            gid: 0,
+            pid: 1,
+            total_extlen: 0,
+            padding: 0,
+        });
+        intr_read_pkt.extend_from_slice(&pod_to_bytes(&FuseInterruptIn { unique: 1003 }));
+        folder.handle_interrupt_packet(&intr_read_pkt);
+
+        let mut read_pkt = pod_to_bytes(&FuseInHeader {
+            len: (size_of::<FuseInHeader>() + size_of::<FuseReadIn>()) as u32,
+            opcode: FUSE_READ,
+            unique: 1003,
+            nodeid: FUSE_ROOT_ID,
+            uid: 0,
+            gid: 0,
+            pid: 1,
+            total_extlen: 0,
+            padding: 0,
+        });
+        read_pkt.extend_from_slice(&pod_to_bytes(&FuseReadIn {
+            fh: 999,
+            offset: 0,
+            size: 4096,
+            read_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        }));
+        folder.dispatch_packet(writer.as_raw_fd(), read_pkt).await;
+        drop(read_guard);
+
+        reader.read_exact(&mut hdr_buf).unwrap();
+        let read_hdr: FuseOutHeader = try_read_pod(&hdr_buf).unwrap();
+        assert_eq!(read_hdr.unique, 1003);
+        assert_eq!(read_hdr.error, -libc::EINTR);
+
+        // 3. Truncated/malformed pre-registered FUSE_READ (unique = 1005) returns -EINVAL and
+        //    OwnedRequestCancelGuard cleans up `in_flight_requests` with zero leaks.
+        let bad_guard = folder.pre_register_request_cancel(1005);
+        let bad_read_pkt = pod_to_bytes(&FuseInHeader {
+            len: size_of::<FuseInHeader>() as u32,
+            opcode: FUSE_READ,
+            unique: 1005,
+            nodeid: FUSE_ROOT_ID,
+            uid: 0,
+            gid: 0,
+            pid: 1,
+            total_extlen: 0,
+            padding: 0,
+        });
+        folder
+            .dispatch_packet(writer.as_raw_fd(), bad_read_pkt)
+            .await;
+        drop(bad_guard);
+        drop(writer);
+
+        reader.read_exact(&mut hdr_buf).unwrap();
+        let bad_hdr: FuseOutHeader = try_read_pod(&hdr_buf).unwrap();
+        assert_eq!(bad_hdr.unique, 1005);
+        assert_eq!(bad_hdr.error, -libc::EINVAL);
+        assert!(
+            folder.in_flight_requests.lock().unwrap().is_empty(),
+            "in_flight_requests must not leak after pre-registered requests complete"
+        );
     }
 }
 

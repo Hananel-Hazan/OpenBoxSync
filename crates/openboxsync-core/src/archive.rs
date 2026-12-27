@@ -389,13 +389,19 @@ pub fn extract_file_from_tar_gz(
                     format!("unsafe path in tar archive: `{normalized}`"),
                 ));
             }
-            if size as usize > max_entry_bytes {
+            if size > max_entry_bytes as u64 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("tar entry `{normalized}` exceeds max size ({max_entry_bytes} bytes)"),
                 ));
             }
-            let mut content = vec![0u8; size as usize];
+            let len = usize::try_from(size).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("tar entry `{normalized}` exceeds addressable size ({size} bytes)"),
+                )
+            })?;
+            let mut content = vec![0u8; len];
             gz.read_exact(&mut content)?;
             return Ok(content);
         }
@@ -593,5 +599,47 @@ mod tests {
         // 3. Valid STORED entry still round-trips cleanly.
         let ok = read_zip_entries(&valid_zip, payload.len()).unwrap();
         assert_eq!(ok, vec![("small.bin".to_string(), payload.to_vec())]);
+    }
+
+    #[test]
+    fn test_tar_gz_rejects_oversized_and_u32_wrapping_entry_sizes() {
+        // Build a synthetic POSIX ustar header claiming an entry size of `(1 << 32) + 16`
+        // (`4_294_967_312` bytes, octal `40000000020`), which would truncate to `16` under a
+        // 32-bit `size as usize` cast and bypass `max_entry_bytes` checks.
+        let mut hdr = [0u8; 512];
+        let name = b"openboxsync-headless/openboxsync";
+        hdr[..name.len()].copy_from_slice(name);
+        hdr[100..108].copy_from_slice(b"0000755\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let giant_size: u64 = (1u64 << 32) + 16;
+        let size_octal = format!("{giant_size:011o}\0");
+        hdr[124..136].copy_from_slice(size_octal.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].copy_from_slice(b"        ");
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let chksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        let chksum_str = format!("{chksum:06o}\0 ");
+        hdr[148..156].copy_from_slice(chksum_str.as_bytes());
+
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&hdr).unwrap();
+        encoder.write_all(&[0u8; 1024]).unwrap();
+        let forged_tgz = encoder.finish().unwrap();
+
+        let err = extract_file_from_tar_gz(&forged_tgz, "openboxsync", 64).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("exceeds max size"),
+            "unexpected error: {err}"
+        );
+
+        // Also confirm a normal entry just over `max_entry_bytes` is rejected cleanly.
+        let small_tgz = build_tar_gz_bytes(&[("bin/openboxsync", &[b'X'; 32])]).unwrap();
+        let err_small = extract_file_from_tar_gz(&small_tgz, "openboxsync", 16).unwrap_err();
+        assert_eq!(err_small.kind(), io::ErrorKind::InvalidData);
+        assert!(err_small.to_string().contains("exceeds max size"));
     }
 }

@@ -436,7 +436,6 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
 
         {
             QMutexLocker locker(&m_cacheMutex);
-            evictCacheEntriesLocked(nowMs, uniquePaths.size());
             for (const QString &p : uniquePaths) {
                 if (!ipcOk && !statuses.contains(p)) {
                     // When the daemon stops while an item was cached as `"syncing"`, clear the
@@ -452,9 +451,6 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
                         }
                     }
                     continue;
-                }
-                if (m_cache.size() >= kMaxCacheEntries && !m_cache.contains(p)) {
-                    evictCacheEntriesLocked(nowMs, 1);
                 }
                 const BatchItemResult itemRes = statuses.value(p);
                 const bool itemSyncing = (itemRes.status == QLatin1String("syncing"));
@@ -485,6 +481,11 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
                     }
                 }
             }
+
+            // Evict strictly AFTER diffing `prevEntry.overlays` and inserting the refreshed batch:
+            // pre-loop eviction at the 8,192 cap during an epoch bump would erase expired batch
+            // keys before `prevEntry` is read, dropping `overlaysChanged(url, {})` badge removals.
+            evictCacheEntriesLocked(nowMs, 0);
 
             for (auto it = m_cache.cbegin(); it != m_cache.cend(); ++it) {
                 if (it->inSyncRoot && it->isSyncing && !it->urls.isEmpty()) {

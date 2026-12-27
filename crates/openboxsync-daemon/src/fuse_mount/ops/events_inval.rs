@@ -375,7 +375,13 @@ impl OnlineOnlyFs {
                 .map(|p| (p.box_id.as_str(), p))
                 .collect();
             if !pinned_files.is_empty() {
-                let mut overlay_mutated = false;
+                struct StalePinUpdate {
+                    box_id: String,
+                    pinned_path: Option<String>,
+                    expected_size: Option<u64>,
+                    new_etag: Option<String>,
+                }
+                let mut stale_pin_updates: Vec<StalePinUpdate> = Vec::new();
                 for ev in events {
                     let Some(ref src) = ev.source else {
                         continue;
@@ -391,20 +397,32 @@ impl OnlineOnlyFs {
                                 .0
                                 .is_none()
                         {
-                            let _ = self.store.update_pinned_item_hydration(
-                                self.root.id,
-                                &src.id,
-                                pin.pinned_path.as_deref(),
-                                pin.expected_size.map(|v| v.max(0) as u64),
-                                None,
-                                src.etag.as_deref(),
-                                false,
-                            );
-                            overlay_mutated = true;
+                            stale_pin_updates.push(StalePinUpdate {
+                                box_id: src.id.clone(),
+                                pinned_path: pin.pinned_path.clone(),
+                                expected_size: pin.expected_size.map(|v| v.max(0) as u64),
+                                new_etag: src.etag.clone(),
+                            });
                         }
                     }
                 }
-                if overlay_mutated {
+                if !stale_pin_updates.is_empty() {
+                    let store = Arc::clone(&self.store);
+                    let root_id = self.root.id;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for upd in stale_pin_updates {
+                            let _ = store.update_pinned_item_hydration(
+                                root_id,
+                                &upd.box_id,
+                                upd.pinned_path.as_deref(),
+                                upd.expected_size,
+                                None,
+                                upd.new_etag.as_deref(),
+                                false,
+                            );
+                        }
+                    })
+                    .await;
                     self.refresh_overlay_async().await;
                 }
             }

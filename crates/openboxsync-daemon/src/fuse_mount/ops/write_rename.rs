@@ -15,7 +15,7 @@ use openboxsync_core::virtual_fs::{
     current_unix_ns, join_rel, normalize_rel, DisplacedCloudFile, DisplacedRemoteState,
     InodeRecord, NodeBacking,
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,13 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 type WriterHandleSlot = Arc<Mutex<Option<openboxsync_core::hydration::WritableStagingHandle>>>;
 type WriterHandleGuard =
     OwnedMutexGuard<Option<openboxsync_core::hydration::WritableStagingHandle>>;
+
+struct PendingScratchDemotion {
+    scr_len: u64,
+    had_dirty_staging: bool,
+    reopened: Vec<(u64, fs::File, bool)>,
+    held_writer_guards: Vec<WriterHandleGuard>,
+}
 
 enum RenameError {
     Errno(i32),
@@ -455,11 +462,13 @@ impl OnlineOnlyFs {
             let Some(scratch_path) = live_scratch_path else {
                 continue;
             };
-            let has_active_open_scratch = self.has_unflushed_open_scratch_handle(pf.ino).await;
+            let (has_active_open_scratch, scratch_io_guards) =
+                self.quiesce_open_scratch_handles(pf.ino).await;
             let adopt_src_path = if has_active_open_scratch {
                 let copy_path = match self.hydration.create_scratch_file(self.root.id).await {
                     Ok(p) => p,
                     Err(err) => {
+                        drop(scratch_io_guards);
                         tracing::warn!(
                             rel_path = %pf.rel_path,
                             error = %err,
@@ -476,6 +485,7 @@ impl OnlineOnlyFs {
                         .map_err(|e| io::Error::other(e.to_string()))
                         .and_then(|r| r);
                 if let Err(err) = copy_res {
+                    drop(scratch_io_guards);
                     self.hydration.remove_scratch_file(&copy_path).await;
                     tracing::warn!(
                         rel_path = %pf.rel_path,
@@ -500,6 +510,7 @@ impl OnlineOnlyFs {
                 )
                 .await
             {
+                drop(scratch_io_guards);
                 if has_active_open_scratch {
                     self.hydration.remove_scratch_file(&adopt_src_path).await;
                 }
@@ -537,6 +548,7 @@ impl OnlineOnlyFs {
                     None,
                 )
                 .await;
+                drop(scratch_io_guards);
             } else {
                 if prev_open > 0 {
                     self.retarget_open_handle_inos_and_paths(
@@ -547,6 +559,7 @@ impl OnlineOnlyFs {
                     )
                     .await;
                 }
+                drop(scratch_io_guards);
                 self.schedule_coalesced_new_file_flush(pf.rel_path);
             }
         }
@@ -607,10 +620,11 @@ impl OnlineOnlyFs {
 
         // Distinguish a still-open scratch handle (`QSaveFile`, which renames before `close()`)
         // from an already-`FUSE_FLUSH`ed handle whose asynchronous kernel `FUSE_RELEASE` is
-        // merely still in flight after `close()` returned (`GIO` `.goutputstream-*`).
-        let has_active_open_scratch = self
-            .has_unflushed_open_scratch_handle(ctx.src_rec.ino)
-            .await;
+        // merely still in flight after `close()` returned (`GIO` `.goutputstream-*`), while
+        // holding per-`fh` scratch I/O locks across `fs::copy` + staging adoption + handle
+        // promotion so no concurrent `op_write`/`op_setattr` bytes can land in `scratch_path`.
+        let (has_active_open_scratch, scratch_io_guards) =
+            self.quiesce_open_scratch_handles(ctx.src_rec.ino).await;
         let adopt_src_path = if has_active_open_scratch {
             let copy_path = self
                 .hydration
@@ -625,6 +639,7 @@ impl OnlineOnlyFs {
                     .map_err(|e| std::io::Error::other(e.to_string()))
                     .and_then(|r| r);
             if let Err(err) = copy_res {
+                drop(scratch_io_guards);
                 let rm_copy = copy_path.clone();
                 let _ = tokio::task::spawn_blocking(move || fs::remove_file(&rm_copy)).await;
                 return Err(io_err_to_errno(err));
@@ -647,6 +662,7 @@ impl OnlineOnlyFs {
         {
             Ok(row) => row,
             Err(err) => {
+                drop(scratch_io_guards);
                 if has_active_open_scratch {
                     let rm_copy = adopt_src_path.clone();
                     let _ = tokio::task::spawn_blocking(move || fs::remove_file(&rm_copy)).await;
@@ -714,6 +730,7 @@ impl OnlineOnlyFs {
                 ctx.dst_target_spec.as_ref(),
             )
             .await;
+            drop(scratch_io_guards);
         } else {
             if prev_open > 0 {
                 self.retarget_open_handle_inos_and_paths(
@@ -724,6 +741,7 @@ impl OnlineOnlyFs {
                 )
                 .await;
             }
+            drop(scratch_io_guards);
             let _ = self
                 .run_flush_with_fast_budget(&ctx.dst_rel, FAST_INLINE_FLUSH_BUDGET)
                 .await;
@@ -773,10 +791,11 @@ impl OnlineOnlyFs {
                 }
             };
             // Quiesce every open writer on `src_rec.ino` BEFORE copying `src_staging` -> `scr_path`
-            // and keep their mutex guards held across handle demotion + `meta` rebind so no
-            // concurrent `op_write` / `op_setattr` bytes can land in `src_staging` after the copy.
-            let (scr_len, _, held_writer_guards) = match self
-                .snapshot_and_demote_open_handles_to_local_scratch(
+            // and keep `file_handles` pointing to the old locked handles until `discard_dirty_staging`
+            // and `meta.rebind_inode_on_rename(..., LocalScratchFile)` complete so no concurrent
+            // `op_write` / `op_setattr` can observe `LocalScratch` before `meta` is rebound.
+            let demotion = match self
+                .snapshot_and_quiesce_open_handles_for_demotion(
                     ctx.src_rec.ino,
                     &scr_path,
                     Some(Path::new(&src_d.staging_path)),
@@ -843,8 +862,8 @@ impl OnlineOnlyFs {
                     ctx.new_name.clone(),
                     ctx.dst_rel.clone(),
                     NodeBacking::LocalScratchFile {
-                        scratch_path: scr_path,
-                        size: scr_len,
+                        scratch_path: scr_path.clone(),
+                        size: demotion.scr_len,
                         modified_ns: current_unix_ns(),
                     },
                 );
@@ -853,16 +872,13 @@ impl OnlineOnlyFs {
             if let Some(old_scr) = displaced_scratch {
                 self.hydration.remove_scratch_file(&old_scr).await;
             }
-            if new_ino != ctx.src_rec.ino {
-                self.retarget_open_handle_inos_and_paths(
-                    ctx.src_rec.ino,
-                    new_ino,
-                    &ctx.src_rec.rel_path,
-                    &ctx.dst_rel,
-                )
-                .await;
-            }
-            drop(held_writer_guards);
+            self.commit_demoted_local_scratch_handles(
+                ctx.src_rec.ino,
+                new_ino,
+                &scr_path,
+                demotion,
+            )
+            .await;
             return Ok(());
         }
 
@@ -990,20 +1006,11 @@ impl OnlineOnlyFs {
                 return Err(box_api_err_to_errno(err).into());
             }
         };
-        let (scr_len, had_promoted_dirty, held_writer_guards) = match self
-            .snapshot_and_demote_open_handles_to_local_scratch(
-                ctx.src_rec.ino,
-                &scr_path,
-                None,
-                None,
-            )
+        let demotion = match self
+            .snapshot_and_quiesce_open_handles_for_demotion(ctx.src_rec.ino, &scr_path, None, None)
             .await
         {
-            Ok((live_len, had_dirty, guards)) => (
-                if had_dirty { live_len } else { scr_len },
-                had_dirty,
-                guards,
-            ),
+            Ok(res) => res,
             Err(err) => {
                 if remote_state == DisplacedRemoteState::InTrash {
                     if let Ok(entry) = self.client.restore_file(&src_spec.box_file_id).await {
@@ -1014,7 +1021,12 @@ impl OnlineOnlyFs {
                 return Err(err);
             }
         };
-        if had_promoted_dirty {
+        let scr_len = if demotion.had_dirty_staging {
+            demotion.scr_len
+        } else {
+            scr_len
+        };
+        if demotion.had_dirty_staging {
             let _ = self
                 .hydration
                 .discard_dirty_staging(self.root.id, &ctx.src_rec.rel_path, None)
@@ -1061,7 +1073,7 @@ impl OnlineOnlyFs {
                 ctx.new_name.clone(),
                 ctx.dst_rel.clone(),
                 NodeBacking::LocalScratchFile {
-                    scratch_path: scr_path,
+                    scratch_path: scr_path.clone(),
                     size: scr_len,
                     modified_ns: current_unix_ns(),
                 },
@@ -1071,16 +1083,8 @@ impl OnlineOnlyFs {
         if let Some(old_scr) = displaced_scratch {
             self.hydration.remove_scratch_file(&old_scr).await;
         }
-        if new_ino != ctx.src_rec.ino {
-            self.retarget_open_handle_inos_and_paths(
-                ctx.src_rec.ino,
-                new_ino,
-                &ctx.src_rec.rel_path,
-                &ctx.dst_rel,
-            )
+        self.commit_demoted_local_scratch_handles(ctx.src_rec.ino, new_ino, &scr_path, demotion)
             .await;
-        }
-        drop(held_writer_guards);
         Ok(())
     }
 
@@ -1351,11 +1355,20 @@ impl OnlineOnlyFs {
         self.tell_listings_in_flight(&moved.id, Some(&moved));
 
         // Keep `pinned_items.rel_path` synchronized when a pinned clean RemoteFile is renamed/moved!
-        if self
-            .store
-            .rebind_pinned_items_prefix(self.root.id, &ctx.src_rec.rel_path, &ctx.dst_rel)
-            .is_ok_and(|cnt| cnt > 0)
-        {
+        let rebound_pins = {
+            let store = Arc::clone(&self.store);
+            let root_id = self.root.id;
+            let src_rel = ctx.src_rec.rel_path.clone();
+            let dst_rel = ctx.dst_rel.clone();
+            tokio::task::spawn_blocking(move || {
+                store.rebind_pinned_items_prefix(root_id, &src_rel, &dst_rel)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(0)
+        };
+        if rebound_pins > 0 {
             self.refresh_overlay_async().await;
         }
 
@@ -1439,18 +1452,20 @@ impl OnlineOnlyFs {
     /// Quiesces all open writable handles on `target_ino` in deterministic `fh` order, copies the
     /// authoritative staging file (if `src_staging_override` is provided or a `LazyReadWriteCloud`
     /// handle was concurrently promoted to a writer) into `scr_path` + `sync_all`, records
-    /// crash-rescue `.origin` when needed, and atomically swaps every open handle on `target_ino`
-    /// to `OpenFileHandle::LocalScratch` pointing to `scr_path`.
+    /// crash-rescue `.origin` when needed, and opens replacement `fs::File` descriptors on
+    /// `scr_path` WITHOUT mutating `self.file_handles` yet.
     ///
-    /// Returns `(scr_len, had_dirty_staging, held_writer_guards)` so the caller can finish
-    /// discarding dirty staging and rebinding `self.meta` before releasing the old writer locks.
-    async fn snapshot_and_demote_open_handles_to_local_scratch(
+    /// Keeping `self.file_handles` pointing to the old locked handles until `discard_dirty_staging`
+    /// and `meta.rebind_inode_on_rename(..., LocalScratchFile)` complete ensures any concurrent
+    /// `op_write`/`op_setattr` blocks cleanly on `held_writer_guards` rather than observing
+    /// `LocalScratch` against a not-yet-rebound `meta` entry.
+    async fn snapshot_and_quiesce_open_handles_for_demotion(
         &self,
         target_ino: u64,
         scr_path: &Path,
         src_staging_override: Option<&Path>,
         origin_rel_for_rescue: Option<&str>,
-    ) -> Result<(u64, bool, Vec<WriterHandleGuard>), RenameError> {
+    ) -> Result<PendingScratchDemotion, RenameError> {
         loop {
             let (writer_arcs, matching_snapshot) = {
                 let handles = self.file_handles.lock().await;
@@ -1594,7 +1609,7 @@ impl OnlineOnlyFs {
                 .map_err(io_err_to_errno)?
             };
 
-            let mut handles = self.file_handles.lock().await;
+            let handles = self.file_handles.lock().await;
             let mut live_matching: Vec<(u64, bool)> = handles
                 .iter()
                 .filter_map(|(&fh, h)| match h {
@@ -1620,45 +1635,206 @@ impl OnlineOnlyFs {
                 drop(locked_writers);
                 continue;
             }
+            drop(handles);
 
+            let mut held_writer_guards = Vec::with_capacity(locked_writers.len());
+            for (_, mut guard) in locked_writers {
+                if let Some(w) = guard.take() {
+                    w.close_discarded();
+                }
+                held_writer_guards.push(guard);
+            }
+            return Ok(PendingScratchDemotion {
+                scr_len,
+                had_dirty_staging,
+                reopened,
+                held_writer_guards,
+            });
+        }
+    }
+
+    /// Commits a [`PendingScratchDemotion`] **after** `self.meta` has already been rebound to
+    /// `NodeBacking::LocalScratchFile` at `new_ino`: atomically swaps every matching entry in
+    /// `self.file_handles` to `OpenFileHandle::LocalScratch { ino: new_ino, .. }`, demotes any
+    /// handle that raced in via `op_open` before `meta` rebound, and finally releases
+    /// `held_writer_guards` so blocked `op_write`/`op_setattr` callers resume cleanly on `scr_path`.
+    async fn commit_demoted_local_scratch_handles(
+        &self,
+        old_ino: u64,
+        new_ino: u64,
+        scr_path: &Path,
+        demotion: PendingScratchDemotion,
+    ) {
+        let PendingScratchDemotion {
+            reopened,
+            held_writer_guards,
+            ..
+        } = demotion;
+        let mut swapped_fhs: HashSet<u64> = HashSet::with_capacity(reopened.len());
+        let late_handles: Vec<(u64, bool)> = {
+            let mut handles = self.file_handles.lock().await;
             for (fh, file, writable) in reopened {
                 if let Some(handle) = handles.get_mut(&fh) {
                     // Overwriting `ReadOnlyCloud` / `LazyReadWriteCloud` drops its
                     // `Arc<CloudReaderGuard>`, unregistering `open_cloud_readers` once.
                     *handle = OpenFileHandle::LocalScratch {
-                        ino: target_ino,
+                        ino: new_ino,
                         file: Arc::new(StdMutex::new(file)),
                         writable,
                         flushed: Arc::new(AtomicBool::new(!writable)),
                     };
+                    swapped_fhs.insert(fh);
                 }
             }
-            drop(handles);
+            handles
+                .iter()
+                .filter_map(|(&fh, h)| {
+                    if swapped_fhs.contains(&fh) {
+                        return None;
+                    }
+                    match h {
+                        OpenFileHandle::WritableStaging { ino, .. }
+                        | OpenFileHandle::LazyReadWriteCloud { ino, .. }
+                            if *ino == old_ino || *ino == new_ino =>
+                        {
+                            Some((fh, true))
+                        }
+                        OpenFileHandle::ReadOnlyLocalDirty { ino, .. }
+                        | OpenFileHandle::ReadOnlyCloud { ino, .. }
+                            if *ino == old_ino || *ino == new_ino =>
+                        {
+                            Some((fh, false))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect()
+        };
 
-            let mut held_guards = Vec::with_capacity(locked_writers.len());
-            for (_, mut guard) in locked_writers {
-                if let Some(w) = guard.take() {
-                    w.close_discarded();
+        if !late_handles.is_empty() {
+            let open_path = scr_path.to_path_buf();
+            if let Ok(Ok(late_reopened)) =
+                tokio::task::spawn_blocking(move || -> io::Result<Vec<(u64, fs::File, bool)>> {
+                    let mut out = Vec::with_capacity(late_handles.len());
+                    for (fh, writable) in late_handles {
+                        let mut opts = OpenOptions::new();
+                        opts.read(true).write(writable);
+                        let f = opts.open(&open_path)?;
+                        out.push((fh, f, writable));
+                    }
+                    Ok(out)
+                })
+                .await
+            {
+                let mut late_writers: Vec<WriterHandleSlot> = Vec::new();
+                {
+                    let mut handles = self.file_handles.lock().await;
+                    for (fh, file, writable) in late_reopened {
+                        if let Some(handle) = handles.get_mut(&fh) {
+                            match handle {
+                                OpenFileHandle::WritableStaging { writer, .. } => {
+                                    late_writers.push(Arc::clone(writer));
+                                }
+                                OpenFileHandle::LazyReadWriteCloud {
+                                    promoted_writer, ..
+                                } => {
+                                    late_writers.push(Arc::clone(promoted_writer));
+                                }
+                                _ => {}
+                            }
+                            *handle = OpenFileHandle::LocalScratch {
+                                ino: new_ino,
+                                file: Arc::new(StdMutex::new(file)),
+                                writable,
+                                flushed: Arc::new(AtomicBool::new(!writable)),
+                            };
+                        }
+                    }
                 }
-                held_guards.push(guard);
+                for writer in late_writers {
+                    if let Some(w) = writer.lock().await.take() {
+                        w.close_discarded();
+                    }
+                }
             }
-            return Ok((scr_len, had_dirty_staging, held_guards));
         }
+
+        drop(held_writer_guards);
     }
 
-    async fn has_unflushed_open_scratch_handle(&self, target_ino: u64) -> bool {
-        let handles = self.file_handles.lock().await;
-        handles.values().any(|h| {
-            matches!(
-                h,
-                OpenFileHandle::LocalScratch {
-                    ino,
-                    writable: true,
-                    flushed,
-                    ..
-                } if *ino == target_ino && !flushed.load(Ordering::SeqCst)
-            )
-        })
+    /// Quiesces all open writable `LocalScratch` handles on `target_ino` in deterministic ascending
+    /// `fh` order, flushes their descriptors (`sync_data`), and returns `(has_unflushed_open, guards)`
+    /// so rename-to-synced can copy, adopt, rebind, and promote handles without losing concurrent writes.
+    async fn quiesce_open_scratch_handles(
+        &self,
+        target_ino: u64,
+    ) -> (bool, Vec<OwnedMutexGuard<()>>) {
+        loop {
+            let writable_fhs: Vec<u64> = {
+                let handles = self.file_handles.lock().await;
+                let mut fhs: Vec<u64> = handles
+                    .iter()
+                    .filter_map(|(&fh, h)| match h {
+                        OpenFileHandle::LocalScratch {
+                            ino,
+                            writable: true,
+                            ..
+                        } if *ino == target_ino => Some(fh),
+                        _ => None,
+                    })
+                    .collect();
+                fhs.sort_unstable();
+                fhs
+            };
+
+            let mut guards = Vec::with_capacity(writable_fhs.len());
+            for &fh in &writable_fhs {
+                guards.push(self.scratch_io_lock_for_fh(fh).lock_owned().await);
+            }
+
+            let (live_fhs, has_unflushed, files_to_sync) = {
+                let handles = self.file_handles.lock().await;
+                let mut fhs = Vec::new();
+                let mut unflushed = false;
+                let mut files = Vec::new();
+                for (&fh, h) in handles.iter() {
+                    if let OpenFileHandle::LocalScratch {
+                        ino,
+                        file,
+                        writable: true,
+                        flushed,
+                    } = h
+                    {
+                        if *ino == target_ino {
+                            fhs.push(fh);
+                            if !flushed.load(Ordering::SeqCst) {
+                                unflushed = true;
+                            }
+                            files.push(Arc::clone(file));
+                        }
+                    }
+                }
+                fhs.sort_unstable();
+                (fhs, unflushed, files)
+            };
+
+            if live_fhs != writable_fhs {
+                drop(guards);
+                continue;
+            }
+
+            if !files_to_sync.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for file in files_to_sync {
+                        let f = file.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = f.sync_data();
+                    }
+                })
+                .await;
+            }
+
+            return (has_unflushed, guards);
+        }
     }
 
     async fn promote_open_scratch_handles_to_staging(
@@ -1683,17 +1859,24 @@ impl OnlineOnlyFs {
         };
         for (fh, writable) in scratch {
             if !writable {
-                let staging_file = self
-                    .overlay
-                    .get_dirty_by_rel(dst_rel)
-                    .or_else(|| {
-                        self.store
-                            .get_dirty_staging_by_rel_path(self.root.id, dst_rel)
-                            .ok()
-                            .flatten()
-                    })
-                    .and_then(|d| fs::File::open(&d.staging_path).ok())
-                    .map(|f| Arc::new(StdMutex::new(f)));
+                let overlay_dirty = self.overlay.get_dirty_by_rel(dst_rel);
+                let store = Arc::clone(&self.store);
+                let root_id = self.root.id;
+                let dst_rel_owned = dst_rel.to_string();
+                let staging_file = tokio::task::spawn_blocking(move || {
+                    overlay_dirty
+                        .or_else(|| {
+                            store
+                                .get_dirty_staging_by_rel_path(root_id, &dst_rel_owned)
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|d| fs::File::open(&d.staging_path).ok())
+                        .map(|f| Arc::new(StdMutex::new(f)))
+                })
+                .await
+                .ok()
+                .flatten();
                 if let Some(handle) = self.file_handles.lock().await.get_mut(&fh) {
                     *handle = OpenFileHandle::ReadOnlyLocalDirty {
                         ino: new_ino,
@@ -2586,5 +2769,185 @@ mod replaced_file_tests {
             files_on_box(&on_box),
             vec![("dst.txt".to_string(), dst_id, b"from-src".to_vec())]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_rename_to_ignored_concurrent_write_and_setattr_never_resurrect_old_synced_path() {
+        use super::super::super::protocol::{FuseSetattrIn, FATTR_FH, FATTR_SIZE};
+
+        let (server, _on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (store, root_id) = (Arc::clone(&parts.store), parts.root.id);
+        let (folder, _running) = unmounted_folder(parts);
+
+        // Exercise BOTH dirty-staged (`O_RDWR | O_TRUNC`) and clean-remote (`LazyReadWriteCloud`
+        // via `O_RDWR` without `O_TRUNC`) rename-to-ignored under concurrent `op_write` + `op_setattr(FATTR_SIZE)`.
+        for (idx, truncate) in [true, false, true, false, true, false]
+            .into_iter()
+            .enumerate()
+        {
+            let name = format!("demote_race_{idx}.txt");
+            let backup = format!("demote_race_{idx}.txt~");
+            save_new(&folder, &name, b"seed-content-0123456789").await;
+            assert!(folder.flush_and_sync_inode_metadata(&name).await);
+
+            let ino = folder.meta.lock().await.by_rel_path[&name];
+            let open_flags = if truncate {
+                (libc::O_RDWR | libc::O_TRUNC) as u32
+            } else {
+                libc::O_RDWR as u32
+            };
+            let fh = folder.op_open(ino, open_flags, 0).await.unwrap().fh;
+
+            let blocks = 48usize;
+            let folder_w = Arc::clone(&folder);
+            let writer_task = tokio::spawn(async move {
+                // Start with an `ftruncate` via `op_setattr(FATTR_FH | FATTR_SIZE)` then stream writes.
+                let setattr_trunc = FuseSetattrIn {
+                    valid: FATTR_FH | FATTR_SIZE,
+                    fh,
+                    size: 0,
+                    ..FuseSetattrIn::default()
+                };
+                folder_w.op_setattr(ino, &setattr_trunc).await.unwrap();
+                for b in 0..blocks {
+                    let chunk = format!("WRT{b:04}!");
+                    folder_w
+                        .op_write(fh, (b * 8) as u64, chunk.as_bytes())
+                        .await
+                        .unwrap();
+                    if b % 3 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                // Extend slightly via `op_setattr(FATTR_SIZE)` then restore exact length.
+                let final_len = (blocks * 8) as u64;
+                let setattr_grow = FuseSetattrIn {
+                    valid: FATTR_FH | FATTR_SIZE,
+                    fh,
+                    size: final_len + 16,
+                    ..FuseSetattrIn::default()
+                };
+                folder_w.op_setattr(ino, &setattr_grow).await.unwrap();
+                let setattr_fit = FuseSetattrIn {
+                    valid: FATTR_FH | FATTR_SIZE,
+                    fh,
+                    size: final_len,
+                    ..FuseSetattrIn::default()
+                };
+                folder_w.op_setattr(ino, &setattr_fit).await.unwrap();
+            });
+
+            let folder_r = Arc::clone(&folder);
+            let name_c = name.clone();
+            let backup_c = backup.clone();
+            let rename_task = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                folder_r
+                    .op_rename(FUSE_ROOT_ID, &name_c, FUSE_ROOT_ID, &backup_c, 0)
+                    .await
+            });
+
+            writer_task.await.unwrap();
+            rename_task.await.unwrap().unwrap();
+            folder.op_release(fh).await.unwrap();
+
+            let mut expected = Vec::with_capacity(blocks * 8);
+            for b in 0..blocks {
+                expected.extend_from_slice(format!("WRT{b:04}!").as_bytes());
+            }
+            assert_eq!(
+                read_all(&folder, &backup).await,
+                expected,
+                "iter {idx} (truncate={truncate}): demoted scratch file lost concurrent writes/setattr"
+            );
+            assert!(
+                store
+                    .get_dirty_staging_by_rel_path(root_id, &name)
+                    .unwrap()
+                    .is_none(),
+                "iter {idx} (truncate={truncate}): old synced path must NEVER be ghost-resurrected in dirty_staging_files"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_rename_open_local_scratch_to_synced_preserves_concurrent_writes() {
+        let (server, on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let hydration = Arc::clone(&parts.hydration);
+        let (folder, _running) = unmounted_folder(parts);
+
+        for iter in 0..8usize {
+            let tmp_name = format!(".qsave_race_{iter}.tmp~");
+            let final_name = format!("promoted_{iter}.txt");
+            let created = folder
+                .op_create(
+                    FUSE_ROOT_ID,
+                    &tmp_name,
+                    (libc::O_CREAT | libc::O_RDWR) as u32,
+                )
+                .await
+                .unwrap();
+            let fh = created.open.fh;
+
+            let blocks = 64usize;
+            let folder_w = Arc::clone(&folder);
+            let writer_task = tokio::spawn(async move {
+                for b in 0..blocks {
+                    let chunk = format!("SCR{b:04}!");
+                    folder_w
+                        .op_write(fh, (b * 8) as u64, chunk.as_bytes())
+                        .await
+                        .unwrap();
+                    if b % 4 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            });
+
+            let folder_r = Arc::clone(&folder);
+            let tmp_c = tmp_name.clone();
+            let final_c = final_name.clone();
+            let rename_task = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                folder_r
+                    .op_rename(FUSE_ROOT_ID, &tmp_c, FUSE_ROOT_ID, &final_c, 0)
+                    .await
+            });
+
+            writer_task.await.unwrap();
+            rename_task.await.unwrap().unwrap();
+            folder.op_release(fh).await.unwrap();
+
+            for (rel, res) in hydration.flush_all_dirty_files().await.unwrap() {
+                res.unwrap_or_else(|e| panic!("failed flushing {rel}: {e}"));
+            }
+
+            let mut expected = Vec::with_capacity(blocks * 8);
+            for b in 0..blocks {
+                expected.extend_from_slice(format!("SCR{b:04}!").as_bytes());
+            }
+            assert_eq!(
+                read_all(&folder, &final_name).await,
+                expected,
+                "iter {iter}: concurrent writes on open LocalScratch must survive promotion"
+            );
+            let uploaded = {
+                let on_box = on_box.lock().unwrap();
+                on_box
+                    .files
+                    .values()
+                    .find(|f| f.name == final_name)
+                    .map(|f| f.bytes.to_vec())
+            };
+            assert_eq!(
+                uploaded.as_deref(),
+                Some(expected.as_slice()),
+                "iter {iter}: uploaded Box file must contain all concurrent scratch writes"
+            );
+        }
     }
 }

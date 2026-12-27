@@ -1902,3 +1902,489 @@ async fn test_simultaneous_cross_bucket_429_and_401_refresh_storm() {
     assert_eq!(saved.access_token, "tok-v2");
     assert_eq!(saved.refresh_token, "rt-v2");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_clean_eof_truncated_json_post_reconciles_folder_new_file_and_version() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let new_file_bytes = b"clean-eof-new-file-payload";
+    let new_file_sha1 = sha1_hex(new_file_bytes);
+    let version_bytes = b"clean-eof-version-payload-v2";
+    let version_sha1 = sha1_hex(version_bytes);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let folder_posts = Arc::new(AtomicUsize::new(0));
+    let new_file_posts = Arc::new(AtomicUsize::new(0));
+    let version_posts = Arc::new(AtomicUsize::new(0));
+    let unreconciled_posts = Arc::new(AtomicUsize::new(0));
+
+    let folder_ctr = Arc::clone(&folder_posts);
+    let new_file_ctr = Arc::clone(&new_file_posts);
+    let version_ctr = Arc::clone(&version_posts);
+    let unreconciled_ctr = Arc::clone(&unreconciled_posts);
+    let new_file_sha1_srv = new_file_sha1.clone();
+    let new_file_len = new_file_bytes.len();
+    let version_sha1_srv = version_sha1.clone();
+    let version_len = version_bytes.len();
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let folder_ctr = Arc::clone(&folder_ctr);
+            let new_file_ctr = Arc::clone(&new_file_ctr);
+            let version_ctr = Arc::clone(&version_ctr);
+            let unreconciled_ctr = Arc::clone(&unreconciled_ctr);
+            let new_file_sha1_srv = new_file_sha1_srv.clone();
+            let version_sha1_srv = version_sha1_srv.clone();
+            tokio::spawn(async move {
+                // Read headers and drain the full Content-Length request body before responding so
+                // the client finishes sending cleanly and observes a pure HTTP/1.1 EOF mid-JSON
+                // (`BoxApiError::Json(e)` with `e.is_eof() == true`) rather than a write error.
+                let mut req_buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 1024];
+                let header_end = loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    if req_buf.len() > 64 * 1024 {
+                        return;
+                    }
+                };
+                let headers_str = String::from_utf8_lossy(&req_buf[..header_end]).into_owned();
+                let content_length: usize = headers_str
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while req_buf.len() - header_end < content_length {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    req_buf.extend_from_slice(&tmp[..n]);
+                }
+
+                let first_line = headers_str.lines().next().unwrap_or("");
+                let req_body_text = String::from_utf8_lossy(&req_buf[header_end..]);
+
+                if first_line.starts_with("POST /2.0/folders ") {
+                    if req_body_text.contains("\"UnreconciledFolder\"") {
+                        unreconciled_ctr.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        folder_ctr.fetch_add(1, Ordering::SeqCst);
+                    }
+                    // No Content-Length + Connection: close + truncated JSON => BoxApiError::Json(eof).
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"id\":\"dir-eof\",\"type\":\"folder\",\"na",
+                        )
+                        .await;
+                } else if first_line.starts_with("POST /api/2.0/files/content ") {
+                    new_file_ctr.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"entries\":[{\"id\":\"f-eof-new\",\"type\":\"file\",\"na",
+                        )
+                        .await;
+                } else if first_line.starts_with("POST /api/2.0/files/f-eof-ver/content ") {
+                    version_ctr.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"entries\":[{\"id\":\"f-eof-ver\",\"type\":\"file\",\"et",
+                        )
+                        .await;
+                } else if first_line.starts_with("GET /2.0/folders/parent-ok/items") {
+                    let body = json!({
+                        "entries": [
+                            {
+                                "id": "dir-eof",
+                                "type": "folder",
+                                "name": "ReconciledEofDir",
+                                "etag": "1"
+                            },
+                            {
+                                "id": "f-eof-new",
+                                "type": "file",
+                                "name": "reconciled-eof.bin",
+                                "size": new_file_len,
+                                "sha1": new_file_sha1_srv,
+                                "etag": "1"
+                            }
+                        ]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /2.0/folders/parent-empty/items") {
+                    let body = r#"{"entries":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /2.0/files/f-eof-ver") {
+                    let body = json!({
+                        "id": "f-eof-ver",
+                        "type": "file",
+                        "name": "versioned.bin",
+                        "size": version_len,
+                        "sha1": version_sha1_srv,
+                        "etag": "2"
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let base_url = format!("http://{addr}");
+    let client = BoxApiClient::new(
+        Arc::new(TestBearerAuth::new("tok-eof-post")),
+        BoxApiConfig {
+            api_base_url: base_url.clone(),
+            upload_base_url: base_url,
+            max_retries: 2,
+            base_retry_delay: Duration::from_millis(10),
+            request_timeout: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+
+    // Sanity check: confirm our clean-EOF response produces `BoxApiError::Json(e)` with `is_eof()`.
+    let unreconciled_err = client
+        .create_folder("parent-empty", "UnreconciledFolder")
+        .await
+        .expect_err("absent folder must propagate the original EOF JSON error");
+    assert!(
+        matches!(unreconciled_err, BoxApiError::Json(ref e) if e.is_eof()),
+        "expected BoxApiError::Json(eof) on clean-EOF truncated POST, got: {unreconciled_err:?}"
+    );
+    assert_eq!(unreconciled_posts.load(Ordering::SeqCst), 1);
+
+    // 1. Folder creation reconciles cleanly on clean-EOF truncated JSON.
+    let dir = client
+        .create_folder("parent-ok", "ReconciledEofDir")
+        .await
+        .expect("create_folder must reconcile clean-EOF truncated JSON");
+    assert_eq!(dir.id, "dir-eof");
+    assert_eq!(folder_posts.load(Ordering::SeqCst), 1);
+
+    // 2. New file upload reconciles cleanly on clean-EOF truncated JSON (matching size + sha1).
+    let uploaded = client
+        .upload_new_file(
+            "parent-ok",
+            "reconciled-eof.bin",
+            Bytes::from_static(new_file_bytes),
+            None,
+        )
+        .await
+        .expect("upload_new_file must reconcile clean-EOF truncated JSON");
+    assert_eq!(uploaded.id, "f-eof-new");
+    assert_eq!(new_file_posts.load(Ordering::SeqCst), 1);
+
+    // 3. File version upload reconciles cleanly on clean-EOF truncated JSON (matching size + sha1).
+    let versioned = client
+        .upload_file_version(
+            "f-eof-ver",
+            "versioned.bin",
+            Bytes::from_static(version_bytes),
+            Some("1"),
+            None,
+        )
+        .await
+        .expect("upload_file_version must reconcile clean-EOF truncated JSON");
+    assert_eq!(versioned.id, "f-eof-ver");
+    assert_eq!(versioned.etag.as_deref(), Some("2"));
+    assert_eq!(version_posts.load(Ordering::SeqCst), 1);
+
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_401_refresh_succeeds_with_zero_retries_and_on_final_retry_attempt() {
+    use openboxsync_core::auth::{AuthError, AuthProvider};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct RotatingTestAuth {
+        token: std::sync::Mutex<String>,
+        refreshed_to: String,
+        refresh_calls: AtomicUsize,
+    }
+
+    impl RotatingTestAuth {
+        fn new(initial: &str, refreshed_to: &str) -> Self {
+            Self {
+                token: std::sync::Mutex::new(initial.to_string()),
+                refreshed_to: refreshed_to.to_string(),
+                refresh_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AuthProvider for RotatingTestAuth {
+        fn provider_name(&self) -> &'static str {
+            "RotatingTestAuth"
+        }
+
+        async fn access_token(&self) -> Result<String, AuthError> {
+            Ok(self.token.lock().unwrap().clone())
+        }
+
+        async fn force_refresh(&self) -> Result<String, AuthError> {
+            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            let mut guard = self.token.lock().unwrap();
+            *guard = self.refreshed_to.clone();
+            Ok(guard.clone())
+        }
+
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    // Part 1 & 2: MockServer handles `max_retries = 0` (401 -> refresh -> 200, and persistent
+    // 401 -> refresh -> 401 -> Unauthorized) and `max_retries = 1` (503 on attempt 0 -> 401 on
+    // final attempt 1 -> refresh -> 200).
+    let server = MockServer::start().await;
+
+    struct AuthCheckResponder {
+        expected_token: &'static str,
+        id: &'static str,
+    }
+    impl Respond for AuthCheckResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let auth = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == format!("Bearer {}", self.expected_token) {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": self.id,
+                    "type": "file",
+                    "name": "ok.txt",
+                    "size": 2,
+                    "etag": "1"
+                }))
+            } else {
+                ResponseTemplate::new(401).set_body_string("expired token")
+            }
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-zero-retry"))
+        .respond_with(AuthCheckResponder {
+            expected_token: "fresh-zero",
+            id: "f-zero-retry",
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-always-401"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("permanently revoked"))
+        .mount(&server)
+        .await;
+
+    let final_503_hits = Arc::new(AtomicUsize::new(0));
+    struct Five03Then401Responder(Arc<AtomicUsize>);
+    impl Respond for Five03Then401Responder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let hit = self.0.fetch_add(1, Ordering::SeqCst);
+            let auth = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if hit == 0 {
+                ResponseTemplate::new(503).set_body_string("Service Unavailable")
+            } else if auth != "Bearer fresh-after-503" {
+                ResponseTemplate::new(401).set_body_string("expired on final attempt")
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "f-final-503",
+                    "type": "file",
+                    "name": "recovered.txt",
+                    "size": 5,
+                    "etag": "1"
+                }))
+            }
+        }
+    }
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-final-503"))
+        .respond_with(Five03Then401Responder(Arc::clone(&final_503_hits)))
+        .mount(&server)
+        .await;
+
+    // 1a. `max_retries = 0`: initial 401 refreshes token and sends the refreshed retry cleanly.
+    let auth_zero = Arc::new(RotatingTestAuth::new("stale-zero", "fresh-zero"));
+    let client_zero = BoxApiClient::new(
+        Arc::clone(&auth_zero) as Arc<dyn AuthProvider>,
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 0,
+            base_retry_delay: Duration::from_millis(10),
+            request_timeout: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+    let entry_zero = client_zero
+        .get_file_info("f-zero-retry")
+        .await
+        .expect("401 refresh must still send refreshed retry when max_retries == 0");
+    assert_eq!(entry_zero.id, "f-zero-retry");
+    assert_eq!(auth_zero.refresh_calls.load(Ordering::SeqCst), 1);
+
+    // 1b. Persistent 401 with `max_retries = 0` refreshes only once and returns `Unauthorized`
+    // (never looping or returning "exhausted Box API retries without response").
+    let auth_revoked = Arc::new(RotatingTestAuth::new("stale-revoked", "still-revoked"));
+    let client_revoked = BoxApiClient::new(
+        Arc::clone(&auth_revoked) as Arc<dyn AuthProvider>,
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 0,
+            base_retry_delay: Duration::from_millis(10),
+            request_timeout: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+    let err_revoked = client_revoked
+        .get_file_info("f-always-401")
+        .await
+        .expect_err("persistent 401 must fail with HTTP 401 Api error");
+    assert!(
+        matches!(err_revoked, BoxApiError::Api { status: 401, .. }),
+        "expected BoxApiError::Api {{ status: 401, .. }}, got: {err_revoked:?}"
+    );
+    assert_eq!(auth_revoked.refresh_calls.load(Ordering::SeqCst), 1);
+
+    // 2. `max_retries = 1`: 503 consumes attempt 0, then 401 arrives on final attempt 1 ->
+    // refreshes token and completes cleanly.
+    let auth_final = Arc::new(RotatingTestAuth::new("stale-after-503", "fresh-after-503"));
+    let client_final = BoxApiClient::new(
+        Arc::clone(&auth_final) as Arc<dyn AuthProvider>,
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 1,
+            base_retry_delay: Duration::from_millis(10),
+            request_timeout: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+    let entry_final = client_final
+        .get_file_info("f-final-503")
+        .await
+        .expect("401 on final retry attempt must still send refreshed retry");
+    assert_eq!(entry_final.id, "f-final-503");
+    assert_eq!(auth_final.refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(final_503_hits.load(Ordering::SeqCst), 3);
+
+    // 3. `max_retries = 1`: mid-JSON EOF drop on attempt 0 advances `start_attempt` to `1`
+    // (`== max_retries`), where a 401 arrives and must still refresh and succeed.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let eof_401_hits = Arc::new(AtomicUsize::new(0));
+    let hits_ctr = Arc::clone(&eof_401_hits);
+    let tcp_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hits_ctr = Arc::clone(&hits_ctr);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::with_capacity(1024);
+                let mut tmp = [0u8; 512];
+                loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() > 8192 {
+                        break;
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&req_buf);
+                let hit = hits_ctr.fetch_add(1, Ordering::SeqCst);
+                if hit == 0 {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"id\":\"f-eof-401\",\"type\":\"file\",\"na",
+                        )
+                        .await;
+                } else if !req_text.contains("Authorization: Bearer fresh-after-eof")
+                    && !req_text.contains("authorization: Bearer fresh-after-eof")
+                {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 7\r\nConnection: close\r\n\r\nexpired",
+                        )
+                        .await;
+                } else {
+                    let body = r#"{"id":"f-eof-401","type":"file","name":"eof-401-ok.txt","size":3,"etag":"1"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let auth_eof = Arc::new(RotatingTestAuth::new("stale-after-eof", "fresh-after-eof"));
+    let base_url = format!("http://{addr}");
+    let client_eof = BoxApiClient::new(
+        Arc::clone(&auth_eof) as Arc<dyn AuthProvider>,
+        BoxApiConfig {
+            api_base_url: base_url.clone(),
+            upload_base_url: base_url,
+            max_retries: 1,
+            base_retry_delay: Duration::from_millis(10),
+            request_timeout: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+    let entry_eof = client_eof
+        .get_file_info("f-eof-401")
+        .await
+        .expect("401 on final start_attempt after mid-JSON EOF must refresh and succeed");
+    assert_eq!(entry_eof.id, "f-eof-401");
+    assert_eq!(auth_eof.refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(eof_401_hits.load(Ordering::SeqCst), 3);
+
+    tcp_task.abort();
+}

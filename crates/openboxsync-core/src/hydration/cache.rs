@@ -353,22 +353,25 @@ impl HydrationCacheManager {
             // Skip immediate tick at t=0.
             ticker.tick().await;
 
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
+            if !*shutdown_rx.borrow() {
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
                         }
-                    }
-                    _ = ticker.tick() => {
-                        if mgr.has_cached_clean_blocks() {
-                            if let Err(err) = mgr.evict_expired_clean_blocks().await {
-                                tracing::warn!(error = %err, "hydration idle sweeper tick failed");
+                        _ = ticker.tick() => {
+                            if mgr.has_cached_clean_blocks() {
+                                if let Err(err) = mgr.evict_expired_clean_blocks().await {
+                                    tracing::warn!(error = %err, "hydration idle sweeper tick failed");
+                                }
                             }
                         }
                     }
                 }
             }
+            let _ = mgr.reclaim_space_if_pending().await;
         })
     }
 

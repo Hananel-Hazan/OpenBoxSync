@@ -61,6 +61,8 @@ struct ReclaimDebouncerState {
     last_reclaim_at: Instant,
     idle_timer_scheduled: bool,
     executed_reclaims: u64,
+    #[cfg(test)]
+    fail_next_reclaim: bool,
 }
 
 impl ReclaimDebouncerState {
@@ -70,6 +72,8 @@ impl ReclaimDebouncerState {
             last_reclaim_at: now,
             idle_timer_scheduled: false,
             executed_reclaims: 0,
+            #[cfg(test)]
+            fail_next_reclaim: false,
         }
     }
 }
@@ -368,17 +372,62 @@ impl HydrationCacheManager {
         pool.blocks.values().map(|e| e.path.clone()).collect()
     }
 
-    async fn run_reclaim_space_blocking(&self) {
+    async fn run_reclaim_space_blocking(&self) -> bool {
+        #[cfg(test)]
+        let force_fail = {
+            let mut st = self
+                .reclaim_debouncer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut st.fail_next_reclaim)
+        };
+        #[cfg(not(test))]
+        let force_fail = false;
+
         let store = Arc::clone(&self.store);
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = store.reclaim_space();
+        let res = tokio::task::spawn_blocking(move || {
+            if force_fail {
+                return Err(crate::db::DbError::Io(io::Error::other(
+                    "simulated transient reclaim_space failure",
+                )));
+            }
+            store.reclaim_space()
         })
         .await;
-        let mut st = self
-            .reclaim_debouncer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        st.executed_reclaims = st.executed_reclaims.saturating_add(1);
+        match res {
+            Ok(Ok(_)) => {
+                let mut st = self
+                    .reclaim_debouncer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.executed_reclaims = st.executed_reclaims.saturating_add(1);
+                true
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "debounced SQLite space reclaim failed; re-queuing pending reclaim"
+                );
+                let mut st = self
+                    .reclaim_debouncer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.pending_ops = st.pending_ops.max(1);
+                false
+            }
+            Err(join_err) => {
+                tracing::warn!(
+                    error = %join_err,
+                    "debounced SQLite space reclaim task did not complete; re-queuing pending reclaim"
+                );
+                let mut st = self
+                    .reclaim_debouncer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.pending_ops = st.pending_ops.max(1);
+                false
+            }
+        }
     }
 
     /// Records a reclaimable SQLite deletion (dirty staging upload/discard), running
@@ -465,8 +514,7 @@ impl HydrationCacheManager {
             }
         };
         if should_run {
-            self.run_reclaim_space_blocking().await;
-            true
+            self.run_reclaim_space_blocking().await
         } else {
             false
         }
@@ -723,5 +771,119 @@ impl HydrationCacheManager {
         {
             let _ = fs::remove_file(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod reclaim_debouncer_tests {
+    use super::*;
+    use crate::auth::{AuthError, AuthProvider};
+    use crate::box_api::{BoxApiClient, BoxApiConfig};
+    use crate::db::SyncMode;
+    use crate::startup::{initialize_sync_root, MountTable};
+    use async_trait::async_trait;
+    use tempfile::TempDir;
+
+    struct DummyAuth;
+
+    #[async_trait]
+    impl AuthProvider for DummyAuth {
+        fn provider_name(&self) -> &'static str {
+            "TestBearer"
+        }
+
+        async fn access_token(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+
+        async fn force_refresh(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reclaim_space_error_requeues_pending_ops_and_idle_sweeper_flushes_on_shutdown() {
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+        app_paths.ensure_dirs().unwrap();
+        let store = Arc::new(StateStore::open_in_app_paths(&app_paths).unwrap());
+        let mount_dir = tmp.path().join("BoxMount");
+        let root = initialize_sync_root(
+            &store,
+            &MountTable::default(),
+            "0",
+            "Box",
+            SyncMode::OnlineOnly,
+            &mount_dir,
+            None,
+        )
+        .unwrap();
+        let client = Arc::new(
+            BoxApiClient::new(
+                Arc::new(DummyAuth),
+                BoxApiConfig {
+                    api_base_url: "http://127.0.0.1:1".to_string(),
+                    upload_base_url: "http://127.0.0.1:1".to_string(),
+                    max_retries: 0,
+                    base_retry_delay: Duration::from_millis(1),
+                    request_timeout: Duration::from_secs(2),
+                },
+            )
+            .unwrap(),
+        );
+        let mgr = HydrationCacheManager::open(
+            app_paths,
+            Arc::clone(&store),
+            client,
+            HydrationConfig::default(),
+        )
+        .unwrap();
+
+        let w = mgr
+            .open_writable_new(root.id, &root.box_folder_id, "reclaim_retry.txt", true)
+            .await
+            .unwrap();
+        w.write_at(0, b"payload").unwrap();
+        w.sync_and_close().unwrap();
+        assert!(mgr
+            .discard_dirty_staging(root.id, "reclaim_retry.txt", None)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(mgr.debounced_reclaim_stats(), (0, 1));
+
+        // Simulate a transient SQLite failure (e.g., SQLITE_BUSY): must NOT increment
+        // `executed_reclaims` and must restore `pending_ops >= 1` for retry.
+        {
+            let mut st = mgr
+                .reclaim_debouncer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.fail_next_reclaim = true;
+        }
+        assert!(
+            !mgr.reclaim_space_if_pending().await,
+            "failed reclaim_space must report false"
+        );
+        assert_eq!(
+            mgr.debounced_reclaim_stats(),
+            (0, 1),
+            "failed reclaim_space must keep executed_reclaims=0 and re-queue pending_ops>=1"
+        );
+
+        // Shutting down `spawn_idle_sweeper` must flush the re-queued pending reclaim before exit.
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let sweeper = mgr.spawn_idle_sweeper(Duration::from_secs(60), shutdown_rx);
+        shutdown_tx.send(true).unwrap();
+        sweeper.await.unwrap();
+        assert_eq!(
+            mgr.debounced_reclaim_stats(),
+            (1, 0),
+            "idle sweeper shutdown exit must execute pending SQLite space reclaim"
+        );
     }
 }

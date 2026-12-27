@@ -3296,3 +3296,309 @@ async fn test_adoption_execute_cancel_during_get_folder_info_blocks_mutations_an
     daemon.shutdown();
     daemon.wait().await;
 }
+
+/// Verifies switching an enclosing disk root (`ActiveTwoWay`) with two carved-out nested
+/// `OnlineOnly` children (including a pinned file) to `OnlineOnly`:
+/// - when parent dehydration fails after unmounting nested children, rollback preserves every
+///   nested `SyncRoot`, parent `ExclusionRule`, and pinned item, and remounts both children;
+/// - once the failure condition clears, retrying succeeds cleanly, removes both collapsed nested
+///   roots and their parent exclusions (without resurrecting stale `BoxItemId` exclusions), and
+///   mounts the enclosing parent root as a single live `OnlineOnly` FUSE root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_disk_to_online_only_multi_nested_rollback_and_clean_collapse_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !require_or_probe_fuse_for_tests() {
+        eprintln!(
+            "skipping FUSE disk-to-online-only rollback test: /dev/fuse or fusermount3 unavailable"
+        );
+        return;
+    }
+
+    struct RestorePermGuard {
+        path: PathBuf,
+        mode: u32,
+    }
+    impl Drop for RestorePermGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("app.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    app_paths.ensure_dirs().unwrap();
+
+    let box_dir = tmp.path().join("Box");
+    let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+    store.set_machine_id("disk-to-oo-rollback-machine").unwrap();
+    store.set_initialized(true).unwrap();
+    let mounts = MountTable::from_proc_mountinfo().unwrap();
+    let parent_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &box_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let work_bytes = b"work native file content".to_vec();
+    let archive_bytes = Arc::new(deterministic_bytes(16 * 1024, 0x41));
+    let deep_bytes = Arc::new(deterministic_bytes(24 * 1024, 0x72));
+    let mtime = "2026-10-01T12:00:00Z";
+
+    let mock = MockServer::start().await;
+    mount_default_events(&mock).await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [
+                folder_entry("100", "Work", "0"),
+                folder_entry("200", "Archive", "0"),
+                folder_entry("300", "Projects", "0")
+            ],
+            "total_count": 3
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/100/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("101", "notes.txt", "100", &work_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/200/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("201", "a.bin", "200", &archive_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/300/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [folder_entry("301", "DeepMedia", "300")],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/301/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("302", "video.bin", "301", &deep_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/101/content"))
+        .respond_with(
+            RangeBytesResponder::new(Arc::new(work_bytes.clone()), "0".to_string())
+                .with_calls(Arc::new(AtomicUsize::new(0))),
+        )
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/201/content"))
+        .respond_with(
+            RangeBytesResponder::new(Arc::clone(&archive_bytes), "0".to_string())
+                .with_calls(Arc::new(AtomicUsize::new(0))),
+        )
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/302/content"))
+        .respond_with(
+            RangeBytesResponder::new(Arc::clone(&deep_bytes), "0".to_string())
+                .with_calls(Arc::new(AtomicUsize::new(0))),
+        )
+        .mount(&mock)
+        .await;
+
+    let env = make_test_env(app_paths.clone(), real_home, "disk-to-oo-rollback-machine");
+    let daemon = start_daemon(make_daemon_config(
+        app_paths.clone(),
+        env,
+        &mock.uri(),
+        5000,
+    ))
+    .await
+    .unwrap();
+    let sock = daemon.socket_path.clone();
+
+    assert!(matches!(
+        IpcClient::send(&sock, &IpcRequest::SyncNow { root_id: None })
+            .await
+            .unwrap(),
+        IpcResponse::Ok(IpcPayload::Ack { .. })
+    ));
+
+    // Carve out TWO nested OnlineOnly roots at depth 1 (`Archive`) and depth 2 (`Projects/DeepMedia`).
+    let archive_dir = box_dir.join("Archive");
+    let deep_dir = box_dir.join("Projects/DeepMedia");
+    let mut nested_ids = Vec::new();
+    for p in [&archive_dir, &deep_dir] {
+        let resp = IpcClient::send(
+            &sock,
+            &IpcRequest::MakeSubtreeOnlineOnly {
+                path: p.display().to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let IpcResponse::Ok(IpcPayload::RootUpdated { root, .. }) = resp else {
+            panic!("expected RootUpdated on MakeSubtreeOnlineOnly, got {resp:?}");
+        };
+        nested_ids.push(root.id);
+        assert!(wait_for_mount(p, true).await);
+    }
+    let archive_root_id = nested_ids[0];
+    let deep_root_id = nested_ids[1];
+
+    // Pin `video.bin` inside `DeepMedia` (the deeper child visited first during collapse).
+    let pin_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::SetPathPinned {
+            path: deep_dir.join("video.bin").display().to_string(),
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(pin_resp, IpcResponse::Ok(IpcPayload::PathPinUpdated { .. })),
+        "expected PathPinUpdated on pin, got {pin_resp:?}"
+    );
+    let pinned_disk_path = {
+        let s = StateStore::open_in_app_paths(&app_paths).unwrap();
+        let pins = s.list_pinned_items_for_root(deep_root_id).unwrap();
+        assert_eq!(pins.len(), 1);
+        PathBuf::from(pins[0].pinned_path.as_ref().expect("hydrated pinned path"))
+    };
+    assert!(pinned_disk_path.exists());
+
+    // Make `Box/Work` read-only (0o555) so pre-check dirty scan succeeds while parent dehydration
+    // fails with EACCES when unlinking `Box/Work/notes.txt` (skip rollback assertion only if euid==0).
+    let work_dir = box_dir.join("Work");
+    let can_enforce_ro = {
+        let _guard = RestorePermGuard {
+            path: work_dir.clone(),
+            mode: 0o755,
+        };
+        fs::set_permissions(&work_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = work_dir.join(".perm_probe");
+        let denied = fs::write(&probe, b"x").is_err();
+        let _ = fs::remove_file(&probe);
+        denied
+    };
+
+    if can_enforce_ro {
+        let perm_guard = RestorePermGuard {
+            path: work_dir.clone(),
+            mode: 0o755,
+        };
+        fs::set_permissions(&work_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let fail_resp = IpcClient::send(
+            &sock,
+            &IpcRequest::UpsertSyncRoot {
+                box_folder_id: "0".to_string(),
+                name: "Box".to_string(),
+                sync_mode: SyncMode::OnlineOnly,
+                local_path: box_dir.display().to_string(),
+                local_override_path: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(fail_resp, IpcResponse::Error { ref code, .. } if code == "mode_switch_failed"),
+            "expected mode_switch_failed when parent dehydration fails, got {fail_resp:?}"
+        );
+
+        drop(perm_guard);
+
+        // Both nested OnlineOnly children MUST remain registered, excluded on parent, pinned,
+        // and remounted cleanly on FUSE!
+        assert!(wait_for_mount(&archive_dir, true).await);
+        assert!(wait_for_mount(&deep_dir, true).await);
+        assert_eq!(fs::read(archive_dir.join("a.bin")).unwrap(), *archive_bytes);
+        assert_eq!(fs::read(deep_dir.join("video.bin")).unwrap(), *deep_bytes);
+
+        let s = StateStore::open_in_app_paths(&app_paths).unwrap();
+        assert_eq!(
+            s.get_sync_root(parent_root.id).unwrap().unwrap().sync_mode,
+            SyncMode::ActiveTwoWay
+        );
+        assert!(s.get_sync_root(archive_root_id).unwrap().is_some());
+        assert!(s.get_sync_root(deep_root_id).unwrap().is_some());
+        let rules = s.list_exclusion_rules(parent_root.id).unwrap();
+        for (bid, rel) in [("200", "Archive"), ("301", "Projects/DeepMedia")] {
+            assert!(rules
+                .iter()
+                .any(|r| r.rule_type == ExclusionRuleType::BoxItemId && r.pattern == bid));
+            assert!(rules
+                .iter()
+                .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == rel));
+        }
+        assert_eq!(s.list_pinned_items_for_root(deep_root_id).unwrap().len(), 1);
+        assert!(pinned_disk_path.exists());
+    }
+
+    // With permissions restored, switching parent `Box` to `OnlineOnly` succeeds cleanly, collapses
+    // both nested children, removes stale exclusions without resurrecting `BoxItemId` rules, and
+    // serves all three subtrees through the single parent `OnlineOnly` FUSE mount.
+    let ok_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::UpsertSyncRoot {
+            box_folder_id: "0".to_string(),
+            name: "Box".to_string(),
+            sync_mode: SyncMode::OnlineOnly,
+            local_path: box_dir.display().to_string(),
+            local_override_path: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(ok_resp, IpcResponse::Ok(IpcPayload::RootUpdated { ref root, .. }) if root.sync_mode == SyncMode::OnlineOnly),
+        "expected OnlineOnly RootUpdated on clean retry, got {ok_resp:?}"
+    );
+
+    assert!(wait_for_mount(&box_dir, true).await);
+    assert_eq!(
+        fs::read(box_dir.join("Work/notes.txt")).unwrap(),
+        work_bytes
+    );
+    assert_eq!(
+        fs::read(box_dir.join("Archive/a.bin")).unwrap(),
+        *archive_bytes
+    );
+    assert_eq!(
+        fs::read(box_dir.join("Projects/DeepMedia/video.bin")).unwrap(),
+        *deep_bytes
+    );
+
+    let s = StateStore::open_in_app_paths(&app_paths).unwrap();
+    assert!(s.get_sync_root(archive_root_id).unwrap().is_none());
+    assert!(s.get_sync_root(deep_root_id).unwrap().is_none());
+    let final_rules = s.list_exclusion_rules(parent_root.id).unwrap();
+    assert!(
+        final_rules.is_empty(),
+        "collapsed nested children must not leave stale or resurrected exclusions on parent, got {final_rules:?}"
+    );
+
+    daemon.shutdown();
+    daemon.wait().await;
+    assert!(wait_for_mount(&box_dir, false).await);
+}

@@ -3,6 +3,7 @@ use openboxsync_core::paths::DaemonLaunch;
 
 const DAEMON_SHUTDOWN_TASK_GRACE_TIMEOUT: Duration = Duration::from_secs(15);
 const DAEMON_SHUTDOWN_UNMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_SHUTDOWN_RECLAIM_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_SHUTDOWN_TRAY_TIMEOUT: Duration = Duration::from_secs(2);
 const DAEMON_SHUTDOWN_TOKEN_RENEWAL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -313,6 +314,20 @@ impl DaemonHandle {
                 timeout_secs = DAEMON_SHUTDOWN_UNMOUNT_TIMEOUT.as_secs(),
                 "OnlineOnly FUSE unmount exceeded shutdown timeout; proceeding with clean SQLite shutdown"
             );
+        }
+        if let Some(hyd) = self.controller.current_hydration().await {
+            if tokio::time::timeout(
+                DAEMON_SHUTDOWN_RECLAIM_TIMEOUT,
+                hyd.reclaim_space_if_pending(),
+            )
+            .await
+            .is_err()
+            {
+                tracing::warn!(
+                    timeout_secs = DAEMON_SHUTDOWN_RECLAIM_TIMEOUT.as_secs(),
+                    "pending SQLite space reclaim exceeded shutdown timeout; proceeding with shutdown"
+                );
+            }
         }
         let tray = {
             let mut guard = self.controller.tray_handle.lock().await;

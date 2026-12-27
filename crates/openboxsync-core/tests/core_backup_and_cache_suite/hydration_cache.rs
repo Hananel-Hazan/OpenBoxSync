@@ -2153,3 +2153,414 @@ async fn test_dirty_reclaim_space_is_debounced_batched_and_flushed_on_batch_end(
     let pragmas = store.pragma_status().unwrap();
     assert_eq!(pragmas.freelist_count, 0);
 }
+
+#[tokio::test]
+async fn test_open_writable_truncate_race_against_prefix_rename_and_discard_is_safe() {
+    let tmp = TempDir::new().unwrap();
+    let (app_paths, store, root, _mount_dir) = setup_env(&tmp);
+
+    let precious = b"precious-v1-bytes-must-not-be-zeroed".to_vec();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-race-rename/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"remote-base".to_vec()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-race-discard/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"remote-bar".to_vec()))
+        .mount(&server)
+        .await;
+
+    let mgr = HydrationCacheManager::open(
+        app_paths.clone(),
+        Arc::clone(&store),
+        make_client(&server),
+        test_hydration_config(),
+    )
+    .unwrap();
+    let stg_dir = app_paths.default_hydration_cache_dir().join("staging");
+
+    // 1. Concurrent `open_writable_unsent(..., truncate=true)` and `open_writable_existing(..., truncate=true)`
+    //    racing against `rebind_dirty_staging_prefix("dir", "dir2")` must NEVER zero `"dir2/foo.txt"`
+    //    unless the open actually won ownership of that row, and must leave zero orphan `.stg` files.
+    for iter in 0..24usize {
+        let dir_old = format!("dir_{iter}");
+        let dir_new = format!("dir_moved_{iter}");
+        let rel_old = format!("{dir_old}/foo.txt");
+        let rel_new = format!("{dir_new}/foo.txt");
+        let w = mgr
+            .open_writable_new(root.id, &root.box_folder_id, &rel_old, true)
+            .await
+            .unwrap();
+        w.write_at(0, &precious).unwrap();
+        w.sync_and_close().unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mgr_a = Arc::clone(&mgr);
+        let mgr_b = Arc::clone(&mgr);
+        let b_a = Arc::clone(&barrier);
+        let b_b = Arc::clone(&barrier);
+        let rel_old_c = rel_old.clone();
+        let dir_old_c = dir_old.clone();
+        let dir_new_c = dir_new.clone();
+        let use_existing_api = iter % 2 == 1;
+        let spec = RemoteFileSpec {
+            sync_root_id: root.id,
+            box_file_id: "f-race-rename".to_string(),
+            parent_box_id: root.box_folder_id.clone(),
+            rel_path: rel_old.clone(),
+            size: 11,
+            sha1: None,
+            etag: Some("1".to_string()),
+            content_modified_at: None,
+        };
+
+        let task_open = tokio::spawn(async move {
+            b_a.wait().await;
+            if use_existing_api {
+                mgr_a.open_writable_existing(&spec, true).await.map(Some)
+            } else {
+                mgr_a.open_writable_unsent(root.id, &rel_old_c, true).await
+            }
+        });
+        let task_rebind = tokio::spawn(async move {
+            b_b.wait().await;
+            mgr_b
+                .rebind_dirty_staging_prefix(root.id, &dir_old_c, &dir_new_c)
+                .await
+        });
+
+        let open_res = task_open.await.unwrap().unwrap();
+        let _rebound = task_rebind.await.unwrap().unwrap();
+
+        let opened_stg_path = open_res.as_ref().map(|h| h.staging_path().to_path_buf());
+        if let Some(moved_row) = store
+            .get_dirty_staging_by_rel_path(root.id, &rel_new)
+            .unwrap()
+        {
+            let moved_path = PathBuf::from(&moved_row.staging_path);
+            let moved_bytes = fs::read(&moved_path).unwrap();
+            let open_owns_moved = opened_stg_path.as_deref() == Some(moved_path.as_path());
+            if !open_owns_moved {
+                assert_eq!(
+                    moved_bytes, precious,
+                    "iter {iter}: concurrent open(truncate=true) corrupted moved row's staging file!"
+                );
+            }
+        }
+        if let Some(h) = open_res {
+            h.sync_and_close().unwrap();
+        }
+        let _ = mgr
+            .discard_dirty_staging(root.id, &rel_old, None)
+            .await
+            .unwrap();
+        let _ = mgr
+            .discard_dirty_staging(root.id, &rel_new, None)
+            .await
+            .unwrap();
+    }
+
+    // 2. Concurrent `open_writable_unsent(..., false/true)` and `open_writable_existing(..., true)`
+    //    racing against same-path and cross-path `discard_dirty_staging` must never return spurious
+    //    `NotFound` or leak orphan `.stg` files.
+    for iter in 0..24usize {
+        let rel = format!("disc_{iter}/bar.txt");
+        let spec = RemoteFileSpec {
+            sync_root_id: root.id,
+            box_file_id: "f-race-discard".to_string(),
+            parent_box_id: root.box_folder_id.clone(),
+            rel_path: rel.clone(),
+            size: 10,
+            sha1: None,
+            etag: Some("1".to_string()),
+            content_modified_at: None,
+        };
+        let w = mgr.open_writable_existing(&spec, false).await.unwrap();
+        w.write_at(0, b"dirty-bar!").unwrap();
+        w.sync_and_close().unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mgr_a = Arc::clone(&mgr);
+        let mgr_b = Arc::clone(&mgr);
+        let b_a = Arc::clone(&barrier);
+        let b_b = Arc::clone(&barrier);
+        let rel_a = rel.clone();
+        let rel_b = rel.clone();
+        let mode = iter % 3;
+
+        let task_open = tokio::spawn(async move {
+            b_a.wait().await;
+            match mode {
+                0 => mgr_a.open_writable_unsent(root.id, &rel_a, false).await,
+                1 => mgr_a.open_writable_unsent(root.id, &rel_a, true).await,
+                _ => mgr_a.open_writable_existing(&spec, true).await.map(Some),
+            }
+        });
+        let task_discard = tokio::spawn(async move {
+            b_b.wait().await;
+            if iter % 2 == 0 {
+                mgr_b.discard_dirty_staging(root.id, &rel_b, None).await
+            } else {
+                mgr_b
+                    .discard_dirty_staging(root.id, "other_path.txt", Some("f-race-discard"))
+                    .await
+            }
+        });
+
+        let open_res = task_open
+            .await
+            .unwrap()
+            .expect("open_writable_* racing with discard must never fail with spurious NotFound");
+        let _ = task_discard.await.unwrap().unwrap();
+        if let Some(h) = open_res {
+            h.sync_and_close().unwrap();
+        }
+        let _ = mgr
+            .discard_dirty_staging(root.id, &rel, Some("f-race-discard"))
+            .await
+            .unwrap();
+    }
+
+    let remaining_stg: Vec<PathBuf> = fs::read_dir(&stg_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert!(
+        remaining_stg.is_empty(),
+        "staging directory must have zero orphan `.stg` files after concurrent races, found: {remaining_stg:?}"
+    );
+
+    // 3. Co-open writer (`writer_count > 0`) still truncates in place on the same inode.
+    let h1 = mgr
+        .open_writable_new(root.id, &root.box_folder_id, "co_open.txt", true)
+        .await
+        .unwrap();
+    h1.write_at(0, b"12345678").unwrap();
+    let h2 = mgr
+        .open_writable_unsent(root.id, "co_open.txt", true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(h1.staging_path(), h2.staging_path());
+    assert_eq!(h1.metadata_async().await.unwrap().len(), 0);
+    h2.sync_and_close().unwrap();
+    h1.sync_and_close().unwrap();
+    let _ = mgr
+        .discard_dirty_staging(root.id, "co_open.txt", None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_pin_replace_unpin_forget_and_move_cache_evict_cached_read_handles() {
+    let tmp = TempDir::new().unwrap();
+    let (app_paths, store, root, _mount_dir) = setup_env(&tmp);
+
+    let v1_bytes = b"AAAA1111".to_vec();
+    let v2_bytes = b"BBBB2222".to_vec();
+    let v3_bytes = b"CCCC3333".to_vec();
+    let blk_bytes = b"BLOCK-DATA-FOR-MIGRATION-TEST".to_vec();
+    let v2_sha1 = sha1_hex(&v2_bytes);
+
+    let server = MockServer::start().await;
+    let body_state = Arc::new(std::sync::Mutex::new(v1_bytes.clone()));
+    let body_state_c = Arc::clone(&body_state);
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-pin-rh/content"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let bytes = body_state_c.lock().unwrap().clone();
+            ResponseTemplate::new(200).set_body_bytes(bytes)
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-sub-1/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(v1_bytes.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-blk-rh/content"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("ETag", "\"etag-blk-1\"")
+                .insert_header(
+                    "Content-Range",
+                    format!("bytes 0-{}/{}", blk_bytes.len() - 1, blk_bytes.len()),
+                )
+                .set_body_bytes(blk_bytes.clone()),
+        )
+        .mount(&server)
+        .await;
+
+    let mgr = HydrationCacheManager::open(
+        app_paths.clone(),
+        Arc::clone(&store),
+        make_client(&server),
+        test_hydration_config(),
+    )
+    .unwrap();
+
+    // 1. Pin v1 with `etag: None, sha1: None`, warm read handle cache.
+    let spec_v1 = RemoteFileSpec {
+        sync_root_id: root.id,
+        box_file_id: "f-pin-rh".to_string(),
+        parent_box_id: root.box_folder_id.clone(),
+        rel_path: "doc.bin".to_string(),
+        size: v1_bytes.len() as u64,
+        sha1: None,
+        etag: None,
+        content_modified_at: None,
+    };
+    let pin_v1 = mgr.pin_file_offline(&spec_v1).await.unwrap();
+    let pin_path = PathBuf::from(pin_v1.pinned_path.as_deref().unwrap());
+    assert!(pin_path.is_file());
+    let mut buf = vec![0u8; v1_bytes.len()];
+    assert_eq!(
+        mgr.read_at_for_caller_with_overlay(&spec_v1, 0, &mut buf, None, None, Some(&pin_v1))
+            .await
+            .unwrap(),
+        v1_bytes.len()
+    );
+    assert_eq!(buf, v1_bytes);
+    #[cfg(unix)]
+    assert!(mgr.has_cached_pin_read_handle(&pin_path, pin_v1.expected_size, None, None));
+
+    // 2. Replace pin with v2 (same length, new bytes) -> must evict cached v1 FD immediately
+    //    so even a reader holding a stale v1 overlay (`etag=None, sha1=None`) observes v2 bytes,
+    //    never stale v1 bytes from the unlinked inode.
+    *body_state.lock().unwrap() = v2_bytes.clone();
+    let spec_v2 = RemoteFileSpec {
+        sha1: Some(v2_sha1),
+        ..spec_v1.clone()
+    };
+    let pin_v2 = mgr.pin_file_offline(&spec_v2).await.unwrap();
+    #[cfg(unix)]
+    assert!(
+        !mgr.has_cached_pin_read_handle(&pin_path, pin_v1.expected_size, None, None),
+        "pin_file_offline must evict cached read handle for replaced pin_path"
+    );
+    let mut after_replace = vec![0u8; v2_bytes.len()];
+    assert_eq!(
+        mgr.read_at_for_caller_with_overlay(
+            &spec_v1,
+            0,
+            &mut after_replace,
+            None,
+            None,
+            Some(&pin_v1),
+        )
+        .await
+        .unwrap(),
+        v2_bytes.len()
+    );
+    assert_eq!(
+        after_replace, v2_bytes,
+        "read_cached_pin_slice must never serve stale unlinked v1 bytes after pin replacement"
+    );
+
+    // 3. `unpin_item` must evict cached read handle immediately so stale-overlay read does NOT
+    //    read the unlinked v2 inode and instead refetches fresh v3 bytes from Box.
+    *body_state.lock().unwrap() = v3_bytes.clone();
+    let mut warm_v2 = vec![0u8; v2_bytes.len()];
+    let _ = mgr
+        .read_at_for_caller_with_overlay(&spec_v2, 0, &mut warm_v2, None, None, Some(&pin_v2))
+        .await
+        .unwrap();
+    #[cfg(unix)]
+    assert!(mgr.cached_read_handle_count() >= 1);
+    assert!(mgr.unpin_item(root.id, "f-pin-rh").await.unwrap());
+    #[cfg(unix)]
+    assert_eq!(
+        mgr.cached_read_handle_count(),
+        0,
+        "unpin_item must evict cached pin read handle immediately"
+    );
+    let mut after_unpin = vec![0u8; v3_bytes.len()];
+    assert_eq!(
+        mgr.read_at_for_caller_with_overlay(
+            &spec_v1,
+            0,
+            &mut after_unpin,
+            None,
+            None,
+            Some(&pin_v2),
+        )
+        .await
+        .unwrap(),
+        v3_bytes.len()
+    );
+    assert_eq!(
+        after_unpin, v3_bytes,
+        "stale overlay after unpin must not serve unlinked pin FD bytes"
+    );
+
+    // 4. `unpin_subtree` and `forget_kept_items` also evict cached pin read handles immediately.
+    let sub_spec = RemoteFileSpec {
+        sync_root_id: root.id,
+        box_file_id: "f-sub-1".to_string(),
+        parent_box_id: root.box_folder_id.clone(),
+        rel_path: "sub/item.bin".to_string(),
+        size: v1_bytes.len() as u64,
+        sha1: None,
+        etag: None,
+        content_modified_at: None,
+    };
+    let _ = mgr.pin_file_offline(&sub_spec).await.unwrap();
+    let mut sub_buf = vec![0u8; v1_bytes.len()];
+    let _ = mgr.read_at(&sub_spec, 0, &mut sub_buf).await.unwrap();
+    #[cfg(unix)]
+    assert!(mgr.cached_read_handle_count() >= 1);
+    assert!(mgr.unpin_subtree(root.id, "sub").await.unwrap() >= 1);
+    #[cfg(unix)]
+    assert_eq!(mgr.cached_read_handle_count(), 0);
+
+    let sub_pin = mgr.pin_file_offline(&sub_spec).await.unwrap();
+    let _ = mgr.read_at(&sub_spec, 0, &mut sub_buf).await.unwrap();
+    #[cfg(unix)]
+    assert!(mgr.cached_read_handle_count() >= 1);
+    mgr.forget_kept_items(&[sub_pin]).await.unwrap();
+    #[cfg(unix)]
+    assert_eq!(mgr.cached_read_handle_count(), 0);
+
+    // 5. `move_cache_dir` evicts all cached `.pin` and `.blk` read handles pointing at old cache dir.
+    let _ = mgr.pin_file_offline(&sub_spec).await.unwrap();
+    let _ = mgr.read_at(&sub_spec, 0, &mut sub_buf).await.unwrap();
+    let blk_spec = RemoteFileSpec {
+        sync_root_id: root.id,
+        box_file_id: "f-blk-rh".to_string(),
+        parent_box_id: root.box_folder_id.clone(),
+        rel_path: "blk.bin".to_string(),
+        size: blk_bytes.len() as u64,
+        sha1: None,
+        etag: Some("etag-blk-1".to_string()),
+        content_modified_at: None,
+    };
+    let mut blk_buf = vec![0u8; blk_bytes.len()];
+    // First read downloads & writes the `.blk` file; second read hits the on-disk `.blk` and
+    // populates `read_handles` alongside the warmed `.pin` handle.
+    assert_eq!(
+        mgr.read_at(&blk_spec, 0, &mut blk_buf).await.unwrap(),
+        blk_bytes.len()
+    );
+    assert_eq!(blk_buf, blk_bytes);
+    blk_buf.fill(0);
+    assert_eq!(
+        mgr.read_at(&blk_spec, 0, &mut blk_buf).await.unwrap(),
+        blk_bytes.len()
+    );
+    assert_eq!(blk_buf, blk_bytes);
+    #[cfg(unix)]
+    assert!(mgr.cached_read_handle_count() >= 2);
+
+    let moved_cache = tmp.path().join("RelocatedCache");
+    let _ = mgr.move_cache_dir(&moved_cache).await.unwrap();
+    #[cfg(unix)]
+    assert_eq!(
+        mgr.cached_read_handle_count(),
+        0,
+        "move_cache_dir must evict all cached `.pin`/`.blk` read handles from old cache dir"
+    );
+}

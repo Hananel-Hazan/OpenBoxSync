@@ -139,13 +139,17 @@ impl HydrationCacheManager {
             let _ = fs::remove_file(&old_stg);
         }
 
-        // 2. Move hydrated pinned files and update SQLite paths.
+        // 2. Copy hydrated pinned files durably, commit SQLite paths, and only then unlink
+        //    old copies (matching Step 1 so a crash or SQLite error before commit never strands
+        //    `.pin` files on revert), evicting cached read FDs around every unlink.
         let pinned_rows = self.store.list_all_pinned_items()?;
         for pin in pinned_rows {
             let Some(ref old_pin_str) = pin.pinned_path else {
                 continue;
             };
             let old_pin = PathBuf::from(old_pin_str);
+            self.evict_read_handles_for_file(&pin.box_id);
+            self.evict_read_handle_for_path(&old_pin);
             let file_name = old_pin
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -160,19 +164,20 @@ impl HydrationCacheManager {
             let old_c = old_pin.clone();
             let new_c = new_pin.clone();
             let pin_hydrated = pin.hydrated;
-            let hydrated = tokio::task::spawn_blocking(move || -> io::Result<bool> {
-                if old_c.exists() {
-                    move_file_with_fallback(&old_c, &new_c, strict_new)?;
-                    Ok(pin_hydrated)
-                } else if new_c.is_file() {
-                    Ok(pin_hydrated)
-                } else {
-                    Ok(false)
-                }
-            })
-            .await
-            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
-            self.store.update_pinned_item_hydration(
+            let (hydrated, duplicated_from_old) =
+                tokio::task::spawn_blocking(move || -> io::Result<(bool, bool)> {
+                    if old_c.exists() {
+                        duplicate_file_durable(&old_c, &new_c, strict_new)?;
+                        Ok((pin_hydrated, true))
+                    } else if new_c.is_file() {
+                        Ok((pin_hydrated, false))
+                    } else {
+                        Ok((false, false))
+                    }
+                })
+                .await
+                .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+            if let Err(err) = self.store.update_pinned_item_hydration(
                 pin.sync_root_id,
                 &pin.box_id,
                 Some(&new_pin.to_string_lossy()),
@@ -180,10 +185,23 @@ impl HydrationCacheManager {
                 pin.expected_sha1.as_deref(),
                 pin.expected_etag.as_deref(),
                 hydrated,
-            )?;
+            ) {
+                if duplicated_from_old {
+                    let _ = fs::remove_file(&new_pin);
+                }
+                return Err(err.into());
+            }
+            self.evict_read_handles_for_file(&pin.box_id);
+            self.evict_read_handle_for_path(&old_pin);
+            if duplicated_from_old {
+                let _ = fs::remove_file(&old_pin);
+            }
+            self.evict_read_handle_for_path(&old_pin);
+            self.evict_read_handles_for_file(&pin.box_id);
         }
 
-        // 3. Move clean unreferenced blocks off the async executor (dropping any block that fails).
+        // 3. Evict cached read FDs and move clean unreferenced blocks off the async executor
+        //    (dropping any block that fails) so `old_cache_dir` never retains open FDs.
         let block_moves: Vec<(BlockKey, PathBuf, PathBuf)> = {
             let pool = self.lock_pool();
             pool.blocks
@@ -199,6 +217,9 @@ impl HydrationCacheManager {
                 })
                 .collect()
         };
+        let old_block_paths: Vec<PathBuf> =
+            block_moves.iter().map(|(_, src, _)| src.clone()).collect();
+        self.evict_read_handles_for_paths(&old_block_paths);
         let (moved_blocks, failed_keys) = tokio::task::spawn_blocking(move || {
             let mut moved = Vec::with_capacity(block_moves.len());
             let mut failed = Vec::new();
@@ -237,6 +258,8 @@ impl HydrationCacheManager {
                 let _ = pool.remove_block(&k);
             }
         }
+        self.evict_read_handles_for_paths(&old_block_paths);
+        self.prune_stale_block_read_handles();
 
         // 3b. Move any local scratch files preserving their `<root>_<uuid>.scr` basenames from
         //     both `old_cache_dir` and any prior interrupted `pending_target`.
@@ -673,5 +696,132 @@ mod tests {
             Some(dirty_bytes.len())
         );
         assert_eq!(&got_dirty[..], dirty_bytes);
+    }
+
+    #[tokio::test]
+    async fn test_move_cache_dir_step2_pin_db_failure_preserves_old_pin_on_revert() {
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+        app_paths.ensure_dirs().unwrap();
+        let store = Arc::new(StateStore::open_in_app_paths(&app_paths).unwrap());
+        let mount_dir = tmp.path().join("BoxMount");
+        let root = initialize_sync_root(
+            &store,
+            &MountTable::default(),
+            "0",
+            "Box",
+            SyncMode::OnlineOnly,
+            &mount_dir,
+            None,
+        )
+        .unwrap();
+
+        let pin_bytes = b"pinned bytes preserved across step2 failure".to_vec();
+        let pin_sha1 = format!("{:x}", Sha1::digest(&pin_bytes));
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/f-step2/content"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"etag-step2\"")
+                    .set_body_bytes(pin_bytes.clone()),
+            )
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(
+            BoxApiClient::new(
+                Arc::new(DummyAuth),
+                BoxApiConfig {
+                    api_base_url: server.uri(),
+                    upload_base_url: server.uri(),
+                    max_retries: 0,
+                    base_retry_delay: Duration::from_millis(1),
+                    request_timeout: Duration::from_secs(10),
+                },
+            )
+            .unwrap(),
+        );
+        let mgr = HydrationCacheManager::open(
+            app_paths.clone(),
+            Arc::clone(&store),
+            client,
+            HydrationConfig::default(),
+        )
+        .unwrap();
+
+        let pin_spec = RemoteFileSpec {
+            sync_root_id: root.id,
+            box_file_id: "f-step2".to_string(),
+            parent_box_id: root.box_folder_id.clone(),
+            rel_path: "pinned.bin".to_string(),
+            size: pin_bytes.len() as u64,
+            sha1: Some(pin_sha1),
+            etag: Some("etag-step2".to_string()),
+            content_modified_at: None,
+        };
+        let pinned = mgr.pin_file_offline(&pin_spec).await.unwrap();
+        let old_pin_path = PathBuf::from(pinned.pinned_path.as_deref().unwrap());
+        assert!(old_pin_path.is_file());
+
+        // Warm read handle cache on the old `.pin` file before attempting migration.
+        let mut warm = vec![0u8; pin_bytes.len()];
+        assert_eq!(
+            mgr.read_at(&pin_spec, 0, &mut warm).await.unwrap(),
+            pin_bytes.len()
+        );
+        #[cfg(unix)]
+        assert!(mgr.cached_read_handle_count() >= 1);
+
+        // Fail Step 2's SQLite `update_pinned_item_hydration` after `duplicate_file_durable`.
+        let dir_a = app_paths.default_hydration_cache_dir();
+        let dir_b = tmp.path().join("CacheStep2Fail");
+        let aux_conn = rusqlite::Connection::open(app_paths.db_path()).unwrap();
+        aux_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_pin_step2 BEFORE UPDATE ON pinned_items
+                 BEGIN SELECT RAISE(ABORT, 'simulated step2 pin DB failure'); END;",
+            )
+            .unwrap();
+        assert!(mgr.move_cache_dir(&dir_b).await.is_err());
+        aux_conn
+            .execute_batch("DROP TRIGGER fail_pin_step2;")
+            .unwrap();
+        drop(aux_conn);
+
+        // Old `.pin` MUST still sit intact in `dir_a` and the staged copy in `dir_b` must be
+        // rolled back cleanly.
+        assert!(
+            old_pin_path.is_file(),
+            "Step 2 failure before SQLite commit must keep old `.pin` intact on disk"
+        );
+        assert_eq!(fs::read(&old_pin_path).unwrap(), pin_bytes);
+        assert!(
+            !pinned_subdir(&dir_b)
+                .join(old_pin_path.file_name().unwrap())
+                .exists(),
+            "Step 2 SQLite failure should remove the uncommitted duplicate `.pin`"
+        );
+
+        // Reverting back to `dir_a` keeps the pin hydrated and readable offline, and cleans `dir_b`.
+        let reverted = mgr.move_cache_dir(&dir_a).await.unwrap();
+        assert_eq!(reverted.cache_dir, dir_a);
+        assert!(!dir_b.exists());
+        let row = store
+            .get_pinned_item_by_box_id(root.id, "f-step2")
+            .unwrap()
+            .unwrap();
+        assert!(row.hydrated);
+        assert_eq!(
+            Path::new(row.pinned_path.as_deref().unwrap()),
+            old_pin_path.as_path()
+        );
+        server.reset().await;
+        let mut read_back = vec![0u8; pin_bytes.len()];
+        assert_eq!(
+            mgr.read_at(&pin_spec, 0, &mut read_back).await.unwrap(),
+            pin_bytes.len()
+        );
+        assert_eq!(read_back, pin_bytes);
     }
 }

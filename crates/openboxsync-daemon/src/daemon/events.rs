@@ -311,12 +311,13 @@ impl DaemonController {
         let mut entered_syncing = false;
         let mut ancestor_heal_candidate_ids: std::collections::HashSet<i64> =
             std::collections::HashSet::new();
+        let mut deferred_disk_root_ids: std::collections::HashSet<i64> =
+            std::collections::HashSet::new();
         let mut cached_all_roots: Option<Vec<SyncRoot>> = None;
 
         if conservative_unmount_all || !mutated_folder_ids.is_empty() {
             let all_roots = self.store.list_sync_roots().unwrap_or_default();
             let hyd_opt = self.current_hydration().await;
-            let mut deferred_disk_root_ids = std::collections::HashSet::new();
             let target_disk_ids: std::collections::HashSet<i64> = targets
                 .iter()
                 .filter(|r| r.enabled && r.sync_mode != SyncMode::OnlineOnly)
@@ -342,6 +343,7 @@ impl DaemonController {
                 // strict tracked ancestor folder (captured BEFORE `apply_fetched_remote_events`
                 // updates `tracked_items`) was targeted by a structural folder event.
                 let mut affected_nested: Vec<&SyncRoot> = Vec::new();
+                let mut root_ancestor_candidates: Vec<i64> = Vec::new();
                 for child in &nested {
                     let direct_match = mutated_folder_ids.contains(child.box_folder_id.as_str());
                     let mut tracked_ancestor_match = false;
@@ -421,7 +423,7 @@ impl DaemonController {
                         || tracked_ancestor_match
                         || unresolved_ancestor_plausible;
                     if ancestor_affected {
-                        ancestor_heal_candidate_ids.insert(child.id);
+                        root_ancestor_candidates.push(child.id);
                     }
                     if target_disk_ids.contains(&disk_root.id)
                         && (direct_match || ancestor_affected)
@@ -431,6 +433,7 @@ impl DaemonController {
                 }
 
                 if affected_nested.is_empty() {
+                    ancestor_heal_candidate_ids.extend(root_ancestor_candidates);
                     continue;
                 }
 
@@ -448,6 +451,7 @@ impl DaemonController {
                     deferred_any_disk_root = true;
                     continue;
                 }
+                let mut unmount_failed = false;
                 for child in &affected_nested {
                     if self
                         .ensure_unmounted_root(child.id, effective_sync_root_path(child))
@@ -458,8 +462,12 @@ impl DaemonController {
                     } else {
                         deferred_disk_root_ids.insert(disk_root.id);
                         deferred_any_disk_root = true;
+                        unmount_failed = true;
                         break;
                     }
+                }
+                if !unmount_failed {
+                    ancestor_heal_candidate_ids.extend(root_ancestor_candidates);
                 }
             }
 
@@ -500,6 +508,7 @@ impl DaemonController {
                             engine,
                             &out.events,
                             &ancestor_heal_candidate_ids,
+                            &deferred_disk_root_ids,
                             cached_all_roots,
                         )
                         .await;
@@ -533,6 +542,29 @@ impl DaemonController {
         old_parent_root: Option<&SyncRoot>,
         new_parent_root: Option<&SyncRoot>,
         moved_out_of_old_box_subtree: bool,
+    ) -> Result<SyncRoot, (&'static str, String)> {
+        self.relocate_unmounted_online_only_root_inner(
+            root,
+            new_name,
+            new_dir,
+            old_parent_root,
+            new_parent_root,
+            moved_out_of_old_box_subtree,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn relocate_unmounted_online_only_root_inner(
+        &self,
+        root: &SyncRoot,
+        new_name: &str,
+        new_dir: &Path,
+        old_parent_root: Option<&SyncRoot>,
+        new_parent_root: Option<&SyncRoot>,
+        moved_out_of_old_box_subtree: bool,
+        remount_immediately: bool,
     ) -> Result<SyncRoot, (&'static str, String)> {
         let old_dir = effective_sync_root_path(root).to_path_buf();
         let old_rel_in_parent = old_parent_root
@@ -745,9 +777,11 @@ impl DaemonController {
                 self.sync_watcher_root_unwatch_async(new_p.id).await;
             }
         }
-        self.sync_online_only_mounts()
-            .await
-            .map_err(|e| ("fuse_mount_failed", e.to_string()))?;
+        if remount_immediately {
+            self.sync_online_only_mounts()
+                .await
+                .map_err(|e| ("fuse_mount_failed", e.to_string()))?;
+        }
 
         Ok(updated)
     }
@@ -851,6 +885,7 @@ impl DaemonController {
         engine: &SyncEngine,
         events: &[BoxEvent],
         ancestor_heal_candidate_ids: &std::collections::HashSet<i64>,
+        deferred_disk_root_ids: &std::collections::HashSet<i64>,
         cached_all_roots: Option<Vec<SyncRoot>>,
     ) -> usize {
         let has_structural_folder_event = events.iter().any(|ev| {
@@ -881,6 +916,7 @@ impl DaemonController {
         }
 
         let mut healed = 0usize;
+        let mut needs_remount = false;
         let mut saw_other_folder_structural_event = false;
         let mut directly_healed_ids: std::collections::HashSet<i64> =
             std::collections::HashSet::new();
@@ -916,6 +952,16 @@ impl DaemonController {
 
             let old_dir = effective_sync_root_path(&online_root).to_path_buf();
             let old_parent_root = find_enclosing_disk_root(&all_roots, &old_dir);
+            if old_parent_root
+                .as_ref()
+                .is_some_and(|p| deferred_disk_root_ids.contains(&p.id))
+            {
+                tracing::debug!(
+                    root_id = online_root.id,
+                    "deferring direct Online-Only remote heal while enclosing disk root events are deferred"
+                );
+                continue;
+            }
 
             if is_trash_or_delete {
                 if self
@@ -949,6 +995,16 @@ impl DaemonController {
                     &clean_name,
                 )
                 .await;
+            if new_parent_root
+                .as_ref()
+                .is_some_and(|p| deferred_disk_root_ids.contains(&p.id))
+            {
+                tracing::debug!(
+                    root_id = online_root.id,
+                    "deferring direct Online-Only remote heal targeting deferred disk root"
+                );
+                continue;
+            }
 
             // Self-echo idempotency: already at the desired name & path -> zero-op!
             if normalize_lexical_path(&old_dir) == normalize_lexical_path(&desired_dir)
@@ -1015,18 +1071,20 @@ impl DaemonController {
             });
 
             match self
-                .relocate_unmounted_online_only_root(
+                .relocate_unmounted_online_only_root_inner(
                     &online_root,
                     &clean_name,
                     &desired_dir,
                     old_parent_root.as_ref(),
                     new_parent_root.as_ref(),
                     moved_out_of_old_box_subtree,
+                    false,
                 )
                 .await
             {
                 Ok(updated) => {
                     healed += 1;
+                    needs_remount = true;
                     directly_healed_ids.insert(updated.id);
                     if let Ok(refreshed) = self.store.list_sync_roots() {
                         all_roots = refreshed;
@@ -1052,7 +1110,7 @@ impl DaemonController {
                         error = %msg,
                         "failed healing remotely renamed/moved Online-Only folder; remounting at previous path"
                     );
-                    let _ = self.sync_online_only_mounts().await;
+                    needs_remount = true;
                 }
             }
         }
@@ -1101,6 +1159,9 @@ impl DaemonController {
                     else {
                         continue;
                     };
+                    if deferred_disk_root_ids.contains(&old_parent_root.id) {
+                        continue;
+                    }
                     let info = match engine
                         .client
                         .get_folder_info(&online_root.box_folder_id)
@@ -1184,6 +1245,12 @@ impl DaemonController {
                     else {
                         continue;
                     };
+                    if new_parent_root
+                        .as_ref()
+                        .is_some_and(|p| deferred_disk_root_ids.contains(&p.id))
+                    {
+                        continue;
+                    }
 
                     if normalize_lexical_path(&old_dir) == normalize_lexical_path(&desired_dir)
                         && online_root.name == clean_name
@@ -1195,19 +1262,31 @@ impl DaemonController {
                             continue;
                         }
                     }
-                    if let Err((_, msg)) = self.validate_online_only_rename_destination(
+                    if let Err((code, msg)) = self.validate_online_only_rename_destination(
                         &all_roots,
                         &online_root,
                         &old_dir,
                         &desired_dir,
                     ) {
-                        tracing::warn!(
-                            root_id = online_root.id,
-                            desired = %desired_dir.display(),
-                            reason = %msg,
-                            "skipping ancestor-triggered Online-Only heal due to path conflict"
-                        );
-                        continue;
+                        // When an enclosing disk root already renamed/moved the ancestor folder on
+                        // disk, this child's own unmounted mountpoint directory (with matching
+                        // `.openboxsync-root` UUID & Box folder ID and zero user files) was carried
+                        // into `desired_dir` intact — adopt it rather than treating it as a conflict.
+                        let own_moved_mountpoint = code == "already_exists"
+                            && is_already_moved_own_online_only_mountpoint(
+                                &online_root,
+                                &old_dir,
+                                &desired_dir,
+                            );
+                        if !own_moved_mountpoint {
+                            tracing::warn!(
+                                root_id = online_root.id,
+                                desired = %desired_dir.display(),
+                                reason = %msg,
+                                "skipping ancestor-triggered Online-Only heal due to path conflict"
+                            );
+                            continue;
+                        }
                     }
                     if let Err((_, msg)) =
                         self.ensure_unmounted_root(online_root.id, &old_dir).await
@@ -1231,28 +1310,33 @@ impl DaemonController {
                     })
                     .await;
                     if self
-                        .relocate_unmounted_online_only_root(
+                        .relocate_unmounted_online_only_root_inner(
                             &online_root,
                             &clean_name,
                             &desired_dir,
                             Some(&old_parent_root),
                             new_parent_root.as_ref(),
                             moved_out_of_old_box_subtree,
+                            false,
                         )
                         .await
                         .is_ok()
                     {
                         healed += 1;
+                        needs_remount = true;
                         if let Ok(refreshed) = self.store.list_sync_roots() {
                             all_roots = refreshed;
                         }
                     } else {
-                        let _ = self.sync_online_only_mounts().await;
+                        needs_remount = true;
                     }
                 }
             }
         }
 
+        if needs_remount {
+            let _ = self.sync_online_only_mounts().await;
+        }
         if healed > 0 {
             self.refresh_tray().await;
         }
@@ -1330,6 +1414,32 @@ impl DaemonController {
             .unwrap_or_else(|| old_dir.clone());
         (renamed, None)
     }
+}
+
+/// Returns `true` when `desired_dir` already holds this exact `OnlineOnly` root's own unmounted
+/// mountpoint directory because an enclosing disk-root folder rename/move carried it there.
+fn is_already_moved_own_online_only_mountpoint(
+    root: &SyncRoot,
+    old_dir: &Path,
+    desired_dir: &Path,
+) -> bool {
+    if old_dir.exists() || !desired_dir.is_dir() {
+        return false;
+    }
+    let Ok(marker) = read_root_marker(desired_dir) else {
+        return false;
+    };
+    if marker.uuid != root.root_marker_uuid || marker.box_folder_id != root.box_folder_id {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(desired_dir) else {
+        return false;
+    };
+    entries.filter_map(|e| e.ok()).all(|e| {
+        let name = e.file_name();
+        let s = name.to_string_lossy();
+        s == ROOT_MARKER_FILENAME || s == LEGACY_ROOT_MARKER_FILENAME
+    })
 }
 
 pub(super) fn rel_path_from_box_entry_in_parent(
@@ -1849,7 +1959,13 @@ mod remote_event_coalesce_tests {
         // Both candidates must heal in one pass: deleting A refreshes `all_roots` so B does NOT
         // hit a phantom path conflict against A's deleted `Parent/SlotA` entry.
         let healed = ctrl
-            .heal_remote_renamed_online_only_roots(&engine, &events, &candidates, None)
+            .heal_remote_renamed_online_only_roots(
+                &engine,
+                &events,
+                &candidates,
+                &std::collections::HashSet::new(),
+                None,
+            )
             .await;
         assert_eq!(
             healed, 2,
@@ -1870,6 +1986,406 @@ mod remote_event_coalesce_tests {
             normalize_lexical_path(effective_sync_root_path(&updated_b)),
             normalize_lexical_path(&slot_a_dir),
             "root B must relocate cleanly into A's vacated path"
+        );
+
+        handle.shutdown();
+        handle.wait().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_deferred_disk_root_rename_blocks_sibling_ancestor_heal_and_retries_without_enotempty(
+    ) {
+        use openboxsync_core::db::{ItemType, StateStore, SyncState, TrackedItem};
+        use openboxsync_core::startup::{initialize_sync_root, MountTable, StartupEnvironment};
+        use sha1::{Digest, Sha1};
+        use std::sync::atomic::AtomicBool;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct ToggleEventsResponder {
+            serve_rename: Arc<AtomicBool>,
+        }
+        impl Respond for ToggleEventsResponder {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                if self.serve_rename.load(Ordering::SeqCst) {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "chunk_size": 1,
+                        "next_stream_position": "101",
+                        "entries": [{
+                            "event_id": "ev-rename-projects",
+                            "event_type": "ITEM_RENAME",
+                            "source": {
+                                "id": "100",
+                                "type": "folder",
+                                "name": "ProjectsRenamed",
+                                "parent": { "type": "folder", "id": "0", "name": "All Files" },
+                                "path_collection": {
+                                    "total_count": 1,
+                                    "entries": [
+                                        { "type": "folder", "id": "0", "name": "All Files" }
+                                    ]
+                                },
+                                "item_status": "active"
+                            }
+                        }]
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "chunk_size": 0,
+                        "next_stream_position": "100",
+                        "entries": []
+                    }))
+                }
+            }
+        }
+
+        let readme_bytes = b"keep this native file intact across deferred rename\n".to_vec();
+        let readme_sha1 = format!("{:x}", Sha1::digest(&readme_bytes));
+        let serve_rename = Arc::new(AtomicBool::new(false));
+        let server = MockServer::start().await;
+
+        Mock::given(method("OPTIONS"))
+            .and(path("/2.0/events"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/events"))
+            .respond_with(ToggleEventsResponder {
+                serve_rename: Arc::clone(&serve_rename),
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/0/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "entries": [{
+                    "type": "folder",
+                    "id": "100",
+                    "name": "ProjectsRenamed",
+                    "etag": "2",
+                    "parent": { "type": "folder", "id": "0", "name": "All Files" }
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "type": "folder",
+                "id": "100",
+                "name": "ProjectsRenamed",
+                "etag": "2",
+                "item_status": "active",
+                "parent": { "type": "folder", "id": "0", "name": "All Files" },
+                "path_collection": {
+                    "total_count": 1,
+                    "entries": [
+                        { "type": "folder", "id": "0", "name": "All Files" }
+                    ]
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/100/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 3,
+                "entries": [
+                    {
+                        "type": "file",
+                        "id": "101",
+                        "name": "readme.txt",
+                        "size": readme_bytes.len(),
+                        "sha1": readme_sha1,
+                        "etag": "1",
+                        "modified_at": "2026-10-01T12:00:00Z",
+                        "content_modified_at": "2026-10-01T12:00:00Z",
+                        "parent": { "type": "folder", "id": "100", "name": "ProjectsRenamed" }
+                    },
+                    {
+                        "type": "folder",
+                        "id": "201",
+                        "name": "ChildA",
+                        "parent": { "type": "folder", "id": "100", "name": "ProjectsRenamed" }
+                    },
+                    {
+                        "type": "folder",
+                        "id": "202",
+                        "name": "ChildB",
+                        "parent": { "type": "folder", "id": "100", "name": "ProjectsRenamed" }
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        for (fid, fname) in [("201", "ChildA"), ("202", "ChildB")] {
+            Mock::given(method("GET"))
+                .and(path(format!("/2.0/folders/{fid}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "type": "folder",
+                    "id": fid,
+                    "name": fname,
+                    "item_status": "active",
+                    "parent": { "type": "folder", "id": "100", "name": "ProjectsRenamed" },
+                    "path_collection": {
+                        "total_count": 2,
+                        "entries": [
+                            { "type": "folder", "id": "0", "name": "All Files" },
+                            { "type": "folder", "id": "100", "name": "ProjectsRenamed" }
+                        ]
+                    }
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/2.0/folders/{fid}/items")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total_count": 0,
+                    "entries": []
+                })))
+                .mount(&server)
+                .await;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = openboxsync_core::paths::AppPaths::from_root(dir.path().join("state"));
+        paths.ensure_dirs().unwrap();
+        let mounts = MountTable::from_mount_points(["/"]);
+        let box_dir = dir.path().join("Box");
+        let projects_dir = box_dir.join("Projects");
+        let projects_renamed_dir = box_dir.join("ProjectsRenamed");
+        let child_a_dir = projects_dir.join("ChildA");
+        let child_b_dir = projects_dir.join("ChildB");
+
+        let (parent_root, root_a, root_b) = {
+            let store = StateStore::open_in_app_paths(&paths).unwrap();
+            store.set_initialized(true).unwrap();
+            store
+                .set_machine_id("deferred-rename-sibling-test")
+                .unwrap();
+            let parent_root = initialize_sync_root(
+                &store,
+                &mounts,
+                "0",
+                "Box",
+                SyncMode::ActiveTwoWay,
+                &box_dir,
+                None,
+            )
+            .unwrap();
+            std::fs::create_dir_all(&projects_dir).unwrap();
+            let readme_path = projects_dir.join("readme.txt");
+            std::fs::write(&readme_path, &readme_bytes).unwrap();
+            let meta = std::fs::metadata(&readme_path).unwrap();
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i64);
+            let now_s = openboxsync_core::db::format_utc(Utc::now());
+            store
+                .upsert_tracked_item(&TrackedItem {
+                    box_id: "100".to_string(),
+                    sync_root_id: parent_root.id,
+                    parent_box_id: Some("0".to_string()),
+                    item_type: ItemType::Folder,
+                    rel_path: "Projects".to_string(),
+                    name: "Projects".to_string(),
+                    size: 0,
+                    sha1: None,
+                    etag: Some("1".to_string()),
+                    remote_modified_at: None,
+                    local_mtime_ns: None,
+                    local_dev: None,
+                    local_ino: None,
+                    sync_state: SyncState::Synced,
+                    last_synced_at: Some(now_s.clone()),
+                    updated_at: now_s.clone(),
+                    remote_name: None,
+                })
+                .unwrap();
+            store
+                .upsert_tracked_item(&TrackedItem {
+                    box_id: "101".to_string(),
+                    sync_root_id: parent_root.id,
+                    parent_box_id: Some("100".to_string()),
+                    item_type: ItemType::File,
+                    rel_path: "Projects/readme.txt".to_string(),
+                    name: "readme.txt".to_string(),
+                    size: readme_bytes.len() as i64,
+                    sha1: Some(readme_sha1.clone()),
+                    etag: Some("1".to_string()),
+                    remote_modified_at: Some("2026-10-01T12:00:00Z".to_string()),
+                    local_mtime_ns: mtime_ns,
+                    local_dev: None,
+                    local_ino: None,
+                    sync_state: SyncState::Synced,
+                    last_synced_at: Some(now_s.clone()),
+                    updated_at: now_s,
+                    remote_name: None,
+                })
+                .unwrap();
+
+            let root_a = initialize_sync_root(
+                &store,
+                &mounts,
+                "201",
+                "ChildA",
+                SyncMode::OnlineOnly,
+                &child_a_dir,
+                None,
+            )
+            .unwrap();
+            let root_b = initialize_sync_root(
+                &store,
+                &mounts,
+                "202",
+                "ChildB",
+                SyncMode::OnlineOnly,
+                &child_b_dir,
+                None,
+            )
+            .unwrap();
+            for (bid, rel) in [("201", "Projects/ChildA"), ("202", "Projects/ChildB")] {
+                store
+                    .add_exclusion_rule(parent_root.id, ExclusionRuleType::BoxItemId, bid)
+                    .unwrap();
+                store
+                    .add_exclusion_rule(parent_root.id, ExclusionRuleType::RelPath, rel)
+                    .unwrap();
+            }
+            store.set_event_stream_position("100").unwrap();
+            (parent_root, root_a, root_b)
+        };
+
+        let mut env = StartupEnvironment::from_host(paths.clone()).unwrap();
+        env.mount_table = mounts;
+        env.machine_id = "deferred-rename-sibling-test".to_string();
+        let mut cfg = DaemonConfig::new(paths.clone(), env);
+        cfg.enable_tray = false;
+        cfg.enable_notifications = false;
+        cfg.enable_background_update_checks = false;
+        cfg.use_live_mount_table = false;
+        cfg.low_freq_check_interval = Duration::from_secs(3600);
+        cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+        cfg.api_base_url = server.uri();
+        cfg.upload_base_url = server.uri();
+        cfg.auth_override = Some(Arc::new(DummyEventAuth));
+
+        let handle = start_daemon(cfg).await.unwrap();
+        let ctrl = Arc::clone(&handle.controller);
+        // Pause background loops so ONLY our explicit `consume_remote_events_with_fuse_safety`
+        // calls consume the mocked event stream deterministically.
+        ctrl.pause_sync().await;
+        let engine = ctrl.current_engine().await.expect("engine initialized");
+        let hyd = ctrl
+            .current_hydration()
+            .await
+            .expect("hydration initialized for OnlineOnly roots");
+
+        // Hold an active open writer on ChildA while sibling ChildB stays completely idle.
+        let writer = hyd
+            .open_writable_new(root_a.id, "201", "draft.txt", true)
+            .await
+            .expect("open writer on ChildA");
+        assert!(hyd.has_open_writers_for_root(root_a.id));
+        assert!(!hyd.has_open_writers_for_root(root_b.id));
+
+        let targets = vec![parent_root.clone(), root_a.clone(), root_b.clone()];
+        serve_rename.store(true, Ordering::SeqCst);
+
+        // Pass 1 (deferred): disk_root rename is deferred because ChildA has an open writer.
+        // Idle sibling ChildB must NOT prematurely ancestor-heal or pre-create `ProjectsRenamed`.
+        let (_deferred_out, deferred_healed) = ctrl
+            .consume_remote_events_with_fuse_safety(&engine, &targets, None, None)
+            .await
+            .expect("deferred remote events pass succeeds");
+        assert_eq!(
+            deferred_healed, 0,
+            "idle sibling ChildB must not ancestor-heal while enclosing disk_root is deferred"
+        );
+        assert!(
+            !projects_renamed_dir.exists(),
+            "deferred ancestor rename must NOT pre-create ProjectsRenamed on disk"
+        );
+        assert!(
+            projects_dir.join("readme.txt").exists(),
+            "original Projects/readme.txt must remain intact while deferred"
+        );
+        {
+            let store = StateStore::open_in_app_paths(&paths).unwrap();
+            let b_now = store.get_sync_root(root_b.id).unwrap().unwrap();
+            assert_eq!(
+                normalize_lexical_path(effective_sync_root_path(&b_now)),
+                normalize_lexical_path(&child_b_dir),
+                "idle sibling ChildB must remain at Projects/ChildB while deferred"
+            );
+            assert_eq!(
+                store.event_stream_position().unwrap().as_deref(),
+                Some("100"),
+                "stream cursor must NOT advance while disk_root is deferred"
+            );
+        }
+
+        // Release ChildA's open writer and retry the exact same remote rename event.
+        let _ = writer.sync_and_close().unwrap();
+        assert!(!hyd.has_open_writers_for_root(root_a.id));
+
+        let (retry_out, retry_healed) = ctrl
+            .consume_remote_events_with_fuse_safety(&engine, &targets, None, None)
+            .await
+            .expect("retry remote events pass succeeds without ENOTEMPTY");
+        assert!(
+            retry_out.failed_roots.is_empty(),
+            "retried parent rename must succeed with zero root errors (no ENOTEMPTY), got {:?}",
+            retry_out.failed_roots
+        );
+        assert_eq!(
+            retry_healed, 2,
+            "both ChildA and ChildB must heal once deferred parent rename applies"
+        );
+        assert!(
+            !projects_dir.exists(),
+            "old Projects directory must be renamed away cleanly"
+        );
+        assert_eq!(
+            std::fs::read(projects_renamed_dir.join("readme.txt")).unwrap(),
+            readme_bytes,
+            "native ProjectsRenamed/readme.txt must remain intact after rename"
+        );
+
+        let store = StateStore::open_in_app_paths(&paths).unwrap();
+        let a_after = store.get_sync_root(root_a.id).unwrap().unwrap();
+        let b_after = store.get_sync_root(root_b.id).unwrap().unwrap();
+        assert_eq!(
+            normalize_lexical_path(effective_sync_root_path(&a_after)),
+            normalize_lexical_path(&projects_renamed_dir.join("ChildA"))
+        );
+        assert_eq!(
+            normalize_lexical_path(effective_sync_root_path(&b_after)),
+            normalize_lexical_path(&projects_renamed_dir.join("ChildB"))
+        );
+        let rules = store.list_exclusion_rules(parent_root.id).unwrap();
+        assert!(rules
+            .iter()
+            .any(|r| r.rule_type == ExclusionRuleType::RelPath
+                && r.pattern == "ProjectsRenamed/ChildA"));
+        assert!(rules
+            .iter()
+            .any(|r| r.rule_type == ExclusionRuleType::RelPath
+                && r.pattern == "ProjectsRenamed/ChildB"));
+        assert!(!rules
+            .iter()
+            .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == "Projects/ChildA"));
+        assert!(!rules
+            .iter()
+            .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == "Projects/ChildB"));
+        assert_eq!(
+            store.event_stream_position().unwrap().as_deref(),
+            Some("101"),
+            "stream cursor must advance once deferred rename completes"
         );
 
         handle.shutdown();

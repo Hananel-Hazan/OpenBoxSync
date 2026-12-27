@@ -50,14 +50,28 @@ impl HydrationCacheManager {
                 false
             };
 
-            let materialized = already_valid
-                || self
+            let materialized = if already_valid {
+                true
+            } else {
+                // Evict any cached `.pin` read FDs before and after replacing `pin_path` so
+                // readers never observe stale unlinked bytes.
+                self.evict_read_handles_for_file(&spec.box_file_id);
+                self.evict_read_handle_for_path(&pin_path);
+                let ok = self
                     .try_materialize_from_cached_blocks(spec, &pin_dir, &pin_path, strict_perms)
                     .await?;
+                if ok {
+                    self.evict_read_handles_for_file(&spec.box_file_id);
+                    self.evict_read_handle_for_path(&pin_path);
+                }
+                ok
+            };
 
             if materialized {
                 // Drop any duplicate read-pool blocks for this file now that it is fully pinned offline.
                 self.invalidate_file_blocks_except_etag(&spec.box_file_id, None);
+                self.evict_read_handles_for_file(&spec.box_file_id);
+                self.evict_read_handle_for_path(&pin_path);
 
                 let pinned = self.store.upsert_pinned_item(&NewPinnedItem {
                     sync_root_id: spec.sync_root_id,
@@ -110,6 +124,10 @@ impl HydrationCacheManager {
             sanitize_id(&spec.box_file_id)
         ));
         if let Some(dl_path) = dl_guard.take() {
+            // Evict any cached read FDs before and after atomically replacing `live_pin_path` so
+            // `read_cached_pin_slice` never serves stale bytes from an unlinked inode.
+            self.evict_read_handles_for_file(&spec.box_file_id);
+            self.evict_read_handle_for_path(&live_pin_path);
             let dst_c = live_pin_path.clone();
             let mv_res = tokio::task::spawn_blocking(move || {
                 move_file_with_fallback(&dl_path, &dst_c, live_strict_perms)
@@ -120,10 +138,14 @@ impl HydrationCacheManager {
                 let _ = fs::remove_file(&dl_tmp);
                 return Err(HydrationError::Io(err));
             }
+            self.evict_read_handles_for_file(&spec.box_file_id);
+            self.evict_read_handle_for_path(&live_pin_path);
         }
 
         // Drop any duplicate read-pool blocks for this file now that it is fully pinned offline.
         self.invalidate_file_blocks_except_etag(&spec.box_file_id, None);
+        self.evict_read_handles_for_file(&spec.box_file_id);
+        self.evict_read_handle_for_path(&live_pin_path);
 
         let pinned = self.store.upsert_pinned_item(&NewPinnedItem {
             sync_root_id: spec.sync_root_id,
@@ -174,17 +196,21 @@ impl HydrationCacheManager {
             .store
             .delete_pinned_item_by_box_id(sync_root_id, box_id)?;
         let mut ancestor_removed = 0usize;
+        self.evict_read_handles_for_file(box_id);
         if let Some(pin) = existing {
             if let Some(ref p_str) = pin.pinned_path {
                 let p_path = Path::new(p_str);
+                self.evict_read_handle_for_path(p_path);
                 if p_path.exists() {
                     let _ = fs::remove_file(p_path);
                 }
+                self.evict_read_handle_for_path(p_path);
             }
             ancestor_removed = self
                 .store
                 .delete_ancestor_folder_pins(sync_root_id, &pin.rel_path)?;
         }
+        self.evict_read_handles_for_file(box_id);
         self.invalidate_file_blocks_except_etag(box_id, None);
         if removed || ancestor_removed > 0 {
             let _ = self.store.reclaim_space();
@@ -205,21 +231,25 @@ impl HydrationCacheManager {
         let pins = self
             .store
             .list_pinned_items_by_prefix(sync_root_id, &norm_pfx)?;
-        for pin in &pins {
-            if let Some(ref p_str) = pin.pinned_path {
-                let p_path = Path::new(p_str);
-                if p_path.exists() {
-                    let _ = fs::remove_file(p_path);
-                }
-            }
-            self.invalidate_file_blocks_except_etag(&pin.box_id, None);
-        }
         let deleted = self
             .store
             .delete_pinned_items_by_prefix(sync_root_id, &norm_pfx)?;
         let anc_deleted = self
             .store
             .delete_ancestor_folder_pins(sync_root_id, &norm_pfx)?;
+        for pin in &pins {
+            self.evict_read_handles_for_file(&pin.box_id);
+            if let Some(ref p_str) = pin.pinned_path {
+                let p_path = Path::new(p_str);
+                self.evict_read_handle_for_path(p_path);
+                if p_path.exists() {
+                    let _ = fs::remove_file(p_path);
+                }
+                self.evict_read_handle_for_path(p_path);
+            }
+            self.evict_read_handles_for_file(&pin.box_id);
+            self.invalidate_file_blocks_except_etag(&pin.box_id, None);
+        }
         if deleted > 0 || anc_deleted > 0 {
             let _ = self.store.reclaim_space();
         }
@@ -233,9 +263,14 @@ impl HydrationCacheManager {
         for pin in gone {
             self.store
                 .delete_pinned_item_by_box_id(pin.sync_root_id, &pin.box_id)?;
+            self.evict_read_handles_for_file(&pin.box_id);
             if let Some(path) = &pin.pinned_path {
-                let _ = fs::remove_file(path);
+                let p_path = Path::new(path);
+                self.evict_read_handle_for_path(p_path);
+                let _ = fs::remove_file(p_path);
+                self.evict_read_handle_for_path(p_path);
             }
+            self.evict_read_handles_for_file(&pin.box_id);
             self.invalidate_file_blocks_except_etag(&pin.box_id, None);
         }
         Ok(())

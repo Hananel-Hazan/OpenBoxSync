@@ -987,8 +987,8 @@ if _GOBJECT is not None and _FM is not None:
             if invalidate_visible and _LAST_VISIBLE_BADGE_EPOCH != ep:
                 _LAST_VISIBLE_BADGE_EPOCH = ep
                 visible_changed = True
-        if cache_changed or visible_changed:
-            _CACHE.invalidate(None)
+            if cache_changed or visible_changed:
+                _CACHE.invalidate(None)
         if visible_changed:
             _invalidate_tracked_visible_refs()
         return cache_changed or visible_changed
@@ -1454,7 +1454,7 @@ if _GOBJECT is not None and _FM is not None:
             while True:
                 batch: List[Tuple[str, object, object, object, object, int]] = []
                 ipc_ok = False
-                stale_epoch = False
+                batch_epoch: Optional[str] = None
                 try:
                     with self._cond:
                         while not self._pending:
@@ -1476,18 +1476,21 @@ if _GOBJECT is not None and _FM is not None:
                     fetched, ipc_ok = query_path_badges_with_status(
                         cfg["socket_path"], unique_paths, timeout=0.5
                     )
-                    stale_epoch = not _is_cache_epoch_current(batch_epoch)
                     if ipc_ok:
                         _SYNCING_OFFLINE_STREAK = 0
                     else:
                         _SYNCING_OFFLINE_STREAK = min(_SYNCING_OFFLINE_STREAK + 1, 10)
                         missing_offline = [p for p in unique_paths if p not in fetched]
                         _CACHE.clear_stale_syncing(missing_offline)
-                    if not stale_epoch:
-                        _CACHE.put_many(
-                            fetched,
-                            requested_paths=unique_paths if ipc_ok else None,
+                    with _BADGE_EPOCH_LOCK:
+                        current_ep = (
+                            _LAST_BADGE_EPOCH if _LAST_BADGE_EPOCH is not None else "0"
                         )
+                        if current_ep == batch_epoch:
+                            _CACHE.put_many(
+                                fetched,
+                                requested_paths=unique_paths if ipc_ok else None,
+                            )
                 except Exception:
                     pass
                 finally:
@@ -1496,7 +1499,7 @@ if _GOBJECT is not None and _FM is not None:
                         if _GLIB is not None:
                             try:
                                 _GLIB.idle_add(
-                                    self._complete_on_main_loop, batch, ipc_ok, stale_epoch
+                                    self._complete_on_main_loop, batch, ipc_ok, batch_epoch
                                 )
                                 scheduled = True
                             except Exception:
@@ -1508,8 +1511,13 @@ if _GOBJECT is not None and _FM is not None:
             self,
             batch: Sequence[Tuple[object, ...]],
             ipc_ok: bool,
+            batch_epoch: Optional[str] = None,
+            *,
             stale_epoch: bool = False,
         ) -> bool:
+            effective_stale = bool(stale_epoch) or (
+                batch_epoch is not None and not _is_cache_epoch_current(batch_epoch)
+            )
             for item in batch:
                 norm_path = str(item[0])
                 provider = item[1]
@@ -1519,21 +1527,25 @@ if _GOBJECT is not None and _FM is not None:
                 op_seq: Optional[int] = item[5] if len(item) > 5 else None  # type: ignore[assignment]
                 if self._consume_cancelled(handle, op_seq):
                     continue
-                if not stale_epoch:
+                needs_re_invalidate = effective_stale
+                if not effective_stale:
                     entry = _CACHE.get(norm_path)
-                    status_str = str(entry.get("status", "")).strip().lower() if entry else ""
-                    if entry and entry.get("sync_root_id") is not None:
-                        _remember_visible_root_ref(norm_path, file_info)
-                    emblem = status_to_emblem(status_str if status_str else None)
-                    if emblem:
-                        try:
-                            file_info.add_emblem(emblem)  # type: ignore[attr-defined]
-                        except Exception:
-                            pass
-                    if status_str == "syncing" and ipc_ok:
-                        _track_syncing_file_info(norm_path, file_info)
+                    if ipc_ok and entry is None:
+                        needs_re_invalidate = True
                     else:
-                        _SYNCING_REFS.pop(norm_path, None)
+                        status_str = str(entry.get("status", "")).strip().lower() if entry else ""
+                        if entry and entry.get("sync_root_id") is not None:
+                            _remember_visible_root_ref(norm_path, file_info)
+                        emblem = status_to_emblem(status_str if status_str else None)
+                        if emblem:
+                            try:
+                                file_info.add_emblem(emblem)  # type: ignore[attr-defined]
+                            except Exception:
+                                pass
+                        if status_str == "syncing" and ipc_ok:
+                            _track_syncing_file_info(norm_path, file_info)
+                        else:
+                            _SYNCING_REFS.pop(norm_path, None)
                 if callable(_INVOKE_UPDATE_COMPLETE):
                     try:
                         _INVOKE_UPDATE_COMPLETE(
@@ -1544,7 +1556,7 @@ if _GOBJECT is not None and _FM is not None:
                         )
                     except Exception:
                         pass
-                if stale_epoch:
+                if needs_re_invalidate:
                     _invalidate_file_info_on_main_loop(file_info)
             return False
 

@@ -326,6 +326,26 @@ impl DaemonController {
         existing: &SyncRoot,
         existing_roots: &[SyncRoot],
     ) -> Result<(), (&'static str, String)> {
+        self.transition_existing_disk_root_to_online_only_with(
+            existing,
+            existing_roots,
+            |child_id, mountpoint| async move {
+                self.ensure_unmounted_root(child_id, &mountpoint).await
+            },
+        )
+        .await
+    }
+
+    async fn transition_existing_disk_root_to_online_only_with<F, Fut>(
+        &self,
+        existing: &SyncRoot,
+        existing_roots: &[SyncRoot],
+        mut unmount_child: F,
+    ) -> Result<(), (&'static str, String)>
+    where
+        F: FnMut(i64, PathBuf) -> Fut,
+        Fut: std::future::Future<Output = Result<(), (&'static str, String)>>,
+    {
         let engine = self.current_engine().await.ok_or((
             "auth_missing",
             "Box authentication is required before switching to Online-Only mode".to_string(),
@@ -410,17 +430,51 @@ impl DaemonController {
             .await;
         }
 
-        // Unmount & remove now-redundant nested carved-out OnlineOnly children deepest-first.
-        let parent_eff = effective_sync_root_path(existing).to_path_buf();
+        // Step 1: Unmount ALL nested carved-out OnlineOnly children deepest-first BEFORE
+        // deleting any child DB rows, parent exclusion rules, pinned files, or local files.
         for child in &nested_children {
-            if let Err(err) = self
-                .ensure_unmounted_root(child.id, effective_sync_root_path(child))
-                .await
+            if let Err(err) =
+                unmount_child(child.id, effective_sync_root_path(child).to_path_buf()).await
             {
                 self.sync_watcher_from_store_async().await;
                 let _ = self.sync_online_only_mounts().await;
                 return Err(err);
             }
+        }
+
+        // Step 2: Dehydrate the parent disk root while nested children are unmounted AND their
+        // DB rows, parent exclusions, and pinned files remain intact so any dehydration failure
+        // rolls back cleanly and remounts every nested child without partial loss.
+        let dehydrate_res = {
+            let engine_c = Arc::clone(&engine);
+            let existing_c = existing.clone();
+            tokio::task::spawn_blocking(move || {
+                engine_c.dehydrate_clean_root_for_online_only(&existing_c)
+            })
+            .await
+            .map_err(|e| ("mode_switch_failed", e.to_string()))
+            .and_then(|r| r.map_err(|e| ("mode_switch_failed", e.to_string())))
+        };
+        if let Err(err) = dehydrate_res {
+            self.sync_watcher_from_store_async().await;
+            let _ = self.sync_online_only_mounts().await;
+            return Err(err);
+        }
+
+        // Step 3: Only after every nested child is unmounted AND parent dehydration succeeded,
+        // clean up the now-redundant nested child pinned/staging files, exclusions, and DB rows.
+        self.remove_collapsed_nested_online_only_children(existing, &nested_children)
+            .await;
+        Ok(())
+    }
+
+    async fn remove_collapsed_nested_online_only_children(
+        &self,
+        existing: &SyncRoot,
+        nested_children: &[SyncRoot],
+    ) {
+        let parent_eff = effective_sync_root_path(existing).to_path_buf();
+        for child in nested_children {
             self.cleanup_pinned_disk_files_for_root(child.id, None)
                 .await;
             self.cleanup_staging_disk_files_for_root(child.id, None)
@@ -447,23 +501,6 @@ impl DaemonController {
             })
             .await;
         }
-
-        let dehydrate_res = {
-            let engine_c = Arc::clone(&engine);
-            let existing_c = existing.clone();
-            tokio::task::spawn_blocking(move || {
-                engine_c.dehydrate_clean_root_for_online_only(&existing_c)
-            })
-            .await
-            .map_err(|e| ("mode_switch_failed", e.to_string()))
-            .and_then(|r| r.map_err(|e| ("mode_switch_failed", e.to_string())))
-        };
-        if let Err(err) = dehydrate_res {
-            self.sync_watcher_from_store_async().await;
-            let _ = self.sync_online_only_mounts().await;
-            return Err(err);
-        }
-        Ok(())
     }
 
     async fn prepare_existing_root_mode_or_move(
@@ -572,8 +609,13 @@ impl DaemonController {
                 }
             }
             for child in &nested_children {
-                self.ensure_unmounted_root(child.id, effective_sync_root_path(child))
-                    .await?;
+                if let Err(err) = self
+                    .ensure_unmounted_root(child.id, effective_sync_root_path(child))
+                    .await
+                {
+                    let _ = self.sync_online_only_mounts().await;
+                    return Err(err);
+                }
             }
         }
 
@@ -774,7 +816,8 @@ impl DaemonController {
             .map_err(|e| ("root_init_failed", e.to_string()))?
         };
 
-        self.ensure_disjoint_multi_root_exclusions(root.id, box_folder_id, &existing_roots)
+        let current_roots = self.store.list_sync_roots().unwrap_or(existing_roots);
+        self.ensure_disjoint_multi_root_exclusions(root.id, box_folder_id, &current_roots)
             .await;
         self.auto_complete_first_run_if_authenticated().await;
 
@@ -1150,5 +1193,409 @@ impl DaemonController {
             root.name,
             priority.as_str()
         ))
+    }
+}
+
+#[cfg(test)]
+mod transition_rollback_tests {
+    use super::*;
+    use openboxsync_core::db::{ItemType, NewPinnedItem, StateStore, SyncState, TrackedItem};
+    use openboxsync_core::startup::{initialize_sync_root, MountTable, StartupEnvironment};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct DummyRootsAuth;
+
+    #[async_trait::async_trait]
+    impl openboxsync_core::auth::AuthProvider for DummyRootsAuth {
+        fn provider_name(&self) -> &'static str {
+            "dummy-roots"
+        }
+        async fn access_token(&self) -> Result<String, openboxsync_core::auth::AuthError> {
+            Ok("test-token".to_string())
+        }
+        async fn force_refresh(&self) -> Result<String, openboxsync_core::auth::AuthError> {
+            Ok("test-token".to_string())
+        }
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    struct RollbackFixture {
+        _dir: tempfile::TempDir,
+        paths: openboxsync_core::paths::AppPaths,
+        box_dir: PathBuf,
+        parent_root: SyncRoot,
+        deep_root: SyncRoot,
+        archive_root: SyncRoot,
+        pinned_disk_path: PathBuf,
+        handle: DaemonHandle,
+    }
+
+    async fn setup_two_nested_children_fixture() -> RollbackFixture {
+        let server = MockServer::start().await;
+        Mock::given(method("OPTIONS"))
+            .and(path("/2.0/events"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/events"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "chunk_size": 0,
+                "next_stream_position": "1",
+                "entries": []
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/200/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 0,
+                "entries": []
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/301/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "entries": [{
+                    "type": "file",
+                    "id": "302",
+                    "name": "video.bin",
+                    "size": 26,
+                    "etag": "1",
+                    "parent": { "type": "folder", "id": "301", "name": "DeepMedia" }
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/302"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "type": "file",
+                "id": "302",
+                "name": "video.bin",
+                "size": 26,
+                "etag": "1",
+                "item_status": "active",
+                "parent": { "type": "folder", "id": "301", "name": "DeepMedia" }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/302/content"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "1")
+                    .set_body_bytes(b"pinned offline media payload".to_vec()),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = openboxsync_core::paths::AppPaths::from_root(dir.path().join("state"));
+        paths.ensure_dirs().unwrap();
+        let mounts = MountTable::from_mount_points(["/"]);
+        let box_dir = dir.path().join("Box");
+        let work_dir = box_dir.join("Work");
+        let archive_dir = box_dir.join("Archive");
+        let deep_dir = box_dir.join("Projects/DeepMedia");
+        let pinned_dir = paths.root().join("hydration-cache/pinned");
+        std::fs::create_dir_all(&pinned_dir).unwrap();
+        let pinned_disk_path = pinned_dir.join("deep_video.pin");
+        std::fs::write(&pinned_disk_path, b"pinned offline media payload").unwrap();
+
+        let (parent_root, deep_root, archive_root) = {
+            let store = StateStore::open_in_app_paths(&paths).unwrap();
+            store.set_initialized(true).unwrap();
+            store.set_machine_id("roots-rollback-test").unwrap();
+            let parent_root = initialize_sync_root(
+                &store,
+                &mounts,
+                "0",
+                "Box",
+                SyncMode::ActiveTwoWay,
+                &box_dir,
+                None,
+            )
+            .unwrap();
+            std::fs::create_dir_all(&work_dir).unwrap();
+            let notes_path = work_dir.join("notes.txt");
+            let notes_bytes = b"clean synced work notes";
+            std::fs::write(&notes_path, notes_bytes).unwrap();
+            let meta = std::fs::metadata(&notes_path).unwrap();
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i64);
+            let now_s = openboxsync_core::db::format_utc(Utc::now());
+            for item in [
+                TrackedItem {
+                    box_id: "100".to_string(),
+                    sync_root_id: parent_root.id,
+                    parent_box_id: Some("0".to_string()),
+                    item_type: ItemType::Folder,
+                    rel_path: "Work".to_string(),
+                    name: "Work".to_string(),
+                    size: 0,
+                    sha1: None,
+                    etag: Some("1".to_string()),
+                    remote_modified_at: None,
+                    local_mtime_ns: None,
+                    local_dev: None,
+                    local_ino: None,
+                    sync_state: SyncState::Synced,
+                    last_synced_at: Some(now_s.clone()),
+                    updated_at: now_s.clone(),
+                    remote_name: None,
+                },
+                TrackedItem {
+                    box_id: "101".to_string(),
+                    sync_root_id: parent_root.id,
+                    parent_box_id: Some("100".to_string()),
+                    item_type: ItemType::File,
+                    rel_path: "Work/notes.txt".to_string(),
+                    name: "notes.txt".to_string(),
+                    size: notes_bytes.len() as i64,
+                    sha1: None,
+                    etag: Some("1".to_string()),
+                    remote_modified_at: None,
+                    local_mtime_ns: mtime_ns,
+                    local_dev: None,
+                    local_ino: None,
+                    sync_state: SyncState::Synced,
+                    last_synced_at: Some(now_s.clone()),
+                    updated_at: now_s.clone(),
+                    remote_name: None,
+                },
+                TrackedItem {
+                    box_id: "300".to_string(),
+                    sync_root_id: parent_root.id,
+                    parent_box_id: Some("0".to_string()),
+                    item_type: ItemType::Folder,
+                    rel_path: "Projects".to_string(),
+                    name: "Projects".to_string(),
+                    size: 0,
+                    sha1: None,
+                    etag: Some("1".to_string()),
+                    remote_modified_at: None,
+                    local_mtime_ns: None,
+                    local_dev: None,
+                    local_ino: None,
+                    sync_state: SyncState::Synced,
+                    last_synced_at: Some(now_s.clone()),
+                    updated_at: now_s,
+                    remote_name: None,
+                },
+            ] {
+                store.upsert_tracked_item(&item).unwrap();
+            }
+
+            let archive_root = initialize_sync_root(
+                &store,
+                &mounts,
+                "200",
+                "Archive",
+                SyncMode::OnlineOnly,
+                &archive_dir,
+                None,
+            )
+            .unwrap();
+            let deep_root = initialize_sync_root(
+                &store,
+                &mounts,
+                "301",
+                "DeepMedia",
+                SyncMode::OnlineOnly,
+                &deep_dir,
+                None,
+            )
+            .unwrap();
+            for (bid, rel) in [("200", "Archive"), ("301", "Projects/DeepMedia")] {
+                store
+                    .add_exclusion_rule(parent_root.id, ExclusionRuleType::BoxItemId, bid)
+                    .unwrap();
+                store
+                    .add_exclusion_rule(parent_root.id, ExclusionRuleType::RelPath, rel)
+                    .unwrap();
+            }
+            store
+                .upsert_pinned_item(&NewPinnedItem {
+                    sync_root_id: deep_root.id,
+                    box_id: "302".to_string(),
+                    item_type: ItemType::File,
+                    rel_path: "video.bin".to_string(),
+                    pinned_path: Some(pinned_disk_path.to_string_lossy().into_owned()),
+                    expected_size: Some(26),
+                    expected_sha1: None,
+                    expected_etag: Some("1".to_string()),
+                    hydrated: true,
+                })
+                .unwrap();
+            (parent_root, deep_root, archive_root)
+        };
+
+        let mut env = StartupEnvironment::from_host(paths.clone()).unwrap();
+        env.mount_table = mounts;
+        env.machine_id = "roots-rollback-test".to_string();
+        let mut cfg = DaemonConfig::new(paths.clone(), env);
+        cfg.enable_tray = false;
+        cfg.enable_notifications = false;
+        cfg.enable_background_update_checks = false;
+        cfg.use_live_mount_table = false;
+        cfg.low_freq_check_interval = Duration::from_secs(3600);
+        cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+        cfg.api_base_url = server.uri();
+        cfg.upload_base_url = server.uri();
+        cfg.auth_override = Some(Arc::new(DummyRootsAuth));
+
+        let handle = start_daemon(cfg).await.unwrap();
+        RollbackFixture {
+            _dir: dir,
+            paths,
+            box_dir,
+            parent_root,
+            deep_root,
+            archive_root,
+            pinned_disk_path,
+            handle,
+        }
+    }
+
+    fn assert_nested_children_fully_preserved(fx: &RollbackFixture) {
+        let store = StateStore::open_in_app_paths(&fx.paths).unwrap();
+        assert!(
+            store.get_sync_root(fx.deep_root.id).unwrap().is_some(),
+            "first nested child DeepMedia SyncRoot row must survive rollback"
+        );
+        assert!(
+            store.get_sync_root(fx.archive_root.id).unwrap().is_some(),
+            "second nested child Archive SyncRoot row must survive rollback"
+        );
+        let rules = store.list_exclusion_rules(fx.parent_root.id).unwrap();
+        for (bid, rel) in [("200", "Archive"), ("301", "Projects/DeepMedia")] {
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r.rule_type == ExclusionRuleType::BoxItemId && r.pattern == bid),
+                "parent BoxItemId exclusion '{bid}' must survive rollback"
+            );
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == rel),
+                "parent RelPath exclusion '{rel}' must survive rollback"
+            );
+        }
+        let pins = store.list_pinned_items_for_root(fx.deep_root.id).unwrap();
+        assert_eq!(
+            pins.len(),
+            1,
+            "first nested child pinned_items DB row must survive rollback"
+        );
+        assert!(
+            fx.pinned_disk_path.exists(),
+            "first nested child pinned disk payload must survive rollback"
+        );
+        assert!(
+            fx.box_dir.join("Work/notes.txt").exists(),
+            "parent local file must remain intact on rollback"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_disk_to_online_only_rollback_preserves_all_nested_children_on_second_unmount_failure(
+    ) {
+        let fx = setup_two_nested_children_fixture().await;
+        let ctrl = Arc::clone(&fx.handle.controller);
+        let all_roots = fx.handle.controller.store.list_sync_roots().unwrap();
+
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+        let calls_c = Arc::clone(&calls);
+        let archive_id = fx.archive_root.id;
+
+        let res = ctrl
+            .transition_existing_disk_root_to_online_only_with(
+                &fx.parent_root,
+                &all_roots,
+                move |child_id, _mp| {
+                    let calls_inner = Arc::clone(&calls_c);
+                    async move {
+                        calls_inner.lock().unwrap().push(child_id);
+                        if child_id == archive_id {
+                            Err((
+                                "unmount_failed",
+                                "simulated EBUSY on second nested child".to_string(),
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                },
+            )
+            .await;
+
+        assert!(
+            matches!(res, Err(("unmount_failed", _))),
+            "expected unmount_failed on second nested child, got {res:?}"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![fx.deep_root.id, fx.archive_root.id],
+            "unmount pass must visit deepest child first, then shallower child"
+        );
+        assert_nested_children_fully_preserved(&fx);
+
+        fx.handle.shutdown();
+        fx.handle.wait().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_disk_to_online_only_rollback_preserves_all_nested_children_on_dehydrate_failure()
+    {
+        let fx = setup_two_nested_children_fixture().await;
+        let ctrl = Arc::clone(&fx.handle.controller);
+        let all_roots = fx.handle.controller.store.list_sync_roots().unwrap();
+
+        let unmount_count = Arc::new(AtomicUsize::new(0));
+        let unmount_count_c = Arc::clone(&unmount_count);
+        let concurrent_dirty = fx.box_dir.join("Work/concurrent_unsynced.txt");
+        let concurrent_dirty_c = concurrent_dirty.clone();
+
+        let res = ctrl
+            .transition_existing_disk_root_to_online_only_with(
+                &fx.parent_root,
+                &all_roots,
+                move |_child_id, _mp| {
+                    let count_inner = Arc::clone(&unmount_count_c);
+                    let dirty_path = concurrent_dirty_c.clone();
+                    async move {
+                        let n = count_inner.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 2 {
+                            // Simulate a concurrent local edit landing after the initial pre-check
+                            // and after nested unmounts complete, forcing dehydration to abort.
+                            std::fs::write(&dirty_path, b"do not lose nested children").unwrap();
+                        }
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+
+        assert!(
+            matches!(res, Err(("mode_switch_failed", ref msg)) if msg.contains("concurrent_unsynced.txt")),
+            "expected dehydration failure naming concurrent dirty file, got {res:?}"
+        );
+        assert_eq!(unmount_count.load(Ordering::SeqCst), 2);
+        assert!(concurrent_dirty.exists());
+        assert_nested_children_fully_preserved(&fx);
+
+        fx.handle.shutdown();
+        fx.handle.wait().await;
     }
 }

@@ -49,7 +49,16 @@ impl HydrationCacheManager {
                 .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
                 let stg_dir = staging_subdir(&settings.cache_dir);
 
-                let (existing_dirty, pinned_candidate) = {
+                enum ExistingOpenPlan {
+                    Done(WritableStagingHandle),
+                    CowFork {
+                        existing: DirtyStagingFile,
+                        actively_uploading: bool,
+                    },
+                    NotDirty(Option<crate::db::PinnedItem>),
+                }
+
+                let existing_plan = {
                     let _stg_guard = self.write_staging_lock.lock().await;
                     let root_id = spec.sync_root_id;
                     let rel_lookup = norm_rel.clone();
@@ -57,34 +66,108 @@ impl HydrationCacheManager {
                         .run_store(move |s| s.get_dirty_staging_by_rel_path(root_id, &rel_lookup))
                         .await?;
                     let existing = row.filter(|r| truncate || Path::new(&r.staging_path).exists());
-                    let pinned = if existing.is_none()
-                        && !truncate
-                        && spec.size > 0
-                        && downloaded_tmp.is_none()
-                    {
-                        let box_id = spec.box_file_id.clone();
-                        self.run_store(move |s| s.get_pinned_item_by_box_id(root_id, &box_id))
-                            .await?
+                    if let Some(existing) = existing {
+                        let stg_path = PathBuf::from(&existing.staging_path);
+                        let actively_uploading = existing.dirty_state
+                            == DirtyStagingState::Uploading
+                            || self.is_staging_path_uploading(&stg_path);
+                        let has_co_open_writers =
+                            self.writer_count(spec.sync_root_id, &norm_rel) > 0;
+                        if actively_uploading || (truncate && !has_co_open_writers) {
+                            ExistingOpenPlan::CowFork {
+                                existing,
+                                actively_uploading,
+                            }
+                        } else {
+                            // Keep fast in-place truncate / existence check + open + writer
+                            // registration strictly inside `write_staging_lock` so concurrent
+                            // `rebind_dirty_staging_prefix` / `discard_dirty_staging` / uploads
+                            // cannot race against an unreserved `.stg` path.
+                            let stg_dir_io = stg_dir.clone();
+                            let stg_path_io = stg_path.clone();
+                            let (file, file_len, mtime_ns) = tokio::task::spawn_blocking(
+                                move || -> io::Result<(fs::File, u64, i64)> {
+                                    if !stg_path_io.exists() {
+                                        write_cache_file_atomic(
+                                            &stg_dir_io,
+                                            &stg_path_io,
+                                            &[],
+                                            strict_perms,
+                                        )?;
+                                    } else if truncate {
+                                        // Truncate in place so any co-open `WritableStagingHandle`
+                                        // keeps pointing at the same inode instead of an unlinked orphan.
+                                        let f = OpenOptions::new()
+                                            .write(true)
+                                            .truncate(true)
+                                            .open(&stg_path_io)?;
+                                        f.sync_data()?;
+                                    }
+                                    let file = OpenOptions::new()
+                                        .read(true)
+                                        .write(true)
+                                        .open(&stg_path_io)?;
+                                    let meta = file.metadata()?;
+                                    Ok((file, meta.len(), metadata_mtime_ns(&meta).unwrap_or(0)))
+                                },
+                            )
+                            .await
+                            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+                            let mtime_rfc = format_mtime_ns_rfc3339(mtime_ns);
+                            let existing_id = existing.id;
+                            let dirty_row = self
+                                .run_store(move |s| {
+                                    s.update_dirty_staging_metadata(
+                                        existing_id,
+                                        file_len,
+                                        mtime_ns,
+                                        mtime_rfc.as_deref(),
+                                        DirtyStagingState::PendingUpload,
+                                    )
+                                })
+                                .await?;
+                            self.bump_dirty_seq(spec.sync_root_id, &norm_rel);
+                            self.increment_writer(spec.sync_root_id, &norm_rel);
+                            ExistingOpenPlan::Done(WritableStagingHandle {
+                                manager: Arc::clone(self),
+                                dirty_id: dirty_row.id,
+                                sync_root_id: spec.sync_root_id,
+                                rel_path: norm_rel.clone(),
+                                staging_path: PathBuf::from(&dirty_row.staging_path),
+                                file: Arc::new(Mutex::new(file)),
+                                closed: false,
+                            })
+                        }
                     } else {
-                        None
-                    };
-                    let uploading = existing.as_ref().is_some_and(|e| {
-                        e.dirty_state == DirtyStagingState::Uploading
-                            || self.is_staging_path_uploading(Path::new(&e.staging_path))
-                    });
-                    (existing.map(|e| (e, uploading)), pinned)
+                        let pinned = if !truncate && spec.size > 0 && downloaded_tmp.is_none() {
+                            let box_id = spec.box_file_id.clone();
+                            self.run_store(move |s| s.get_pinned_item_by_box_id(root_id, &box_id))
+                                .await?
+                        } else {
+                            None
+                        };
+                        ExistingOpenPlan::NotDirty(pinned)
+                    }
                 };
 
-                if let Some((existing, actively_uploading)) = existing_dirty {
-                    // Another writer already materialized a staging file; drop any speculative
-                    // download temp file.
-                    drop(downloaded_tmp.take());
-                    let stg_path = PathBuf::from(&existing.staging_path);
+                let pinned_candidate = match existing_plan {
+                    ExistingOpenPlan::Done(handle) => {
+                        drop(downloaded_tmp.take());
+                        return Ok(handle);
+                    }
+                    ExistingOpenPlan::CowFork {
+                        existing,
+                        actively_uploading,
+                    } => {
+                        // Another writer already materialized a staging file; drop any speculative
+                        // download temp file.
+                        drop(downloaded_tmp.take());
+                        let stg_path = PathBuf::from(&existing.staging_path);
 
-                    if actively_uploading {
                         // Copy-on-write fork to a fresh `.stg` file outside `write_staging_lock`
                         // so an in-flight `flush_dirty_file()` upload continues reading an
-                        // immutable snapshot while unrelated files proceed concurrently.
+                        // immutable snapshot and an idle `O_TRUNC` never mutates `existing.staging_path`
+                        // out-of-lock if a concurrent prefix rename or discard moves/removes it.
                         let new_stg =
                             stg_dir.join(format!("{}_{}.stg", spec.sync_root_id, Uuid::new_v4()));
                         let mut new_guard = TempFileCleanupGuard::new(new_stg.clone());
@@ -131,7 +214,7 @@ impl HydrationCacheManager {
                             rejection_reason: None,
                             last_error: None,
                         };
-                        let dirty_row = {
+                        let (dirty_row, file, unlink_old) = {
                             let _stg_guard = self.write_staging_lock.lock().await;
                             let root_id = spec.sync_root_id;
                             let rel_check = norm_rel.clone();
@@ -140,7 +223,12 @@ impl HydrationCacheManager {
                                     s.get_dirty_staging_by_rel_path(root_id, &rel_check)
                                 })
                                 .await?;
-                            if current.as_ref().map(|r| r.id) != Some(existing.id) {
+                            let same_row =
+                                current.as_ref().map(|r| (r.id, r.staging_path.as_str()))
+                                    == Some((existing.id, existing.staging_path.as_str()));
+                            let writer_raced = !actively_uploading
+                                && self.writer_count(spec.sync_root_id, &norm_rel) > 0;
+                            if !same_row || writer_raced {
                                 drop(new_guard);
                                 continue;
                             }
@@ -148,107 +236,35 @@ impl HydrationCacheManager {
                                 .run_store(move |s| s.upsert_dirty_staging_file(&new_row))
                                 .await?;
                             let _ = new_guard.take();
-                            self.bump_dirty_seq(spec.sync_root_id, &norm_rel);
-                            self.increment_writer(spec.sync_root_id, &norm_rel);
-                            row
-                        };
-                        let open_path = PathBuf::from(&dirty_row.staging_path);
-                        let file = match tokio::task::spawn_blocking(move || {
-                            OpenOptions::new().read(true).write(true).open(&open_path)
-                        })
-                        .await
-                        .map_err(|e| io::Error::other(e.to_string()))
-                        .and_then(|r| r)
-                        {
-                            Ok(f) => f,
-                            Err(err) => {
-                                self.decrement_writer(spec.sync_root_id, &norm_rel);
-                                return Err(HydrationError::Io(err));
-                            }
-                        };
-                        return Ok(WritableStagingHandle {
-                            manager: Arc::clone(self),
-                            dirty_id: dirty_row.id,
-                            sync_root_id: spec.sync_root_id,
-                            rel_path: norm_rel,
-                            staging_path: PathBuf::from(&dirty_row.staging_path),
-                            file: Arc::new(Mutex::new(file)),
-                            closed: false,
-                        });
-                    } else {
-                        let stg_dir_io = stg_dir.clone();
-                        let stg_path_io = stg_path.clone();
-                        let (file_len, mtime_ns) =
-                            tokio::task::spawn_blocking(move || -> io::Result<(u64, i64)> {
-                                if !stg_path_io.exists() {
-                                    write_cache_file_atomic(
-                                        &stg_dir_io,
-                                        &stg_path_io,
-                                        &[],
-                                        strict_perms,
-                                    )?;
-                                } else if truncate {
-                                    // Truncate in place so any co-open `WritableStagingHandle`
-                                    // keeps pointing at the same inode instead of an unlinked orphan.
-                                    let f = OpenOptions::new()
-                                        .write(true)
-                                        .truncate(true)
-                                        .open(&stg_path_io)?;
-                                    f.sync_data()?;
-                                }
-                                let meta = fs::metadata(&stg_path_io)?;
-                                Ok((meta.len(), metadata_mtime_ns(&meta).unwrap_or(0)))
+                            let open_path = PathBuf::from(&row.staging_path);
+                            let file = tokio::task::spawn_blocking(move || {
+                                OpenOptions::new().read(true).write(true).open(&open_path)
                             })
                             .await
                             .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
-                        let mtime_rfc = format_mtime_ns_rfc3339(mtime_ns);
-                        let dirty_row = {
-                            let _stg_guard = self.write_staging_lock.lock().await;
-                            let root_id = spec.sync_root_id;
-                            let rel_check = norm_rel.clone();
-                            let current = self
-                                .run_store(move |s| {
-                                    s.get_dirty_staging_by_rel_path(root_id, &rel_check)
-                                })
-                                .await?;
-                            if current.as_ref().map(|r| r.id) != Some(existing.id)
-                                || current
-                                    .as_ref()
-                                    .is_some_and(|r| r.dirty_state == DirtyStagingState::Uploading)
-                                || self.is_staging_path_uploading(&stg_path)
+                            let unlink_old = if !actively_uploading
+                                && stg_path != new_stg
+                                && !self.is_staging_path_uploading(&stg_path)
                             {
-                                continue;
-                            }
-                            let existing_id = existing.id;
-                            let row = self
-                                .run_store(move |s| {
-                                    s.update_dirty_staging_metadata(
-                                        existing_id,
-                                        file_len,
-                                        mtime_ns,
-                                        mtime_rfc.as_deref(),
-                                        DirtyStagingState::PendingUpload,
-                                    )
-                                })
-                                .await?;
+                                let old_stg_str = existing.staging_path.clone();
+                                let still_ref = self
+                                    .run_store(move |s| s.has_dirty_staging_with_path(&old_stg_str))
+                                    .await
+                                    .unwrap_or(true);
+                                (!still_ref).then_some(stg_path.clone())
+                            } else {
+                                None
+                            };
                             self.bump_dirty_seq(spec.sync_root_id, &norm_rel);
                             self.increment_writer(spec.sync_root_id, &norm_rel);
-                            row
+                            (row, file, unlink_old)
                         };
-                        let open_path = PathBuf::from(&dirty_row.staging_path);
-                        let file = match tokio::task::spawn_blocking(move || {
-                            OpenOptions::new().read(true).write(true).open(&open_path)
-                        })
-                        .await
-                        .map_err(|e| io::Error::other(e.to_string()))
-                        .and_then(|r| r)
-                        {
-                            Ok(f) => f,
-                            Err(err) => {
-                                self.decrement_writer(spec.sync_root_id, &norm_rel);
-                                return Err(HydrationError::Io(err));
-                            }
-                        };
+                        if let Some(old_p) = unlink_old {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = fs::remove_file(old_p);
+                            })
+                            .await;
+                        }
                         return Ok(WritableStagingHandle {
                             manager: Arc::clone(self),
                             dirty_id: dirty_row.id,
@@ -259,7 +275,8 @@ impl HydrationCacheManager {
                             closed: false,
                         });
                     }
-                }
+                    ExistingOpenPlan::NotDirty(pinned) => pinned,
+                };
 
                 let stg_path =
                     stg_dir.join(format!("{}_{}.stg", spec.sync_root_id, Uuid::new_v4()));
@@ -355,7 +372,7 @@ impl HydrationCacheManager {
                         rejection_reason: None,
                         last_error: None,
                     };
-                    let dirty_row = {
+                    let (dirty_row, file) = {
                         let _stg_guard = self.write_staging_lock.lock().await;
                         let root_id = spec.sync_root_id;
                         let rel_check = norm_rel.clone();
@@ -373,23 +390,15 @@ impl HydrationCacheManager {
                             .run_store(move |s| s.upsert_dirty_staging_file(&new_row))
                             .await?;
                         let _ = stg_cleanup_guard.take();
+                        let open_path = PathBuf::from(&row.staging_path);
+                        let file = tokio::task::spawn_blocking(move || {
+                            OpenOptions::new().read(true).write(true).open(&open_path)
+                        })
+                        .await
+                        .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
                         self.bump_dirty_seq(spec.sync_root_id, &norm_rel);
                         self.increment_writer(spec.sync_root_id, &norm_rel);
-                        row
-                    };
-                    let open_path = PathBuf::from(&dirty_row.staging_path);
-                    let file = match tokio::task::spawn_blocking(move || {
-                        OpenOptions::new().read(true).write(true).open(&open_path)
-                    })
-                    .await
-                    .map_err(|e| io::Error::other(e.to_string()))
-                    .and_then(|r| r)
-                    {
-                        Ok(f) => f,
-                        Err(err) => {
-                            self.decrement_writer(spec.sync_root_id, &norm_rel);
-                            return Err(HydrationError::Io(err));
-                        }
+                        (row, file)
                     };
                     return Ok(WritableStagingHandle {
                         manager: Arc::clone(self),
@@ -478,23 +487,103 @@ impl HydrationCacheManager {
             .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
         let stg_dir = staging_subdir(&settings.cache_dir);
 
-        let dirty_row = loop {
-            let existing_opt = {
+        enum StagingOpenPlan {
+            Done(DirtyStagingFile, fs::File),
+            CowFork {
+                existing: DirtyStagingFile,
+                actively_uploading: bool,
+            },
+            Missing,
+        }
+
+        let (dirty_row, file) = loop {
+            let plan = {
                 let _stg_guard = self.write_staging_lock.lock().await;
                 let rel_lookup = norm_rel.clone();
                 let row = self
                     .run_store(move |s| s.get_dirty_staging_by_rel_path(sync_root_id, &rel_lookup))
                     .await?;
-                row.map(|existing| {
-                    let uploading = existing.dirty_state == DirtyStagingState::Uploading
-                        || self.is_staging_path_uploading(Path::new(&existing.staging_path));
-                    (existing, uploading)
-                })
+                if let Some(existing) = row {
+                    let stg_path = PathBuf::from(&existing.staging_path);
+                    let actively_uploading = existing.dirty_state == DirtyStagingState::Uploading
+                        || self.is_staging_path_uploading(&stg_path);
+                    let has_co_open_writers = self.writer_count(sync_root_id, &norm_rel) > 0;
+                    if actively_uploading || (truncate && !has_co_open_writers) {
+                        StagingOpenPlan::CowFork {
+                            existing,
+                            actively_uploading,
+                        }
+                    } else {
+                        // Keep fast in-place truncate / existence check + open + writer
+                        // registration strictly inside `write_staging_lock` so concurrent prefix
+                        // renames, discards, or uploads cannot race against an unreserved `.stg`.
+                        let stg_dir_io = stg_dir.clone();
+                        let stg_path_io = stg_path.clone();
+                        let existing_has_box_id = existing.box_file_id.is_some();
+                        let (file, file_len, mtime_ns) = tokio::task::spawn_blocking(
+                            move || -> io::Result<(fs::File, u64, i64)> {
+                                if !stg_path_io.exists() {
+                                    if !truncate && existing_has_box_id {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::NotFound,
+                                            format!(
+                                                "missing dirty staging file for existing cloud file: {}",
+                                                stg_path_io.display()
+                                            ),
+                                        ));
+                                    }
+                                    write_cache_file_atomic(
+                                        &stg_dir_io,
+                                        &stg_path_io,
+                                        &[],
+                                        strict_perms,
+                                    )?;
+                                } else if truncate {
+                                    let f = OpenOptions::new()
+                                        .write(true)
+                                        .truncate(true)
+                                        .open(&stg_path_io)?;
+                                    f.sync_data()?;
+                                }
+                                let file = OpenOptions::new()
+                                    .read(true)
+                                    .write(true)
+                                    .open(&stg_path_io)?;
+                                let meta = file.metadata()?;
+                                Ok((file, meta.len(), metadata_mtime_ns(&meta).unwrap_or(0)))
+                            },
+                        )
+                        .await
+                        .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+                        let mtime_rfc = format_mtime_ns_rfc3339(mtime_ns);
+                        let existing_id = existing.id;
+                        let updated = self
+                            .run_store(move |s| {
+                                s.update_dirty_staging_metadata(
+                                    existing_id,
+                                    file_len,
+                                    mtime_ns,
+                                    mtime_rfc.as_deref(),
+                                    DirtyStagingState::PendingUpload,
+                                )
+                            })
+                            .await?;
+                        self.bump_dirty_seq(sync_root_id, &norm_rel);
+                        self.increment_writer(sync_root_id, &norm_rel);
+                        StagingOpenPlan::Done(updated, file)
+                    }
+                } else {
+                    StagingOpenPlan::Missing
+                }
             };
 
-            if let Some((existing, actively_uploading)) = existing_opt {
-                let stg_path = PathBuf::from(&existing.staging_path);
-                if actively_uploading {
+            match plan {
+                StagingOpenPlan::Done(row, file) => break (row, file),
+                StagingOpenPlan::CowFork {
+                    existing,
+                    actively_uploading,
+                } => {
+                    let stg_path = PathBuf::from(&existing.staging_path);
                     let new_stg = stg_dir.join(format!("{sync_root_id}_{}.stg", Uuid::new_v4()));
                     let mut new_guard = TempFileCleanupGuard::new(new_stg.clone());
                     let stg_dir_io = stg_dir.clone();
@@ -555,153 +644,114 @@ impl HydrationCacheManager {
                         rejection_reason: None,
                         last_error: None,
                     };
+                    let (row, file, unlink_old) = {
+                        let _stg_guard = self.write_staging_lock.lock().await;
+                        let rel_check = norm_rel.clone();
+                        let cur = self
+                            .run_store(move |s| {
+                                s.get_dirty_staging_by_rel_path(sync_root_id, &rel_check)
+                            })
+                            .await?;
+                        let same_row = cur.as_ref().map(|r| (r.id, r.staging_path.as_str()))
+                            == Some((existing.id, existing.staging_path.as_str()));
+                        let writer_raced =
+                            !actively_uploading && self.writer_count(sync_root_id, &norm_rel) > 0;
+                        if !same_row || writer_raced {
+                            drop(new_guard);
+                            continue;
+                        }
+                        let row = self
+                            .run_store(move |s| s.upsert_dirty_staging_file(&new_row))
+                            .await?;
+                        let _ = new_guard.take();
+                        let open_path = PathBuf::from(&row.staging_path);
+                        let file = tokio::task::spawn_blocking(move || {
+                            OpenOptions::new().read(true).write(true).open(&open_path)
+                        })
+                        .await
+                        .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+                        let unlink_old = if !actively_uploading
+                            && stg_path != new_stg
+                            && !self.is_staging_path_uploading(&stg_path)
+                        {
+                            let old_stg_str = existing.staging_path.clone();
+                            let still_ref = self
+                                .run_store(move |s| s.has_dirty_staging_with_path(&old_stg_str))
+                                .await
+                                .unwrap_or(true);
+                            (!still_ref).then_some(stg_path.clone())
+                        } else {
+                            None
+                        };
+                        self.bump_dirty_seq(sync_root_id, &norm_rel);
+                        self.increment_writer(sync_root_id, &norm_rel);
+                        (row, file, unlink_old)
+                    };
+                    if let Some(old_p) = unlink_old {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = fs::remove_file(old_p);
+                        })
+                        .await;
+                    }
+                    break (row, file);
+                }
+                StagingOpenPlan::Missing => {
+                    let Some(parent_box_id) = create_in else {
+                        return Ok(None);
+                    };
+                    let stg_path = stg_dir.join(format!("{sync_root_id}_{}.stg", Uuid::new_v4()));
+                    let mut stg_cleanup_guard = TempFileCleanupGuard::new(stg_path.clone());
+                    let stg_dir_io = stg_dir.clone();
+                    let stg_path_io = stg_path.clone();
+                    let mtime_ns = tokio::task::spawn_blocking(move || -> io::Result<i64> {
+                        write_cache_file_atomic(&stg_dir_io, &stg_path_io, &[], strict_perms)?;
+                        let meta = fs::metadata(&stg_path_io)?;
+                        Ok(metadata_mtime_ns(&meta).unwrap_or(0))
+                    })
+                    .await
+                    .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+                    let mtime_rfc = format_mtime_ns_rfc3339(mtime_ns);
+                    let new_row = NewDirtyStagingFile {
+                        sync_root_id,
+                        rel_path: norm_rel.clone(),
+                        parent_box_id: parent_box_id.to_string(),
+                        box_file_id: None,
+                        base_etag: None,
+                        base_sha1: None,
+                        content_modified_at: mtime_rfc,
+                        staging_path: stg_path.to_string_lossy().into_owned(),
+                        size: 0,
+                        local_mtime_ns: mtime_ns,
+                        dirty_state: DirtyStagingState::PendingUpload,
+                        rejection_reason: None,
+                        last_error: None,
+                    };
                     let _stg_guard = self.write_staging_lock.lock().await;
                     let rel_check = norm_rel.clone();
-                    let cur = self
+                    if self
                         .run_store(move |s| {
                             s.get_dirty_staging_by_rel_path(sync_root_id, &rel_check)
                         })
-                        .await?;
-                    if cur.as_ref().map(|r| r.id) != Some(existing.id) {
-                        drop(new_guard);
+                        .await?
+                        .is_some()
+                    {
+                        drop(stg_cleanup_guard);
                         continue;
                     }
                     let row = self
                         .run_store(move |s| s.upsert_dirty_staging_file(&new_row))
                         .await?;
-                    let _ = new_guard.take();
+                    let _ = stg_cleanup_guard.take();
+                    let open_path = PathBuf::from(&row.staging_path);
+                    let file = tokio::task::spawn_blocking(move || {
+                        OpenOptions::new().read(true).write(true).open(&open_path)
+                    })
+                    .await
+                    .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
                     self.bump_dirty_seq(sync_root_id, &norm_rel);
                     self.increment_writer(sync_root_id, &norm_rel);
-                    break row;
-                } else {
-                    let stg_dir_io = stg_dir.clone();
-                    let stg_path_io = stg_path.clone();
-                    let existing_has_box_id = existing.box_file_id.is_some();
-                    let (file_len, mtime_ns) =
-                        tokio::task::spawn_blocking(move || -> io::Result<(u64, i64)> {
-                            if !stg_path_io.exists() {
-                                if !truncate && existing_has_box_id {
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::NotFound,
-                                        format!(
-                                            "missing dirty staging file for existing cloud file: {}",
-                                            stg_path_io.display()
-                                        ),
-                                    ));
-                                }
-                                write_cache_file_atomic(
-                                    &stg_dir_io,
-                                    &stg_path_io,
-                                    &[],
-                                    strict_perms,
-                                )?;
-                            } else if truncate {
-                                let f = OpenOptions::new()
-                                    .write(true)
-                                    .truncate(true)
-                                    .open(&stg_path_io)?;
-                                f.sync_data()?;
-                            }
-                            let meta = fs::metadata(&stg_path_io)?;
-                            Ok((meta.len(), metadata_mtime_ns(&meta).unwrap_or(0)))
-                        })
-                        .await
-                        .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
-                    let mtime_rfc = format_mtime_ns_rfc3339(mtime_ns);
-                    let _stg_guard = self.write_staging_lock.lock().await;
-                    let rel_check = norm_rel.clone();
-                    let cur = self
-                        .run_store(move |s| {
-                            s.get_dirty_staging_by_rel_path(sync_root_id, &rel_check)
-                        })
-                        .await?;
-                    if cur.as_ref().map(|r| r.id) != Some(existing.id)
-                        || cur
-                            .as_ref()
-                            .is_some_and(|r| r.dirty_state == DirtyStagingState::Uploading)
-                        || self.is_staging_path_uploading(&stg_path)
-                    {
-                        continue;
-                    }
-                    let existing_id = existing.id;
-                    let row = self
-                        .run_store(move |s| {
-                            s.update_dirty_staging_metadata(
-                                existing_id,
-                                file_len,
-                                mtime_ns,
-                                mtime_rfc.as_deref(),
-                                DirtyStagingState::PendingUpload,
-                            )
-                        })
-                        .await?;
-                    self.bump_dirty_seq(sync_root_id, &norm_rel);
-                    self.increment_writer(sync_root_id, &norm_rel);
-                    break row;
+                    break (row, file);
                 }
-            } else {
-                let Some(parent_box_id) = create_in else {
-                    return Ok(None);
-                };
-                let stg_path = stg_dir.join(format!("{sync_root_id}_{}.stg", Uuid::new_v4()));
-                let mut stg_cleanup_guard = TempFileCleanupGuard::new(stg_path.clone());
-                let stg_dir_io = stg_dir.clone();
-                let stg_path_io = stg_path.clone();
-                let mtime_ns = tokio::task::spawn_blocking(move || -> io::Result<i64> {
-                    write_cache_file_atomic(&stg_dir_io, &stg_path_io, &[], strict_perms)?;
-                    let meta = fs::metadata(&stg_path_io)?;
-                    Ok(metadata_mtime_ns(&meta).unwrap_or(0))
-                })
-                .await
-                .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
-                let mtime_rfc = format_mtime_ns_rfc3339(mtime_ns);
-                let new_row = NewDirtyStagingFile {
-                    sync_root_id,
-                    rel_path: norm_rel.clone(),
-                    parent_box_id: parent_box_id.to_string(),
-                    box_file_id: None,
-                    base_etag: None,
-                    base_sha1: None,
-                    content_modified_at: mtime_rfc,
-                    staging_path: stg_path.to_string_lossy().into_owned(),
-                    size: 0,
-                    local_mtime_ns: mtime_ns,
-                    dirty_state: DirtyStagingState::PendingUpload,
-                    rejection_reason: None,
-                    last_error: None,
-                };
-                let _stg_guard = self.write_staging_lock.lock().await;
-                let rel_check = norm_rel.clone();
-                if self
-                    .run_store(move |s| s.get_dirty_staging_by_rel_path(sync_root_id, &rel_check))
-                    .await?
-                    .is_some()
-                {
-                    drop(stg_cleanup_guard);
-                    continue;
-                }
-                let row = self
-                    .run_store(move |s| s.upsert_dirty_staging_file(&new_row))
-                    .await?;
-                let _ = stg_cleanup_guard.take();
-                self.bump_dirty_seq(sync_root_id, &norm_rel);
-                self.increment_writer(sync_root_id, &norm_rel);
-                break row;
-            }
-        };
-
-        let open_path = PathBuf::from(&dirty_row.staging_path);
-        let file = match tokio::task::spawn_blocking(move || {
-            OpenOptions::new().read(true).write(true).open(&open_path)
-        })
-        .await
-        .map_err(|e| io::Error::other(e.to_string()))
-        .and_then(|r| r)
-        {
-            Ok(f) => f,
-            Err(err) => {
-                self.decrement_writer(sync_root_id, &norm_rel);
-                return Err(HydrationError::Io(err));
             }
         };
 
@@ -1186,8 +1236,8 @@ impl HydrationCacheManager {
     }
 
     /// Safely discards a dirty staging row (e.g. on `FUSE_UNLINK` or rename into an ignored scratch
-    /// path) under `migration_lock -> write_staging_lock`, deferring disk unlink whenever an
-    /// in-flight `flush_dirty_file()` upload is still reading that `.stg` file.
+    /// path) under `migration_lock -> staging_key_lock -> write_staging_lock`, deferring disk
+    /// unlink whenever an in-flight `flush_dirty_file()` upload is still reading that `.stg` file.
     pub async fn discard_dirty_staging(
         &self,
         sync_root_id: i64,
@@ -1197,6 +1247,8 @@ impl HydrationCacheManager {
         let norm_rel = normalize_rel(rel_path);
         let (dirty, unlink_path) = {
             let _mig_guard = self.migration_lock.read().await;
+            let key_lock = self.staging_key_lock(sync_root_id, &norm_rel);
+            let _key_guard = key_lock.lock().await;
             let _stg_guard = self.write_staging_lock.lock().await;
 
             let rel_lookup = norm_rel.clone();

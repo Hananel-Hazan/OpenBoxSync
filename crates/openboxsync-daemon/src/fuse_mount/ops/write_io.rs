@@ -121,6 +121,8 @@ impl OnlineOnlyFs {
     }
 
     async fn truncate_local_scratch_fd(
+        &self,
+        ino: u64,
         file: Arc<StdMutex<fs::File>>,
         writable: bool,
         flushed: Arc<AtomicBool>,
@@ -136,7 +138,20 @@ impl OnlineOnlyFs {
         })
         .await
         .map_err(|_| libc::EIO)?
-        .map_err(io_err_to_errno)
+        .map_err(io_err_to_errno)?;
+        let mut meta = self.meta.lock().await;
+        if let Some(rec) = meta.get_mut(ino) {
+            if let NodeBacking::LocalScratchFile {
+                ref mut size,
+                ref mut modified_ns,
+                ..
+            } = rec.backing
+            {
+                *size = new_size;
+                *modified_ns = current_unix_ns();
+            }
+        }
+        Ok(())
     }
     pub(in crate::fuse_mount) async fn op_create(
         self: &Arc<Self>,
@@ -491,12 +506,47 @@ impl OnlineOnlyFs {
                 if !writable {
                     return Err(libc::EBADF);
                 }
+                let scratch_lock = self.scratch_io_lock_for_fh(fh);
+                let scratch_guard = scratch_lock.lock().await;
                 let is_still_scratch = {
                     let meta = self.meta.lock().await;
                     meta.get(ino)
                         .is_some_and(|r| matches!(r.backing, NodeBacking::LocalScratchFile { .. }))
                 };
                 if !is_still_scratch {
+                    // If a concurrent rename-to-synced already promoted `fh` to `WritableStaging`
+                    // while we waited on `scratch_lock`, write through that promoted writer instead
+                    // of opening a duplicate staging handle.
+                    let promoted = self.get_promoted_writable_staging(fh).await;
+                    drop(scratch_guard);
+                    if let Some((p_ino, writer)) = promoted {
+                        let mut guard = writer.lock().await;
+                        if guard.is_none() {
+                            if let Some((s_ino, s_file, s_writable, s_flushed)) =
+                                self.get_demoted_local_scratch(fh).await
+                            {
+                                drop(guard);
+                                return self
+                                    .write_to_local_scratch_fd(
+                                        s_ino, s_file, s_writable, s_flushed, offset, data,
+                                    )
+                                    .await;
+                            }
+                            let reopened = self.reopen_writable_staging_for_ino(p_ino).await?;
+                            *guard = Some(reopened);
+                        }
+                        let Some(ref w) = *guard else {
+                            return Err(libc::EBADF);
+                        };
+                        let written = w
+                            .write_at_async(offset, data.to_vec())
+                            .await
+                            .map_err(hydration_err_to_errno)?;
+                        return Ok(FuseWriteOut {
+                            size: written as u32,
+                            padding: 0,
+                        });
+                    }
                     // A `dup()` close may have fired `FUSE_FLUSH` before a rename promoted the
                     // scratch file to dirty staging while this FD stayed open: lazily promote to
                     // `WritableStaging` so writes land in the live staging file.
@@ -527,8 +577,11 @@ impl OnlineOnlyFs {
                         padding: 0,
                     });
                 }
-                self.write_to_local_scratch_fd(ino, file, writable, flushed, offset, data)
-                    .await
+                let res = self
+                    .write_to_local_scratch_fd(ino, file, writable, flushed, offset, data)
+                    .await;
+                drop(scratch_guard);
+                res
             }
             _ => Err(libc::EBADF),
         }
@@ -557,12 +610,14 @@ impl OnlineOnlyFs {
                     }) => {
                         let mut guard = writer.lock().await;
                         if guard.is_none() {
-                            if let Some((_, file, writable, flushed)) =
+                            if let Some((s_ino, file, writable, flushed)) =
                                 self.get_demoted_local_scratch(setattr.fh).await
                             {
                                 drop(guard);
-                                Self::truncate_local_scratch_fd(file, writable, flushed, new_size)
-                                    .await?;
+                                self.truncate_local_scratch_fd(
+                                    s_ino, file, writable, flushed, new_size,
+                                )
+                                .await?;
                                 handled_via_fh = true;
                             } else {
                                 if let Ok(reopened) =
@@ -592,12 +647,14 @@ impl OnlineOnlyFs {
                     }) => {
                         let mut guard = promoted_writer.lock().await;
                         if guard.is_none() {
-                            if let Some((_, file, writable, flushed)) =
+                            if let Some((s_ino, file, writable, flushed)) =
                                 self.get_demoted_local_scratch(setattr.fh).await
                             {
                                 drop(guard);
-                                Self::truncate_local_scratch_fd(file, writable, flushed, new_size)
-                                    .await?;
+                                self.truncate_local_scratch_fd(
+                                    s_ino, file, writable, flushed, new_size,
+                                )
+                                .await?;
                                 handled_via_fh = true;
                             } else {
                                 let live_spec = {
@@ -636,6 +693,8 @@ impl OnlineOnlyFs {
                         if !writable {
                             return Err(libc::EBADF);
                         }
+                        let scratch_lock = self.scratch_io_lock_for_fh(setattr.fh);
+                        let scratch_guard = scratch_lock.lock().await;
                         let is_still_scratch = {
                             let meta = self.meta.lock().await;
                             meta.get(h_ino).is_some_and(|r| {
@@ -643,42 +702,75 @@ impl OnlineOnlyFs {
                             })
                         };
                         if !is_still_scratch {
-                            let rec = {
-                                let meta = self.meta.lock().await;
-                                meta.get(h_ino).cloned().ok_or(libc::EBADF)?
-                            };
-                            if rec.unlinked {
-                                return Err(libc::ENOENT);
-                            }
-                            self.cancel_pending_new_flush(&rec.rel_path);
-                            let (reopened, is_new) =
-                                self.open_local_copy(rec, new_size == 0).await?;
-                            if new_size > 0 {
-                                reopened
-                                    .set_len_async(new_size)
-                                    .await
-                                    .map_err(hydration_err_to_errno)?;
-                            }
-                            if let Some(slot) = self.file_handles.lock().await.get_mut(&setattr.fh)
-                            {
-                                *slot = OpenFileHandle::WritableStaging {
-                                    ino: h_ino,
-                                    writer: Arc::new(Mutex::new(Some(reopened))),
-                                    is_new_unlinked_box_id: is_new,
-                                };
+                            let promoted = self.get_promoted_writable_staging(setattr.fh).await;
+                            drop(scratch_guard);
+                            if let Some((p_ino, writer)) = promoted {
+                                let mut guard = writer.lock().await;
+                                if guard.is_none() {
+                                    if let Some((s_ino, s_file, s_writable, s_flushed)) =
+                                        self.get_demoted_local_scratch(setattr.fh).await
+                                    {
+                                        drop(guard);
+                                        self.truncate_local_scratch_fd(
+                                            s_ino, s_file, s_writable, s_flushed, new_size,
+                                        )
+                                        .await?;
+                                        handled_via_fh = true;
+                                    } else {
+                                        if let Ok(reopened) =
+                                            self.reopen_writable_staging_for_ino(p_ino).await
+                                        {
+                                            *guard = Some(reopened);
+                                        }
+                                        if let Some(ref w) = *guard {
+                                            w.set_len_async(new_size)
+                                                .await
+                                                .map_err(hydration_err_to_errno)?;
+                                            handled_via_fh = true;
+                                        }
+                                    }
+                                } else if let Some(ref w) = *guard {
+                                    w.set_len_async(new_size)
+                                        .await
+                                        .map_err(hydration_err_to_errno)?;
+                                    handled_via_fh = true;
+                                }
                             } else {
-                                reopened.close_discarded();
+                                let rec = {
+                                    let meta = self.meta.lock().await;
+                                    meta.get(h_ino).cloned().ok_or(libc::EBADF)?
+                                };
+                                if rec.unlinked {
+                                    return Err(libc::ENOENT);
+                                }
+                                self.cancel_pending_new_flush(&rec.rel_path);
+                                let (reopened, is_new) =
+                                    self.open_local_copy(rec, new_size == 0).await?;
+                                if new_size > 0 {
+                                    reopened
+                                        .set_len_async(new_size)
+                                        .await
+                                        .map_err(hydration_err_to_errno)?;
+                                }
+                                if let Some(slot) =
+                                    self.file_handles.lock().await.get_mut(&setattr.fh)
+                                {
+                                    *slot = OpenFileHandle::WritableStaging {
+                                        ino: h_ino,
+                                        writer: Arc::new(Mutex::new(Some(reopened))),
+                                        is_new_unlinked_box_id: is_new,
+                                    };
+                                } else {
+                                    reopened.close_discarded();
+                                }
+                                handled_via_fh = true;
                             }
-                            handled_via_fh = true;
                         } else {
-                            flushed.store(false, Ordering::SeqCst);
-                            tokio::task::spawn_blocking(move || {
-                                let f = file.lock().unwrap_or_else(|e| e.into_inner());
-                                f.set_len(new_size)
-                            })
-                            .await
-                            .map_err(|_| libc::EIO)?
-                            .map_err(io_err_to_errno)?;
+                            self.truncate_local_scratch_fd(
+                                h_ino, file, writable, flushed, new_size,
+                            )
+                            .await?;
+                            drop(scratch_guard);
                             handled_via_fh = true;
                         }
                     }
@@ -1096,8 +1188,10 @@ impl OnlineOnlyFs {
 
     pub(in crate::fuse_mount) async fn op_release(self: &Arc<Self>, fh: u64) -> Result<(), i32> {
         let Some(handle) = self.file_handles.lock().await.remove(&fh) else {
+            self.remove_scratch_io_lock(fh);
             return Ok(());
         };
+        self.remove_scratch_io_lock(fh);
 
         match handle {
             OpenFileHandle::ReadOnlyVirtual { .. } => {}

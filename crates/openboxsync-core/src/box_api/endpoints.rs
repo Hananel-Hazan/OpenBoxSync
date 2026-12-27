@@ -338,15 +338,7 @@ impl BoxApiClient {
                 }
             }
         }
-        if matches!(
-            err,
-            BoxApiError::Conflict { .. }
-                | BoxApiError::Http(_)
-                | BoxApiError::Api {
-                    status: 500..=599,
-                    ..
-                }
-        ) {
+        if is_reconcilable_write_error(err) {
             if let Ok(items) = self.list_all_folder_items(parent_folder_id).await {
                 if let Some(found) = items
                     .into_iter()
@@ -706,15 +698,7 @@ impl BoxApiClient {
                 }
             }
         }
-        if matches!(
-            err,
-            BoxApiError::Conflict { .. }
-                | BoxApiError::Http(_)
-                | BoxApiError::Api {
-                    status: 500..=599,
-                    ..
-                }
-        ) {
+        if is_reconcilable_write_error(err) {
             if let Ok(items) = self.list_all_folder_items(parent_folder_id).await {
                 if let Some(found) = items.into_iter().find(|e| {
                     e.item_type == "file"
@@ -831,16 +815,9 @@ impl BoxApiClient {
         bytes: &Bytes,
         err: &BoxApiError,
     ) -> Option<BoxEntry> {
-        if !matches!(
-            err,
-            BoxApiError::PreconditionFailed { .. }
-                | BoxApiError::Conflict { .. }
-                | BoxApiError::Http(_)
-                | BoxApiError::Api {
-                    status: 500..=599,
-                    ..
-                }
-        ) {
+        if !matches!(err, BoxApiError::PreconditionFailed { .. })
+            && !is_reconcilable_write_error(err)
+        {
             return None;
         }
         let expected_size = bytes.len() as u64;
@@ -1326,4 +1303,16 @@ impl BoxApiClient {
 
         Ok(resp)
     }
+}
+
+fn is_reconcilable_write_error(err: &BoxApiError) -> bool {
+    matches!(
+        err,
+        BoxApiError::Conflict { .. }
+            | BoxApiError::Http(_)
+            | BoxApiError::Api {
+                status: 500..=599,
+                ..
+            }
+    ) || matches!(err, BoxApiError::Json(e) if e.is_eof())
 }

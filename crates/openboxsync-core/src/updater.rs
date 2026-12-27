@@ -31,8 +31,65 @@ pub const META_PENDING_UPGRADE_COMPLETE_NOTICE: &str = "update_pending_complete_
 pub const META_PENDING_UPGRADE_RELAUNCH_UI: &str = "update_pending_relaunch_ui";
 
 const MAX_CHECKSUM_BYTES: usize = 256 * 1024;
+const MAX_RELEASE_METADATA_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_APPIMAGE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_RELEASE_NOTES_CHARS: usize = 2_400;
+
+enum CappedBodyError {
+    Http(reqwest::Error),
+    TooLarge,
+}
+
+/// Streams a bounded HTTP response body without ever buffering more than `max_bytes` in memory.
+/// Rejects oversized responses immediately if `Content-Length` exceeds `max_bytes` or as soon as
+/// streamed chunks cross the cap.
+async fn read_response_bytes_capped(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CappedBodyError> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(CappedBodyError::TooLarge);
+        }
+    }
+    let prealloc = resp
+        .content_length()
+        .and_then(|cl| usize::try_from(cl).ok())
+        .map(|n| n.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(prealloc);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(CappedBodyError::Http)?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CappedBodyError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Streams up to `max_bytes` of an HTTP error body for diagnostics, stopping immediately at the cap.
+async fn read_error_body_lossy_capped(resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let Ok(chunk) = chunk_res else {
+            break;
+        };
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
 
 #[derive(Debug, Error)]
 pub enum UpdateError {
@@ -886,14 +943,30 @@ pub async fn check_for_updates_for_kind(
 
     let status_code = resp.status();
     if !status_code.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_error_body_lossy_capped(resp, MAX_ERROR_BODY_BYTES).await;
         return Err(UpdateError::ApiStatus {
             status: status_code.as_u16(),
             body: format_github_api_error_body(status_code.as_u16(), &body),
         });
     }
 
-    let gh: GithubReleaseResponse = resp.json().await?;
+    let metadata_bytes = read_response_bytes_capped(resp, MAX_RELEASE_METADATA_BYTES)
+        .await
+        .map_err(|err| match err {
+            CappedBodyError::Http(e) => UpdateError::Http(e),
+            CappedBodyError::TooLarge => UpdateError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "GitHub release metadata exceeded maximum allowed size ({MAX_RELEASE_METADATA_BYTES} bytes)"
+                ),
+            )),
+        })?;
+    let gh: GithubReleaseResponse = serde_json::from_slice(&metadata_bytes).map_err(|e| {
+        UpdateError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid GitHub release JSON: {e}"),
+        ))
+    })?;
     let now_str = format_utc(Utc::now());
     store.set_meta(META_UPDATE_LAST_CHECKED_AT, &now_str)?;
 
@@ -1114,10 +1187,18 @@ pub async fn download_verify_and_swap_binary(
     let resp = dl_client.get(&release.appimage_download_url).send().await?;
     let status_code = resp.status();
     if !status_code.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_error_body_lossy_capped(resp, MAX_ERROR_BODY_BYTES).await;
         return Err(UpdateError::ApiStatus {
             status: status_code.as_u16(),
             body: format_github_api_error_body(status_code.as_u16(), &body),
+        });
+    }
+    if resp
+        .content_length()
+        .is_some_and(|cl| cl > MAX_APPIMAGE_BYTES)
+    {
+        return Err(UpdateError::AssetTooLarge {
+            max_bytes: MAX_APPIMAGE_BYTES,
         });
     }
 
@@ -1474,18 +1555,20 @@ async fn resolve_expected_sha256(
         let resp = client.get(checksum_url).send().await?;
         let status_code = resp.status();
         if !status_code.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_body_lossy_capped(resp, MAX_ERROR_BODY_BYTES).await;
             return Err(UpdateError::ApiStatus {
                 status: status_code.as_u16(),
                 body: format_github_api_error_body(status_code.as_u16(), &body),
             });
         }
-        let bytes = resp.bytes().await?;
-        if bytes.len() > MAX_CHECKSUM_BYTES {
-            return Err(UpdateError::InvalidChecksumFormat {
-                asset_name: release.asset_name.clone(),
-            });
-        }
+        let bytes = read_response_bytes_capped(resp, MAX_CHECKSUM_BYTES)
+            .await
+            .map_err(|err| match err {
+                CappedBodyError::Http(e) => UpdateError::Http(e),
+                CappedBodyError::TooLarge => UpdateError::InvalidChecksumFormat {
+                    asset_name: release.asset_name.clone(),
+                },
+            })?;
         let text = String::from_utf8_lossy(&bytes);
         return parse_sha256_for_asset(&text, &release.asset_name).ok_or_else(|| {
             UpdateError::InvalidChecksumFormat {
@@ -1875,5 +1958,165 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  OpenBoxSync-aa
         assert!(!is_pid_currently_alive(u32::MAX));
         assert!(!is_pid_currently_alive((i32::MAX as u32) + 1));
         assert!(is_pid_currently_alive(std::process::id()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_resolve_expected_sha256_and_metadata_cap_streaming_response_bodies() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let streamed_body_bytes_sent = Arc::new(AtomicUsize::new(0));
+        let sent_ctr = Arc::clone(&streamed_body_bytes_sent);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let sent_ctr = Arc::clone(&sent_ctr);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::with_capacity(512);
+                    let mut tmp = [0u8; 256];
+                    loop {
+                        let n = match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        req_buf.extend_from_slice(&tmp[..n]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() > 8192 {
+                            break;
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&req_buf);
+                    let first_line = req_text.lines().next().unwrap_or("");
+
+                    if first_line.starts_with("GET /checksum-cl") {
+                        // Advertises an oversized Content-Length; client must abort before reading.
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            MAX_CHECKSUM_BYTES + 1024
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                    } else if first_line.starts_with("GET /checksum-stream") {
+                        // Omits Content-Length and tries to stream 8 MiB; client must abort as
+                        // soon as chunks cross MAX_CHECKSUM_BYTES instead of buffering the stream.
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
+                        if stream.write_all(hdr.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let chunk = vec![b'a'; 16 * 1024];
+                        for _ in 0..512 {
+                            if stream.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                            sent_ctr.fetch_add(chunk.len(), Ordering::SeqCst);
+                        }
+                    } else if first_line.starts_with("GET /release-oversized") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            MAX_RELEASE_METADATA_BYTES + 4096
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                    } else if first_line.starts_with("GET /error-huge") {
+                        let hdr = "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
+                        if stream.write_all(hdr.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let chunk = vec![b'E'; 16 * 1024];
+                        for _ in 0..32 {
+                            if stream.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let cfg = UpdaterConfig {
+            release_api_url: format!("{base}/release-oversized"),
+            request_timeout: Duration::from_secs(5),
+            download_timeout: Duration::from_secs(5),
+            arch: Some(TargetArch::X86_64),
+            ..UpdaterConfig::default()
+        };
+
+        let make_release = |checksum_path: &str| ReleaseInfo {
+            tag_name: "v9.9.9".to_string(),
+            version: "9.9.9".to_string(),
+            html_url: format!("{base}/releases/v9.9.9"),
+            published_at: None,
+            body_highlights: String::new(),
+            asset_name: "OpenBoxSync-x86_64.AppImage".to_string(),
+            appimage_download_url: format!("{base}/app.AppImage"),
+            appimage_size: 1024,
+            checksum_download_url: Some(format!("{base}{checksum_path}")),
+            checksum_asset_name: Some("SHA256SUMS.txt".to_string()),
+            inline_sha256: None,
+        };
+
+        // 1. Oversized Content-Length rejected before buffering body.
+        let err_cl = resolve_expected_sha256(&cfg, &make_release("/checksum-cl"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_cl, UpdateError::InvalidChecksumFormat { .. }),
+            "expected InvalidChecksumFormat for oversized Content-Length checksum, got: {err_cl:?}"
+        );
+
+        // 2. Oversized chunked/unframed stream aborted promptly once cap is exceeded.
+        let err_stream = resolve_expected_sha256(&cfg, &make_release("/checksum-stream"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_stream, UpdateError::InvalidChecksumFormat { .. }),
+            "expected InvalidChecksumFormat for oversized streamed checksum, got: {err_stream:?}"
+        );
+        // The server attempts to write 8 MiB; closing the connection once MAX_CHECKSUM_BYTES is
+        // exceeded ensures far less than the full 8 MiB is transferred.
+        assert!(
+            streamed_body_bytes_sent.load(Ordering::SeqCst) < 4 * 1024 * 1024,
+            "expected streaming checksum abort well below 8 MiB, sent={}",
+            streamed_body_bytes_sent.load(Ordering::SeqCst)
+        );
+
+        // 3. Oversized GitHub release metadata rejected cleanly by `check_for_updates_for_kind`.
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::open(&tmp.path().join("updater-cap.db")).unwrap();
+        let err_meta = check_for_updates_for_kind(
+            &store,
+            &cfg,
+            "0.1.0",
+            None,
+            UpdateInstallKind::LinuxAppImage,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_meta, UpdateError::Io(_))
+                && err_meta
+                    .to_string()
+                    .contains("exceeded maximum allowed size"),
+            "expected bounded metadata rejection, got: {err_meta:?}"
+        );
+
+        // 4. Oversized error response body is bounded cleanly to MAX_ERROR_BODY_BYTES.
+        let client = build_updater_http_client(Duration::from_secs(5)).unwrap();
+        let err_resp = client
+            .get(format!("{base}/error-huge"))
+            .send()
+            .await
+            .unwrap();
+        let capped_err = read_error_body_lossy_capped(err_resp, MAX_ERROR_BODY_BYTES).await;
+        assert_eq!(capped_err.len(), MAX_ERROR_BODY_BYTES);
+
+        server_task.abort();
     }
 }
