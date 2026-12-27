@@ -360,7 +360,7 @@ impl SyncEngine {
         effective_ignore: &IgnoreFilter,
         protected_delete_rules: &ProtectedDeleteRules,
         protected_ancestor_rels: &HashSet<String>,
-        has_split_backups: bool,
+        split_folder_ids: &HashSet<String>,
     ) -> (
         Vec<LeafCandidate>,
         Vec<TrackedItem>,
@@ -416,14 +416,10 @@ impl SyncEngine {
                 })
                 && direct_files.len() >= LEAF_RECURSIVE_MIN_FILES
                 && direct_files.len() <= LEAF_RECURSIVE_MAX_FILES
-                && (!has_split_backups
-                    || !direct_files.iter().any(|f| {
-                        self.store
-                            .get_split_backup_by_folder_id(&f.box_id)
-                            .ok()
-                            .flatten()
-                            .is_some()
-                    }));
+                && (split_folder_ids.is_empty()
+                    || !direct_files
+                        .iter()
+                        .any(|f| split_folder_ids.contains(&f.box_id)));
 
             if can_probe_leaf {
                 leaf_candidates.push(LeafCandidate {
@@ -455,6 +451,7 @@ impl SyncEngine {
         dir_rel: &str,
         protected_delete_rules: &ProtectedDeleteRules,
         preloaded_tracked_items: Option<Vec<TrackedItem>>,
+        preloaded_split_folder_ids: Option<HashSet<String>>,
         remaining_delete_budget: &mut StreamingDeleteBudget,
     ) -> Result<SyncRunReport, ReconcileError> {
         let root = pass.root;
@@ -473,11 +470,14 @@ impl SyncEngine {
         if root.sync_mode == SyncMode::BackupUploadOnly {
             dirty_namemaps.absorb_persisted(&self.store);
         }
-        let has_split_backups = root.sync_mode == SyncMode::BackupUploadOnly
-            && self
+        let split_folder_ids: HashSet<String> = match preloaded_split_folder_ids {
+            Some(ids) => ids,
+            None if root.sync_mode == SyncMode::BackupUploadOnly => self
                 .store
-                .has_split_backups_for_root(root.id)
-                .unwrap_or(false);
+                .list_split_folder_box_ids_for_root(root.id)
+                .unwrap_or_default(),
+            None => HashSet::new(),
+        };
 
         // Filter tracked items against `base_ignore` (plus ancestor `.boxignore`s) and exclusion
         // rules BEFORE partitioning so ignored/excluded tracked items are never included in a
@@ -526,7 +526,7 @@ impl SyncEngine {
                 effective_ignore.as_ref(),
                 protected_delete_rules,
                 &protected_ancestor_rels,
-                has_split_backups,
+                &split_folder_ids,
             );
 
         // Phase A: Verified leaf-folder recursive fast path. For any tracked leaf folder whose
@@ -771,12 +771,13 @@ impl SyncEngine {
                 if !api_wave.is_empty() {
                     let concurrency = self.effective_remote_delete_concurrency();
                     let cancel_ref = pass.cancel;
+                    let split_folder_ids_ref = &split_folder_ids;
                     let outcomes: Vec<_> =
                         stream::iter(api_wave.into_iter().map(|item| async move {
                             let res = self
                                 .delete_remote_item_cancellable(
                                     root,
-                                    has_split_backups,
+                                    split_folder_ids_ref,
                                     &item.box_id,
                                     item.item_type,
                                     item.etag.as_deref(),
@@ -1156,6 +1157,7 @@ impl SyncEngine {
                             dir_rel,
                             &protected_delete_rules,
                             None,
+                            None,
                             remaining_delete_budget,
                         )
                         .await;
@@ -1166,11 +1168,13 @@ impl SyncEngine {
                 // items (`.boxnote`, `web_link`, remote-only files, `.openboxsync-namemap.json`,
                 // or previously ignored items) are never silently wiped.
                 let tracked_items = self.store.list_tracked_items_by_prefix(root.id, dir_rel)?;
-                let has_split_backups = root.sync_mode == SyncMode::BackupUploadOnly
-                    && self
-                        .store
-                        .has_split_backups_for_root(root.id)
-                        .unwrap_or(false);
+                let split_folder_ids = if root.sync_mode == SyncMode::BackupUploadOnly {
+                    self.store
+                        .list_split_folder_box_ids_for_root(root.id)
+                        .unwrap_or_default()
+                } else {
+                    HashSet::new()
+                };
                 let has_local_blocker = tracked_items.iter().any(|t| {
                     t.name == BOXIGNORE_FILENAME
                         || Self::is_item_protected_from_remote_delete(
@@ -1180,14 +1184,7 @@ impl SyncEngine {
                             effective_ignore.as_ref(),
                             &protected_delete_rules,
                         )
-                        || (has_split_backups
-                            && t.item_type == ItemType::File
-                            && self
-                                .store
-                                .get_split_backup_by_folder_id(&t.box_id)
-                                .ok()
-                                .flatten()
-                                .is_some())
+                        || (t.item_type == ItemType::File && split_folder_ids.contains(&t.box_id))
                 });
                 if has_local_blocker {
                     return self
@@ -1196,6 +1193,7 @@ impl SyncEngine {
                             dir_rel,
                             &protected_delete_rules,
                             Some(tracked_items),
+                            Some(split_folder_ids),
                             remaining_delete_budget,
                         )
                         .await;
@@ -1260,6 +1258,7 @@ impl SyncEngine {
                                 dir_rel,
                                 &protected_delete_rules,
                                 Some(tracked_items),
+                                Some(split_folder_ids),
                                 remaining_delete_budget,
                             )
                             .await;

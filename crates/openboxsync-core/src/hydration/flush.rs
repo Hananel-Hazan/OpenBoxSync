@@ -743,6 +743,7 @@ impl HydrationCacheManager {
         let _ = self
             .run_store(move |s| s.delete_rejected_upload(rej_root, &rej_rel))
             .await;
+        self.evict_read_handles_for_file(&up.entry.id);
         self.invalidate_file_blocks_except_etag(&up.entry.id, up.entry.etag.as_deref());
 
         let post_io;
@@ -888,7 +889,10 @@ impl HydrationCacheManager {
                 sha1,
                 etag,
             } => {
+                self.evict_read_handles_for_file(&box_file_id);
+                self.evict_read_handle_for_path(&pin_path);
                 let store = Arc::clone(&self.store);
+                let read_handles = Arc::clone(&self.read_handles);
                 let _ = tokio::task::spawn_blocking(move || {
                     finalize_move_to_pin_with(
                         &store,
@@ -904,6 +908,9 @@ impl HydrationCacheManager {
                         },
                         move_file_with_fallback,
                     );
+                    let mut handles = read_handles.lock().unwrap_or_else(|e| e.into_inner());
+                    handles.evict_box_file(&box_file_id);
+                    handles.evict_path(&pin_path);
                 })
                 .await;
             }
@@ -925,11 +932,7 @@ impl HydrationCacheManager {
         }
 
         if should_reclaim_space {
-            let store = Arc::clone(&self.store);
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = store.reclaim_space();
-            })
-            .await;
+            self.note_reclaimable_db_change().await;
         }
 
         Ok((is_wanted, final_rel_path))
@@ -1041,6 +1044,9 @@ impl HydrationCacheManager {
         let mut results = Vec::new();
         for (idx, row) in rows.into_iter().enumerate() {
             if cancel.is_some_and(CancelSignal::is_cancelled) {
+                if !results.is_empty() {
+                    let _ = self.reclaim_space_if_pending().await;
+                }
                 return Ok((results, true));
             }
             if !self
@@ -1048,6 +1054,9 @@ impl HydrationCacheManager {
                 .wait_for_rate_limit_cooldown_cancellable(cancel)
                 .await
             {
+                if !results.is_empty() {
+                    let _ = self.reclaim_space_if_pending().await;
+                }
                 return Ok((results, true));
             }
             if let Some(cb) = progress {
@@ -1065,6 +1074,7 @@ impl HydrationCacheManager {
             let res = self.flush_dirty_file(row.sync_root_id, &row.rel_path).await;
             results.push((key, res));
         }
+        let _ = self.reclaim_space_if_pending().await;
         Ok((results, false))
     }
 
@@ -1225,6 +1235,7 @@ impl HydrationCacheManager {
             let _ = self
                 .store
                 .delete_rejected_upload(snapshot.dirty.sync_root_id, &snapshot.dirty.rel_path);
+            self.evict_read_handles_for_file(box_id);
             self.invalidate_file_blocks_except_etag(box_id, None);
             self.clear_dirty_seq_if_idle(snapshot.dirty.sync_root_id, &snapshot.dirty.rel_path);
 
@@ -1366,6 +1377,7 @@ impl HydrationCacheManager {
         match last_up_res {
             Ok(conf_up) => {
                 if let Some(ref bid) = snapshot.dirty.box_file_id {
+                    self.evict_read_handles_for_file(bid);
                     self.invalidate_file_blocks_except_etag(bid, None);
                 }
                 let mut should_reclaim_space = false;
@@ -1416,11 +1428,7 @@ impl HydrationCacheManager {
                     }
                 }
                 if should_reclaim_space {
-                    let store = Arc::clone(&self.store);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = store.reclaim_space();
-                    })
-                    .await;
+                    self.note_reclaimable_db_change().await;
                 }
                 let msg = format!(
                     "Remote version changed on Box; uploaded local edits as '{conflict_rel}' and refreshed '{}'",

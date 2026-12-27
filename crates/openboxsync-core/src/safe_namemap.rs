@@ -5,8 +5,8 @@ use crate::reconciler::CancelSignal;
 use crate::restore::{BackupFolderNameDecoder, DecodedContentWrapper, DecodedFolderChild};
 use crate::split_backup::is_split_backup_folder_name;
 use chrono::Utc;
+use ring::digest as ring_digest;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::Path;
@@ -304,8 +304,8 @@ pub fn is_traversal_unsafe_name(name: &str) -> bool {
 
 /// Returns the deterministic 8-character lowercase hex SHA-256 tag for `raw_name`.
 pub fn sha256_name_tag(raw_name: &str) -> String {
-    let digest = Sha256::digest(raw_name.as_bytes());
-    let full = hex::encode(digest);
+    let digest = ring_digest::digest(&ring_digest::SHA256, raw_name.as_bytes());
+    let full = hex::encode(digest.as_ref());
     full[..8].to_string()
 }
 

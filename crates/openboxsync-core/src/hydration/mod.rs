@@ -22,12 +22,13 @@ use crate::box_api::{BoxApiClient, BoxEntry};
 use crate::db::{HydrationSettings, StateStore};
 use crate::paths::AppPaths;
 use crate::startup::is_path_inside;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use cache::{ensure_cache_subdirs, normalize_lex, normalize_rel};
@@ -50,6 +51,29 @@ pub trait UploadObserver: Send + Sync {
 
 type StagingKeyLockMap = HashMap<(i64, String), Weak<AsyncMutex<()>>>;
 
+const RECLAIM_BATCH_OPS: u64 = 16;
+const RECLAIM_MIN_INTERVAL: Duration = Duration::from_secs(30);
+const RECLAIM_IDLE_DELAY: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+struct ReclaimDebouncerState {
+    pending_ops: u64,
+    last_reclaim_at: Instant,
+    idle_timer_scheduled: bool,
+    executed_reclaims: u64,
+}
+
+impl ReclaimDebouncerState {
+    fn new(now: Instant) -> Self {
+        Self {
+            pending_ops: 0,
+            last_reclaim_at: now,
+            idle_timer_scheduled: false,
+            executed_reclaims: 0,
+        }
+    }
+}
+
 /// Configurable zero-at-rest `OnlineOnly` hydration cache manager.
 ///
 /// Enforces:
@@ -64,7 +88,9 @@ pub struct HydrationCacheManager {
     pub(super) client: Arc<BoxApiClient>,
     pub(super) config: HydrationConfig,
     pub(super) settings: RwLock<HydrationSettings>,
+    thumbnailer_guard_bytes: AtomicU64,
     pool: Arc<Mutex<BlockPoolState>>,
+    read_handles: Arc<Mutex<fetch::ReadHandleCache>>,
     pub(super) open_writers: Mutex<HashMap<(i64, String), usize>>,
     pub(super) open_cloud_readers: Mutex<HashMap<String, usize>>,
     pub(super) dirty_mutation_seq: Mutex<HashMap<(i64, String), u64>>,
@@ -81,6 +107,8 @@ pub struct HydrationCacheManager {
     /// tasks never issue duplicate moves or race `note_move_sent` on the same Box file.
     pub(super) edit_move_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     upload_observers: Mutex<HashMap<i64, Weak<dyn UploadObserver>>>,
+    self_weak: OnceLock<Weak<Self>>,
+    reclaim_debouncer: Mutex<ReclaimDebouncerState>,
 }
 
 impl HydrationCacheManager {
@@ -111,13 +139,16 @@ impl HydrationCacheManager {
         // Any upload interrupted by an earlier crash/power loss returns safely to `pending_upload`.
         let _ = store.reset_interrupted_dirty_uploads()?;
 
+        let initial_guard_bytes = settings.thumbnailer_guard_bytes;
         let mgr = Arc::new(Self {
             app_paths,
             store,
             client,
             config,
             settings: RwLock::new(settings),
+            thumbnailer_guard_bytes: AtomicU64::new(initial_guard_bytes),
             pool: Arc::new(Mutex::new(BlockPoolState::default())),
+            read_handles: Arc::new(Mutex::new(fetch::ReadHandleCache::default())),
             open_writers: Mutex::new(HashMap::new()),
             open_cloud_readers: Mutex::new(HashMap::new()),
             dirty_mutation_seq: Mutex::new(HashMap::new()),
@@ -129,7 +160,10 @@ impl HydrationCacheManager {
             migration_lock: Arc::new(RwLock::new(())),
             edit_move_locks: Mutex::new(HashMap::new()),
             upload_observers: Mutex::new(HashMap::new()),
+            self_weak: OnceLock::new(),
+            reclaim_debouncer: Mutex::new(ReclaimDebouncerState::new(Instant::now())),
         });
+        let _ = mgr.self_weak.set(Arc::downgrade(&mgr));
 
         mgr.reconcile_disk_state_on_startup()?;
         Ok(mgr)
@@ -220,20 +254,231 @@ impl HydrationCacheManager {
         if box_file_id.is_empty() {
             return;
         }
-        let mut map = self
-            .open_cloud_readers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(cnt) = map.get_mut(box_file_id) {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 {
-                map.remove(box_file_id);
+        let dropped_to_zero = {
+            let mut map = self
+                .open_cloud_readers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cnt) = map.get_mut(box_file_id) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    map.remove(box_file_id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
+        };
+        if dropped_to_zero {
+            self.evict_read_handles_for_file(box_file_id);
         }
     }
 
     pub async fn settings(&self) -> HydrationSettings {
         self.settings.read().await.clone()
+    }
+
+    /// Lock-free atomic snapshot of `thumbnailer_guard_bytes` for hot FUSE open/read checks.
+    pub fn thumbnailer_guard_bytes_fast(&self) -> u64 {
+        self.thumbnailer_guard_bytes.load(Ordering::Acquire)
+    }
+
+    /// Returns true if a fresh read-only file handle is already cached for the exact pinned copy.
+    pub fn has_cached_pin_read_handle(
+        &self,
+        path: &Path,
+        expected_size: Option<i64>,
+        expected_etag: Option<&str>,
+        expected_sha1: Option<&str>,
+    ) -> bool {
+        let version_tag = fetch::pin_read_version_tag(expected_size, expected_etag, expected_sha1);
+        let handles = self.read_handles.lock().unwrap_or_else(|e| e.into_inner());
+        handles.has_fresh_handle(path, &version_tag, Instant::now())
+    }
+
+    /// Returns the number of cached read-only `.blk`/`.pin` file handles currently held.
+    pub fn cached_read_handle_count(&self) -> usize {
+        self.read_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub(super) fn evict_read_handle_for_path(&self, path: &Path) {
+        self.read_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict_path(path);
+    }
+
+    pub(super) fn evict_read_handles_for_paths(&self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        self.read_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict_paths(paths);
+    }
+
+    pub(super) fn evict_read_handles_for_file(&self, box_file_id: &str) {
+        if box_file_id.is_empty() {
+            return;
+        }
+        self.read_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict_box_file(box_file_id);
+    }
+
+    pub(super) fn prune_stale_block_read_handles(&self) {
+        let live_paths: HashSet<PathBuf> = {
+            let pool = self.lock_pool();
+            pool.blocks.values().map(|e| e.path.clone()).collect()
+        };
+        self.read_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prune_stale_blocks(&live_paths);
+    }
+
+    pub(super) fn read_handle_reaper_ctx(&self) -> Option<(Weak<Self>, tokio::runtime::Handle)> {
+        let weak = self.self_weak.get()?.clone();
+        let rt = tokio::runtime::Handle::try_current().ok()?;
+        Some((weak, rt))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn active_cloud_reader_ids(&self) -> HashSet<String> {
+        let map = self
+            .open_cloud_readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .filter(|(_, &cnt)| cnt > 0)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn live_block_paths(&self) -> HashSet<PathBuf> {
+        let pool = self.lock_pool();
+        pool.blocks.values().map(|e| e.path.clone()).collect()
+    }
+
+    async fn run_reclaim_space_blocking(&self) {
+        let store = Arc::clone(&self.store);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store.reclaim_space();
+        })
+        .await;
+        let mut st = self
+            .reclaim_debouncer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.executed_reclaims = st.executed_reclaims.saturating_add(1);
+    }
+
+    /// Records a reclaimable SQLite deletion (dirty staging upload/discard), running
+    /// `store.reclaim_space()` immediately once a batch or interval threshold is reached and
+    /// otherwise scheduling a single coalesced idle flush so WAL/freelist size stays bounded
+    /// without checkpointing on every individual file.
+    pub(super) async fn note_reclaimable_db_change(&self) {
+        let now = Instant::now();
+        let (run_now, spawn_idle_timer) = {
+            let mut st = self
+                .reclaim_debouncer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.pending_ops = st.pending_ops.saturating_add(1);
+            let hit_batch = st.pending_ops >= RECLAIM_BATCH_OPS;
+            let hit_interval =
+                now.saturating_duration_since(st.last_reclaim_at) >= RECLAIM_MIN_INTERVAL;
+            if hit_batch || hit_interval {
+                st.pending_ops = 0;
+                st.last_reclaim_at = now;
+                (true, None)
+            } else if !st.idle_timer_scheduled {
+                if let (Some(weak), Ok(rt)) = (
+                    self.self_weak.get().cloned(),
+                    tokio::runtime::Handle::try_current(),
+                ) {
+                    st.idle_timer_scheduled = true;
+                    (false, Some((weak, rt)))
+                } else {
+                    st.pending_ops = 0;
+                    st.last_reclaim_at = now;
+                    (true, None)
+                }
+            } else {
+                (false, None)
+            }
+        };
+
+        if let Some((weak, rt)) = spawn_idle_timer {
+            rt.spawn(async move {
+                tokio::time::sleep(RECLAIM_IDLE_DELAY).await;
+                let Some(mgr) = weak.upgrade() else {
+                    return;
+                };
+                let should_run = {
+                    let mut st = mgr
+                        .reclaim_debouncer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.idle_timer_scheduled = false;
+                    if st.pending_ops > 0 {
+                        st.pending_ops = 0;
+                        st.last_reclaim_at = Instant::now();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_run {
+                    mgr.run_reclaim_space_blocking().await;
+                }
+            });
+        }
+
+        if run_now {
+            self.run_reclaim_space_blocking().await;
+        }
+    }
+
+    /// Runs a single batched SQLite `incremental_vacuum` + `wal_checkpoint(TRUNCATE)` if any
+    /// debounced dirty-staging uploads or discards are still awaiting space reclamation.
+    pub async fn reclaim_space_if_pending(&self) -> bool {
+        let should_run = {
+            let mut st = self
+                .reclaim_debouncer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.pending_ops > 0 {
+                st.pending_ops = 0;
+                st.last_reclaim_at = Instant::now();
+                true
+            } else {
+                false
+            }
+        };
+        if should_run {
+            self.run_reclaim_space_blocking().await;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `(executed_reclaims, pending_ops)` for batched SQLite space reclamation.
+    pub fn debounced_reclaim_stats(&self) -> (u64, u64) {
+        let st = self
+            .reclaim_debouncer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (st.executed_reclaims, st.pending_ops)
     }
 
     /// Checks whether a background process (`caller_comm` from `/proc/<pid>/comm` or Windows
@@ -252,7 +497,7 @@ impl HydrationCacheManager {
         else {
             return Ok(());
         };
-        let guard_bytes = self.settings.read().await.thumbnailer_guard_bytes;
+        let guard_bytes = self.thumbnailer_guard_bytes_fast();
         if file_size <= guard_bytes {
             return Ok(());
         }
@@ -301,10 +546,13 @@ impl HydrationCacheManager {
             next.thumbnailer_guard_bytes = thumbnailer_guard_bytes;
             self.store.save_hydration_settings(&self.app_paths, &next)?;
             *w = next.clone();
+            self.thumbnailer_guard_bytes
+                .store(thumbnailer_guard_bytes, Ordering::Release);
             next
         };
 
         self.trim_pool_to_max(max_cache_bytes);
+        self.prune_stale_block_read_handles();
         Ok(updated)
     }
 

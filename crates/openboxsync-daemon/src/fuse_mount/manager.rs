@@ -329,6 +329,13 @@ impl OnlineOnlyMountHandle {
         self.fs.compute_inode_badge_info(ino).await
     }
 
+    pub async fn query_rel_path_badges(
+        &self,
+        rel_paths: &[&str],
+    ) -> Vec<Result<(PathBadgeStatus, bool, bool, Option<String>), i32>> {
+        self.fs.query_rel_path_badges(rel_paths).await
+    }
+
     pub async fn set_rel_path_pinned(
         &self,
         rel_path: &str,
@@ -785,6 +792,18 @@ impl OnlineOnlyMountManager {
             Err(errno) => Err(errno),
         };
         Some(res)
+    }
+
+    pub async fn query_rel_path_badges(
+        &self,
+        root_id: i64,
+        rel_paths: &[&str],
+    ) -> Option<Vec<Result<(PathBadgeStatus, bool, bool, Option<String>), i32>>> {
+        let fs = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.fs))
+        }?;
+        Some(fs.query_rel_path_badges(rel_paths).await)
     }
 
     pub async fn set_rel_path_pinned(

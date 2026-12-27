@@ -133,11 +133,10 @@ impl OnlineOnlyFs {
             }
             NodeBacking::RemoteFile { .. } => {
                 let spec = rec.remote_file_spec(self.root.id).ok_or(libc::ENOENT)?;
-                let already_dirty = self
+                let (dirty_opt, pin_opt) = self
                     .overlay
-                    .get_file_overlay(&spec.box_file_id, &spec.rel_path)
-                    .0
-                    .is_some();
+                    .get_file_overlay(&spec.box_file_id, &spec.rel_path);
+                let already_dirty = dirty_opt.is_some();
                 if is_write && (truncate || already_dirty) {
                     let w = self
                         .hydration
@@ -150,54 +149,51 @@ impl OnlineOnlyFs {
                         writer: Arc::new(Mutex::new(Some(w))),
                         is_new_unlinked_box_id: false,
                     }
-                } else if is_write {
-                    // `O_RDWR` / `O_WRONLY` without `O_TRUNC` on a clean cloud file (LibreOffice
-                    // view-only open, `flock`, `touch`): enforce caller guard and defer staging
-                    // materialization until the first actual write/truncate so unmodified closes
-                    // never download or re-upload duplicate Box file versions.
-                    let caller_comm = self.resolve_caller_comm(caller_pid);
-                    self.hydration
-                        .check_caller_hydration_allowed(
-                            caller_comm.as_deref(),
-                            self.root.id,
-                            Some(&spec.box_file_id),
-                            &spec.rel_path,
-                            spec.size,
-                        )
-                        .await
-                        .map_err(hydration_err_to_errno)?;
-                    let reader_guard = CloudReaderGuard::acquire(
-                        Arc::clone(&self.hydration),
-                        spec.box_file_id.clone(),
-                    );
-                    OpenFileHandle::LazyReadWriteCloud {
-                        ino,
-                        spec,
-                        opened_version: rec.foreign_versions,
-                        promoted_writer: Arc::new(Mutex::new(None)),
-                        _reader_guard: reader_guard,
-                    }
                 } else {
-                    let caller_comm = self.resolve_caller_comm(caller_pid);
-                    self.hydration
-                        .check_caller_hydration_allowed(
-                            caller_comm.as_deref(),
-                            self.root.id,
-                            Some(&spec.box_file_id),
-                            &spec.rel_path,
-                            spec.size,
-                        )
-                        .await
-                        .map_err(hydration_err_to_errno)?;
+                    let is_pinned = pin_opt.is_some()
+                        || self
+                            .overlay
+                            .is_item_pinned(Some(&spec.box_file_id), &spec.rel_path);
+                    let skip_proc_caller_check = self.config.caller_comm_resolver.is_none()
+                        && (already_dirty
+                            || is_pinned
+                            || spec.size <= self.hydration.thumbnailer_guard_bytes_fast());
+                    if !skip_proc_caller_check {
+                        let caller_comm = self.resolve_caller_comm(caller_pid);
+                        self.hydration
+                            .check_caller_hydration_allowed(
+                                caller_comm.as_deref(),
+                                self.root.id,
+                                Some(&spec.box_file_id),
+                                &spec.rel_path,
+                                spec.size,
+                            )
+                            .await
+                            .map_err(hydration_err_to_errno)?;
+                    }
                     let reader_guard = CloudReaderGuard::acquire(
                         Arc::clone(&self.hydration),
                         spec.box_file_id.clone(),
                     );
-                    OpenFileHandle::ReadOnlyCloud {
-                        ino,
-                        spec,
-                        opened_version: rec.foreign_versions,
-                        _reader_guard: reader_guard,
+                    if is_write {
+                        // `O_RDWR` / `O_WRONLY` without `O_TRUNC` on a clean cloud file (LibreOffice
+                        // view-only open, `flock`, `touch`): defer staging materialization until
+                        // the first actual write/truncate so unmodified closes never download or
+                        // re-upload duplicate Box file versions.
+                        OpenFileHandle::LazyReadWriteCloud {
+                            ino,
+                            spec,
+                            opened_version: rec.foreign_versions,
+                            promoted_writer: Arc::new(Mutex::new(None)),
+                            _reader_guard: reader_guard,
+                        }
+                    } else {
+                        OpenFileHandle::ReadOnlyCloud {
+                            ino,
+                            spec,
+                            opened_version: rec.foreign_versions,
+                            _reader_guard: reader_guard,
+                        }
                     }
                 }
             }
@@ -239,7 +235,6 @@ impl OnlineOnlyFs {
         if self.settle_size_news(ino).await {
             return Err(libc::EIO);
         }
-        let caller_comm = self.resolve_caller_comm(caller_pid);
         let live_spec = {
             let meta = self.meta.lock().await;
             meta.by_box_id
@@ -255,29 +250,57 @@ impl OnlineOnlyFs {
         let (dirty_opt, pin_opt) = self
             .overlay
             .get_file_overlay(&live_spec.box_file_id, &live_spec.rel_path);
-        let pin_local_hit = pin_opt.as_ref().is_some_and(|pin| {
+        let pin_local_hit = if dirty_opt.is_some() {
+            false
+        } else if let Some(pin) = pin_opt.as_ref().filter(|pin| {
             pin.hydrated
                 && match (&pin.expected_etag, &live_spec.etag) {
                     (Some(pe), Some(se)) => pe == se,
                     _ => true,
                 }
-                && pin
-                    .pinned_path
-                    .as_deref()
-                    .is_some_and(|p| std::path::Path::new(p).is_file())
-        });
+        }) {
+            if let Some(p_str) = pin.pinned_path.as_deref() {
+                let p_path = std::path::PathBuf::from(p_str);
+                if self.hydration.has_cached_pin_read_handle(
+                    &p_path,
+                    pin.expected_size,
+                    pin.expected_etag.as_deref(),
+                    pin.expected_sha1.as_deref(),
+                ) {
+                    true
+                } else {
+                    tokio::task::spawn_blocking(move || p_path.is_file())
+                        .await
+                        .unwrap_or(false)
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let range_was_cached_locally = dirty_opt.is_some()
             || pin_local_hit
             || self
                 .hydration
                 .is_range_cached_in_pool(&live_spec, offset, want);
+        let is_pinned = pin_opt.is_some()
+            || self
+                .overlay
+                .is_item_pinned(Some(&live_spec.box_file_id), &live_spec.rel_path);
+        let caller_comm = if !range_was_cached_locally
+            && !is_pinned
+            && live_spec.size > self.hydration.thumbnailer_guard_bytes_fast()
+        {
+            self.resolve_caller_comm(caller_pid)
+        } else {
+            None
+        };
         let is_local_cache_hit = !already_hydrating && range_was_cached_locally;
 
         let track_notify = !is_local_cache_hit
             && live_spec.size >= self.config.hydration_notify_threshold_bytes
-            && !self
-                .overlay
-                .is_item_pinned(Some(&live_spec.box_file_id), &live_spec.rel_path);
+            && !is_pinned;
 
         let mut file_cancel_rx = if track_notify {
             Some(self.begin_or_get_hydration_progress(&live_spec).await?)
@@ -827,5 +850,155 @@ mod tests {
             .is_some());
         assert_eq!(cancel_task.await.unwrap(), Err(libc::ECANCELED));
         folder.op_release(cancel_fh).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_read_skips_caller_comm_on_warm_cache_small_and_pinned_files_but_blocks_cold_thumbnailer(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (server, _on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        parts
+            .hydration
+            .update_limits(16 * 1024 * 1024, 60, 64)
+            .await
+            .unwrap();
+
+        let resolver_calls = Arc::new(AtomicUsize::new(0));
+        let resolver_calls_c = Arc::clone(&resolver_calls);
+        let (_keep_running, shutdown_rx) = watch::channel(false);
+        let folder = OnlineOnlyFs::new(OnlineOnlyFsInit {
+            root: parts.root,
+            store: parts.store,
+            client: parts.client,
+            hydration: parts.hydration,
+            notifier: Arc::new(NoopNotifier),
+            config: OnlineOnlyMountConfig {
+                new_file_flush_coalesce: Duration::from_secs(600),
+                caller_comm_resolver: Some(Arc::new(move |pid| {
+                    resolver_calls_c.fetch_add(1, Ordering::SeqCst);
+                    match pid {
+                        4242 => Some("kio_thumbnail".to_string()),
+                        1001 => Some("cat".to_string()),
+                        _ => None,
+                    }
+                })),
+                ..OnlineOnlyMountConfig::default()
+            },
+            root_marker_bytes: Vec::new(),
+            initial_root_boxignore: None,
+            shared_global_ignore: None,
+            shutdown_rx,
+        });
+
+        let small_bytes = vec![b's'; 32];
+        let large_bytes: Vec<u8> = (0u8..=255).collect();
+        save_new(&folder, "small.bin", &small_bytes).await;
+        assert!(folder.flush_and_sync_inode_metadata("small.bin").await);
+        save_new(&folder, "large.bin", &large_bytes).await;
+        assert!(folder.flush_and_sync_inode_metadata("large.bin").await);
+        folder.hydration.empty_clean_cache().await.unwrap();
+
+        // 1. Small file (<= thumbnailer_guard_bytes): cold op_read skips caller_comm resolution
+        //    even when called by a thumbnailer PID.
+        let small_ino = folder
+            .op_lookup(FUSE_ROOT_ID, "small.bin")
+            .await
+            .unwrap()
+            .nodeid;
+        let small_fh = folder
+            .op_open(small_ino, libc::O_RDONLY as u32, 4242)
+            .await
+            .unwrap()
+            .fh;
+        resolver_calls.store(0, Ordering::SeqCst);
+        let (_tx, rx) = watch::channel(false);
+        assert_eq!(
+            folder.op_read(small_fh, 0, 32, 4242, rx).await.unwrap(),
+            small_bytes
+        );
+        assert_eq!(
+            resolver_calls.load(Ordering::SeqCst),
+            0,
+            "op_read on file <= thumbnailer_guard_bytes must skip /proc caller lookup"
+        );
+        folder.op_release(small_fh).await.unwrap();
+
+        // 2. Large file (> thumbnailer_guard_bytes) cold read: thumbnailer MUST still be blocked
+        //    with EACCES!
+        let large_ino = folder
+            .op_lookup(FUSE_ROOT_ID, "large.bin")
+            .await
+            .unwrap()
+            .nodeid;
+        let large_fh = folder
+            .op_open(large_ino, libc::O_RDONLY as u32, 1001)
+            .await
+            .unwrap()
+            .fh;
+        resolver_calls.store(0, Ordering::SeqCst);
+        let (_tx2, rx2) = watch::channel(false);
+        assert_eq!(
+            folder.op_read(large_fh, 0, 64, 4242, rx2).await,
+            Err(libc::EACCES),
+            "cold read above thumbnailer_guard_bytes must still block thumbnailers"
+        );
+        assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Normal cold read hydrates block 0; subsequent warm-cache slice reads skip caller_comm!
+        resolver_calls.store(0, Ordering::SeqCst);
+        let (_tx3, rx3) = watch::channel(false);
+        assert_eq!(
+            folder.op_read(large_fh, 0, 64, 1001, rx3).await.unwrap(),
+            large_bytes[0..64].to_vec()
+        );
+        assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
+
+        resolver_calls.store(0, Ordering::SeqCst);
+        for chunk in 0..4usize {
+            let off = (chunk * 64) as u64;
+            let (_txc, rxc) = watch::channel(false);
+            assert_eq!(
+                folder.op_read(large_fh, off, 64, 1001, rxc).await.unwrap(),
+                large_bytes[chunk * 64..(chunk + 1) * 64].to_vec()
+            );
+        }
+        assert_eq!(
+            resolver_calls.load(Ordering::SeqCst),
+            0,
+            "warm block cache hits must skip /proc caller resolution"
+        );
+
+        // 4. Pinned offline large file: reads skip caller_comm resolution and serve off worker threads.
+        let large_spec = {
+            let meta = folder.meta.lock().await;
+            meta.get(large_ino)
+                .unwrap()
+                .remote_file_spec(folder.root.id)
+                .unwrap()
+        };
+        folder
+            .hydration
+            .pin_file_offline(&large_spec)
+            .await
+            .unwrap();
+        folder.refresh_overlay_async().await;
+        resolver_calls.store(0, Ordering::SeqCst);
+        for chunk in 0..2usize {
+            let off = (chunk * 128) as u64;
+            let (_txp, rxp) = watch::channel(false);
+            assert_eq!(
+                folder.op_read(large_fh, off, 128, 4242, rxp).await.unwrap(),
+                large_bytes[chunk * 128..(chunk + 1) * 128].to_vec()
+            );
+        }
+        assert_eq!(
+            resolver_calls.load(Ordering::SeqCst),
+            0,
+            "pinned offline reads must skip /proc caller resolution"
+        );
+        folder.op_release(large_fh).await.unwrap();
     }
 }

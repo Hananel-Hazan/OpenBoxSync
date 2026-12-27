@@ -242,9 +242,17 @@ impl SyncEngine {
             let mut completed_set: HashSet<String> =
                 checkpoint.completed_units.iter().cloned().collect();
 
-            // Query ONLY direct top-level tracked folders (via `idx_tracked_items_root_folders`) so
-            // roots with 1M+ loose files at root level never preload all root files into RAM.
-            let direct_tracked_folders = self.store.list_direct_tracked_subfolders(root.id, "")?;
+            // Query ONLY direct top-level tracked folders via `idx_tracked_items_parent_v3`
+            // (`O(top_level_children)` instead of scanning all descendant folders across the root).
+            let direct_tracked_folders = if root.box_folder_id.is_empty() {
+                self.store.list_direct_tracked_subfolders(root.id, "")?
+            } else {
+                self.store.list_direct_tracked_subfolders_by_parent(
+                    root.id,
+                    &root.box_folder_id,
+                    "",
+                )?
+            };
             let (_, direct_scan) = self
                 .scan_backup_direct_children_async(pass, "", name_cfg)
                 .await?;
@@ -255,19 +263,29 @@ impl SyncEngine {
                     &direct_scan.unreadable_prefixes,
                 );
             }
-            let root_existing_rejected: Vec<RejectedUpload> = self
-                .store
-                .list_rejected_uploads_for_root(root.id)?
-                .into_iter()
-                .filter(|r| parent_rel_of(&r.rel_path).is_empty())
-                .collect();
-            let root_case_collisions = self.sync_scan_warnings(
-                root.id,
-                &root_existing_rejected,
-                &direct_scan.case_collisions,
-                &direct_scan.invalid_names,
-            )?;
-            drop(root_existing_rejected);
+            let root_has_rejected = self.store.has_rejected_uploads_for_root(root.id)?;
+            let root_case_collisions = if root_has_rejected
+                || !direct_scan.case_collisions.is_empty()
+                || !direct_scan.invalid_names.is_empty()
+            {
+                let root_existing_rejected: Vec<RejectedUpload> = if root_has_rejected {
+                    self.store
+                        .list_rejected_uploads_for_root(root.id)?
+                        .into_iter()
+                        .filter(|r| parent_rel_of(&r.rel_path).is_empty())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                self.sync_scan_warnings(
+                    root.id,
+                    &root_existing_rejected,
+                    &direct_scan.case_collisions,
+                    &direct_scan.invalid_names,
+                )?
+            } else {
+                0
+            };
 
             let mut root_files: Vec<LocalSnapshotEntry> = Vec::new();
             let mut top_dirs: Vec<String> = Vec::new();
@@ -640,13 +658,23 @@ impl SyncEngine {
             let root = pass.root;
             let root_dir = pass.root_dir;
             check_cancelled(pass.cancel)?;
-            let untrack_rep = self
-                .untrack_ignored_async(root.id, root_dir, Some(dir_rel), &[])
+            let loaded_baseline = self.store.list_tracked_items_by_prefix(root.id, dir_rel)?;
+            let root_may_have_rejected = self.store.has_rejected_uploads_for_root(root.id)?;
+            let dir_parent_ignore =
+                Arc::new(ignore_for_rel_prefix(root_dir, dir_rel, pass.base_ignore));
+            let (unit_baseline, untrack_rep) = self
+                .untrack_ignored_in_loaded_baseline_async(
+                    root.id,
+                    root_dir,
+                    dir_rel,
+                    dir_parent_ignore,
+                    loaded_baseline,
+                    root_may_have_rejected,
+                )
                 .await?;
             let pre_untracked = untrack_rep.untracked_files + untrack_rep.untracked_folders;
 
             let name_cfg = self.backup_scan_name_config(root);
-            let unit_baseline = self.store.list_tracked_items_by_prefix(root.id, dir_rel)?;
             let unit_tracked_rels: HashSet<String> =
                 unit_baseline.iter().map(|b| b.rel_path.clone()).collect();
             let unit_remote_names: Option<HashMap<String, String>> =
@@ -755,16 +783,25 @@ impl SyncEngine {
             if !scan_out.unreadable_prefixes.is_empty() {
                 log_unreadable_scan_prefixes(&self.store, root.id, &scan_out.unreadable_prefixes);
             }
-            let unit_existing_rejected = self
-                .store
-                .list_rejected_uploads_by_prefix(root.id, dir_rel)?;
-            let unit_case_collisions = self.sync_scan_warnings(
-                root.id,
-                &unit_existing_rejected,
-                &scan_out.case_collisions,
-                &scan_out.invalid_names,
-            )?;
-            drop(unit_existing_rejected);
+            let unit_case_collisions = if root_may_have_rejected
+                || !scan_out.case_collisions.is_empty()
+                || !scan_out.invalid_names.is_empty()
+            {
+                let unit_existing_rejected = if root_may_have_rejected {
+                    self.store
+                        .list_rejected_uploads_by_prefix(root.id, dir_rel)?
+                } else {
+                    Vec::new()
+                };
+                self.sync_scan_warnings(
+                    root.id,
+                    &unit_existing_rejected,
+                    &scan_out.case_collisions,
+                    &scan_out.invalid_names,
+                )?
+            } else {
+                0
+            };
 
             let mut totals = SyncRunTotals {
                 actions_executed: pre_untracked,

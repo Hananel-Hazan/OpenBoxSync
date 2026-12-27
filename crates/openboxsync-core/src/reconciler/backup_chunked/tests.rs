@@ -198,7 +198,8 @@ async fn test_backup_heavy_pipeline_db_flush_failure_never_advances_or_saves_che
         TwoLaneExecutor::new(QueueConfig::default()),
         TransferConfig::default(),
         ReconcilePolicy::default(),
-    );
+    )
+    .with_backup_streaming_window_size(2);
 
     let initial_ckpt = BackupScanCheckpoint {
         completed_units: vec!["alpha".to_string()],
@@ -363,7 +364,8 @@ async fn test_heavy_pipeline_worker_panic_records_fatal_error_without_hanging() 
         TwoLaneExecutor::new(QueueConfig::default()),
         TransferConfig::default(),
         ReconcilePolicy::default(),
-    );
+    )
+    .with_backup_streaming_window_size(2);
 
     let initial_ckpt = BackupScanCheckpoint {
         completed_units: vec!["alpha".to_string()],
@@ -738,7 +740,8 @@ async fn test_backup_heavy_pipeline_background_drop_cancels_cleanly() {
         TwoLaneExecutor::new(QueueConfig::default()),
         TransferConfig::default(),
         ReconcilePolicy::default(),
-    );
+    )
+    .with_backup_streaming_window_size(2);
 
     let base_ignore = IgnoreFilter::default();
     let pass = BackupPassContext {
@@ -1924,4 +1927,653 @@ async fn test_missing_backup_folder_persists_dirty_namemaps_across_wave_error_an
             .is_empty(),
         "pending_namemap_parents must be empty after recovery"
     );
+}
+
+#[tokio::test]
+async fn test_backup_rescan_reuses_compiled_ignore_and_windowed_rejected_filters() {
+    use super::BackupChunkedRunRequest;
+    use crate::auth::{AuthError, AuthProvider};
+    use crate::box_api::{BoxApiClient, BoxApiConfig};
+    use crate::db::{
+        format_utc, NewRejectedUpload, SyncMode, SyncState, TrackedItem, UploadRejectionReason,
+    };
+    use crate::queue::{QueueConfig, TwoLaneExecutor};
+    use async_trait::async_trait;
+    use chrono::Utc;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    struct NoopAuth;
+    #[async_trait]
+    impl AuthProvider for NoopAuth {
+        fn provider_name(&self) -> &'static str {
+            "Noop"
+        }
+        async fn access_token(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+        async fn force_refresh(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Default)]
+    struct MockBoxState {
+        next_id: u64,
+        uploads: Vec<String>,
+        deletes: Vec<String>,
+    }
+
+    struct BackupMockResponder(Arc<Mutex<MockBoxState>>);
+    impl Respond for BackupMockResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let method = req.method.as_str();
+            let path = req.url.path();
+            let mut st = self.0.lock().unwrap();
+            if method == "POST" && path == "/api/2.0/files/content" {
+                let body = String::from_utf8_lossy(&req.body);
+                let name = body
+                    .split("\"name\":\"")
+                    .nth(1)
+                    .and_then(|s| s.split('"').next())
+                    .unwrap_or("unknown")
+                    .to_string();
+                st.next_id += 1;
+                let fid = format!("up-{}", st.next_id);
+                st.uploads.push(name.clone());
+                return ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "total_count": 1,
+                    "entries": [{
+                        "id": fid, "type": "file", "name": name, "size": 9, "etag": "1",
+                        "sha1": "0123456789abcdef0123456789abcdef01234567",
+                        "item_status": "active",
+                        "modified_at": "2026-12-26T00:00:00Z",
+                        "parent": { "id": "fld-flat" }
+                    }]
+                }));
+            }
+            if method == "DELETE" {
+                st.deletes.push(path.to_string());
+                return ResponseTemplate::new(204);
+            }
+            ResponseTemplate::new(404)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root_dir = tmp.path().join("BackupRoot");
+    fs::create_dir_all(root_dir.join("small_top")).unwrap();
+    fs::create_dir_all(root_dir.join("stream_unit/sub_a")).unwrap();
+    fs::create_dir_all(root_dir.join("stream_unit/sub_b")).unwrap();
+    fs::create_dir_all(root_dir.join("flat_dir/nested")).unwrap();
+
+    // Small top-level subtree (oneshot path) with nested `.boxignore` newly ignoring `drop.tmp`.
+    fs::write(root_dir.join("small_top/.boxignore"), "*.tmp\n").unwrap();
+    fs::write(root_dir.join("small_top/keep.txt"), b"keep").unwrap();
+    fs::write(root_dir.join("small_top/drop.tmp"), b"drop").unwrap();
+
+    // Streaming large unit (`window_size = 2`) with two coalesced small sibling subdirs.
+    fs::write(root_dir.join("stream_unit/sub_a/.boxignore"), "*.cache\n").unwrap();
+    fs::write(root_dir.join("stream_unit/sub_a/a.txt"), b"a").unwrap();
+    fs::write(root_dir.join("stream_unit/sub_a/old.cache"), b"c").unwrap();
+    fs::write(root_dir.join("stream_unit/sub_b/b1.txt"), b"b1").unwrap();
+    fs::write(root_dir.join("stream_unit/sub_b/b2.txt"), b"b2").unwrap();
+
+    // Flat directory split across 3 windows (`window_size = 2`):
+    // - `01_rej_same.bin`: unchanged rejected file -> must stay suppressed (NOT retried)
+    // - `02_ok.txt`: already synced
+    // - `03_rej_mod.bin`: locally modified rejected file -> must clear rejection & upload!
+    // - `04_ok.txt`: already synced
+    // - `05_rej_deleted.bin`: absent on disk -> stale rejection must be cleared!
+    // - `06_new.txt`: new local file so window 3 enters slice execution and sweeps stale rejections
+    // - `nested/sub_rej.bin`: rejected file in child subdir -> must NOT be cleared by flat windows!
+    fs::write(root_dir.join("flat_dir/01_rej_same.bin"), b"same-data").unwrap();
+    fs::write(root_dir.join("flat_dir/02_ok.txt"), b"ok2").unwrap();
+    fs::write(root_dir.join("flat_dir/03_rej_mod.bin"), b"new-bytes").unwrap();
+    fs::write(root_dir.join("flat_dir/04_ok.txt"), b"ok4").unwrap();
+    fs::write(root_dir.join("flat_dir/06_new.txt"), b"new6").unwrap();
+    fs::write(root_dir.join("flat_dir/nested/sub_rej.bin"), b"sub").unwrap();
+
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let root = crate::startup::initialize_sync_root(
+        &store,
+        &MountTable::from_mount_points(["/"]),
+        "0",
+        "Backup",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+
+    let now = format_utc(Utc::now());
+    let stat_file = |rel: &str| -> (i64, i64, Option<i64>, Option<i64>) {
+        let p = root_dir.join(rel);
+        let m = fs::metadata(&p).unwrap();
+        let (dev, ino) = crate::reconciler::scanner::extract_dev_ino(&p, &m, true);
+        (
+            m.len() as i64,
+            crate::reconciler::metadata_mtime_ns(&m).unwrap_or(0),
+            dev,
+            ino,
+        )
+    };
+    let mk_dir = |bid: &str, pid: &str, rel: &str| TrackedItem {
+        box_id: bid.to_string(),
+        sync_root_id: root.id,
+        parent_box_id: Some(pid.to_string()),
+        item_type: ItemType::Folder,
+        rel_path: rel.to_string(),
+        name: rel.rsplit('/').next().unwrap().to_string(),
+        size: 0,
+        sha1: None,
+        etag: Some("1".to_string()),
+        remote_modified_at: Some(now.clone()),
+        local_mtime_ns: None,
+        local_dev: None,
+        local_ino: None,
+        sync_state: SyncState::Synced,
+        last_synced_at: Some(now.clone()),
+        updated_at: now.clone(),
+        remote_name: None,
+    };
+    let mk_file = |bid: &str, pid: &str, rel: &str| {
+        let (size, mtime_ns, dev, ino) = stat_file(rel);
+        TrackedItem {
+            box_id: bid.to_string(),
+            sync_root_id: root.id,
+            parent_box_id: Some(pid.to_string()),
+            item_type: ItemType::File,
+            rel_path: rel.to_string(),
+            name: rel.rsplit('/').next().unwrap().to_string(),
+            size,
+            sha1: None,
+            etag: Some("1".to_string()),
+            remote_modified_at: Some(now.clone()),
+            local_mtime_ns: Some(mtime_ns),
+            local_dev: dev,
+            local_ino: ino,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now.clone()),
+            updated_at: now.clone(),
+            remote_name: None,
+        }
+    };
+
+    store
+        .bulk_upsert_tracked_items(&[
+            mk_dir("fld-small", "0", "small_top"),
+            mk_file("f-small-bi", "fld-small", "small_top/.boxignore"),
+            mk_file("f-small-keep", "fld-small", "small_top/keep.txt"),
+            mk_file("f-small-drop", "fld-small", "small_top/drop.tmp"),
+            mk_dir("fld-stream", "0", "stream_unit"),
+            mk_dir("fld-sub-a", "fld-stream", "stream_unit/sub_a"),
+            mk_file("f-sub-a-bi", "fld-sub-a", "stream_unit/sub_a/.boxignore"),
+            mk_file("f-sub-a-ok", "fld-sub-a", "stream_unit/sub_a/a.txt"),
+            mk_file("f-sub-a-ign", "fld-sub-a", "stream_unit/sub_a/old.cache"),
+            mk_dir("fld-sub-b", "fld-stream", "stream_unit/sub_b"),
+            mk_file("f-sub-b-1", "fld-sub-b", "stream_unit/sub_b/b1.txt"),
+            mk_file("f-sub-b-2", "fld-sub-b", "stream_unit/sub_b/b2.txt"),
+            mk_dir("fld-flat", "0", "flat_dir"),
+            mk_dir("fld-flat-nested", "fld-flat", "flat_dir/nested"),
+            mk_file("f-flat-2", "fld-flat", "flat_dir/02_ok.txt"),
+            mk_file("f-flat-4", "fld-flat", "flat_dir/04_ok.txt"),
+        ])
+        .unwrap();
+
+    // Seed rejected uploads for each test scenario.
+    let (s1, m1, _, _) = stat_file("flat_dir/01_rej_same.bin");
+    let (s_sub, m_sub, _, _) = stat_file("flat_dir/nested/sub_rej.bin");
+    for (rel, size, mtime) in [
+        ("flat_dir/01_rej_same.bin", s1 as u64, m1),
+        ("flat_dir/03_rej_mod.bin", 1, 1), // mismatched size/mtime -> must retry & clear
+        ("flat_dir/05_rej_deleted.bin", 10, 10), // missing locally -> must clear
+        ("flat_dir/nested/sub_rej.bin", s_sub as u64, m_sub),
+        ("stream_unit/sub_a/stale.cache", 5, 5), // ignored by sub_a/.boxignore -> must sweep
+    ] {
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root.id,
+                rel_path: rel.to_string(),
+                item_type: ItemType::File,
+                size,
+                mtime_ns: mtime,
+                reason: UploadRejectionReason::Forbidden,
+                message: "403".to_string(),
+            })
+            .unwrap();
+    }
+
+    let server = MockServer::start().await;
+    let mock_state = Arc::new(Mutex::new(MockBoxState::default()));
+    Mock::given(any())
+        .respond_with(BackupMockResponder(Arc::clone(&mock_state)))
+        .mount(&server)
+        .await;
+
+    let client = BoxApiClient::new(
+        Arc::new(NoopAuth),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 0,
+            ..BoxApiConfig::default()
+        },
+    )
+    .unwrap();
+    let engine = SyncEngine::new(
+        client,
+        Arc::clone(&store),
+        TwoLaneExecutor::new(QueueConfig::default()),
+        TransferConfig::default(),
+        ReconcilePolicy::default(),
+    )
+    .with_backup_streaming_window_size(2);
+
+    let base_ignore = store.load_root_ignore_filter(root.id, &root_dir).unwrap();
+    let report = engine
+        .reconcile_backup_upload_only_chunked_with_hooks(BackupChunkedRunRequest {
+            root: &root,
+            root_dir: &root_dir,
+            trust_inodes: true,
+            pre_untracked_actions: 0,
+            base_ignore: &base_ignore,
+            existing_ckpt: None,
+            yield_probe: None,
+            cancel: None,
+            progress: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        report,
+        SyncRunReport::Completed { uploads: 2, .. }
+    ));
+
+    // Newly ignored items were untracked locally with ZERO remote Box deletes.
+    assert!(store
+        .get_tracked_item_by_rel_path(root.id, "small_top/drop.tmp")
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_tracked_item_by_rel_path(root.id, "stream_unit/sub_a/old.cache")
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_tracked_item_by_rel_path(root.id, "small_top/keep.txt")
+        .unwrap()
+        .is_some());
+    assert!(store
+        .get_tracked_item_by_rel_path(root.id, "stream_unit/sub_a/a.txt")
+        .unwrap()
+        .is_some());
+    assert!(store
+        .get_rejected_upload(root.id, "stream_unit/sub_a/stale.cache")
+        .unwrap()
+        .is_none());
+
+    // Flat-dir windowed rejected checks:
+    // - `01_rej_same.bin` stayed rejected & was NOT uploaded.
+    // - `03_rej_mod.bin` cleared rejection & uploaded cleanly.
+    // - `05_rej_deleted.bin` cleared stale rejection.
+    // - `nested/sub_rej.bin` remained intact (unchanged inside its own subdir).
+    assert!(store
+        .get_rejected_upload(root.id, "flat_dir/01_rej_same.bin")
+        .unwrap()
+        .is_some());
+    assert!(store
+        .get_rejected_upload(root.id, "flat_dir/03_rej_mod.bin")
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_rejected_upload(root.id, "flat_dir/05_rej_deleted.bin")
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_rejected_upload(root.id, "flat_dir/nested/sub_rej.bin")
+        .unwrap()
+        .is_some());
+
+    let st = mock_state.lock().unwrap();
+    assert_eq!(
+        st.uploads,
+        vec!["03_rej_mod.bin".to_string(), "06_new.txt".to_string()]
+    );
+    assert!(
+        st.deletes.is_empty(),
+        "expected zero remote deletes, got {:?}",
+        st.deletes
+    );
+}
+
+#[tokio::test]
+async fn test_missing_folder_and_executor_batch_split_backup_deletes() {
+    use crate::auth::{AuthError, AuthProvider};
+    use crate::box_api::{BoxApiClient, BoxApiConfig};
+    use crate::db::{
+        format_utc, SplitBackupState, SyncMode, SyncState, TrackedItem, UpsertSplitBackup,
+    };
+    use crate::queue::{QueueConfig, TwoLaneExecutor};
+    use crate::reconciler::executor::{ExecutePlanRequest, FolderMapScope};
+    use async_trait::async_trait;
+    use chrono::Utc;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    struct NoopAuth;
+    #[async_trait]
+    impl AuthProvider for NoopAuth {
+        fn provider_name(&self) -> &'static str {
+            "Noop"
+        }
+        async fn access_token(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+        async fn force_refresh(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    struct SplitDeleteMock {
+        folders: HashSet<String>,
+        files: HashSet<String>,
+        op_log: Vec<String>,
+    }
+
+    struct SplitDeleteResponder(Arc<Mutex<SplitDeleteMock>>);
+    impl Respond for SplitDeleteResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let method = req.method.as_str();
+            let path = req.url.path();
+            let mut st = self.0.lock().unwrap();
+            if method == "GET" && path.starts_with("/2.0/folders/") {
+                let fid = path.trim_start_matches("/2.0/folders/");
+                if st.folders.contains(fid) {
+                    return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "id": fid, "type": "folder", "name": fid, "etag": "1",
+                        "item_status": "active", "parent": { "id": "0" }
+                    }));
+                }
+                return ResponseTemplate::new(404);
+            }
+            if method == "DELETE" && path.starts_with("/2.0/folders/") {
+                let fid = path.trim_start_matches("/2.0/folders/").to_string();
+                let recursive = req
+                    .url
+                    .query_pairs()
+                    .any(|(k, v)| k == "recursive" && v == "true");
+                st.op_log
+                    .push(format!("DELETE_FOLDER:{fid}:recursive={recursive}"));
+                st.folders.remove(&fid);
+                return ResponseTemplate::new(204);
+            }
+            if method == "DELETE" && path.starts_with("/2.0/files/") {
+                let fid = path.trim_start_matches("/2.0/files/").to_string();
+                st.op_log.push(format!("DELETE_FILE:{fid}"));
+                st.files.remove(&fid);
+                return ResponseTemplate::new(204);
+            }
+            ResponseTemplate::new(404)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root_dir = tmp.path().join("BackupRoot");
+    fs::create_dir_all(&root_dir).unwrap();
+    let store = Arc::new(StateStore::open_in_memory().unwrap());
+    let root = crate::startup::initialize_sync_root(
+        &store,
+        &MountTable::from_mount_points(["/"]),
+        "0",
+        "Backup",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+    store
+        .set_root_backup_delete_policy(root.id, BackupDeletePolicy::MirrorUnlimited)
+        .unwrap();
+
+    let now = format_utc(Utc::now());
+    let mk = |bid: &str, pid: &str, ty: ItemType, rel: &str| TrackedItem {
+        box_id: bid.to_string(),
+        sync_root_id: root.id,
+        parent_box_id: Some(pid.to_string()),
+        item_type: ty,
+        rel_path: rel.to_string(),
+        name: rel.rsplit('/').next().unwrap().to_string(),
+        size: if ty == ItemType::File { 100 } else { 0 },
+        sha1: None,
+        etag: Some("1".to_string()),
+        remote_modified_at: Some(now.clone()),
+        local_mtime_ns: Some(100),
+        local_dev: None,
+        local_ino: None,
+        sync_state: SyncState::Synced,
+        last_synced_at: Some(now.clone()),
+        updated_at: now.clone(),
+        remote_name: None,
+    };
+
+    // Case 1 (`missing_folder_delete.rs`): folder `gone_a` has 3 normal files + 1 split backup
+    // (>= LEAF_RECURSIVE_MIN_FILES) so batch split check must block leaf recursive delete and
+    // delete the split backup folder with `recursive=true` while deleting `gone_a` non-recursively.
+    // Case 2 (`delete_ops.rs` executor): folder `gone_b` has 2 normal files + 1 split backup.
+    store
+        .bulk_upsert_tracked_items(&[
+            mk("fld-a", "0", ItemType::Folder, "gone_a"),
+            mk("f-a1", "fld-a", ItemType::File, "gone_a/1.txt"),
+            mk("f-a2", "fld-a", ItemType::File, "gone_a/2.txt"),
+            mk("f-a3", "fld-a", ItemType::File, "gone_a/3.txt"),
+            mk("split-a", "fld-a", ItemType::File, "gone_a/huge.tar"),
+            mk("fld-b", "0", ItemType::Folder, "gone_b"),
+            mk("f-b1", "fld-b", ItemType::File, "gone_b/1.txt"),
+            mk("f-b2", "fld-b", ItemType::File, "gone_b/2.txt"),
+            mk("split-b", "fld-b", ItemType::File, "gone_b/huge2.tar"),
+        ])
+        .unwrap();
+    for (rel, pid, sbid, sname) in [
+        (
+            "gone_a/huge.tar",
+            "fld-a",
+            "split-a",
+            "huge.tar.openboxsync-split",
+        ),
+        (
+            "gone_b/huge2.tar",
+            "fld-b",
+            "split-b",
+            "huge2.tar.openboxsync-split",
+        ),
+    ] {
+        store
+            .upsert_split_backup(&UpsertSplitBackup {
+                sync_root_id: root.id,
+                rel_path: rel.to_string(),
+                parent_box_id: pid.to_string(),
+                split_folder_box_id: sbid.to_string(),
+                split_folder_name: sname.to_string(),
+                manifest_box_id: None,
+                readme_box_id: None,
+                total_size: 1000,
+                part_size: 500,
+                whole_file_sha256: None,
+                whole_file_sha1: None,
+                local_mtime_ns: Some(100),
+                local_dev: None,
+                local_ino: None,
+                state: SplitBackupState::Committed,
+                parts: Vec::new(),
+            })
+            .unwrap();
+    }
+
+    let server = MockServer::start().await;
+    let mock_state = Arc::new(Mutex::new(SplitDeleteMock {
+        folders: HashSet::from([
+            "fld-a".to_string(),
+            "split-a".to_string(),
+            "fld-b".to_string(),
+            "split-b".to_string(),
+        ]),
+        files: HashSet::from([
+            "f-a1".to_string(),
+            "f-a2".to_string(),
+            "f-a3".to_string(),
+            "f-b1".to_string(),
+            "f-b2".to_string(),
+        ]),
+        op_log: Vec::new(),
+    }));
+    Mock::given(any())
+        .respond_with(SplitDeleteResponder(Arc::clone(&mock_state)))
+        .mount(&server)
+        .await;
+
+    let client = BoxApiClient::new(
+        Arc::new(NoopAuth),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 0,
+            ..BoxApiConfig::default()
+        },
+    )
+    .unwrap();
+    let engine = SyncEngine::new(
+        client,
+        Arc::clone(&store),
+        TwoLaneExecutor::new(QueueConfig::default()),
+        TransferConfig::default(),
+        ReconcilePolicy::default(),
+    )
+    .with_backup_streaming_window_size(2);
+
+    let base_ignore = store.load_root_ignore_filter(root.id, &root_dir).unwrap();
+    let mut budget = StreamingDeleteBudget::new(usize::MAX);
+    let pass = BackupPassContext {
+        root: &root,
+        root_dir: &root_dir,
+        trust_inodes: true,
+        base_ignore: &base_ignore,
+        missing_disks: &[],
+        mapped_rel_names: None,
+        yield_probe: None,
+        cancel: None,
+        progress: None,
+    };
+
+    // 1. Run `reconcile_missing_backup_folder` on `gone_a`.
+    let rep_a = engine
+        .reconcile_missing_backup_folder(pass, "gone_a", &mut budget)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_a,
+        SyncRunReport::Completed {
+            remote_deletes: 5,
+            ..
+        }
+    ));
+
+    // 2. Run `execute_plan_with_request` (`delete_ops.rs`) on `gone_b`.
+    let actions_b = vec![
+        SyncAction::DeleteRemote {
+            box_id: "f-b1".to_string(),
+            rel_path: "gone_b/1.txt".to_string(),
+            item_type: ItemType::File,
+            etag: Some("1".to_string()),
+        },
+        SyncAction::DeleteRemote {
+            box_id: "f-b2".to_string(),
+            rel_path: "gone_b/2.txt".to_string(),
+            item_type: ItemType::File,
+            etag: Some("1".to_string()),
+        },
+        SyncAction::DeleteRemote {
+            box_id: "split-b".to_string(),
+            rel_path: "gone_b/huge2.tar".to_string(),
+            item_type: ItemType::File,
+            etag: Some("1".to_string()),
+        },
+        SyncAction::DeleteRemote {
+            box_id: "fld-b".to_string(),
+            rel_path: "gone_b".to_string(),
+            item_type: ItemType::Folder,
+            etag: Some("1".to_string()),
+        },
+    ];
+    let rep_b = engine
+        .execute_plan_with_request(ExecutePlanRequest {
+            root: &root,
+            root_dir: &root_dir,
+            trust_inodes: true,
+            case_collisions_skipped: 0,
+            actions: actions_b,
+            folder_map_scope: FolderMapScope::PrefixAndAncestors("gone_b"),
+            deferred_heavy_sink: None,
+            yield_probe: None,
+            cancel: None,
+            progress: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_b,
+        SyncRunReport::Completed {
+            remote_deletes: 4,
+            ..
+        }
+    ));
+
+    let st = mock_state.lock().unwrap();
+    assert!(
+        st.op_log
+            .contains(&"DELETE_FOLDER:split-a:recursive=true".to_string()),
+        "op_log={:?}",
+        st.op_log
+    );
+    assert!(
+        st.op_log
+            .contains(&"DELETE_FOLDER:fld-a:recursive=false".to_string()),
+        "op_log={:?}",
+        st.op_log
+    );
+    assert!(
+        !st.op_log
+            .contains(&"DELETE_FOLDER:fld-a:recursive=true".to_string()),
+        "op_log={:?}",
+        st.op_log
+    );
+    assert!(
+        st.op_log
+            .contains(&"DELETE_FOLDER:split-b:recursive=true".to_string()),
+        "op_log={:?}",
+        st.op_log
+    );
+    assert!(
+        st.op_log
+            .contains(&"DELETE_FOLDER:fld-b:recursive=false".to_string()),
+        "op_log={:?}",
+        st.op_log
+    );
+    assert!(
+        !st.op_log
+            .contains(&"DELETE_FOLDER:fld-b:recursive=true".to_string()),
+        "op_log={:?}",
+        st.op_log
+    );
+    assert!(st.folders.is_empty());
+    assert!(st.files.is_empty());
 }

@@ -435,7 +435,6 @@ impl OnlineOnlyFs {
                     .write_at_async(offset, data.to_vec())
                     .await
                     .map_err(hydration_err_to_errno)?;
-                let _ = self.meta.lock().await.get_mut(ino);
                 Ok(FuseWriteOut {
                     size: written as u32,
                     padding: 0,
@@ -478,7 +477,6 @@ impl OnlineOnlyFs {
                     .write_at_async(offset, data.to_vec())
                     .await
                     .map_err(hydration_err_to_errno)?;
-                let _ = self.meta.lock().await.get_mut(ino);
                 Ok(FuseWriteOut {
                     size: written as u32,
                     padding: 0,
@@ -1986,5 +1984,82 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(dirty_row.local_mtime_ns > 0);
+    }
+
+    #[tokio::test]
+    async fn test_op_write_hot_path_does_not_lock_metadata_table() {
+        let (server, _on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (folder, _running) = unmounted_folder(parts);
+
+        // 1. Open a WritableStaging handle on a brand-new file.
+        let created = folder
+            .op_create(
+                FUSE_ROOT_ID,
+                "fast_write.txt",
+                (libc::O_CREAT | libc::O_RDWR) as u32,
+            )
+            .await
+            .unwrap();
+        let writable_ino = created.entry.nodeid;
+        let writable_fh = created.open.fh;
+
+        // 2. Seed a remote file, open it O_RDWR (LazyReadWriteCloud), and promote it with 1 byte.
+        save_new(&folder, "lazy_write.txt", b"seed").await;
+        assert!(folder.flush_and_sync_inode_metadata("lazy_write.txt").await);
+        let lazy_ino = folder
+            .op_lookup(FUSE_ROOT_ID, "lazy_write.txt")
+            .await
+            .unwrap()
+            .nodeid;
+        let lazy_fh = folder
+            .op_open(lazy_ino, libc::O_RDWR as u32, 0)
+            .await
+            .unwrap()
+            .fh;
+        folder.op_write(lazy_fh, 0, b"X").await.unwrap();
+
+        // 3. Hold `folder.meta` across both hot-path `op_write` calls: neither may contend on it!
+        {
+            let _meta_guard = folder.meta.lock().await;
+            let w1 = tokio::time::timeout(
+                Duration::from_millis(500),
+                folder.op_write(writable_fh, 0, b"zero-meta-lock"),
+            )
+            .await
+            .expect("WritableStaging op_write must not contend on self.meta")
+            .unwrap();
+            assert_eq!(w1.size, 14);
+
+            let w2 = tokio::time::timeout(
+                Duration::from_millis(500),
+                folder.op_write(lazy_fh, 1, b"-promoted-fast"),
+            )
+            .await
+            .expect("promoted LazyReadWriteCloud op_write must not contend on self.meta")
+            .unwrap();
+            assert_eq!(w2.size, 14);
+        }
+
+        // Verify live attributes and written bytes are intact.
+        let attr1 = folder.op_getattr(writable_ino).await.unwrap();
+        assert_eq!(attr1.attr.size, 14);
+        let attr2 = folder.op_getattr(lazy_ino).await.unwrap();
+        assert_eq!(attr2.attr.size, 15);
+
+        let (_tx, rx1) = tokio::sync::watch::channel(false);
+        assert_eq!(
+            folder.op_read(writable_fh, 0, 64, 0, rx1).await.unwrap(),
+            b"zero-meta-lock"
+        );
+        let (_tx2, rx2) = tokio::sync::watch::channel(false);
+        assert_eq!(
+            folder.op_read(lazy_fh, 0, 64, 0, rx2).await.unwrap(),
+            b"X-promoted-fast"
+        );
+
+        folder.op_release(writable_fh).await.unwrap();
+        folder.op_release(lazy_fh).await.unwrap();
     }
 }

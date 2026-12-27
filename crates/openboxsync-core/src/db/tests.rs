@@ -3116,3 +3116,343 @@ fn test_prove_writable_writes_zero_wal_frames_and_catches_trigger_error() {
         "prove_writable must surface write errors from SQLite"
     );
 }
+
+#[test]
+fn test_backup_rescan_db_helpers_capped_range_and_compiled_untrack_parity() {
+    let tmp = TempDir::new().unwrap();
+    let root_dir = tmp.path().join("BackupRoot");
+    fs::create_dir_all(root_dir.join("Dept/sub")).unwrap();
+    fs::create_dir_all(root_dir.join("Dept/my_env")).unwrap();
+    fs::write(root_dir.join("Dept/my_env/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    fs::write(root_dir.join("Dept/.boxignore"), "*.tmp\n!keep.tmp\n").unwrap();
+
+    let store = StateStore::open_in_memory().unwrap();
+    let root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "root-0".to_string(),
+            name: "Backup".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            local_path: root_dir.display().to_string(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-rescan-db".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+    let now = format_utc(Utc::now());
+    let mk = |box_id: &str, parent: Option<&str>, ty: ItemType, rel: &str| TrackedItem {
+        box_id: box_id.to_string(),
+        sync_root_id: root.id,
+        parent_box_id: parent.map(str::to_string),
+        item_type: ty,
+        rel_path: rel.to_string(),
+        name: rel.rsplit('/').next().unwrap_or(rel).to_string(),
+        size: if ty == ItemType::File { 128 } else { 0 },
+        sha1: None,
+        etag: Some("1".to_string()),
+        remote_modified_at: Some(now.clone()),
+        local_mtime_ns: Some(100),
+        local_dev: None,
+        local_ino: None,
+        sync_state: SyncState::Synced,
+        last_synced_at: Some(now.clone()),
+        updated_at: now.clone(),
+        remote_name: None,
+    };
+
+    store
+        .bulk_upsert_tracked_items(&[
+            mk("f-root-a", Some("root-0"), ItemType::File, "a.txt"),
+            mk("f-root-b", None, ItemType::File, "b.txt"),
+            mk("f-root-c", Some("root-0"), ItemType::File, "c.txt"),
+            mk("d-dept", Some("root-0"), ItemType::Folder, "Dept"),
+            mk("d-uni", Some("root-0"), ItemType::Folder, "תיקייה"),
+            mk("d-uni-sub", Some("d-uni"), ItemType::Folder, "תיקייה/בן"),
+            mk(
+                "d-uni-deep",
+                Some("d-uni-sub"),
+                ItemType::Folder,
+                "תיקייה/בן/עמוק",
+            ),
+            mk("d-dept-sub", Some("d-dept"), ItemType::Folder, "Dept/sub"),
+            mk(
+                "d-dept-deep",
+                Some("d-dept-sub"),
+                ItemType::Folder,
+                "Dept/sub/deep",
+            ),
+            mk(
+                "d-dept-env",
+                Some("d-dept"),
+                ItemType::Folder,
+                "Dept/my_env",
+            ),
+            mk("f-dept-1", Some("d-dept"), ItemType::File, "Dept/a.txt"),
+            mk("f-dept-2", None, ItemType::File, "Dept/b.tmp"),
+            mk("f-dept-3", Some("d-dept"), ItemType::File, "Dept/keep.tmp"),
+            mk("f-dept-4", Some("d-dept"), ItemType::File, "Dept/z.txt"),
+            mk(
+                "f-dept-sub",
+                Some("d-dept-sub"),
+                ItemType::File,
+                "Dept/sub/nested.txt",
+            ),
+            mk(
+                "f-dept-env-cfg",
+                Some("d-dept-env"),
+                ItemType::File,
+                "Dept/my_env/pyvenv.cfg",
+            ),
+            mk(
+                "f-dept-env-bin",
+                Some("d-dept-env"),
+                ItemType::File,
+                "Dept/my_env/python",
+            ),
+        ])
+        .unwrap();
+
+    // 1. `list_tracked_items_by_prefix_capped` returns exact `Some` / `None` around cap.
+    let all_dept = store.list_tracked_items_by_prefix(root.id, "Dept").unwrap();
+    assert_eq!(all_dept.len(), 11);
+    assert!(store
+        .list_tracked_items_by_prefix_capped(root.id, "Dept", 0)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .list_tracked_items_by_prefix_capped(root.id, "Dept", 10)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store
+            .list_tracked_items_by_prefix_capped(root.id, "Dept", 11)
+            .unwrap()
+            .unwrap(),
+        all_dept
+    );
+
+    // 2. Direct subfolders SQL filtering matches `by_parent` across root, nested, and Unicode.
+    assert_eq!(
+        store
+            .list_direct_tracked_subfolders(root.id, "")
+            .unwrap()
+            .into_iter()
+            .map(|i| i.rel_path)
+            .collect::<Vec<_>>(),
+        vec!["Dept".to_string(), "תיקייה".to_string()]
+    );
+    assert_eq!(
+        store
+            .list_direct_tracked_subfolders_by_parent(root.id, "root-0", "")
+            .unwrap(),
+        store.list_direct_tracked_subfolders(root.id, "").unwrap()
+    );
+    assert_eq!(
+        store
+            .list_direct_tracked_subfolders(root.id, "תיקייה")
+            .unwrap()
+            .into_iter()
+            .map(|i| i.rel_path)
+            .collect::<Vec<_>>(),
+        vec!["תיקייה/בן".to_string()]
+    );
+    assert_eq!(
+        store
+            .list_direct_tracked_subfolders_by_parent(root.id, "d-uni", "תיקייה")
+            .unwrap(),
+        store
+            .list_direct_tracked_subfolders(root.id, "תיקייה")
+            .unwrap()
+    );
+
+    // 3. Cached `list_direct_tracked_files_in_name_range` merges modern + legacy null-parent files,
+    //    excludes folders and nested files, and respects all 4 range-bound combinations + limit.
+    let names = |rows: Vec<TrackedItem>| rows.into_iter().map(|i| i.name).collect::<Vec<_>>();
+    assert_eq!(
+        names(
+            store
+                .list_direct_tracked_files_in_name_range(root.id, "root-0", "", None, None, None)
+                .unwrap()
+        ),
+        vec!["a.txt", "b.txt", "c.txt"]
+    );
+    assert_eq!(
+        names(
+            store
+                .list_direct_tracked_files_in_name_range(
+                    root.id,
+                    "root-0",
+                    "",
+                    Some("a.txt"),
+                    Some("b.txt"),
+                    None,
+                )
+                .unwrap()
+        ),
+        vec!["b.txt"]
+    );
+    assert_eq!(
+        names(
+            store
+                .list_direct_tracked_files_in_name_range(
+                    root.id,
+                    "d-dept",
+                    "Dept",
+                    Some("a.txt"),
+                    Some("keep.tmp"),
+                    None,
+                )
+                .unwrap()
+        ),
+        vec!["b.tmp", "keep.tmp"]
+    );
+    assert_eq!(
+        names(
+            store
+                .list_direct_tracked_files_in_name_range(
+                    root.id,
+                    "d-dept",
+                    "Dept",
+                    None,
+                    Some("keep.tmp"),
+                    Some(2),
+                )
+                .unwrap()
+        ),
+        vec!["a.txt", "b.tmp"]
+    );
+    assert_eq!(
+        names(
+            store
+                .list_direct_tracked_files_in_name_range(
+                    root.id,
+                    "d-dept",
+                    "Dept",
+                    Some("b.tmp"),
+                    None,
+                    None,
+                )
+                .unwrap()
+        ),
+        vec!["keep.tmp", "z.txt"]
+    );
+
+    // 4. `list_direct_rejected_files_in_name_range` matches exact window boundaries & ignores
+    //    folders and subfolder rejections.
+    let add_rej = |rel: &str, ty: ItemType| {
+        store
+            .upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root.id,
+                rel_path: rel.to_string(),
+                item_type: ty,
+                size: 10,
+                mtime_ns: 1,
+                reason: UploadRejectionReason::Forbidden,
+                message: "403".to_string(),
+            })
+            .unwrap();
+    };
+    add_rej("root_a.bin", ItemType::File);
+    add_rej("root_b.bin", ItemType::File);
+    add_rej("root_dir", ItemType::Folder);
+    add_rej("Dept/a.bin", ItemType::File);
+    add_rej("Dept/b.tmp", ItemType::File);
+    add_rej("Dept/m.bin", ItemType::File);
+    add_rej("Dept/z.bin", ItemType::File);
+    add_rej("Dept/dir_rej", ItemType::Folder);
+    add_rej("Dept/sub/c.bin", ItemType::File);
+    add_rej("תיקייה/א.bin", ItemType::File);
+    add_rej("תיקייה/בן/ב.bin", ItemType::File);
+
+    let rej_rels =
+        |rows: Vec<RejectedUpload>| rows.into_iter().map(|r| r.rel_path).collect::<Vec<_>>();
+    assert_eq!(
+        rej_rels(
+            store
+                .list_direct_rejected_files_in_name_range(root.id, "", Some("root_a.bin"), None)
+                .unwrap()
+        ),
+        vec!["root_b.bin"]
+    );
+    assert_eq!(
+        rej_rels(
+            store
+                .list_direct_rejected_files_in_name_range(
+                    root.id,
+                    "Dept",
+                    Some("a.bin"),
+                    Some("m.bin"),
+                )
+                .unwrap()
+        ),
+        vec!["Dept/b.tmp", "Dept/m.bin"]
+    );
+    assert_eq!(
+        rej_rels(
+            store
+                .list_direct_rejected_files_in_name_range(root.id, "Dept", None, Some("b.tmp"))
+                .unwrap()
+        ),
+        vec!["Dept/a.bin", "Dept/b.tmp"]
+    );
+    assert_eq!(
+        rej_rels(
+            store
+                .list_direct_rejected_files_in_name_range(root.id, "תיקייה", None, None)
+                .unwrap()
+        ),
+        vec!["תיקייה/א.bin"]
+    );
+
+    // 5. `untrack_ignored_in_loaded_baseline` reuses compiled `IgnoreFilter`, respects nested
+    //    `.boxignore` + `!negation` + detected `pyvenv.cfg` envs, sweeps stale rejections, and
+    //    returns the exact remaining baseline.
+    store
+        .set_ignore_preset_enabled(IgnorePresetId::EnvAndSystemCaches, true)
+        .unwrap();
+    let compiled_parent = store.load_root_ignore_filter(root.id, &root_dir).unwrap();
+    let (kept, rep) = store
+        .untrack_ignored_in_loaded_baseline(
+            root.id,
+            &root_dir,
+            "Dept",
+            &compiled_parent,
+            all_dept,
+            true,
+        )
+        .unwrap();
+    assert_eq!(rep.untracked_files, 3); // Dept/b.tmp + Dept/my_env/pyvenv.cfg + Dept/my_env/python
+    assert_eq!(rep.untracked_folders, 1); // Dept/my_env
+    assert_eq!(
+        kept,
+        store.list_tracked_items_by_prefix(root.id, "Dept").unwrap()
+    );
+    assert!(kept.iter().any(|i| i.rel_path == "Dept/keep.tmp"));
+    assert!(!kept.iter().any(|i| i.rel_path == "Dept/b.tmp"));
+    assert!(!kept.iter().any(|i| i.rel_path.starts_with("Dept/my_env")));
+    // Stale rejected `Dept/b.tmp` was swept; non-ignored `Dept/a.bin` remains.
+    assert!(store
+        .get_rejected_upload(root.id, "Dept/b.tmp")
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_rejected_upload(root.id, "Dept/a.bin")
+        .unwrap()
+        .is_some());
+
+    // Running a second time is a zero-write no-op returning identical baseline.
+    let (kept2, rep2) = store
+        .untrack_ignored_in_loaded_baseline(
+            root.id,
+            &root_dir,
+            "Dept",
+            &compiled_parent,
+            kept.clone(),
+            true,
+        )
+        .unwrap();
+    assert_eq!(rep2.untracked_files, 0);
+    assert_eq!(rep2.untracked_folders, 0);
+    assert_eq!(kept2, kept);
+}

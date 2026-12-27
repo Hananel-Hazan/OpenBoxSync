@@ -20,7 +20,6 @@ use futures_util::StreamExt;
 use reqwest::StatusCode;
 use ring::digest::{self as ring_digest, Context as RingDigestContext};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as Sha2Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read as StdRead, Write as StdWrite};
@@ -341,7 +340,9 @@ pub fn split_folder_name_for(effective_box_name: &str) -> String {
     if effective_box_name.chars().count() + suffix_chars <= BOX_MAX_FILENAME_CHARS {
         return format!("{effective_box_name}{SPLIT_BACKUP_FOLDER_SUFFIX}");
     }
-    let hash_hex = hex::encode(Sha256::digest(effective_box_name.as_bytes()));
+    let hash_hex = hex::encode(
+        ring_digest::digest(&ring_digest::SHA256, effective_box_name.as_bytes()).as_ref(),
+    );
     let short_tag = &hash_hex[..8];
     // Reserve `1` ('-') + `8` (hex) + `suffix_chars` (18) = 27 chars.
     let keep_chars = BOX_MAX_FILENAME_CHARS.saturating_sub(suffix_chars + 9);

@@ -31,9 +31,9 @@ use openboxsync_core::split_backup::{
 };
 use openboxsync_core::startup::{initialize_sync_root, MountTable};
 use openboxsync_core::transfers::TransferConfig;
+use ring::digest as ring_digest;
 use serde_json::{json, Value};
 use sha1::{Digest as _, Sha1};
-use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -86,9 +86,7 @@ fn sha1_hex(bytes: &[u8]) -> String {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
+    hex::encode(ring_digest::digest(&ring_digest::SHA256, bytes).as_ref())
 }
 
 fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {

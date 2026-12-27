@@ -5,7 +5,8 @@ use crate::transfers::{TransferConfig, TransferError};
 use bytes::Bytes;
 use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -221,7 +222,7 @@ pub fn is_thumbnailer_or_indexer_comm(caller_comm: &str) -> bool {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct BlockKey {
     pub(super) box_file_id: String,
     pub(super) etag_tag: String,
@@ -262,6 +263,13 @@ pub(super) type InFlightBlockTx = Arc<watch::Sender<Option<Result<Bytes, ()>>>>;
 #[derive(Debug, Default)]
 pub(super) struct BlockPoolState {
     pub(super) blocks: HashMap<BlockKey, CachedBlockEntry>,
+    /// Secondary index mapping `box_file_id` -> resident `BlockKey`s so per-file invalidation
+    /// inspects only that file's blocks instead of scanning every block in the pool.
+    pub(super) by_file: HashMap<String, HashSet<BlockKey>>,
+    /// Lazy min-heap of `(lru_seq, BlockKey)` for `O(log N)` LRU victim selection without linear
+    /// pool scans. Touched entries with a bumped `lru_seq` are re-queued lazily when popped;
+    /// already-removed entries are discarded on pop and periodically compacted.
+    pub(super) lru_heap: BinaryHeap<Reverse<(u64, BlockKey)>>,
     pub(super) file_clean_bytes: HashMap<String, u64>,
     /// Maps `(box_file_id, stale_spec_etag_tag)` -> `observed_etag_tag` when block 0 was served
     /// under a newer same-size remote ETag, so remaining 128 KiB FUSE slices of block 0 hit the
@@ -280,7 +288,13 @@ impl BlockPoolState {
         entry: CachedBlockEntry,
     ) -> Option<CachedBlockEntry> {
         let added = entry.size_bytes;
+        let lru_seq = entry.lru_seq;
         let file_id = key.box_file_id.clone();
+        self.lru_heap.push(Reverse((lru_seq, key.clone())));
+        self.by_file
+            .entry(file_id.clone())
+            .or_default()
+            .insert(key.clone());
         let prev = self.blocks.insert(key, entry);
         if let Some(ref old) = prev {
             self.clean_bytes = self.clean_bytes.saturating_sub(old.size_bytes);
@@ -296,6 +310,14 @@ impl BlockPoolState {
     pub(super) fn remove_block(&mut self, key: &BlockKey) -> Option<CachedBlockEntry> {
         let removed = self.blocks.remove(key)?;
         self.clean_bytes = self.clean_bytes.saturating_sub(removed.size_bytes);
+        let mut drop_file_set = false;
+        if let Some(keys) = self.by_file.get_mut(&key.box_file_id) {
+            keys.remove(key);
+            drop_file_set = keys.is_empty();
+        }
+        if drop_file_set {
+            self.by_file.remove(&key.box_file_id);
+        }
         let mut drop_entry = false;
         if let Some(cur) = self.file_clean_bytes.get_mut(&key.box_file_id) {
             *cur = cur.saturating_sub(removed.size_bytes);
@@ -305,10 +327,49 @@ impl BlockPoolState {
         }
         if drop_entry {
             self.file_clean_bytes.remove(&key.box_file_id);
-            self.observed_etags
-                .retain(|(fid, _), _| fid != &key.box_file_id);
+            if !self.observed_etags.is_empty() {
+                self.observed_etags
+                    .retain(|(fid, _), _| fid != &key.box_file_id);
+            }
+        }
+        if self.lru_heap.len() > self.blocks.len().saturating_mul(4).max(256) {
+            self.compact_lru_heap();
         }
         Some(removed)
+    }
+
+    pub(super) fn compact_lru_heap(&mut self) {
+        self.lru_heap = self
+            .blocks
+            .iter()
+            .map(|(k, e)| Reverse((e.lru_seq, k.clone())))
+            .collect();
+    }
+
+    /// Pops and removes the globally least-recently-used idle (`active_readers == 0`) block in
+    /// amortized `O(log N)` time, deferring active-reader entries into `skipped_active` so callers
+    /// performing multi-block evictions re-push them only once at the end of the loop.
+    pub(super) fn pop_lru_evictable_victim(
+        &mut self,
+        skipped_active: &mut Vec<Reverse<(u64, BlockKey)>>,
+    ) -> Option<(BlockKey, CachedBlockEntry)> {
+        while let Some(Reverse((heap_seq, key))) = self.lru_heap.pop() {
+            let Some(entry) = self.blocks.get(&key) else {
+                continue;
+            };
+            if entry.lru_seq != heap_seq {
+                self.lru_heap.push(Reverse((entry.lru_seq, key)));
+                continue;
+            }
+            if entry.active_readers > 0 {
+                skipped_active.push(Reverse((heap_seq, key)));
+                continue;
+            }
+            if let Some(removed) = self.remove_block(&key) {
+                return Some((key, removed));
+            }
+        }
+        None
     }
 
     pub(super) fn resolve_block0_hit_key(&self, key: &BlockKey) -> Option<BlockKey> {

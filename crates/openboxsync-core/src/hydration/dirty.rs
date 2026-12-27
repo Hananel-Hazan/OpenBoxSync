@@ -1248,14 +1248,13 @@ impl HydrationCacheManager {
             self.clear_dirty_seq_if_idle(sync_root_id, &norm_rel);
             (dirty, unlink_path)
         };
-        let store = Arc::clone(&self.store);
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some(p) = unlink_path {
+        if let Some(p) = unlink_path {
+            let _ = tokio::task::spawn_blocking(move || {
                 let _ = fs::remove_file(p);
-            }
-            let _ = store.reclaim_space();
-        })
-        .await;
+            })
+            .await;
+        }
+        self.note_reclaimable_db_change().await;
         Ok(Some(dirty))
     }
 

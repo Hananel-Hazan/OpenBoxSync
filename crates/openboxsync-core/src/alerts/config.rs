@@ -1,8 +1,8 @@
 use crate::paths::{read_secret_file, write_secret_file_atomic, AppPaths};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use ring::digest as ring_digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io;
@@ -757,7 +757,7 @@ impl AlertEmailConfig {
     /// transport type, host/port/endpoint, and secret credential digest. Any change to recipients
     /// or transport credentials changes this fingerprint and invalidates prior verification.
     pub fn transport_fingerprint(&self) -> String {
-        let mut h = Sha256::new();
+        let mut h = ring_digest::Context::new(&ring_digest::SHA256);
         h.update(b"openboxsync-alert-fp-v1\0");
         h.update(self.from_address.trim().to_ascii_lowercase().as_bytes());
         h.update(b"\0");
@@ -778,7 +778,7 @@ impl AlertEmailConfig {
                 h.update(b"smtp\0");
                 h.update(s.host.trim().to_ascii_lowercase().as_bytes());
                 h.update(b"\0");
-                h.update(s.port.to_le_bytes());
+                h.update(&s.port.to_le_bytes());
                 h.update(s.security.as_str().as_bytes());
                 h.update(b"\0");
                 h.update(s.username.as_deref().unwrap_or("").trim().as_bytes());
@@ -816,7 +816,7 @@ impl AlertEmailConfig {
                 h.update(sm.binary_path.as_deref().unwrap_or("").trim().as_bytes());
             }
         }
-        hex::encode(h.finalize())
+        hex::encode(h.finish().as_ref())
     }
 
     /// Validates all fields of this alert email configuration.
@@ -1516,14 +1516,14 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn hash_verification_code(salt_hex: &str, recipient_lower: &str, code: &str) -> String {
-    let mut h = Sha256::new();
+    let mut h = ring_digest::Context::new(&ring_digest::SHA256);
     h.update(b"openboxsync-alert-code-v1:");
     h.update(salt_hex.as_bytes());
     h.update(b":");
     h.update(recipient_lower.as_bytes());
     h.update(b":");
     h.update(code.as_bytes());
-    hex::encode(h.finalize())
+    hex::encode(h.finish().as_ref())
 }
 
 /// Loads `<state_root>/auth/alert_email.json` if present (transparently unwrapping Windows DPAPI

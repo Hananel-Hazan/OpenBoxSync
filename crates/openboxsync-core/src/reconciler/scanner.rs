@@ -209,6 +209,77 @@ where
     )
 }
 
+#[derive(Default)]
+struct ParentSiblingScanEntry {
+    case_collisions: HashMap<String, CaseCollisionWarning>,
+    invalid_names: HashMap<String, InvalidNameWarning>,
+    remote_names: HashMap<String, String>,
+}
+
+/// Deduplicates direct-child parent directory scans across multiple scoped prefixes that share
+/// the same parent directory (avoiding repeated `read_dir` + sibling `lstat` walks).
+#[derive(Default)]
+pub(crate) struct ParentSiblingScanCache {
+    by_parent: HashMap<String, ParentSiblingScanEntry>,
+    #[cfg(test)]
+    parent_dir_scans: usize,
+}
+
+impl ParentSiblingScanCache {
+    #[cfg(test)]
+    pub(crate) fn parent_dir_scans(&self) -> usize {
+        self.parent_dir_scans
+    }
+
+    fn lookup_or_scan<T, R>(
+        &mut self,
+        root_dir: &Path,
+        parent_rel: &str,
+        base_ignore: &IgnoreFilter,
+        policy: LocalScanPolicy<'_, T, R>,
+    ) -> Result<&ParentSiblingScanEntry, ReconcileError>
+    where
+        T: Fn(&str) -> bool + Sync,
+        R: Fn(&str) -> Option<String> + Sync,
+    {
+        if !self.by_parent.contains_key(parent_rel) {
+            let (_, sibling_scan) = scan_local_direct_children_checked_with_policy_lookup(
+                root_dir,
+                parent_rel,
+                base_ignore,
+                policy,
+            )?;
+            #[cfg(test)]
+            {
+                self.parent_dir_scans += 1;
+            }
+            let mut entry = ParentSiblingScanEntry::default();
+            for col in sibling_scan.case_collisions {
+                entry
+                    .case_collisions
+                    .entry(col.skipped_rel_path.clone())
+                    .or_insert(col);
+            }
+            for inv in sibling_scan.invalid_names {
+                entry
+                    .invalid_names
+                    .entry(inv.skipped_rel_path.clone())
+                    .or_insert(inv);
+            }
+            for snap in sibling_scan.entries {
+                if let Some(remote_name) = snap.remote_name {
+                    entry
+                        .remote_names
+                        .entry(snap.rel_path)
+                        .or_insert(remote_name);
+                }
+            }
+            self.by_parent.insert(parent_rel.to_string(), entry);
+        }
+        Ok(&self.by_parent[parent_rel])
+    }
+}
+
 /// Scans a single relative subtree with explicit missing-disk context, cooperative cancellation,
 /// and live directory progress.
 pub(crate) fn scan_local_subtree_checked_with_context_and_progress<F>(
@@ -223,6 +294,35 @@ pub(crate) fn scan_local_subtree_checked_with_context_and_progress<F>(
 where
     F: FnMut(LocalScanProgress) + Send,
 {
+    scan_local_subtree_checked_with_context_and_parent_cache(
+        root_dir,
+        start_rel,
+        ctx,
+        tracked_rel_paths,
+        trust_posix_inodes,
+        cancel,
+        None,
+        on_progress,
+    )
+}
+
+/// Variant of [`scan_local_subtree_checked_with_context_and_progress`] that reuses a caller-owned
+/// [`ParentSiblingScanCache`] so scanning many sibling prefixes under the same parent directory
+/// performs at most one direct-child scan per unique parent directory.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_local_subtree_checked_with_context_and_parent_cache<F>(
+    root_dir: &Path,
+    start_rel: &str,
+    ctx: ScanContext<'_>,
+    tracked_rel_paths: Option<&HashSet<String>>,
+    trust_posix_inodes: bool,
+    cancel: Option<&CancelSignal>,
+    parent_cache: Option<&mut ParentSiblingScanCache>,
+    on_progress: F,
+) -> Result<LocalScanOutput, ReconcileError>
+where
+    F: FnMut(LocalScanProgress) + Send,
+{
     let is_tracked = |rel: &str| tracked_rel_paths.is_some_and(|set| set.contains(rel));
     let no_remote = |_: &str| None;
     let policy = LocalScanPolicy {
@@ -232,12 +332,13 @@ where
         trust_posix_inodes,
         missing_disks: ctx.missing_disks,
     };
-    scan_local_subtree_checked_with_policy_and_lookup_and_progress(
+    scan_local_subtree_checked_with_policy_and_lookup_and_cache(
         root_dir,
         start_rel,
         ctx.ignore,
         policy,
         cancel,
+        parent_cache,
         on_progress,
     )
 }
@@ -515,6 +616,32 @@ pub(super) fn scan_local_subtree_checked_with_policy_and_lookup_and_progress<T, 
     base_ignore: &IgnoreFilter,
     policy: LocalScanPolicy<'_, T, R>,
     cancel: Option<&CancelSignal>,
+    on_progress: F,
+) -> Result<LocalScanOutput, ReconcileError>
+where
+    T: Fn(&str) -> bool + Sync,
+    R: Fn(&str) -> Option<String> + Sync,
+    F: FnMut(LocalScanProgress) + Send,
+{
+    scan_local_subtree_checked_with_policy_and_lookup_and_cache(
+        root_dir,
+        start_rel,
+        base_ignore,
+        policy,
+        cancel,
+        None,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_local_subtree_checked_with_policy_and_lookup_and_cache<T, R, F>(
+    root_dir: &Path,
+    start_rel: &str,
+    base_ignore: &IgnoreFilter,
+    policy: LocalScanPolicy<'_, T, R>,
+    cancel: Option<&CancelSignal>,
+    parent_cache: Option<&mut ParentSiblingScanCache>,
     mut on_progress: F,
 ) -> Result<LocalScanOutput, ReconcileError>
 where
@@ -585,44 +712,67 @@ where
         // (e.g. creating `Report.pdf` next to `report.pdf`) still catches sibling case collisions
         // and computes safe-mapped names consistently with full-directory scans.
         let parent_rel = parent_rel_of(&norm_start);
-        let (_, sibling_scan) = scan_local_direct_children_checked_with_policy_lookup(
-            root_dir,
-            parent_rel,
-            base_ignore,
-            policy,
-        )?;
-        if let Some(col) = sibling_scan
-            .case_collisions
-            .into_iter()
-            .find(|c| c.skipped_rel_path == norm_start)
-        {
-            case_collisions.push(col);
-            return Ok(LocalScanOutput {
-                entries,
-                case_collisions,
-                invalid_names,
-                unreadable_prefixes,
-            });
-        }
-        if let Some(inv) = sibling_scan
-            .invalid_names
-            .into_iter()
-            .find(|c| c.skipped_rel_path == norm_start)
-        {
-            invalid_names.push(inv);
-            return Ok(LocalScanOutput {
-                entries,
-                case_collisions,
-                invalid_names,
-                unreadable_prefixes,
-            });
-        }
+        let start_remote_name = if let Some(cache) = parent_cache {
+            let entry = cache.lookup_or_scan(root_dir, parent_rel, base_ignore, policy)?;
+            if let Some(col) = entry.case_collisions.get(&norm_start) {
+                case_collisions.push(col.clone());
+                return Ok(LocalScanOutput {
+                    entries,
+                    case_collisions,
+                    invalid_names,
+                    unreadable_prefixes,
+                });
+            }
+            if let Some(inv) = entry.invalid_names.get(&norm_start) {
+                invalid_names.push(inv.clone());
+                return Ok(LocalScanOutput {
+                    entries,
+                    case_collisions,
+                    invalid_names,
+                    unreadable_prefixes,
+                });
+            }
+            entry.remote_names.get(&norm_start).cloned()
+        } else {
+            let (_, sibling_scan) = scan_local_direct_children_checked_with_policy_lookup(
+                root_dir,
+                parent_rel,
+                base_ignore,
+                policy,
+            )?;
+            if let Some(col) = sibling_scan
+                .case_collisions
+                .into_iter()
+                .find(|c| c.skipped_rel_path == norm_start)
+            {
+                case_collisions.push(col);
+                return Ok(LocalScanOutput {
+                    entries,
+                    case_collisions,
+                    invalid_names,
+                    unreadable_prefixes,
+                });
+            }
+            if let Some(inv) = sibling_scan
+                .invalid_names
+                .into_iter()
+                .find(|c| c.skipped_rel_path == norm_start)
+            {
+                invalid_names.push(inv);
+                return Ok(LocalScanOutput {
+                    entries,
+                    case_collisions,
+                    invalid_names,
+                    unreadable_prefixes,
+                });
+            }
 
-        let start_remote_name = sibling_scan
-            .entries
-            .into_iter()
-            .find(|e| e.rel_path == norm_start)
-            .and_then(|e| e.remote_name);
+            sibling_scan
+                .entries
+                .into_iter()
+                .find(|e| e.rel_path == norm_start)
+                .and_then(|e| e.remote_name)
+        };
 
         let name = norm_start
             .rsplit('/')
@@ -2651,16 +2801,19 @@ pub(crate) fn snapshot_single_local_with_inodes(
 }
 
 /// Cross-folder move safety guard for scoped subtree reconciliation.
-/// Returns `true` when the engine must fall back to a full-root scan before allowing
+/// Returns `Ok(true)` when the engine must fall back to a full-root scan before allowing
 /// any `DeleteRemote` action (non-POSIX-inode mount, path reappeared, missing inode metadata,
-/// or `(dev, ino)` found elsewhere inside `root_dir`).
-pub(super) fn should_fallback_for_scoped_deletes(
+/// or `(dev, ino)` found elsewhere inside `root_dir`), or `Err(ReconcileError::Cancelled)`
+/// if `cancel` is triggered.
+pub(super) fn should_fallback_for_scoped_deletes_cancellable(
     root_dir: &Path,
     base_ignore: &IgnoreFilter,
     baseline: &[TrackedItem],
     actions: &[SyncAction],
     trust_inodes: bool,
-) -> bool {
+    cancel: Option<&CancelSignal>,
+) -> Result<bool, ReconcileError> {
+    check_cancelled(cancel)?;
     let deletes: Vec<(&str, &str)> = actions
         .iter()
         .filter_map(|a| match a {
@@ -2671,7 +2824,7 @@ pub(super) fn should_fallback_for_scoped_deletes(
         })
         .collect();
     if deletes.is_empty() {
-        return false;
+        return Ok(false);
     }
 
     let base_by_id: HashMap<&str, &TrackedItem> =
@@ -2679,46 +2832,48 @@ pub(super) fn should_fallback_for_scoped_deletes(
 
     if !trust_inodes {
         for (box_id, rel_path) in &deletes {
+            check_cancelled(cancel)?;
             if fs::symlink_metadata(rel_path_to_local_path(root_dir, rel_path)).is_ok() {
-                return true;
+                return Ok(true);
             }
             let Some(base) = base_by_id.get(box_id) else {
-                return true;
+                return Ok(true);
             };
             // On non-POSIX-inode mounts, 0-byte files are never paired as moves, so deleting
             // 0-byte lock/marker files never requires falling back to a full-root disk scan.
             if base.item_type == ItemType::Folder || base.size > 0 {
-                return true;
+                return Ok(true);
             }
         }
-        return false;
+        return Ok(false);
     }
 
     let mut missing_inodes: HashSet<(i64, i64)> = HashSet::new();
 
     for (box_id, rel_path) in deletes {
+        check_cancelled(cancel)?;
         // 1. Re-stat last known path: if it still exists on disk, do not delete remotely.
         if fs::symlink_metadata(rel_path_to_local_path(root_dir, rel_path)).is_ok() {
-            return true;
+            return Ok(true);
         }
         // 2. Collect recorded `(dev, ino)` to check whether it moved outside the scanned prefixes.
         let Some(base) = base_by_id.get(box_id) else {
-            return true;
+            return Ok(true);
         };
         match (base.local_dev, base.local_ino) {
             (Some(dev), Some(ino)) if ino != 0 => {
                 missing_inodes.insert((dev, ino));
             }
-            _ => return true,
+            _ => return Ok(true),
         }
     }
 
-    any_inode_present_in_root(root_dir, base_ignore, &missing_inodes)
+    any_inode_present_in_root_cancellable(root_dir, base_ignore, &missing_inodes, cancel)
 }
 
-/// Async wrapper around [`should_fallback_for_scoped_deletes`] that short-circuits with zero
-/// thread hops when no `DeleteRemote` actions exist and offloads the disk/inode walk to
-/// `tokio::task::spawn_blocking` otherwise.
+/// Non-cancellable async wrapper around [`should_fallback_for_scoped_deletes_cancellable_async`]
+/// that short-circuits with zero thread hops when no `DeleteRemote` actions exist and offloads
+/// the disk/inode walk to `tokio::task::spawn_blocking` otherwise.
 pub(super) async fn should_fallback_for_scoped_deletes_async(
     root_dir: &Path,
     base_ignore: &IgnoreFilter,
@@ -2726,6 +2881,30 @@ pub(super) async fn should_fallback_for_scoped_deletes_async(
     actions: &[SyncAction],
     trust_inodes: bool,
 ) -> bool {
+    should_fallback_for_scoped_deletes_cancellable_async(
+        root_dir,
+        base_ignore,
+        baseline,
+        actions,
+        trust_inodes,
+        None,
+    )
+    .await
+    .unwrap_or(true)
+}
+
+/// Cancellable async wrapper around [`should_fallback_for_scoped_deletes_cancellable`] that
+/// short-circuits with zero thread hops when no `DeleteRemote` actions exist and propagates
+/// [`ReconcileError::Cancelled`] immediately if cancelled during the metadata walk.
+pub(super) async fn should_fallback_for_scoped_deletes_cancellable_async(
+    root_dir: &Path,
+    base_ignore: &IgnoreFilter,
+    baseline: &[TrackedItem],
+    actions: &[SyncAction],
+    trust_inodes: bool,
+    cancel: Option<&CancelSignal>,
+) -> Result<bool, ReconcileError> {
+    check_cancelled(cancel)?;
     let delete_targets: Vec<(String, String)> = actions
         .iter()
         .filter_map(|a| match a {
@@ -2736,7 +2915,7 @@ pub(super) async fn should_fallback_for_scoped_deletes_async(
         })
         .collect();
     if delete_targets.is_empty() {
-        return false;
+        return Ok(false);
     }
     let needed_ids: HashSet<&str> = delete_targets.iter().map(|(id, _)| id.as_str()).collect();
     let needed_baseline: Vec<TrackedItem> = baseline
@@ -2755,41 +2934,92 @@ pub(super) async fn should_fallback_for_scoped_deletes_async(
         .collect();
     let root_dir_owned = root_dir.to_path_buf();
     let ignore_owned = base_ignore.clone();
+    let cancel_owned = cancel.cloned();
     tokio::task::spawn_blocking(move || {
-        should_fallback_for_scoped_deletes(
+        should_fallback_for_scoped_deletes_cancellable(
             &root_dir_owned,
             &ignore_owned,
             &needed_baseline,
             &delete_actions,
             trust_inodes,
+            cancel_owned.as_ref(),
         )
     })
     .await
-    .unwrap_or(true)
+    .unwrap_or(Ok(true))
 }
 
 /// Metadata-only walk (zero hashing, zero Box API calls) checking whether any `(dev, ino)`
 /// in `needles` still exists anywhere inside `root_dir`.
+#[cfg(test)]
 pub(super) fn any_inode_present_in_root(
     root_dir: &Path,
     base_ignore: &IgnoreFilter,
     needles: &HashSet<(i64, i64)>,
 ) -> bool {
+    any_inode_present_in_root_cancellable(root_dir, base_ignore, needles, None).unwrap_or(true)
+}
+
+/// Cancellable metadata-only walk checking whether any `(dev, ino)` in `needles` still exists
+/// anywhere inside `root_dir`.
+///
+/// On Unix, uses `DirEntryExt::ino()` and `d_type` (`DirEntry::file_type()`) to skip `lstat`
+/// syscalls and glob evaluation for non-matching regular files and symlinks while evaluating
+/// ignore rules at most once per directory/entry.
+pub(super) fn any_inode_present_in_root_cancellable(
+    root_dir: &Path,
+    base_ignore: &IgnoreFilter,
+    needles: &HashSet<(i64, i64)>,
+    cancel: Option<&CancelSignal>,
+) -> Result<bool, ReconcileError> {
+    check_cancelled(cancel)?;
     if needles.is_empty() {
-        return false;
+        return Ok(false);
     }
-    let mut stack: Vec<(PathBuf, String, Arc<IgnoreFilter>)> = vec![(
+
+    #[cfg(unix)]
+    let needle_inos: HashSet<i64> = needles.iter().map(|&(_, ino)| ino).collect();
+    #[cfg(unix)]
+    let all_needles_on_root_dev = {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(to_os_fs_path(root_dir))
+            .ok()
+            .map(|m| m.dev() as i64)
+            .is_some_and(|rdev| needles.iter().all(|&(dev, _)| dev == rdev))
+    };
+
+    let mut stack: Vec<(PathBuf, String, Arc<IgnoreFilter>, bool)> = vec![(
         root_dir.to_path_buf(),
         String::new(),
         Arc::new(base_ignore.clone()),
+        false,
     )];
-    while let Some((dir_path, dir_rel, mut dir_ignore)) = stack.pop() {
-        let Ok(rd) = fs::read_dir(to_os_fs_path(&dir_path)) else {
+    let mut visited_entries: usize = 0;
+
+    while let Some((dir_path, dir_rel, mut dir_ignore, check_dir_identity)) = stack.pop() {
+        check_cancelled(cancel)?;
+        let os_dir = to_os_fs_path(&dir_path);
+        let Ok(rd) = fs::read_dir(&os_dir) else {
+            if check_dir_identity {
+                if let Ok(m) = fs::symlink_metadata(&os_dir) {
+                    if !m.file_type().is_symlink() {
+                        if let Some(id) = file_identity_for_path(&os_dir, Some(&m)) {
+                            if needles.contains(&(id.dev, id.ino)) {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
             continue;
         };
         let mut children = Vec::new();
         let mut saw_boxignore = false;
         for child_res in rd {
+            visited_entries = visited_entries.wrapping_add(1);
+            if visited_entries & 63 == 0 {
+                check_cancelled(cancel)?;
+            }
             let Ok(child) = child_res else {
                 continue;
             };
@@ -2798,6 +3028,25 @@ pub(super) fn any_inode_present_in_root(
             }
             children.push(child);
         }
+        if !dir_rel.is_empty() {
+            let dir_name = dir_rel.rsplit('/').next().unwrap_or(&dir_rel);
+            if dir_ignore.is_skipped_env_with_dir_entries(&dir_rel, dir_name, &os_dir, &children) {
+                continue;
+            }
+            if check_dir_identity {
+                let Ok(m) = fs::symlink_metadata(&os_dir) else {
+                    continue;
+                };
+                if m.file_type().is_symlink() {
+                    continue;
+                }
+                if let Some(id) = file_identity_for_path(&os_dir, Some(&m)) {
+                    if needles.contains(&(id.dev, id.ino)) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
         if saw_boxignore {
             if let Ok(content) =
                 fs::read_to_string(to_os_fs_path(&dir_path.join(BOXIGNORE_FILENAME)))
@@ -2805,51 +3054,130 @@ pub(super) fn any_inode_present_in_root(
                 Arc::make_mut(&mut dir_ignore).add_boxignore_file(&dir_rel, &content);
             }
         }
+        let mut rel_buf = String::with_capacity(dir_rel.len() + 64);
+        if !dir_rel.is_empty() {
+            rel_buf.push_str(&dir_rel);
+            rel_buf.push('/');
+        }
+        let prefix_len = rel_buf.len();
+
         for child in children {
+            visited_entries = visited_entries.wrapping_add(1);
+            if visited_entries & 63 == 0 {
+                check_cancelled(cancel)?;
+            }
             let file_name_os = child.file_name();
             let Some(name) = file_name_os.to_str() else {
                 continue;
             };
-            let rel_path = if dir_rel.is_empty() {
-                name.to_string()
-            } else {
-                format!("{dir_rel}/{name}")
-            };
-            // Check built-in/DB exclusion rules lexically BEFORE `symlink_metadata` so excluded
-            // subtrees and nested `OnlineOnly` FUSE mounts never trigger VFS `lstat`.
-            if dir_ignore.matches_builtin_or_db_exclusion_local(&rel_path) {
+            rel_buf.truncate(prefix_len);
+            rel_buf.push_str(name);
+
+            // Check built-in ignored names and exact DB `RelPath` exclusions (such as nested
+            // `OnlineOnly` FUSE mounts) lexically BEFORE `file_type()` / `symlink_metadata()`
+            // so excluded subtrees never trigger VFS `lstat`.
+            if dir_ignore.matches_fast_unconditional_direct_child(&rel_buf, name) {
                 continue;
             }
-            let full_path = child.path();
+
+            let mut full_path_opt: Option<PathBuf> = None;
+            let mut meta_opt: Option<fs::Metadata> = None;
+            let is_dir = match child.file_type() {
+                Ok(ft) => {
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if ft.is_dir() {
+                        true
+                    } else if ft.is_file() {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::DirEntryExt;
+                            let d_ino = child.ino() as i64;
+                            if d_ino > 0 && !needle_inos.contains(&d_ino) {
+                                // Fast path: non-matching regular file needs neither `lstat`
+                                // nor glob ignore evaluation.
+                                continue;
+                            }
+                        }
+                        false
+                    } else {
+                        continue;
+                    }
+                }
+                Err(_) => {
+                    // Rare `DT_UNKNOWN` / `file_type` failure fallback: check unconditional
+                    // glob rules before falling back to `lstat`.
+                    if dir_ignore.matches_builtin_or_db_exclusion_local(&rel_buf) {
+                        continue;
+                    }
+                    let full_path = child.path();
+                    let os_full = to_os_fs_path(&full_path);
+                    let Ok(meta) = fs::symlink_metadata(&os_full) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let is_dir = meta.is_dir();
+                    if !is_dir && !meta.is_file() {
+                        continue;
+                    }
+                    full_path_opt = Some(full_path);
+                    meta_opt = Some(meta);
+                    is_dir
+                }
+            };
+
+            // Evaluate ignore rules once for the resolved entry type.
+            if dir_ignore.should_ignore_direct_child(&rel_buf, name, is_dir) {
+                continue;
+            }
+
+            let full_path = full_path_opt.unwrap_or_else(|| child.path());
+            if is_dir {
+                let child_check_identity = {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirEntryExt;
+                        let d_ino = child.ino() as i64;
+                        d_ino <= 0 || !all_needles_on_root_dev || needle_inos.contains(&d_ino)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        true
+                    }
+                };
+                stack.push((
+                    full_path,
+                    rel_buf.clone(),
+                    Arc::clone(&dir_ignore),
+                    child_check_identity,
+                ));
+                continue;
+            }
+
             let os_full = to_os_fs_path(&full_path);
-            let Ok(meta) = fs::symlink_metadata(&os_full) else {
-                continue;
+            let meta = match meta_opt {
+                Some(m) => m,
+                None => {
+                    let Ok(m) = fs::symlink_metadata(&os_full) else {
+                        continue;
+                    };
+                    if m.file_type().is_symlink() {
+                        continue;
+                    }
+                    m
+                }
             };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            let is_dir = meta.is_dir();
-            if !is_dir && !meta.is_file() {
-                continue;
-            }
-            if if is_dir {
-                dir_ignore.should_ignore_local_dir_on_disk(&rel_path, &os_full)
-            } else {
-                dir_ignore.should_ignore_local(&rel_path, false)
-            } {
-                continue;
-            }
             if let Some(id) = file_identity_for_path(&os_full, Some(&meta)) {
                 if needles.contains(&(id.dev, id.ino)) {
-                    return true;
+                    return Ok(true);
                 }
-            }
-            if is_dir {
-                stack.push((full_path, rel_path, Arc::clone(&dir_ignore)));
             }
         }
     }
-    false
+    Ok(false)
 }
 
 pub(crate) async fn compute_sha1_hex_async(path: &Path) -> io::Result<String> {
@@ -2921,6 +3249,168 @@ mod tests {
             preserve_tracked_invalid_names: false,
         };
         assert!(!mapped.is_zero_overhead_skip());
+    }
+
+    #[test]
+    fn test_any_inode_present_in_root_cancellable_honors_cancel() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("Sub")).unwrap();
+        let target = root.join("Sub/moved.txt");
+        fs::write(&target, b"hello").unwrap();
+        let meta = fs::symlink_metadata(&target).unwrap();
+        let Some(id) = file_identity_for_path(&target, Some(&meta)) else {
+            return;
+        };
+        let mut needles = HashSet::new();
+        needles.insert((id.dev, id.ino));
+        let ignore = IgnoreFilter::empty();
+
+        // Pre-cancelled signal must return Err(ReconcileError::Cancelled), never false/true.
+        let cancel = CancelSignal::new();
+        cancel.cancel();
+        let res = any_inode_present_in_root_cancellable(root, &ignore, &needles, Some(&cancel));
+        assert!(
+            matches!(res, Err(ReconcileError::Cancelled)),
+            "expected Cancelled, got {res:?}"
+        );
+
+        let action = SyncAction::DeleteRemote {
+            box_id: "b1".to_string(),
+            rel_path: "Original/moved.txt".to_string(),
+            item_type: ItemType::File,
+            etag: None,
+        };
+        let base_item = TrackedItem {
+            box_id: "b1".to_string(),
+            sync_root_id: 1,
+            parent_box_id: None,
+            item_type: ItemType::File,
+            rel_path: "Original/moved.txt".to_string(),
+            name: "moved.txt".to_string(),
+            size: 5,
+            sha1: None,
+            etag: None,
+            remote_modified_at: None,
+            local_mtime_ns: None,
+            local_dev: Some(id.dev),
+            local_ino: Some(id.ino),
+            sync_state: SyncState::Synced,
+            last_synced_at: None,
+            updated_at: String::new(),
+            remote_name: None,
+        };
+        let fallback_res = should_fallback_for_scoped_deletes_cancellable(
+            root,
+            &ignore,
+            &[base_item],
+            &[action],
+            true,
+            Some(&cancel),
+        );
+        assert!(
+            matches!(fallback_res, Err(ReconcileError::Cancelled)),
+            "expected Cancelled from scoped delete check, got {fallback_res:?}"
+        );
+
+        // Live (uncancelled) signal finds the moved file cleanly.
+        let live_cancel = CancelSignal::new();
+        assert!(
+            any_inode_present_in_root_cancellable(root, &ignore, &needles, Some(&live_cancel))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_parent_sibling_scan_cache_deduplicates_parent_scans_and_matches_uncached() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("Photos/2026")).unwrap();
+        fs::create_dir_all(root.join("Docs")).unwrap();
+
+        let mut prefixes = Vec::new();
+        for i in 0..12 {
+            let rel = format!("Photos/2026/img_{i:02}.jpg");
+            fs::write(root.join(&rel), format!("img-{i}")).unwrap();
+            prefixes.push(rel);
+        }
+        #[cfg(not(windows))]
+        {
+            // Include a case-collision pair in Photos/2026 on case-sensitive filesystems.
+            fs::write(root.join("Photos/2026/Report.pdf"), b"upper").unwrap();
+            fs::write(root.join("Photos/2026/report.pdf"), b"lower").unwrap();
+            prefixes.push("Photos/2026/Report.pdf".to_string());
+            prefixes.push("Photos/2026/report.pdf".to_string());
+        }
+
+        for i in 0..4 {
+            let rel = format!("Docs/doc_{i}.txt");
+            fs::write(root.join(&rel), format!("doc-{i}")).unwrap();
+            prefixes.push(rel);
+        }
+
+        let ignore = IgnoreFilter::empty();
+        let tracked: HashSet<String> = ["Photos/2026/report.pdf".to_string()].into();
+
+        // Scan WITH parent cache.
+        let mut cache = ParentSiblingScanCache::default();
+        let mut cached_entries = Vec::new();
+        let mut cached_cols = Vec::new();
+        let mut cached_invs = Vec::new();
+        for pfx in &prefixes {
+            let out = scan_local_subtree_checked_with_context_and_parent_cache(
+                root,
+                pfx,
+                ScanContext::ignore_only(&ignore),
+                Some(&tracked),
+                true,
+                None,
+                Some(&mut cache),
+                |_| {},
+            )
+            .unwrap();
+            cached_entries.extend(out.entries);
+            cached_cols.extend(out.case_collisions);
+            cached_invs.extend(out.invalid_names);
+        }
+        assert_eq!(
+            cache.parent_dir_scans(),
+            2,
+            "all prefixes across 2 unique parent dirs must trigger exactly 2 parent scans"
+        );
+
+        // Scan WITHOUT parent cache and compare results for bit-for-bit equality.
+        let mut uncached_entries = Vec::new();
+        let mut uncached_cols = Vec::new();
+        let mut uncached_invs = Vec::new();
+        for pfx in &prefixes {
+            let out = scan_local_subtree_checked_with_context_and_progress(
+                root,
+                pfx,
+                ScanContext::ignore_only(&ignore),
+                Some(&tracked),
+                true,
+                None,
+                |_| {},
+            )
+            .unwrap();
+            uncached_entries.extend(out.entries);
+            uncached_cols.extend(out.case_collisions);
+            uncached_invs.extend(out.invalid_names);
+        }
+
+        assert_eq!(cached_entries, uncached_entries);
+        assert_eq!(cached_cols, uncached_cols);
+        assert_eq!(cached_invs, uncached_invs);
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                cached_cols.len(),
+                1,
+                "case-collision pair in Photos/2026 must still be detected with parent cache"
+            );
+            assert_eq!(cached_cols[0].skipped_rel_path, "Photos/2026/Report.pdf");
+        }
     }
 }
 
@@ -3291,5 +3781,110 @@ mod worker_safety_tests {
             !any_inode_present_in_root(root, &ignore, &needles),
             "excluded/OnlineOnly carve-out prefix must be skipped lexically before touching children"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_any_inode_present_in_root_unix_symlinks_subdirs_dev_check_and_ignores() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("Box");
+        let outside = tmp.path().join("Outside");
+        fs::create_dir_all(root.join("Deep/Nested")).unwrap();
+        fs::create_dir_all(root.join("IgnoredByBoxignore")).unwrap();
+        fs::create_dir_all(root.join("MyVenv")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let moved_file = root.join("Deep/Nested/found.bin");
+        fs::write(&moved_file, b"payload").unwrap();
+        // Add unrelated regular files so the d_ino fast path skips them without matching.
+        for i in 0..20 {
+            fs::write(root.join(format!("Deep/noise_{i}.txt")), b"noise").unwrap();
+        }
+        let outside_file = outside.join("external.bin");
+        fs::write(&outside_file, b"external").unwrap();
+        symlink(&outside_file, root.join("Deep/link_to_external.bin")).unwrap();
+
+        fs::write(root.join("IgnoredByBoxignore/.boxignore"), "*.bak\n").unwrap();
+        let ignored_file = root.join("IgnoredByBoxignore/skip.bak");
+        fs::write(&ignored_file, b"ignored").unwrap();
+
+        fs::write(root.join("MyVenv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let venv_file = root.join("MyVenv/inside_venv.py");
+        fs::write(&venv_file, b"print(1)").unwrap();
+
+        let id_of = |p: &Path| {
+            let meta = fs::symlink_metadata(p).unwrap();
+            let id = file_identity_for_path(p, Some(&meta)).unwrap();
+            (id.dev, id.ino)
+        };
+        let file_id = id_of(&moved_file);
+        let subdir_id = id_of(&root.join("Deep/Nested"));
+        let outside_id = id_of(&outside_file);
+        let ignored_id = id_of(&ignored_file);
+        let venv_dir_id = id_of(&root.join("MyVenv"));
+        let venv_file_id = id_of(&venv_file);
+
+        let mut global_cfg = GlobalIgnoreConfig::default();
+        global_cfg
+            .enabled_presets
+            .push(crate::ignore::IgnorePresetId::EnvAndSystemCaches);
+        let ignore = IgnoreFilter::load_from_root_with_global(&root, &global_cfg, &[]);
+
+        // 1. Matching regular file inode + matching dev -> true.
+        assert!(any_inode_present_in_root_cancellable(
+            &root,
+            &ignore,
+            &HashSet::from([file_id]),
+            None
+        )
+        .unwrap());
+
+        // 2. Same ino on a DIFFERENT dev -> must verify dev via lstat and return false.
+        assert!(!any_inode_present_in_root_cancellable(
+            &root,
+            &ignore,
+            &HashSet::from([(file_id.0.wrapping_add(999), file_id.1)]),
+            None
+        )
+        .unwrap());
+
+        // 3. Matching subdirectory (dev, ino) -> true.
+        assert!(any_inode_present_in_root_cancellable(
+            &root,
+            &ignore,
+            &HashSet::from([subdir_id]),
+            None
+        )
+        .unwrap());
+
+        // 4. Symlink pointing to needle outside root -> skipped (never followed) -> false.
+        assert!(!any_inode_present_in_root_cancellable(
+            &root,
+            &ignore,
+            &HashSet::from([outside_id]),
+            None
+        )
+        .unwrap());
+
+        // 5. Needle matching local `.boxignore` rule -> skipped -> false.
+        assert!(!any_inode_present_in_root_cancellable(
+            &root,
+            &ignore,
+            &HashSet::from([ignored_id]),
+            None
+        )
+        .unwrap());
+
+        // 6. Both the auto-detected Python venv directory (`pyvenv.cfg`) and files inside it
+        // must be skipped via single-pass `is_skipped_env_with_dir_entries` -> false.
+        assert!(!any_inode_present_in_root_cancellable(
+            &root,
+            &ignore,
+            &HashSet::from([venv_dir_id, venv_file_id]),
+            None
+        )
+        .unwrap());
     }
 }

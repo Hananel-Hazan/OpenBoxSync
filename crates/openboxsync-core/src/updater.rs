@@ -2,8 +2,8 @@ use crate::db::{format_utc, DbError, StateStore};
 use crate::paths::{sanitize_host_command_env, RealUserHome};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
+use ring::digest as ring_digest;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::cmp::Ordering;
 use std::env;
 use std::fmt;
@@ -198,7 +198,7 @@ impl TargetArch {
 
 /// Computes the lowercase hex `SHA-256` digest of an in-memory byte slice.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    hex::encode(ring_digest::digest(&ring_digest::SHA256, bytes).as_ref())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1028,30 +1028,38 @@ pub async fn download_verify_and_swap_binary(
     target_binary_path: &Path,
     install_kind: UpdateInstallKind,
 ) -> Result<SwappedUpdateOutcome, UpdateError> {
+    use tokio::io::AsyncWriteExt as _;
+
     let arch = config
         .arch
         .ok_or_else(|| UpdateError::UnsupportedArch(env::consts::ARCH.to_string()))?;
 
-    let target_resolved = canonicalize_if_symlink(target_binary_path);
+    let target_input = target_binary_path.to_path_buf();
+    let (target_resolved, parent_dir) = tokio::task::spawn_blocking(move || {
+        let resolved = canonicalize_if_symlink(&target_input);
+        let parent = resolved
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        if !parent.is_dir() {
+            return Err(UpdateError::TargetNotWritable {
+                path: resolved.display().to_string(),
+                detail: format!("parent directory '{}' does not exist", parent.display()),
+            });
+        }
+        if resolved.exists() && !is_appimage_target_writable(&resolved) {
+            return Err(UpdateError::TargetNotWritable {
+                path: resolved.display().to_string(),
+                detail: "install directory or target binary is read-only for the current user"
+                    .to_string(),
+            });
+        }
+        Ok((resolved, parent))
+    })
+    .await
+    .map_err(|e| UpdateError::Io(io::Error::other(e.to_string())))??;
     let target_binary_path = target_resolved.as_path();
-
-    let parent_dir = target_binary_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if !parent_dir.is_dir() {
-        return Err(UpdateError::TargetNotWritable {
-            path: target_binary_path.display().to_string(),
-            detail: format!("parent directory '{}' does not exist", parent_dir.display()),
-        });
-    }
-    if target_binary_path.exists() && !is_appimage_target_writable(target_binary_path) {
-        return Err(UpdateError::TargetNotWritable {
-            path: target_binary_path.display().to_string(),
-            detail: "install directory or target binary is read-only for the current user"
-                .to_string(),
-        });
-    }
 
     // 1. Fetch & parse authoritative SHA-256 checksum BEFORE touching the filesystem.
     let expected_sha256 = resolve_expected_sha256(config, release).await?;
@@ -1071,7 +1079,8 @@ pub async fn download_verify_and_swap_binary(
     let base_name = target_binary_path
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("OpenBoxSync.AppImage");
+        .unwrap_or("OpenBoxSync.AppImage")
+        .to_string();
     let pid = std::process::id();
     let nonce: u32 = rand::random();
 
@@ -1084,11 +1093,18 @@ pub async fn download_verify_and_swap_binary(
             parent_dir.join(format!(".{base_name}.dl.{pid}.{nonce}"))
         }
     };
-    let mut dl_file =
-        create_private_temp_file(&download_path).map_err(|e| UpdateError::TargetNotWritable {
-            path: target_binary_path.display().to_string(),
-            detail: e.to_string(),
-        })?;
+    let mut dl_file = {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        opts.open(&download_path)
+            .await
+            .map_err(|e| UpdateError::TargetNotWritable {
+                path: target_binary_path.display().to_string(),
+                detail: e.to_string(),
+            })?
+    };
     let mut dl_guard = TempCleanupGuard {
         path: download_path.clone(),
         armed: true,
@@ -1105,7 +1121,7 @@ pub async fn download_verify_and_swap_binary(
         });
     }
 
-    let mut hasher = Sha256::new();
+    let mut hasher = ring_digest::Context::new(&ring_digest::SHA256);
     let mut bytes_written = 0u64;
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
@@ -1117,14 +1133,14 @@ pub async fn download_verify_and_swap_binary(
             });
         }
         hasher.update(&chunk);
-        dl_file.write_all(&chunk)?;
+        dl_file.write_all(&chunk).await?;
     }
-    dl_file.flush()?;
-    dl_file.sync_all()?;
+    dl_file.flush().await?;
+    dl_file.sync_all().await?;
     drop(dl_file);
 
     // 3. Mandatory SHA-256 verification of the downloaded release asset.
-    let actual_sha256 = hex::encode(hasher.finalize());
+    let actual_sha256 = hex::encode(hasher.finish().as_ref());
     if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
         return Err(UpdateError::ChecksumMismatch {
             asset_name: release.asset_name.clone(),
@@ -1133,18 +1149,29 @@ pub async fn download_verify_and_swap_binary(
         });
     }
 
-    // 4. Extract candidate executable if packaged inside `.tar.gz` or `.zip`, then verify header.
-    let mut extracted_guard: Option<TempCleanupGuard> = None;
-    let candidate_path = match install_kind {
-        UpdateInstallKind::LinuxAppImage => {
-            verify_appimage_elf_header(&download_path, arch, config.require_appimage_magic)?;
-            download_path.clone()
-        }
-        UpdateInstallKind::LinuxHeadlessTarball => {
-            let archive_bytes = fs::read(&download_path)?;
-            let max_bytes = MAX_APPIMAGE_BYTES as usize;
-            let extracted =
-                crate::archive::extract_file_from_tar_gz(&archive_bytes, base_name, max_bytes)
+    // 4 & 5. Offload blocking archive extraction, staged write+fsync, binary header verification,
+    //        and Unix `0755` chmod off Tokio worker threads.
+    let dl_for_prep = download_path.clone();
+    let parent_for_prep = parent_dir.clone();
+    let target_for_prep = target_resolved.clone();
+    let base_name_for_prep = base_name.clone();
+    let require_appimage_magic = config.require_appimage_magic;
+    let (candidate_path, extracted_temp_path) = tokio::task::spawn_blocking(
+        move || -> Result<(PathBuf, Option<PathBuf>), UpdateError> {
+            let mut local_extracted_guard: Option<TempCleanupGuard> = None;
+            let candidate_path = match install_kind {
+                UpdateInstallKind::LinuxAppImage => {
+                    verify_appimage_elf_header(&dl_for_prep, arch, require_appimage_magic)?;
+                    dl_for_prep.clone()
+                }
+                UpdateInstallKind::LinuxHeadlessTarball => {
+                    let archive_bytes = fs::read(&dl_for_prep)?;
+                    let max_bytes = MAX_APPIMAGE_BYTES as usize;
+                    let extracted = crate::archive::extract_file_from_tar_gz(
+                        &archive_bytes,
+                        &base_name_for_prep,
+                        max_bytes,
+                    )
                     .or_else(|_| {
                         crate::archive::extract_file_from_tar_gz(
                             &archive_bytes,
@@ -1164,108 +1191,124 @@ pub async fn download_verify_and_swap_binary(
                             "failed to extract headless binary from tar.gz archive: {e}"
                         ))
                     })?;
-            let staged_path = parent_dir.join(format!(".{base_name}.new.{pid}.{nonce}"));
-            let mut staged_file = create_private_temp_file(&staged_path).map_err(|e| {
-                UpdateError::TargetNotWritable {
-                    path: target_binary_path.display().to_string(),
-                    detail: e.to_string(),
-                }
-            })?;
-            extracted_guard = Some(TempCleanupGuard {
-                path: staged_path.clone(),
-                armed: true,
-            });
-            staged_file.write_all(&extracted)?;
-            staged_file.flush()?;
-            staged_file.sync_all()?;
-            drop(staged_file);
-            // Drop the downloaded `.tar.gz` right away once extraction succeeds.
-            let _ = fs::remove_file(&download_path);
-            dl_guard.armed = false;
+                    let staged_path =
+                        parent_for_prep.join(format!(".{base_name_for_prep}.new.{pid}.{nonce}"));
+                    let mut staged_file = create_private_temp_file(&staged_path).map_err(|e| {
+                        UpdateError::TargetNotWritable {
+                            path: target_for_prep.display().to_string(),
+                            detail: e.to_string(),
+                        }
+                    })?;
+                    local_extracted_guard = Some(TempCleanupGuard {
+                        path: staged_path.clone(),
+                        armed: true,
+                    });
+                    staged_file.write_all(&extracted)?;
+                    staged_file.flush()?;
+                    staged_file.sync_all()?;
+                    drop(staged_file);
+                    let _ = fs::remove_file(&dl_for_prep);
 
-            verify_appimage_elf_header(&staged_path, arch, false)?;
-            staged_path
-        }
-        UpdateInstallKind::WindowsPortableZip => {
-            let archive_bytes = fs::read(&download_path)?;
-            let entries =
-                crate::archive::read_zip_entries(&archive_bytes, MAX_APPIMAGE_BYTES as usize)
+                    verify_appimage_elf_header(&staged_path, arch, false)?;
+                    staged_path
+                }
+                UpdateInstallKind::WindowsPortableZip => {
+                    let archive_bytes = fs::read(&dl_for_prep)?;
+                    let entries = crate::archive::read_zip_entries(
+                        &archive_bytes,
+                        MAX_APPIMAGE_BYTES as usize,
+                    )
                     .map_err(|e| {
                         UpdateError::InvalidAppImageHeader(format!(
                             "failed to read Windows zip archive: {e}"
                         ))
                     })?;
-            let target_lower = base_name.to_ascii_lowercase();
-            let chosen = entries
-                .iter()
-                .find(|(name, _)| {
-                    Path::new(name)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(&target_lower))
-                })
-                .or_else(|| {
-                    entries.iter().find(|(name, _)| {
-                        Path::new(name)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|leaf| {
-                                leaf.eq_ignore_ascii_case("openboxsync.exe")
-                                    || leaf.eq_ignore_ascii_case("openboxsync-daemon.exe")
+                    let target_lower = base_name_for_prep.to_ascii_lowercase();
+                    let chosen = entries
+                        .iter()
+                        .find(|(name, _)| {
+                            Path::new(name)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|leaf| leaf.eq_ignore_ascii_case(&target_lower))
+                        })
+                        .or_else(|| {
+                            entries.iter().find(|(name, _)| {
+                                Path::new(name)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .is_some_and(|leaf| {
+                                        leaf.eq_ignore_ascii_case("openboxsync.exe")
+                                            || leaf.eq_ignore_ascii_case("openboxsync-daemon.exe")
+                                    })
                             })
-                    })
-                })
-                .ok_or_else(|| {
-                    UpdateError::InvalidAppImageHeader(format!(
-                        "Windows zip archive did not contain `{base_name}` or `openboxsync.exe`"
-                    ))
-                })?;
+                        })
+                        .ok_or_else(|| {
+                            UpdateError::InvalidAppImageHeader(format!(
+                                "Windows zip archive did not contain `{base_name_for_prep}` or `openboxsync.exe`"
+                            ))
+                        })?;
 
-            // Keep `.exe` extension on Windows so `CreateProcessW` can execute `--smoke-check`.
-            let stem = target_binary_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("openboxsync");
-            let staged_path = if base_name.to_ascii_lowercase().ends_with(".exe") {
-                parent_dir.join(format!(".{stem}.new.{pid}.{nonce}.exe"))
-            } else {
-                parent_dir.join(format!(".{base_name}.new.{pid}.{nonce}"))
-            };
-            let mut staged_file = create_private_temp_file(&staged_path).map_err(|e| {
-                UpdateError::TargetNotWritable {
-                    path: target_binary_path.display().to_string(),
-                    detail: e.to_string(),
+                    // Keep `.exe` extension on Windows so `CreateProcessW` can execute `--smoke-check`.
+                    let stem = target_for_prep
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("openboxsync");
+                    let staged_path = if base_name_for_prep.to_ascii_lowercase().ends_with(".exe") {
+                        parent_for_prep.join(format!(".{stem}.new.{pid}.{nonce}.exe"))
+                    } else {
+                        parent_for_prep.join(format!(".{base_name_for_prep}.new.{pid}.{nonce}"))
+                    };
+                    let mut staged_file = create_private_temp_file(&staged_path).map_err(|e| {
+                        UpdateError::TargetNotWritable {
+                            path: target_for_prep.display().to_string(),
+                            detail: e.to_string(),
+                        }
+                    })?;
+                    local_extracted_guard = Some(TempCleanupGuard {
+                        path: staged_path.clone(),
+                        armed: true,
+                    });
+                    staged_file.write_all(&chosen.1)?;
+                    staged_file.flush()?;
+                    staged_file.sync_all()?;
+                    drop(staged_file);
+                    let _ = fs::remove_file(&dl_for_prep);
+
+                    verify_pe_header(&staged_path, arch)?;
+                    staged_path
                 }
-            })?;
-            extracted_guard = Some(TempCleanupGuard {
-                path: staged_path.clone(),
-                armed: true,
+            };
+
+            // Set `0755` executable permissions on Unix (tolerating non-POSIX `exFAT`/`NTFS` errors)
+            // before running `<candidate> --smoke-check`.
+            #[cfg(unix)]
+            if let Err(chmod_err) =
+                fs::set_permissions(&candidate_path, fs::Permissions::from_mode(0o755))
+            {
+                let non_posix_perm_err = matches!(
+                    chmod_err.raw_os_error(),
+                    Some(libc::EPERM | libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
+                );
+                if !non_posix_perm_err {
+                    return Err(UpdateError::Io(chmod_err));
+                }
+            }
+
+            let extracted_path = local_extracted_guard.as_mut().map(|g| {
+                g.armed = false;
+                g.path.clone()
             });
-            staged_file.write_all(&chosen.1)?;
-            staged_file.flush()?;
-            staged_file.sync_all()?;
-            drop(staged_file);
-            let _ = fs::remove_file(&download_path);
-            dl_guard.armed = false;
+            Ok((candidate_path, extracted_path))
+        },
+    )
+    .await
+    .map_err(|e| UpdateError::Io(io::Error::other(e.to_string())))??;
 
-            verify_pe_header(&staged_path, arch)?;
-            staged_path
-        }
-    };
-
-    // 5. Set `0755` executable permissions on Unix (tolerating non-POSIX `exFAT`/`NTFS` errors),
-    //    then execute `<candidate> --smoke-check` BEFORE touching the installed binary.
-    #[cfg(unix)]
-    if let Err(chmod_err) = fs::set_permissions(&candidate_path, fs::Permissions::from_mode(0o755))
-    {
-        let non_posix_perm_err = matches!(
-            chmod_err.raw_os_error(),
-            Some(libc::EPERM | libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
-        );
-        if !non_posix_perm_err {
-            return Err(UpdateError::Io(chmod_err));
-        }
-    }
+    let mut extracted_guard = extracted_temp_path.map(|path| {
+        dl_guard.armed = false;
+        TempCleanupGuard { path, armed: true }
+    });
 
     if config.run_smoke_check_before_swap {
         let smoke_target = candidate_path.clone();
@@ -1275,52 +1318,58 @@ pub async fn download_verify_and_swap_binary(
             .map_err(|e| UpdateError::SmokeCheckFailed(format!("smoke-check join error: {e}")))??;
     }
 
-    // 6. Save sibling `.<filename>.prev` rollback backup and swap into place.
-    //    On Unix, hardlink/copy `.prev` then atomic `rename(candidate, target)`.
-    //    On Windows, running executables cannot be overwritten directly, so rename `target -> .prev`
-    //    first, then `rename(candidate, target)` (with immediate rollback if the second rename fails).
-    let prev = sibling_prev_appimage_path(target_binary_path);
-    let prev_backup_path = {
-        #[cfg(unix)]
-        {
-            let backed = if target_binary_path.is_file() {
-                let _ = fs::remove_file(&prev);
-                let ok = fs::hard_link(target_binary_path, &prev)
-                    .or_else(|_| fs::copy(target_binary_path, &prev).map(|_| ()))
-                    .is_ok();
-                ok.then_some(prev)
-            } else {
-                None
-            };
-            fs::rename(&candidate_path, target_binary_path)?;
-            backed
-        }
-        #[cfg(not(unix))]
-        {
-            let moved_old = if target_binary_path.is_file() {
-                let _ = fs::remove_file(&prev);
-                fs::rename(target_binary_path, &prev)?;
-                true
-            } else {
-                false
-            };
-            if let Err(rename_err) = fs::rename(&candidate_path, target_binary_path) {
-                if moved_old {
-                    let _ = fs::rename(&prev, target_binary_path);
+    // 6. Offload `.prev` rollback backup (hardlink or `fs::copy`), atomic swap, and parent dir
+    //    `sync_all()` off Tokio worker threads.
+    let target_for_swap = target_resolved.clone();
+    let candidate_for_swap = candidate_path.clone();
+    let parent_for_swap = parent_dir.clone();
+    let prev_backup_path =
+        tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>, UpdateError> {
+            let prev = sibling_prev_appimage_path(&target_for_swap);
+            let backed = {
+                #[cfg(unix)]
+                {
+                    let backed = if target_for_swap.is_file() {
+                        let _ = fs::remove_file(&prev);
+                        let ok = fs::hard_link(&target_for_swap, &prev)
+                            .or_else(|_| fs::copy(&target_for_swap, &prev).map(|_| ()))
+                            .is_ok();
+                        ok.then_some(prev)
+                    } else {
+                        None
+                    };
+                    fs::rename(&candidate_for_swap, &target_for_swap)?;
+                    backed
                 }
-                return Err(UpdateError::Io(rename_err));
+                #[cfg(not(unix))]
+                {
+                    let moved_old = if target_for_swap.is_file() {
+                        let _ = fs::remove_file(&prev);
+                        fs::rename(&target_for_swap, &prev)?;
+                        true
+                    } else {
+                        false
+                    };
+                    if let Err(rename_err) = fs::rename(&candidate_for_swap, &target_for_swap) {
+                        if moved_old {
+                            let _ = fs::rename(&prev, &target_for_swap);
+                        }
+                        return Err(UpdateError::Io(rename_err));
+                    }
+                    moved_old.then_some(prev)
+                }
+            };
+            if let Ok(dir_file) = File::open(&parent_for_swap) {
+                let _ = dir_file.sync_all();
             }
-            moved_old.then_some(prev)
-        }
-    };
+            Ok(backed)
+        })
+        .await
+        .map_err(|e| UpdateError::Io(io::Error::other(e.to_string())))??;
 
     dl_guard.armed = false;
     if let Some(ref mut eg) = extracted_guard {
         eg.armed = false;
-    }
-
-    if let Ok(dir_file) = File::open(parent_dir) {
-        let _ = dir_file.sync_all();
     }
 
     Ok(SwappedUpdateOutcome {

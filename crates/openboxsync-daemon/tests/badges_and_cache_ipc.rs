@@ -838,36 +838,45 @@ async fn test_fuse_xattr_status_and_pin_read_write_remove_and_rollup() {
 
     let doc1 = b"first cloud document".to_vec();
     let doc2 = b"second cloud document".to_vec();
+    let doc1_meta = json!({
+        "type": "file",
+        "id": "fx_1",
+        "name": "doc1.txt",
+        "size": doc1.len(),
+        "sha1": sha1_hex(&doc1),
+        "etag": "1",
+        "content_modified_at": "2026-11-29T12:00:00Z",
+        "parent": { "type": "folder", "id": "folder_xattr" },
+        "item_status": "active"
+    });
+    let doc2_meta = json!({
+        "type": "file",
+        "id": "fx_2",
+        "name": "doc2.txt",
+        "size": doc2.len(),
+        "sha1": sha1_hex(&doc2),
+        "etag": "1",
+        "content_modified_at": "2026-11-29T12:00:00Z",
+        "parent": { "type": "folder", "id": "folder_xattr" },
+        "item_status": "active"
+    });
 
     Mock::given(method("GET"))
         .and(path("/2.0/folders/folder_xattr/items"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "total_count": 2,
-            "entries": [
-                {
-                    "type": "file",
-                    "id": "fx_1",
-                    "name": "doc1.txt",
-                    "size": doc1.len(),
-                    "sha1": sha1_hex(&doc1),
-                    "etag": "1",
-                    "content_modified_at": "2026-11-29T12:00:00Z",
-                    "parent": { "type": "folder", "id": "folder_xattr" },
-                    "item_status": "active"
-                },
-                {
-                    "type": "file",
-                    "id": "fx_2",
-                    "name": "doc2.txt",
-                    "size": doc2.len(),
-                    "sha1": sha1_hex(&doc2),
-                    "etag": "1",
-                    "content_modified_at": "2026-11-29T12:00:00Z",
-                    "parent": { "type": "folder", "id": "folder_xattr" },
-                    "item_status": "active"
-                }
-            ]
+            "entries": [doc1_meta.clone(), doc2_meta.clone()]
         })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/fx_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(doc1_meta))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/fx_2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(doc2_meta))
         .mount(&server)
         .await;
 
@@ -2535,24 +2544,182 @@ class GtkBadgeExtensionFixesTest(unittest.TestCase):
                 f"{cls.__name__} cancelled handle should be consumed on completion",
             )
 
-            # Re-enqueuing a reused pointer value clears any stale cancelled record.
+            # Re-enqueuing a reused pointer value clears any stale cancelled record via sequence order.
             batcher.cancel(w1)
             self.assertTrue(batcher.is_cancelled(w2))
             with batcher._cond:
-                batcher._remove_cancelled_locked(w2)
+                batcher._op_seq += 1
+                new_seq = batcher._op_seq
+                batcher._record_enqueue_locked(w2, new_seq)
             self.assertFalse(batcher.is_cancelled(w1))
-            batcher._complete_on_main_loop([(p, object(), w2, object(), fi)], True)
+            batcher._complete_on_main_loop([(p, object(), w2, object(), fi, new_seq)], True)
             self.assertEqual(len(callbacks_fired), before_cb + 1)
 
-        # Pending queue removal also matches by value equality across recreated wrappers.
+        # Pending queue cancellation also matches by value equality across recreated
+        # mismatched-hash C-extension wrappers.
         with batcher._cond:
+            batcher._pending.clear()
+            batcher._cancelled_hashable.clear()
+            batcher._cancelled_unhashable.clear()
+            batcher._reenqueued_hashable.clear()
+            batcher._reenqueued_unhashable.clear()
+            batcher._live_ops_hashable.clear()
+            batcher._live_ops_unhashable.clear()
             p1 = _MismatchedHashHandle(0x4004)
             p2 = _MismatchedHashHandle(0x4004)
-            batcher._pending.append((p, object(), p1, object(), fi))
+            batcher._op_seq += 1
+            p_seq = batcher._op_seq
+            batcher._record_enqueue_locked(p1, p_seq)
+            batcher._pending.append((p, object(), p1, object(), fi, p_seq))
         batcher.cancel(p2)
         with batcher._cond:
-            remaining = [item for item in batcher._pending if item[2] == p1]
-            self.assertEqual(remaining, [], "cancel(w2) must drop matching w1 from _pending")
+            drained_mismatch = batcher._drain_batch_locked()
+            self.assertEqual(
+                drained_mismatch,
+                [],
+                "cancel(p2) must drop matching _MismatchedHashHandle p1 on drain",
+            )
+            self.assertEqual(len(batcher._cancelled_unhashable), 0)
+            self.assertEqual(len(batcher._live_ops_unhashable), 0)
+
+        # Interleaved stale completion must NOT wipe a newer cancellation for a later queued op,
+        # re-enqueuing while an older cancelled op is in-flight must still suppress the older op,
+        # and a single cancel must drop multiple queued ops for the same handle.
+        for cls, ptr in (
+            (_HashableHandle, 0x5005),
+            (_MismatchedHashHandle, 0x6006),
+        ):
+            # Case A: enqueue(1) -> drain -> cancel(2) -> enqueue(3) -> cancel(4) -> complete(1) -> drain(3)
+            with batcher._cond:
+                h_op1 = cls(ptr)
+                batcher._op_seq += 1
+                seq1 = batcher._op_seq
+                batcher._record_enqueue_locked(h_op1, seq1)
+                batcher._pending.append((p, object(), h_op1, object(), fi, seq1))
+                in_flight = batcher._drain_batch_locked()
+                self.assertEqual(len(in_flight), 1)
+            batcher.cancel(cls(ptr))
+            with batcher._cond:
+                h_op2 = cls(ptr)
+                batcher._op_seq += 1
+                seq2 = batcher._op_seq
+                batcher._record_enqueue_locked(h_op2, seq2)
+                batcher._pending.append((p, object(), h_op2, object(), fi, seq2))
+            batcher.cancel(cls(ptr))
+
+            before_cb = len(callbacks_fired)
+            batcher._complete_on_main_loop(in_flight, True)
+            self.assertEqual(len(callbacks_fired), before_cb)
+            self.assertTrue(
+                batcher.is_cancelled(cls(ptr)),
+                f"{cls.__name__} completion of stale op1 must not wipe newer cancel for op2",
+            )
+            with batcher._cond:
+                self.assertEqual(
+                    batcher._drain_batch_locked(),
+                    [],
+                    f"{cls.__name__} cancelled op2 must still be dropped on drain",
+                )
+                self.assertFalse(batcher._is_cancelled_locked(cls(ptr)))
+
+            # Case B: enqueue(1) -> drain -> cancel(2) -> enqueue(3) -> drain(3) -> complete(1) suppressed, complete(3) runs
+            with batcher._cond:
+                h_old = cls(ptr + 0x10)
+                batcher._op_seq += 1
+                s_old = batcher._op_seq
+                batcher._record_enqueue_locked(h_old, s_old)
+                batcher._pending.append((p, object(), h_old, object(), fi, s_old))
+                batch_old = batcher._drain_batch_locked()
+            batcher.cancel(cls(ptr + 0x10))
+            with batcher._cond:
+                h_new = cls(ptr + 0x10)
+                batcher._op_seq += 1
+                s_new = batcher._op_seq
+                batcher._record_enqueue_locked(h_new, s_new)
+                batcher._pending.append((p, object(), h_new, object(), fi, s_new))
+                self.assertFalse(batcher._is_cancelled_locked(cls(ptr + 0x10)))
+                batch_new = batcher._drain_batch_locked()
+                self.assertEqual(len(batch_new), 1)
+            before_cb = len(callbacks_fired)
+            batcher._complete_on_main_loop(batch_old, True)
+            self.assertEqual(len(callbacks_fired), before_cb, "stale cancelled op must stay suppressed after re-enqueue")
+            batcher._complete_on_main_loop(batch_new, True)
+            self.assertEqual(len(callbacks_fired), before_cb + 1, "fresh re-enqueued op must complete")
+            with batcher._cond:
+                self.assertFalse(batcher._is_cancelled_locked(cls(ptr + 0x10)))
+
+            # Case C: two queued ops + one cancel must drop BOTH ops and clean up afterwards.
+            with batcher._cond:
+                for _ in range(2):
+                    h_dup = cls(ptr)
+                    batcher._op_seq += 1
+                    s_dup = batcher._op_seq
+                    batcher._record_enqueue_locked(h_dup, s_dup)
+                    batcher._pending.append((p, object(), h_dup, object(), fi, s_dup))
+            batcher.cancel(cls(ptr))
+            with batcher._cond:
+                self.assertEqual(
+                    batcher._drain_batch_locked(),
+                    [],
+                    f"{cls.__name__} single cancel must drop all earlier queued ops",
+                )
+                self.assertFalse(batcher._is_cancelled_locked(cls(ptr)))
+
+        # Deque + O(1) lazy cancel: cancelling 2,000 queued items does NOT O(N^2)-scan _pending,
+        # drops all cancelled handles on drain, and keeps uncancelled handles intact!
+        with batcher._cond:
+            batcher._pending.clear()
+            batcher._cancelled_hashable.clear()
+            batcher._cancelled_unhashable.clear()
+            batcher._reenqueued_hashable.clear()
+            batcher._reenqueued_unhashable.clear()
+            batcher._live_ops_hashable.clear()
+            batcher._live_ops_unhashable.clear()
+
+            cancelled_pairs = []
+            for i in range(2000):
+                batcher._op_seq += 1
+                seq = batcher._op_seq
+                h_enq = _HashableHandle(0x10000 + i)
+                h_can = _HashableHandle(0x10000 + i)
+                batcher._record_enqueue_locked(h_enq, seq)
+                batcher._pending.append((p, object(), h_enq, object(), fi, seq))
+                cancelled_pairs.append((h_enq, h_can))
+            # Also enqueue one live item + one unhashable cancelled item.
+            batcher._op_seq += 1
+            live_handle = _HashableHandle(0x99999)
+            live_seq = batcher._op_seq
+            batcher._record_enqueue_locked(live_handle, live_seq)
+            batcher._pending.append((p, object(), live_handle, object(), fi, live_seq))
+            batcher._op_seq += 1
+            unhash_enq = _UnhashableHandle(0x88888)
+            unhash_can = _UnhashableHandle(0x88888)
+            unhash_seq = batcher._op_seq
+            batcher._record_enqueue_locked(unhash_enq, unhash_seq)
+            batcher._pending.append((p, object(), unhash_enq, object(), fi, unhash_seq))
+
+        t0 = time.monotonic()
+        for _, h_can in cancelled_pairs:
+            batcher.cancel(h_can)
+        batcher.cancel(unhash_can)
+        cancel_elapsed = time.monotonic() - t0
+        self.assertLess(
+            cancel_elapsed,
+            0.5,
+            f"2,000 O(1) cancels should finish far faster than O(N^2) (took {cancel_elapsed:.3f}s)",
+        )
+        with batcher._cond:
+            drained = batcher._drain_batch_locked()
+            self.assertEqual(len(drained), 1, f"expected only 1 live item after drain, got {len(drained)}")
+            self.assertEqual(drained[0][2], live_handle)
+            self.assertEqual(len(batcher._pending), 0)
+            self.assertEqual(len(batcher._cancelled_hashable), 0)
+            self.assertEqual(len(batcher._cancelled_unhashable), 0)
+            self.assertEqual(len(batcher._live_ops_hashable), 1)
+            self.assertEqual(len(batcher._live_ops_unhashable), 0)
+        batcher._complete_on_main_loop(drained, True)
+        with batcher._cond:
+            self.assertEqual(len(batcher._live_ops_hashable), 0)
 
     def test_empty_and_whitespace_stderr_guard(self):
         self.assertIsNone(mod._extract_first_error_line(None))

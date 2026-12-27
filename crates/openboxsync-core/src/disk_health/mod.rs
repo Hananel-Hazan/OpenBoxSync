@@ -12,8 +12,8 @@ pub mod windows_probe;
 #[cfg(test)]
 mod tests;
 
+use ring::digest as ring_digest;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 /// Maximum daily history rows retained per disk in SQLite `disk_health_daily`.
 pub const DISK_HEALTH_DAILY_RETENTION_DAYS: usize = 90;
@@ -532,17 +532,11 @@ pub fn sanitize_role_for_public_status(role: &str) -> String {
 /// hardware identity tokens (serial/WWN/UDisks2 drive ID/Windows disk serial). Raw serial numbers
 /// must never be stored in SQLite, logs, emails, IPC, UI, or diagnostics.
 pub fn hash_disk_id(raw_hardware_identity: &str) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = ring_digest::Context::new(&ring_digest::SHA256);
     hasher.update(b"openboxsync-disk-id-v1:");
     hasher.update(raw_hardware_identity.trim().as_bytes());
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(21);
-    hex.push_str("disk-");
-    for byte in &digest[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+    let digest = hasher.finish();
+    format!("disk-{}", hex::encode(&digest.as_ref()[..8]))
 }
 
 /// Sanitizes a drive model string for display, removing control characters, collapsing whitespace,

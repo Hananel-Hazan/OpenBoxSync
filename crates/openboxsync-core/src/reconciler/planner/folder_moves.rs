@@ -1,4 +1,6 @@
 use crate::reconciler::*;
+use std::borrow::Borrow;
+use std::hash::Hash;
 
 #[derive(Debug, Clone)]
 pub(in crate::reconciler) struct DetectedFolderSubtreeMove {
@@ -9,11 +11,11 @@ pub(in crate::reconciler) struct DetectedFolderSubtreeMove {
     pub(in crate::reconciler) matched_descendants: Vec<(String, String)>,
 }
 
-pub(in crate::reconciler) struct FolderMoveDetectParams<'a> {
+pub(in crate::reconciler) struct FolderMoveDetectParams<'a, S = String> {
     pub(in crate::reconciler) baseline: &'a [TrackedItem],
     pub(in crate::reconciler) local_entries: &'a [LocalSnapshotEntry],
-    pub(in crate::reconciler) already_handled_box_ids: &'a HashSet<String>,
-    pub(in crate::reconciler) already_used_local_rels: &'a HashSet<String>,
+    pub(in crate::reconciler) already_handled_box_ids: &'a HashSet<S>,
+    pub(in crate::reconciler) already_used_local_rels: &'a HashSet<S>,
     pub(in crate::reconciler) trust_posix_inodes: bool,
 }
 
@@ -26,7 +28,7 @@ struct FolderMoveScoreContext<'a> {
     b_files: &'a [&'a TrackedItem],
     b_subfolders: &'a [&'a TrackedItem],
     local_by_rel: &'a HashMap<&'a str, &'a LocalSnapshotEntry>,
-    claimed_local_rels: &'a HashSet<String>,
+    claimed_local_rels: &'a HashSet<&'a str>,
     trust_posix_inodes: bool,
 }
 
@@ -192,13 +194,70 @@ where
     }
 }
 
-pub(in crate::reconciler) fn detect_local_folder_subtree_moves<RF, LF, SF>(
-    params: FolderMoveDetectParams<'_>,
+enum SortedBaselineView<'a> {
+    Borrowed(&'a [TrackedItem]),
+    Indexed(Vec<&'a TrackedItem>),
+}
+
+impl<'a> SortedBaselineView<'a> {
+    fn from_slice(baseline: &'a [TrackedItem], already_sorted: bool) -> Self {
+        if already_sorted {
+            Self::Borrowed(baseline)
+        } else {
+            let mut sorted: Vec<&'a TrackedItem> = baseline.iter().collect();
+            sorted.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            Self::Indexed(sorted)
+        }
+    }
+
+    fn collect_unclaimed_descendants<S>(
+        &self,
+        from_prefix_slash: &str,
+        from_prefix_upper: &str,
+        already_handled_box_ids: &HashSet<S>,
+        claimed_box_ids: &HashSet<&str>,
+    ) -> Vec<&'a TrackedItem>
+    where
+        S: Borrow<str> + Eq + Hash,
+    {
+        match self {
+            Self::Borrowed(slice) => {
+                let start = slice.partition_point(|b| b.rel_path.as_str() < from_prefix_slash);
+                let end = start
+                    + slice[start..].partition_point(|b| b.rel_path.as_str() < from_prefix_upper);
+                slice[start..end]
+                    .iter()
+                    .filter(|b| {
+                        !already_handled_box_ids.contains(b.box_id.as_str())
+                            && !claimed_box_ids.contains(b.box_id.as_str())
+                    })
+                    .collect()
+            }
+            Self::Indexed(vec) => {
+                let start = vec.partition_point(|b| b.rel_path.as_str() < from_prefix_slash);
+                let end = start
+                    + vec[start..].partition_point(|b| b.rel_path.as_str() < from_prefix_upper);
+                vec[start..end]
+                    .iter()
+                    .copied()
+                    .filter(|b| {
+                        !already_handled_box_ids.contains(b.box_id.as_str())
+                            && !claimed_box_ids.contains(b.box_id.as_str())
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+pub(in crate::reconciler) fn detect_local_folder_subtree_moves<S, RF, LF, SF>(
+    params: FolderMoveDetectParams<'_, S>,
     remote_filter: RF,
     local_candidate_filter: LF,
     get_local_sha1: &mut SF,
 ) -> Vec<DetectedFolderSubtreeMove>
 where
+    S: Borrow<str> + Eq + Hash,
     RF: Fn(&TrackedItem) -> bool,
     LF: Fn(&LocalSnapshotEntry) -> bool,
     SF: FnMut(&LocalSnapshotEntry) -> Option<String>,
@@ -211,44 +270,94 @@ where
         trust_posix_inodes,
     } = params;
 
-    let base_by_rel: HashMap<&str, &TrackedItem> =
-        baseline.iter().map(|b| (b.rel_path.as_str(), b)).collect();
-    let local_by_rel: HashMap<&str, &LocalSnapshotEntry> = local_entries
-        .iter()
-        .map(|l| (l.rel_path.as_str(), l))
-        .collect();
+    if baseline.is_empty() || local_entries.is_empty() {
+        return Vec::new();
+    }
 
-    let mut missing_folders: Vec<&TrackedItem> = baseline
-        .iter()
-        .filter(|b| {
-            b.item_type == ItemType::Folder
-                && b.sync_state != SyncState::ConflictPendingUser
-                && !already_handled_box_ids.contains(&b.box_id)
-                && !local_by_rel.contains_key(b.rel_path.as_str())
-                && remote_filter(b)
-        })
-        .collect();
+    // Fast path for steady-state syncs with 0 moved folders: when inputs are already sorted by
+    // `rel_path`, locate missing/new folder candidates via binary search with zero HashMap builds.
+    let local_sorted = local_entries
+        .windows(2)
+        .all(|w| w[0].rel_path <= w[1].rel_path);
+    let mut local_by_rel_opt: Option<HashMap<&str, &LocalSnapshotEntry>> = None;
+
+    let mut missing_folders: Vec<&TrackedItem> = if local_sorted {
+        baseline
+            .iter()
+            .filter(|b| {
+                b.item_type == ItemType::Folder
+                    && b.sync_state != SyncState::ConflictPendingUser
+                    && !already_handled_box_ids.contains(b.box_id.as_str())
+                    && local_entries
+                        .binary_search_by(|l| l.rel_path.as_str().cmp(b.rel_path.as_str()))
+                        .is_err()
+                    && remote_filter(b)
+            })
+            .collect()
+    } else {
+        let local_map = local_by_rel_opt.get_or_insert_with(|| {
+            local_entries
+                .iter()
+                .map(|l| (l.rel_path.as_str(), l))
+                .collect()
+        });
+        baseline
+            .iter()
+            .filter(|b| {
+                b.item_type == ItemType::Folder
+                    && b.sync_state != SyncState::ConflictPendingUser
+                    && !already_handled_box_ids.contains(b.box_id.as_str())
+                    && !local_map.contains_key(b.rel_path.as_str())
+                    && remote_filter(b)
+            })
+            .collect()
+    };
     if missing_folders.is_empty() {
         return Vec::new();
     }
+
+    let baseline_sorted = baseline.windows(2).all(|w| w[0].rel_path <= w[1].rel_path);
+    let new_folders: Vec<&LocalSnapshotEntry> = if baseline_sorted {
+        local_entries
+            .iter()
+            .filter(|l| {
+                l.item_type == ItemType::Folder
+                    && !already_used_local_rels.contains(l.rel_path.as_str())
+                    && baseline
+                        .binary_search_by(|b| b.rel_path.as_str().cmp(l.rel_path.as_str()))
+                        .is_err()
+                    && local_candidate_filter(l)
+            })
+            .collect()
+    } else {
+        let base_by_rel: HashMap<&str, &TrackedItem> =
+            baseline.iter().map(|b| (b.rel_path.as_str(), b)).collect();
+        local_entries
+            .iter()
+            .filter(|l| {
+                l.item_type == ItemType::Folder
+                    && !already_used_local_rels.contains(l.rel_path.as_str())
+                    && !base_by_rel.contains_key(l.rel_path.as_str())
+                    && local_candidate_filter(l)
+            })
+            .collect()
+    };
+    if new_folders.is_empty() {
+        return Vec::new();
+    }
+
     missing_folders.sort_by(|a, b| {
         path_depth(&a.rel_path)
             .cmp(&path_depth(&b.rel_path))
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
 
-    let new_folders: Vec<&LocalSnapshotEntry> = local_entries
-        .iter()
-        .filter(|l| {
-            l.item_type == ItemType::Folder
-                && !already_used_local_rels.contains(&l.rel_path)
-                && !base_by_rel.contains_key(l.rel_path.as_str())
-                && local_candidate_filter(l)
-        })
-        .collect();
-    if new_folders.is_empty() {
-        return Vec::new();
-    }
+    let local_by_rel = local_by_rel_opt.unwrap_or_else(|| {
+        local_entries
+            .iter()
+            .map(|l| (l.rel_path.as_str(), l))
+            .collect()
+    });
 
     let new_folders_by_dev_ino: HashMap<(i64, i64), Vec<&LocalSnapshotEntry>> =
         if trust_posix_inodes {
@@ -266,31 +375,24 @@ where
             HashMap::new()
         };
 
-    let mut sorted_baseline: Vec<&TrackedItem> = baseline.iter().collect();
-    sorted_baseline.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    let sorted_baseline = SortedBaselineView::from_slice(baseline, baseline_sorted);
 
-    let mut claimed_box_ids: HashSet<String> = HashSet::new();
-    let mut claimed_local_rels: HashSet<String> = HashSet::new();
+    let mut claimed_box_ids: HashSet<&str> = HashSet::new();
+    let mut claimed_local_rels: HashSet<&str> = HashSet::new();
     let mut detected = Vec::new();
 
     for b_folder in missing_folders {
-        if claimed_box_ids.contains(&b_folder.box_id) {
+        if claimed_box_ids.contains(b_folder.box_id.as_str()) {
             continue;
         }
         let from_prefix_slash = format!("{}/", b_folder.rel_path);
         let from_prefix_upper = format!("{}0", b_folder.rel_path);
-        let desc_start =
-            sorted_baseline.partition_point(|b| b.rel_path.as_str() < from_prefix_slash.as_str());
-        let desc_end = desc_start
-            + sorted_baseline[desc_start..]
-                .partition_point(|b| b.rel_path.as_str() < from_prefix_upper.as_str());
-        let mut b_descendants: Vec<&TrackedItem> = sorted_baseline[desc_start..desc_end]
-            .iter()
-            .copied()
-            .filter(|b| {
-                !already_handled_box_ids.contains(&b.box_id) && !claimed_box_ids.contains(&b.box_id)
-            })
-            .collect();
+        let mut b_descendants = sorted_baseline.collect_unclaimed_descendants(
+            &from_prefix_slash,
+            &from_prefix_upper,
+            already_handled_box_ids,
+            &claimed_box_ids,
+        );
         b_descendants.sort_by(|a, b| {
             path_depth(&a.rel_path)
                 .cmp(&path_depth(&b.rel_path))
@@ -306,7 +408,7 @@ where
                         bucket
                             .iter()
                             .copied()
-                            .find(|l| !claimed_local_rels.contains(&l.rel_path))
+                            .find(|l| !claimed_local_rels.contains(l.rel_path.as_str()))
                     }),
                 _ => None,
             }
@@ -340,7 +442,7 @@ where
 
             let mut best_match: Option<(&LocalSnapshotEntry, FolderMoveScore)> = None;
             for &l_folder in &new_folders {
-                if claimed_local_rels.contains(&l_folder.rel_path) {
+                if claimed_local_rels.contains(l_folder.rel_path.as_str()) {
                     continue;
                 }
                 let Some(candidate_score) =
@@ -362,8 +464,8 @@ where
             chosen
         };
 
-        claimed_box_ids.insert(b_folder.box_id.clone());
-        claimed_local_rels.insert(chosen_l_folder.rel_path.clone());
+        claimed_box_ids.insert(b_folder.box_id.as_str());
+        claimed_local_rels.insert(chosen_l_folder.rel_path.as_str());
 
         let mut matched_descendants = Vec::new();
         for b_child in b_descendants {
@@ -372,13 +474,13 @@ where
             }
             let tail = &b_child.rel_path[from_prefix_slash.len()..];
             let l_child_rel = format!("{}/{tail}", chosen_l_folder.rel_path);
-            if claimed_local_rels.contains(&l_child_rel) {
+            if claimed_local_rels.contains(l_child_rel.as_str()) {
                 continue;
             }
             if let Some(&l_child) = local_by_rel.get(l_child_rel.as_str()) {
                 if l_child.item_type == b_child.item_type && local_candidate_filter(l_child) {
-                    claimed_box_ids.insert(b_child.box_id.clone());
-                    claimed_local_rels.insert(l_child_rel.clone());
+                    claimed_box_ids.insert(b_child.box_id.as_str());
+                    claimed_local_rels.insert(l_child.rel_path.as_str());
                     matched_descendants.push((b_child.box_id.clone(), l_child_rel));
                 }
             }
@@ -494,7 +596,7 @@ mod tests {
                 None,
             ),
         ];
-        let empty = HashSet::new();
+        let empty: HashSet<&str> = HashSet::new();
         let moves = detect_local_folder_subtree_moves(
             FolderMoveDetectParams {
                 baseline: &baseline,
@@ -513,5 +615,107 @@ mod tests {
         assert_eq!(moves[1].folder_box_id, "dir2");
         assert_eq!(moves[1].to_rel_path, "new_b_good");
         assert_eq!(moves[1].matched_descendants.len(), 2);
+    }
+
+    #[test]
+    fn test_folder_move_zero_move_fast_path_and_sorted_vs_unsorted_equivalence() {
+        // 1. Steady-state tree with 0 moved folders (both sorted & unsorted): returns empty.
+        let steady_base = vec![
+            mk_tracked("d1", "Alpha", ItemType::Folder, 0, Some((1, 10))),
+            mk_tracked("f1", "Alpha/a.txt", ItemType::File, 12, Some((1, 11))),
+            mk_tracked("d2", "Beta", ItemType::Folder, 0, Some((1, 20))),
+            mk_tracked("f2", "Beta/b.txt", ItemType::File, 24, Some((1, 21))),
+        ];
+        let steady_local = vec![
+            mk_local("Alpha", ItemType::Folder, 0, None, Some((1, 10))),
+            mk_local(
+                "Alpha/a.txt",
+                ItemType::File,
+                12,
+                Some("sha-f1"),
+                Some((1, 11)),
+            ),
+            mk_local("Beta", ItemType::Folder, 0, None, Some((1, 20))),
+            mk_local(
+                "Beta/b.txt",
+                ItemType::File,
+                99,
+                Some("sha-edited"),
+                Some((1, 21)),
+            ),
+        ];
+        let empty_borrowed: HashSet<&str> = HashSet::new();
+        let steady_moves = detect_local_folder_subtree_moves(
+            FolderMoveDetectParams {
+                baseline: &steady_base,
+                local_entries: &steady_local,
+                already_handled_box_ids: &empty_borrowed,
+                already_used_local_rels: &empty_borrowed,
+                trust_posix_inodes: true,
+            },
+            |_| true,
+            |_| true,
+            &mut |l| l.sha1.clone(),
+        );
+        assert!(steady_moves.is_empty());
+
+        // 2. Real folder move: sorted fast path and unsorted fallback produce identical results.
+        let mut sorted_base = vec![
+            mk_tracked("d_keep", "Keep", ItemType::Folder, 0, Some((1, 50))),
+            mk_tracked("d_old", "OldDir", ItemType::Folder, 0, Some((1, 60))),
+            mk_tracked("f_old", "OldDir/doc.bin", ItemType::File, 40, Some((1, 61))),
+        ];
+        sorted_base.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let mut sorted_local = vec![
+            mk_local("Keep", ItemType::Folder, 0, None, Some((1, 50))),
+            mk_local("RenamedDir", ItemType::Folder, 0, None, Some((1, 60))),
+            mk_local(
+                "RenamedDir/doc.bin",
+                ItemType::File,
+                40,
+                Some("sha-f_old"),
+                Some((1, 61)),
+            ),
+        ];
+        sorted_local.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let mut unsorted_base = sorted_base.clone();
+        unsorted_base.reverse();
+        let mut unsorted_local = sorted_local.clone();
+        unsorted_local.reverse();
+
+        let from_sorted = detect_local_folder_subtree_moves(
+            FolderMoveDetectParams {
+                baseline: &sorted_base,
+                local_entries: &sorted_local,
+                already_handled_box_ids: &empty_borrowed,
+                already_used_local_rels: &empty_borrowed,
+                trust_posix_inodes: true,
+            },
+            |_| true,
+            |_| true,
+            &mut |l| l.sha1.clone(),
+        );
+        let from_unsorted = detect_local_folder_subtree_moves(
+            FolderMoveDetectParams {
+                baseline: &unsorted_base,
+                local_entries: &unsorted_local,
+                already_handled_box_ids: &empty_borrowed,
+                already_used_local_rels: &empty_borrowed,
+                trust_posix_inodes: true,
+            },
+            |_| true,
+            |_| true,
+            &mut |l| l.sha1.clone(),
+        );
+        assert_eq!(from_sorted.len(), 1);
+        assert_eq!(from_unsorted.len(), 1);
+        assert_eq!(from_sorted[0].folder_box_id, from_unsorted[0].folder_box_id);
+        assert_eq!(from_sorted[0].from_rel_path, from_unsorted[0].from_rel_path);
+        assert_eq!(from_sorted[0].to_rel_path, from_unsorted[0].to_rel_path);
+        assert_eq!(
+            from_sorted[0].matched_descendants,
+            from_unsorted[0].matched_descendants
+        );
     }
 }

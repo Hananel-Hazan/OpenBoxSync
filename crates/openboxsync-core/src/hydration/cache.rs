@@ -100,52 +100,60 @@ impl HydrationCacheManager {
         needed_bytes: u64,
         max_cache_bytes: u64,
     ) -> Option<Vec<PathBuf>> {
-        let mut pool = self.lock_pool();
         if needed_bytes > max_cache_bytes {
             return None;
         }
-
         let mut evicted_paths = Vec::new();
-        while pool.clean_bytes + pool.reserved_bytes + needed_bytes > max_cache_bytes {
-            let victim_key = pool
-                .blocks
-                .iter()
-                .filter(|(_, e)| e.active_readers == 0)
-                .min_by_key(|(_, e)| e.lru_seq)
-                .map(|(k, _)| k.clone());
-
-            let Some(vk) = victim_key else {
-                // Every resident block currently has an active reader; serve in-memory without exceeding cap.
-                return None;
-            };
-            if let Some(removed) = pool.remove_block(&vk) {
+        let reserved = {
+            let mut pool = self.lock_pool();
+            let mut skipped_active = Vec::new();
+            let mut fit = true;
+            while pool.clean_bytes + pool.reserved_bytes + needed_bytes > max_cache_bytes {
+                let Some((_, removed)) = pool.pop_lru_evictable_victim(&mut skipped_active) else {
+                    // Every resident block currently has an active reader; serve in-memory without exceeding cap.
+                    fit = false;
+                    break;
+                };
                 evicted_paths.push(removed.path);
             }
-        }
+            if !skipped_active.is_empty() {
+                pool.lru_heap.extend(skipped_active);
+            }
+            if fit {
+                pool.reserved_bytes += needed_bytes;
+                true
+            } else {
+                false
+            }
+        };
 
-        pool.reserved_bytes += needed_bytes;
-        Some(evicted_paths)
+        self.evict_read_handles_for_paths(&evicted_paths);
+        if reserved {
+            Some(evicted_paths)
+        } else {
+            for p in evicted_paths {
+                let _ = fs::remove_file(p);
+            }
+            None
+        }
     }
 
     pub(super) fn trim_pool_to_max(&self, max_cache_bytes: u64) {
         let mut evicted = Vec::new();
         {
             let mut pool = self.lock_pool();
+            let mut skipped_active = Vec::new();
             while pool.clean_bytes + pool.reserved_bytes > max_cache_bytes {
-                let victim_key = pool
-                    .blocks
-                    .iter()
-                    .filter(|(_, e)| e.active_readers == 0)
-                    .min_by_key(|(_, e)| e.lru_seq)
-                    .map(|(k, _)| k.clone());
-                let Some(vk) = victim_key else {
+                let Some((_, removed)) = pool.pop_lru_evictable_victim(&mut skipped_active) else {
                     break;
                 };
-                if let Some(removed) = pool.remove_block(&vk) {
-                    evicted.push(removed.path);
-                }
+                evicted.push(removed.path);
+            }
+            if !skipped_active.is_empty() {
+                pool.lru_heap.extend(skipped_active);
             }
         }
+        self.evict_read_handles_for_paths(&evicted);
         for p in evicted {
             let _ = fs::remove_file(p);
         }
@@ -161,21 +169,21 @@ impl HydrationCacheManager {
         {
             let mut pool = self.lock_pool();
             let keep_tag = keep_etag.map(|e| sanitize_etag_tag(Some(e)));
-            pool.observed_etags.retain(|(fid, _), obs_tag| {
-                fid != box_file_id || keep_tag.as_deref() == Some(obs_tag.as_str())
-            });
-            if pool.blocks.is_empty() || !pool.file_clean_bytes.contains_key(box_file_id) {
-                return 0;
+            if !pool.observed_etags.is_empty() {
+                pool.observed_etags.retain(|(fid, _), obs_tag| {
+                    fid != box_file_id || keep_tag.as_deref() == Some(obs_tag.as_str())
+                });
             }
-            let matching_keys: Vec<BlockKey> = pool
-                .blocks
+            let Some(file_keys) = pool.by_file.get(box_file_id) else {
+                return 0;
+            };
+            let matching_keys: Vec<BlockKey> = file_keys
                 .iter()
-                .filter(|(k, e)| {
-                    k.box_file_id == box_file_id
-                        && e.active_readers == 0
-                        && keep_tag.as_deref() != Some(k.etag_tag.as_str())
+                .filter(|k| {
+                    keep_tag.as_deref() != Some(k.etag_tag.as_str())
+                        && pool.blocks.get(*k).is_some_and(|e| e.active_readers == 0)
                 })
-                .map(|(k, _)| k.clone())
+                .cloned()
                 .collect();
             for k in matching_keys {
                 if let Some(entry) = pool.remove_block(&k) {
@@ -183,6 +191,7 @@ impl HydrationCacheManager {
                 }
             }
         }
+        self.evict_read_handles_for_paths(&removed_paths);
         let count = removed_paths.len();
         for p in removed_paths {
             let _ = fs::remove_file(p);
@@ -280,6 +289,7 @@ impl HydrationCacheManager {
     ) -> Result<EvictionReport, HydrationError> {
         let (to_unlink, evicted_bytes, remaining_clean_bytes, active_read_blocks) =
             self.collect_expired_clean_blocks(min_idle);
+        self.evict_read_handles_for_paths(&to_unlink);
         let evicted_blocks = to_unlink.len();
         let store = Arc::clone(&self.store);
         let (dirty_locked_bytes, pinned_bytes) = tokio::task::spawn_blocking(move || {
@@ -309,6 +319,7 @@ impl HydrationCacheManager {
     ) -> Result<EvictionReport, HydrationError> {
         let (to_unlink, evicted_bytes, remaining_clean_bytes, active_read_blocks) =
             self.collect_expired_clean_blocks(min_idle);
+        self.evict_read_handles_for_paths(&to_unlink);
         let evicted_blocks = to_unlink.len();
         for p in to_unlink {
             let _ = fs::remove_file(p);
@@ -1456,4 +1467,155 @@ pub(super) fn sum_regular_files_in_dir(dir: &Path) -> io::Result<u64> {
         }
     }
     Ok(sum)
+}
+
+#[cfg(test)]
+mod cache_pool_tests {
+    use super::*;
+
+    fn make_entry(
+        path: &str,
+        size_bytes: u64,
+        lru_seq: u64,
+        active_readers: usize,
+    ) -> CachedBlockEntry {
+        CachedBlockEntry {
+            path: PathBuf::from(path),
+            size_bytes,
+            last_accessed: Instant::now(),
+            inherited_age: Duration::ZERO,
+            lru_seq,
+            active_readers,
+        }
+    }
+
+    #[test]
+    fn test_block_pool_by_file_index_and_lazy_lru_heap_eviction_order() {
+        let mut pool = BlockPoolState::default();
+        let k_a0 = BlockKey {
+            box_file_id: "file_a".to_string(),
+            etag_tag: "e1".to_string(),
+            block_idx: 0,
+        };
+        let k_a1 = BlockKey {
+            box_file_id: "file_a".to_string(),
+            etag_tag: "e1".to_string(),
+            block_idx: 1,
+        };
+        let k_a2_new = BlockKey {
+            box_file_id: "file_a".to_string(),
+            etag_tag: "e2".to_string(),
+            block_idx: 0,
+        };
+        let k_b0 = BlockKey {
+            box_file_id: "file_b".to_string(),
+            etag_tag: "e1".to_string(),
+            block_idx: 0,
+        };
+        let k_c0 = BlockKey {
+            box_file_id: "file_c".to_string(),
+            etag_tag: "e1".to_string(),
+            block_idx: 0,
+        };
+
+        pool.insert_block(k_a0.clone(), make_entry("/tmp/a0.blk", 100, 1, 0));
+        pool.insert_block(k_a1.clone(), make_entry("/tmp/a1.blk", 100, 2, 1)); // active reader!
+        pool.insert_block(k_a2_new.clone(), make_entry("/tmp/a2.blk", 100, 3, 0));
+        pool.insert_block(k_b0.clone(), make_entry("/tmp/b0.blk", 100, 4, 0));
+        pool.insert_block(k_c0.clone(), make_entry("/tmp/c0.blk", 100, 5, 0));
+
+        assert_eq!(pool.by_file.get("file_a").map(HashSet::len), Some(3));
+        assert_eq!(pool.by_file.get("file_b").map(HashSet::len), Some(1));
+        assert_eq!(pool.clean_bytes, 500);
+
+        // Simulate cache hit in `fetch.rs` bumping `k_a0.lru_seq` directly without touching `lru_heap`.
+        pool.blocks.get_mut(&k_a0).unwrap().lru_seq = 10;
+
+        // First evictable victim must skip `k_a0` (re-queued at seq 10) and `k_a1` (active_readers=1),
+        // picking `k_a2_new` (seq 3) next, then `k_b0` (seq 4), then `k_c0` (seq 5), then `k_a0` (seq 10).
+        let mut skipped = Vec::new();
+        let (v1, _) = pool.pop_lru_evictable_victim(&mut skipped).unwrap();
+        assert_eq!(v1, k_a2_new);
+        let (v2, _) = pool.pop_lru_evictable_victim(&mut skipped).unwrap();
+        assert_eq!(v2, k_b0);
+        let (v3, _) = pool.pop_lru_evictable_victim(&mut skipped).unwrap();
+        assert_eq!(v3, k_c0);
+        let (v4, _) = pool.pop_lru_evictable_victim(&mut skipped).unwrap();
+        assert_eq!(v4, k_a0);
+        assert!(pool.pop_lru_evictable_victim(&mut skipped).is_none());
+        assert_eq!(
+            skipped.len(),
+            1,
+            "active reader block must be deferred, not lost"
+        );
+        pool.lru_heap.extend(skipped);
+
+        // `by_file` is cleaned up automatically when all blocks of a file are removed.
+        assert!(!pool.by_file.contains_key("file_b"));
+        assert!(!pool.by_file.contains_key("file_c"));
+        assert_eq!(pool.by_file.get("file_a").map(HashSet::len), Some(1));
+
+        // Once the active reader releases `k_a1`, it becomes evictable cleanly.
+        pool.blocks.get_mut(&k_a1).unwrap().active_readers = 0;
+        let mut skipped2 = Vec::new();
+        let (v5, _) = pool.pop_lru_evictable_victim(&mut skipped2).unwrap();
+        assert_eq!(v5, k_a1);
+        assert!(pool.blocks.is_empty());
+        assert!(pool.by_file.is_empty());
+        assert_eq!(pool.clean_bytes, 0);
+    }
+
+    #[test]
+    fn test_block_pool_per_file_invalidation_and_heap_compaction() {
+        let mut pool = BlockPoolState::default();
+        for f in 0..200u64 {
+            for b in 0..2u64 {
+                let k = BlockKey {
+                    box_file_id: format!("f_{f}"),
+                    etag_tag: if b == 0 {
+                        "old".to_string()
+                    } else {
+                        "keep".to_string()
+                    },
+                    block_idx: b,
+                };
+                pool.insert_block(k, make_entry("/tmp/x.blk", 64, f * 2 + b + 1, 0));
+            }
+        }
+        assert_eq!(pool.blocks.len(), 400);
+        assert_eq!(pool.by_file.len(), 200);
+
+        // Remove only non-`keep` blocks of `f_42` using `by_file` index.
+        let victims: Vec<BlockKey> = pool
+            .by_file
+            .get("f_42")
+            .unwrap()
+            .iter()
+            .filter(|k| k.etag_tag != "keep")
+            .cloned()
+            .collect();
+        assert_eq!(victims.len(), 1);
+        for k in victims {
+            assert!(pool.remove_block(&k).is_some());
+        }
+        assert_eq!(pool.by_file.get("f_42").map(HashSet::len), Some(1));
+        assert_eq!(pool.blocks.len(), 399);
+
+        // Removing most blocks triggers automatic heap compaction so stale entries stay bounded.
+        for f in 0..190u64 {
+            let keys: Vec<BlockKey> = pool
+                .by_file
+                .get(&format!("f_{f}"))
+                .into_iter()
+                .flat_map(|s| s.iter().cloned())
+                .collect();
+            for k in keys {
+                pool.remove_block(&k);
+            }
+        }
+        assert!(
+            pool.lru_heap.len() <= pool.blocks.len().saturating_mul(4).max(256),
+            "lru_heap should compact stale entries"
+        );
+    }
 }

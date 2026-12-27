@@ -149,6 +149,7 @@ pub(super) fn migrate_v3_rejected_uploads_if_needed(conn: &mut Connection) -> Re
                 ALTER TABLE dirty_staging_files_v4 RENAME TO dirty_staging_files;
                 CREATE INDEX IF NOT EXISTS idx_dirty_staging_root_state ON dirty_staging_files(sync_root_id, dirty_state);
                 CREATE INDEX IF NOT EXISTS idx_dirty_staging_box_file ON dirty_staging_files(sync_root_id, box_file_id);
+                CREATE INDEX IF NOT EXISTS idx_dirty_staging_path ON dirty_staging_files(staging_path);
                 ",
             )?;
         }
@@ -637,6 +638,7 @@ CREATE TABLE IF NOT EXISTS dirty_staging_files (
 
 CREATE INDEX IF NOT EXISTS idx_dirty_staging_root_state ON dirty_staging_files(sync_root_id, dirty_state);
 CREATE INDEX IF NOT EXISTS idx_dirty_staging_box_file ON dirty_staging_files(sync_root_id, box_file_id);
+CREATE INDEX IF NOT EXISTS idx_dirty_staging_path ON dirty_staging_files(staging_path);
 
 CREATE TABLE IF NOT EXISTS activity_log (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,

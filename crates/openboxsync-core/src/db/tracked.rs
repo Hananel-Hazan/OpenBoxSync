@@ -1,11 +1,12 @@
-use super::alerts::NewActivityEntry;
+use super::alerts::{NewActivityEntry, RejectedUpload};
 use super::crash_journal::confirm_transfers_conn;
+use super::ignore::UntrackIgnoredReport;
 use super::schema::reclaim_space_conn;
 use super::wrapped_backups::UpsertWrappedBackup;
 use super::TableHint;
 use super::{
     format_utc, root_volume_uuid_key, DbError, DeselectReport, ItemType, StateStore, SyncState,
-    TransferDirection,
+    TransferDirection, UploadRejectionReason,
 };
 use crate::ignore::{IgnoreFilter, BOXIGNORE_FILENAME};
 use crate::platform::to_os_fs_path;
@@ -901,7 +902,8 @@ impl StateStore {
 
     /// Lists direct tracked child **folders** of `parent_dir_rel` (`""` for root-level folders)
     /// using the `idx_tracked_items_root_folders` partial index (`WHERE item_type = 'folder'`)
-    /// without touching any tracked file rows.
+    /// without touching any tracked file rows, filtering out nested descendants inside SQLite
+    /// before hydrating full `TrackedItem` rows.
     pub fn list_direct_tracked_subfolders(
         &self,
         sync_root_id: i64,
@@ -911,6 +913,7 @@ impl StateStore {
         let conn = self.lock_read_conn();
         let mut out = Vec::new();
         if let Some((_, lower, upper)) = rel_path_prefix_bounds(trimmed) {
+            let char_start = (trimmed.chars().count() as i64) + 2;
             let mut stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
@@ -920,9 +923,10 @@ impl StateStore {
                    AND item_type = 'folder'
                    AND rel_path >= ?2
                    AND rel_path < ?3
+                   AND instr(substr(rel_path, ?4), '/') = 0
                  ORDER BY rel_path ASC;",
             )?;
-            let mut rows = stmt.query(params![sync_root_id, lower, upper])?;
+            let mut rows = stmt.query(params![sync_root_id, lower, upper, char_start])?;
             while let Some(row) = rows.next()? {
                 let item = row_to_tracked_item(row)?;
                 let item_parent = item.rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
@@ -936,7 +940,9 @@ impl StateStore {
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
                         sync_state, last_synced_at, updated_at, remote_name
                  FROM tracked_items
-                 WHERE sync_root_id = ?1 AND item_type = 'folder'
+                 WHERE sync_root_id = ?1
+                   AND item_type = 'folder'
+                   AND instr(rel_path, '/') = 0
                  ORDER BY rel_path ASC;",
             )?;
             let mut rows = stmt.query([sync_root_id])?;
@@ -983,7 +989,9 @@ impl StateStore {
         }
 
         // Legacy fallback strictly on the sparse `WHERE parent_box_id IS NULL` partial index.
+        let mut merged_legacy = false;
         if let Some((_, lower, upper)) = rel_path_prefix_bounds(trimmed) {
+            let char_start = (trimmed.chars().count() as i64) + 2;
             let mut null_stmt = conn.prepare_cached(
                 "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
                         size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
@@ -994,14 +1002,16 @@ impl StateStore {
                    AND item_type = 'folder'
                    AND rel_path >= ?2
                    AND rel_path < ?3
+                   AND instr(substr(rel_path, ?4), '/') = 0
                  ORDER BY rel_path ASC;",
             )?;
-            let mut rows = null_stmt.query(params![sync_root_id, lower, upper])?;
+            let mut rows = null_stmt.query(params![sync_root_id, lower, upper, char_start])?;
             while let Some(row) = rows.next()? {
                 let item = row_to_tracked_item(row)?;
                 let item_parent = item.rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
                 if item_parent == trimmed {
                     out.push(item);
+                    merged_legacy = true;
                 }
             }
         } else {
@@ -1013,6 +1023,7 @@ impl StateStore {
                  WHERE sync_root_id = ?1
                    AND parent_box_id IS NULL
                    AND item_type = 'folder'
+                   AND instr(rel_path, '/') = 0
                  ORDER BY rel_path ASC;",
             )?;
             let mut rows = null_stmt.query([sync_root_id])?;
@@ -1020,11 +1031,14 @@ impl StateStore {
                 let item = row_to_tracked_item(row)?;
                 if !item.rel_path.contains('/') {
                     out.push(item);
+                    merged_legacy = true;
                 }
             }
         }
 
-        out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        if merged_legacy || out.windows(2).any(|w| w[0].rel_path > w[1].rel_path) {
+            out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        }
         Ok(out)
     }
 
@@ -1064,8 +1078,8 @@ impl StateStore {
     }
 
     /// Streams direct tracked **files** inside `parent_dir_rel` (`parent_box_id`) within the
-    /// keyset range `(lower_name_exclusive, upper_name_inclusive]` using
-    /// `idx_tracked_items_parent_v3(parent_box_id, sync_root_id, name)` + sparse
+    /// keyset range `(lower_name_exclusive, upper_name_inclusive]` using cached prepared statements
+    /// on `idx_tracked_items_parent_v3(parent_box_id, sync_root_id, name)` + sparse
     /// `idx_tracked_items_null_parent`. Never touches descendant rows of child subdirectories.
     pub fn list_direct_tracked_files_in_name_range(
         &self,
@@ -1081,104 +1095,220 @@ impl StateStore {
         let mut out = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
         {
-            let mut sql = String::from(
-                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
-                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at, remote_name
-                 FROM tracked_items
-                 WHERE parent_box_id = ?1 AND sync_root_id = ?2",
-            );
-            let mut values: Vec<rusqlite::types::Value> = vec![
-                rusqlite::types::Value::Text(parent_box_id.to_string()),
-                rusqlite::types::Value::Integer(sync_root_id),
-            ];
-            if let Some(lo) = lower_name_exclusive {
-                let idx = values.len() + 1;
-                sql.push_str(&format!(" AND name > ?{idx}"));
-                values.push(rusqlite::types::Value::Text(lo.to_string()));
-            }
-            if let Some(hi) = upper_name_inclusive {
-                let idx = values.len() + 1;
-                sql.push_str(&format!(" AND name <= ?{idx}"));
-                values.push(rusqlite::types::Value::Text(hi.to_string()));
-            }
-            sql.push_str(" ORDER BY name ASC;");
+            let mut drain_main = |rows: &mut rusqlite::Rows<'_>| -> Result<(), DbError> {
+                while let Some(row) = rows.next()? {
+                    let item = row_to_tracked_item(row)?;
+                    let item_parent = item.rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                    if item_parent != trimmed {
+                        continue;
+                    }
+                    seen_ids.insert(item.box_id.clone());
+                    out.push(item);
+                    if limit.is_some_and(|lim| out.len() >= lim) {
+                        break;
+                    }
+                }
+                Ok(())
+            };
 
-            let mut stmt = conn.prepare(&sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
-            while let Some(row) = rows.next()? {
-                let item = row_to_tracked_item(row)?;
-                if item.item_type != ItemType::File {
-                    continue;
+            match (lower_name_exclusive, upper_name_inclusive) {
+                (None, None) => {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                                size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                                sync_state, last_synced_at, updated_at, remote_name
+                         FROM tracked_items
+                         WHERE parent_box_id = ?1 AND sync_root_id = ?2 AND item_type = 'file'
+                         ORDER BY name ASC;",
+                    )?;
+                    let mut rows = stmt.query(params![parent_box_id, sync_root_id])?;
+                    drain_main(&mut rows)?;
                 }
-                let item_parent = item.rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-                if item_parent != trimmed {
-                    continue;
+                (Some(lo), None) => {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                                size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                                sync_state, last_synced_at, updated_at, remote_name
+                         FROM tracked_items
+                         WHERE parent_box_id = ?1 AND sync_root_id = ?2 AND item_type = 'file'
+                           AND name > ?3
+                         ORDER BY name ASC;",
+                    )?;
+                    let mut rows = stmt.query(params![parent_box_id, sync_root_id, lo])?;
+                    drain_main(&mut rows)?;
                 }
-                seen_ids.insert(item.box_id.clone());
-                out.push(item);
-                if limit.is_some_and(|lim| out.len() >= lim) {
-                    break;
+                (None, Some(hi)) => {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                                size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                                sync_state, last_synced_at, updated_at, remote_name
+                         FROM tracked_items
+                         WHERE parent_box_id = ?1 AND sync_root_id = ?2 AND item_type = 'file'
+                           AND name <= ?3
+                         ORDER BY name ASC;",
+                    )?;
+                    let mut rows = stmt.query(params![parent_box_id, sync_root_id, hi])?;
+                    drain_main(&mut rows)?;
+                }
+                (Some(lo), Some(hi)) => {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                                size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                                sync_state, last_synced_at, updated_at, remote_name
+                         FROM tracked_items
+                         WHERE parent_box_id = ?1 AND sync_root_id = ?2 AND item_type = 'file'
+                           AND name > ?3 AND name <= ?4
+                         ORDER BY name ASC;",
+                    )?;
+                    let mut rows = stmt.query(params![parent_box_id, sync_root_id, lo, hi])?;
+                    drain_main(&mut rows)?;
                 }
             }
         }
 
-        // Legacy fallback strictly on sparse `WHERE parent_box_id IS NULL` partial index.
+        // Legacy fallback strictly on sparse `WHERE parent_box_id IS NULL` partial index (cached).
         {
-            let mut sql = String::from(
-                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
-                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
-                        sync_state, last_synced_at, updated_at, remote_name
-                 FROM tracked_items
-                 WHERE sync_root_id = ?1 AND parent_box_id IS NULL",
-            );
-            let mut values: Vec<rusqlite::types::Value> =
-                vec![rusqlite::types::Value::Integer(sync_root_id)];
-            if let Some(lo) = lower_name_exclusive {
-                let lo_rel = if trimmed.is_empty() {
-                    lo.to_string()
-                } else {
-                    format!("{trimmed}/{lo}")
-                };
-                let idx = values.len() + 1;
-                sql.push_str(&format!(" AND rel_path > ?{idx}"));
-                values.push(rusqlite::types::Value::Text(lo_rel));
-            } else if let Some((_, lower, _)) = rel_path_prefix_bounds(trimmed) {
-                let idx = values.len() + 1;
-                sql.push_str(&format!(" AND rel_path >= ?{idx}"));
-                values.push(rusqlite::types::Value::Text(lower));
-            }
-            if let Some(hi) = upper_name_inclusive {
-                let hi_rel = if trimmed.is_empty() {
-                    hi.to_string()
-                } else {
-                    format!("{trimmed}/{hi}")
-                };
-                let idx = values.len() + 1;
-                sql.push_str(&format!(" AND rel_path <= ?{idx}"));
-                values.push(rusqlite::types::Value::Text(hi_rel));
-            } else if let Some((_, _, upper)) = rel_path_prefix_bounds(trimmed) {
-                let idx = values.len() + 1;
-                sql.push_str(&format!(" AND rel_path < ?{idx}"));
-                values.push(rusqlite::types::Value::Text(upper));
-            }
-            sql.push_str(" ORDER BY rel_path ASC;");
-
-            let mut stmt = conn.prepare(&sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
             let mut merged_legacy = false;
-            while let Some(row) = rows.next()? {
-                let item = row_to_tracked_item(row)?;
-                if item.item_type != ItemType::File {
-                    continue;
+            let mut drain_legacy = |rows: &mut rusqlite::Rows<'_>| -> Result<(), DbError> {
+                while let Some(row) = rows.next()? {
+                    let item = row_to_tracked_item(row)?;
+                    let item_parent = item.rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                    if item_parent != trimmed {
+                        continue;
+                    }
+                    if seen_ids.insert(item.box_id.clone()) {
+                        out.push(item);
+                        merged_legacy = true;
+                    }
                 }
-                let item_parent = item.rel_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-                if item_parent != trimmed {
-                    continue;
+                Ok(())
+            };
+
+            if let Some((_, lower, upper)) = rel_path_prefix_bounds(trimmed) {
+                let char_start = (trimmed.chars().count() as i64) + 2;
+                match (lower_name_exclusive, upper_name_inclusive) {
+                    (None, None) => {
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                                    sync_state, last_synced_at, updated_at, remote_name
+                             FROM tracked_items
+                             WHERE sync_root_id = ?1 AND parent_box_id IS NULL AND item_type = 'file'
+                               AND rel_path >= ?2 AND rel_path < ?3
+                               AND instr(substr(rel_path, ?4), '/') = 0
+                             ORDER BY rel_path ASC;",
+                        )?;
+                        let mut rows =
+                            stmt.query(params![sync_root_id, lower, upper, char_start])?;
+                        drain_legacy(&mut rows)?;
+                    }
+                    (Some(lo), None) => {
+                        let lo_rel = format!("{trimmed}/{lo}");
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                                    sync_state, last_synced_at, updated_at, remote_name
+                             FROM tracked_items
+                             WHERE sync_root_id = ?1 AND parent_box_id IS NULL AND item_type = 'file'
+                               AND rel_path > ?2 AND rel_path < ?3
+                               AND instr(substr(rel_path, ?4), '/') = 0
+                             ORDER BY rel_path ASC;",
+                        )?;
+                        let mut rows =
+                            stmt.query(params![sync_root_id, lo_rel, upper, char_start])?;
+                        drain_legacy(&mut rows)?;
+                    }
+                    (None, Some(hi)) => {
+                        let hi_rel = format!("{trimmed}/{hi}");
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                                    sync_state, last_synced_at, updated_at, remote_name
+                             FROM tracked_items
+                             WHERE sync_root_id = ?1 AND parent_box_id IS NULL AND item_type = 'file'
+                               AND rel_path >= ?2 AND rel_path <= ?3
+                               AND instr(substr(rel_path, ?4), '/') = 0
+                             ORDER BY rel_path ASC;",
+                        )?;
+                        let mut rows =
+                            stmt.query(params![sync_root_id, lower, hi_rel, char_start])?;
+                        drain_legacy(&mut rows)?;
+                    }
+                    (Some(lo), Some(hi)) => {
+                        let lo_rel = format!("{trimmed}/{lo}");
+                        let hi_rel = format!("{trimmed}/{hi}");
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                                    sync_state, last_synced_at, updated_at, remote_name
+                             FROM tracked_items
+                             WHERE sync_root_id = ?1 AND parent_box_id IS NULL AND item_type = 'file'
+                               AND rel_path > ?2 AND rel_path <= ?3
+                               AND instr(substr(rel_path, ?4), '/') = 0
+                             ORDER BY rel_path ASC;",
+                        )?;
+                        let mut rows =
+                            stmt.query(params![sync_root_id, lo_rel, hi_rel, char_start])?;
+                        drain_legacy(&mut rows)?;
+                    }
                 }
-                if seen_ids.insert(item.box_id.clone()) {
-                    out.push(item);
-                    merged_legacy = true;
+            } else {
+                match (lower_name_exclusive, upper_name_inclusive) {
+                    (None, None) => {
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                                    sync_state, last_synced_at, updated_at, remote_name
+                             FROM tracked_items
+                             WHERE sync_root_id = ?1 AND parent_box_id IS NULL AND item_type = 'file'
+                               AND instr(rel_path, '/') = 0
+                             ORDER BY rel_path ASC;",
+                        )?;
+                        let mut rows = stmt.query([sync_root_id])?;
+                        drain_legacy(&mut rows)?;
+                    }
+                    (Some(lo), None) => {
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                                    sync_state, last_synced_at, updated_at, remote_name
+                             FROM tracked_items
+                             WHERE sync_root_id = ?1 AND parent_box_id IS NULL AND item_type = 'file'
+                               AND rel_path > ?2
+                               AND instr(rel_path, '/') = 0
+                             ORDER BY rel_path ASC;",
+                        )?;
+                        let mut rows = stmt.query(params![sync_root_id, lo])?;
+                        drain_legacy(&mut rows)?;
+                    }
+                    (None, Some(hi)) => {
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                                    sync_state, last_synced_at, updated_at, remote_name
+                             FROM tracked_items
+                             WHERE sync_root_id = ?1 AND parent_box_id IS NULL AND item_type = 'file'
+                               AND rel_path <= ?2
+                               AND instr(rel_path, '/') = 0
+                             ORDER BY rel_path ASC;",
+                        )?;
+                        let mut rows = stmt.query(params![sync_root_id, hi])?;
+                        drain_legacy(&mut rows)?;
+                    }
+                    (Some(lo), Some(hi)) => {
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                                    sync_state, last_synced_at, updated_at, remote_name
+                             FROM tracked_items
+                             WHERE sync_root_id = ?1 AND parent_box_id IS NULL AND item_type = 'file'
+                               AND rel_path > ?2 AND rel_path <= ?3
+                               AND instr(rel_path, '/') = 0
+                             ORDER BY rel_path ASC;",
+                        )?;
+                        let mut rows = stmt.query(params![sync_root_id, lo, hi])?;
+                        drain_legacy(&mut rows)?;
+                    }
                 }
             }
             if merged_legacy {
@@ -1190,6 +1320,590 @@ impl StateStore {
         }
 
         Ok(out)
+    }
+
+    /// Loads direct rejected **files** inside `dir_rel` whose names lie in the keyset window
+    /// `(after, up_to]` using cached range queries on `sqlite_autoindex_rejected_uploads_1(sync_root_id, rel_path)`.
+    /// Avoids scanning the entire prefix or nested subdirectories on every flat-directory window.
+    pub fn list_direct_rejected_files_in_name_range(
+        &self,
+        sync_root_id: i64,
+        dir_rel: &str,
+        after: Option<&str>,
+        up_to: Option<&str>,
+    ) -> Result<Vec<RejectedUpload>, DbError> {
+        if !self.may_have(TableHint::RejectedUploads) {
+            return Ok(Vec::new());
+        }
+        let trimmed = dir_rel.trim_matches('/');
+        let conn = self.lock_read_conn();
+        let mut out = Vec::new();
+        let mut drain = |rows: &mut rusqlite::Rows<'_>| -> Result<(), DbError> {
+            while let Some(row) = rows.next()? {
+                let item_type_s: String = row.get(3)?;
+                let reason_s: String = row.get(6)?;
+                out.push(RejectedUpload {
+                    id: row.get(0)?,
+                    sync_root_id: row.get(1)?,
+                    rel_path: row.get(2)?,
+                    item_type: ItemType::parse(&item_type_s)?,
+                    size: row.get(4)?,
+                    mtime_ns: row.get(5)?,
+                    reason: UploadRejectionReason::parse(&reason_s)?,
+                    signature: row.get(7)?,
+                    message: row.get(8)?,
+                    created_at: row.get(9)?,
+                    updated_at: row.get(10)?,
+                });
+            }
+            Ok(())
+        };
+
+        if let Some((_, lower, upper)) = rel_path_prefix_bounds(trimmed) {
+            let char_start = (trimmed.chars().count() as i64) + 2;
+            match (after, up_to) {
+                (None, None) => {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                                signature, message, created_at, updated_at
+                         FROM rejected_uploads
+                         WHERE sync_root_id = ?1 AND item_type = 'file'
+                           AND rel_path >= ?2 AND rel_path < ?3
+                           AND instr(substr(rel_path, ?4), '/') = 0
+                         ORDER BY rel_path ASC;",
+                    )?;
+                    let mut rows = stmt.query(params![sync_root_id, lower, upper, char_start])?;
+                    drain(&mut rows)?;
+                }
+                (Some(lo), None) => {
+                    let lo_rel = format!("{trimmed}/{lo}");
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                                signature, message, created_at, updated_at
+                         FROM rejected_uploads
+                         WHERE sync_root_id = ?1 AND item_type = 'file'
+                           AND rel_path > ?2 AND rel_path < ?3
+                           AND instr(substr(rel_path, ?4), '/') = 0
+                         ORDER BY rel_path ASC;",
+                    )?;
+                    let mut rows = stmt.query(params![sync_root_id, lo_rel, upper, char_start])?;
+                    drain(&mut rows)?;
+                }
+                (None, Some(hi)) => {
+                    let hi_rel = format!("{trimmed}/{hi}");
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                                signature, message, created_at, updated_at
+                         FROM rejected_uploads
+                         WHERE sync_root_id = ?1 AND item_type = 'file'
+                           AND rel_path >= ?2 AND rel_path <= ?3
+                           AND instr(substr(rel_path, ?4), '/') = 0
+                         ORDER BY rel_path ASC;",
+                    )?;
+                    let mut rows = stmt.query(params![sync_root_id, lower, hi_rel, char_start])?;
+                    drain(&mut rows)?;
+                }
+                (Some(lo), Some(hi)) => {
+                    let lo_rel = format!("{trimmed}/{lo}");
+                    let hi_rel = format!("{trimmed}/{hi}");
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                                signature, message, created_at, updated_at
+                         FROM rejected_uploads
+                         WHERE sync_root_id = ?1 AND item_type = 'file'
+                           AND rel_path > ?2 AND rel_path <= ?3
+                           AND instr(substr(rel_path, ?4), '/') = 0
+                         ORDER BY rel_path ASC;",
+                    )?;
+                    let mut rows = stmt.query(params![sync_root_id, lo_rel, hi_rel, char_start])?;
+                    drain(&mut rows)?;
+                }
+            }
+        } else {
+            match (after, up_to) {
+                (None, None) => {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                                signature, message, created_at, updated_at
+                         FROM rejected_uploads
+                         WHERE sync_root_id = ?1 AND item_type = 'file'
+                           AND instr(rel_path, '/') = 0
+                         ORDER BY rel_path ASC;",
+                    )?;
+                    let mut rows = stmt.query([sync_root_id])?;
+                    drain(&mut rows)?;
+                }
+                (Some(lo), None) => {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                                signature, message, created_at, updated_at
+                         FROM rejected_uploads
+                         WHERE sync_root_id = ?1 AND item_type = 'file'
+                           AND rel_path > ?2
+                           AND instr(rel_path, '/') = 0
+                         ORDER BY rel_path ASC;",
+                    )?;
+                    let mut rows = stmt.query(params![sync_root_id, lo])?;
+                    drain(&mut rows)?;
+                }
+                (None, Some(hi)) => {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                                signature, message, created_at, updated_at
+                         FROM rejected_uploads
+                         WHERE sync_root_id = ?1 AND item_type = 'file'
+                           AND rel_path <= ?2
+                           AND instr(rel_path, '/') = 0
+                         ORDER BY rel_path ASC;",
+                    )?;
+                    let mut rows = stmt.query(params![sync_root_id, hi])?;
+                    drain(&mut rows)?;
+                }
+                (Some(lo), Some(hi)) => {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                                signature, message, created_at, updated_at
+                         FROM rejected_uploads
+                         WHERE sync_root_id = ?1 AND item_type = 'file'
+                           AND rel_path > ?2 AND rel_path <= ?3
+                           AND instr(rel_path, '/') = 0
+                         ORDER BY rel_path ASC;",
+                    )?;
+                    let mut rows = stmt.query(params![sync_root_id, lo, hi])?;
+                    drain(&mut rows)?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Loads tracked items matching `rel_path_prefix` (exact item + descendants) in a single
+    /// indexed pass, returning `Ok(None)` immediately if more than `cap` rows exist.
+    /// Allows small-subtree coalescing to check size AND load its baseline in one SQLite read.
+    pub fn list_tracked_items_by_prefix_capped(
+        &self,
+        sync_root_id: i64,
+        rel_path_prefix: &str,
+        cap: usize,
+    ) -> Result<Option<Vec<TrackedItem>>, DbError> {
+        let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
+            return Ok(Some(Vec::new()));
+        };
+        let conn = self.lock_read_conn();
+        let mut out = Vec::new();
+        {
+            let mut exact_stmt = conn.prepare_cached(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at, remote_name
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1 AND rel_path = ?2;",
+            )?;
+            let mut rows = exact_stmt.query(params![sync_root_id, trimmed])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_tracked_item(row)?);
+                if out.len() > cap {
+                    return Ok(None);
+                }
+            }
+        }
+        let rem_plus_one = (cap - out.len()).saturating_add(1).min(i64::MAX as usize) as i64;
+        {
+            let mut range_stmt = conn.prepare_cached(
+                "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                        size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                        sync_state, last_synced_at, updated_at, remote_name
+                 FROM tracked_items
+                 WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3
+                 ORDER BY rel_path ASC
+                 LIMIT ?4;",
+            )?;
+            let mut rows = range_stmt.query(params![sync_root_id, lower, upper, rem_plus_one])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_tracked_item(row)?);
+                if out.len() > cap {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Evaluates an already-compiled ancestor [`IgnoreFilter`] against a preloaded `baseline`
+    /// slice for `rel_path_prefix`, untracking any newly ignored tracked items, stale
+    /// `rejected_uploads`, `transfer_sessions`, and `split_backups` without recompiling global
+    /// or ancestor `GlobSet` DFAs or rescanning `tracked_items`.
+    ///
+    /// Returns `(remaining_non_ignored_baseline, UntrackIgnoredReport)`. When nothing matches
+    /// ignore rules, performs zero SQLite writes and zero additional `tracked_items` reads.
+    pub fn untrack_ignored_in_loaded_baseline(
+        &self,
+        sync_root_id: i64,
+        root_dir: &Path,
+        rel_path_prefix: &str,
+        compiled_parent_ignore: &IgnoreFilter,
+        baseline: Vec<TrackedItem>,
+        root_may_have_rejected: bool,
+    ) -> Result<(Vec<TrackedItem>, UntrackIgnoredReport), DbError> {
+        let trimmed_prefix = rel_path_prefix.trim_matches('/');
+        let check_rejected_for_prefix =
+            root_may_have_rejected && self.may_have(TableHint::RejectedUploads);
+        let check_splits_for_prefix = self.may_have(TableHint::SplitBackups);
+        if baseline.is_empty() && !check_rejected_for_prefix && !check_splits_for_prefix {
+            return Ok((
+                baseline,
+                UntrackIgnoredReport {
+                    sync_root_id,
+                    ..Default::default()
+                },
+            ));
+        }
+
+        // Layer only `.boxignore` files inside `rel_path_prefix` (sharing the already-compiled
+        // `Arc<RuleLayer>` DFAs from `compiled_parent_ignore` at O(1) cost).
+        let suffix = format!("/{BOXIGNORE_FILENAME}");
+        let mut sub_bi_dirs: Vec<String> = Vec::new();
+        if !trimmed_prefix.is_empty() {
+            sub_bi_dirs.push(trimmed_prefix.to_string());
+        }
+        for item in &baseline {
+            match item.item_type {
+                ItemType::File => {
+                    if let Some(dir_rel) = item.rel_path.strip_suffix(&suffix) {
+                        if !dir_rel.is_empty() {
+                            sub_bi_dirs.push(dir_rel.to_string());
+                        }
+                    }
+                }
+                ItemType::Folder if !item.rel_path.is_empty() => {
+                    sub_bi_dirs.push(item.rel_path.clone());
+                }
+                _ => {}
+            }
+        }
+        sub_bi_dirs.sort_by(|a, b| {
+            a.bytes()
+                .filter(|&c| c == b'/')
+                .count()
+                .cmp(&b.bytes().filter(|&c| c == b'/').count())
+                .then_with(|| a.cmp(b))
+        });
+        sub_bi_dirs.dedup();
+
+        fn lookup_sub_ignore<'a>(
+            sub_map: &'a HashMap<String, IgnoreFilter>,
+            rel_path: &str,
+            base: &'a IgnoreFilter,
+        ) -> &'a IgnoreFilter {
+            if sub_map.is_empty() {
+                return base;
+            }
+            let mut cur = rel_path;
+            while let Some((anc, _)) = cur.rsplit_once('/') {
+                if let Some(f) = sub_map.get(anc) {
+                    return f;
+                }
+                cur = anc;
+            }
+            base
+        }
+
+        let mut sub_ignores_by_dir: HashMap<String, IgnoreFilter> = HashMap::new();
+        for dir_rel in &sub_bi_dirs {
+            let bi_path = to_os_fs_path(&root_dir.join(dir_rel).join(BOXIGNORE_FILENAME));
+            if let Ok(content) = fs::read_to_string(&bi_path) {
+                let mut inherited =
+                    lookup_sub_ignore(&sub_ignores_by_dir, dir_rel, compiled_parent_ignore).clone();
+                inherited.add_boxignore_file(dir_rel, &content);
+                sub_ignores_by_dir.insert(dir_rel.clone(), inherited);
+            }
+        }
+
+        let mut detected_env_dirs: HashSet<String> = HashSet::new();
+        if compiled_parent_ignore.skips_detected_python_conda_envs() {
+            let mut candidate_env_dirs: HashSet<String> = HashSet::new();
+            for item in &baseline {
+                if item.item_type == ItemType::File {
+                    if let Some(env_dir) = item.rel_path.strip_suffix("/pyvenv.cfg") {
+                        if !env_dir.is_empty() {
+                            candidate_env_dirs.insert(env_dir.to_string());
+                        }
+                    } else if let Some(env_dir) = item.rel_path.strip_suffix("/conda-meta/history")
+                    {
+                        if !env_dir.is_empty() {
+                            candidate_env_dirs.insert(env_dir.to_string());
+                        }
+                    } else if let Some(docker_dir) = item.rel_path.strip_suffix("/engine-id") {
+                        if !docker_dir.is_empty() {
+                            candidate_env_dirs.insert(docker_dir.to_string());
+                        }
+                    }
+                } else if item.item_type == ItemType::Folder {
+                    if let Some(env_dir) = item.rel_path.strip_suffix("/conda-meta") {
+                        if !env_dir.is_empty() {
+                            candidate_env_dirs.insert(env_dir.to_string());
+                        }
+                    } else if let Some(docker_dir) = item.rel_path.strip_suffix("/overlay2") {
+                        if !docker_dir.is_empty() {
+                            candidate_env_dirs.insert(docker_dir.to_string());
+                        }
+                    }
+                }
+            }
+            for cand in candidate_env_dirs {
+                let filt = lookup_sub_ignore(&sub_ignores_by_dir, &cand, compiled_parent_ignore);
+                if filt.should_ignore_local_dir_on_disk(&cand, &root_dir.join(&cand)) {
+                    detected_env_dirs.insert(cand);
+                }
+            }
+        }
+
+        let has_detected_env_ancestor = |rel_path: &str, env_dirs: &HashSet<String>| -> bool {
+            if env_dirs.is_empty() {
+                return false;
+            }
+            if env_dirs.contains(rel_path) {
+                return true;
+            }
+            for (idx, byte) in rel_path.bytes().enumerate() {
+                if byte == b'/' && env_dirs.contains(&rel_path[..idx]) {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut kept_baseline: Vec<TrackedItem> = Vec::with_capacity(baseline.len());
+        let mut to_untrack: Vec<(String, String, ItemType, u64)> = Vec::new();
+        for item in baseline {
+            let active_filter =
+                lookup_sub_ignore(&sub_ignores_by_dir, &item.rel_path, compiled_parent_ignore);
+            let is_dir = item.item_type == ItemType::Folder;
+            let mut ignored = active_filter.is_box_id_excluded(&item.box_id)
+                || active_filter.should_ignore_local(&item.rel_path, is_dir)
+                || has_detected_env_ancestor(&item.rel_path, &detected_env_dirs);
+            if !ignored
+                && is_dir
+                && active_filter.skips_detected_python_conda_envs()
+                && active_filter
+                    .should_ignore_local_dir_on_disk(&item.rel_path, &root_dir.join(&item.rel_path))
+            {
+                detected_env_dirs.insert(item.rel_path.clone());
+                ignored = true;
+            }
+            if ignored {
+                to_untrack.push((
+                    item.box_id,
+                    item.rel_path,
+                    item.item_type,
+                    item.size.max(0) as u64,
+                ));
+            } else {
+                kept_baseline.push(item);
+            }
+        }
+
+        let mut stale_rejected_rels: Vec<String> = Vec::new();
+        if check_rejected_for_prefix {
+            let rejected = if trimmed_prefix.is_empty() {
+                self.list_rejected_uploads_for_root(sync_root_id)?
+            } else {
+                self.list_rejected_uploads_by_prefix(sync_root_id, trimmed_prefix)?
+            };
+            for rej in rejected {
+                let active_filter =
+                    lookup_sub_ignore(&sub_ignores_by_dir, &rej.rel_path, compiled_parent_ignore);
+                if active_filter.should_ignore_local_with_disk_root(
+                    root_dir,
+                    &rej.rel_path,
+                    rej.item_type == ItemType::Folder,
+                ) || has_detected_env_ancestor(&rej.rel_path, &detected_env_dirs)
+                {
+                    stale_rejected_rels.push(rej.rel_path);
+                }
+            }
+        }
+
+        let mut stale_split_rels: Vec<String> = Vec::new();
+        if check_splits_for_prefix {
+            let pfx_opt = (!trimmed_prefix.is_empty()).then_some(trimmed_prefix);
+            for split_rec in self.list_split_backups_for_root(sync_root_id)? {
+                if let Some(pfx) = pfx_opt {
+                    let under = split_rec.rel_path == pfx
+                        || split_rec
+                            .rel_path
+                            .strip_prefix(pfx)
+                            .is_some_and(|rest| rest.starts_with('/'));
+                    if !under {
+                        continue;
+                    }
+                }
+                let active_filter = lookup_sub_ignore(
+                    &sub_ignores_by_dir,
+                    &split_rec.rel_path,
+                    compiled_parent_ignore,
+                );
+                if active_filter.is_box_id_excluded(&split_rec.split_folder_box_id)
+                    || active_filter.should_ignore_local(&split_rec.rel_path, false)
+                    || has_detected_env_ancestor(&split_rec.rel_path, &detected_env_dirs)
+                {
+                    stale_split_rels.push(split_rec.rel_path);
+                }
+            }
+        }
+
+        if to_untrack.is_empty() && stale_rejected_rels.is_empty() && stale_split_rels.is_empty() {
+            return Ok((
+                kept_baseline,
+                UntrackIgnoredReport {
+                    sync_root_id,
+                    ..Default::default()
+                },
+            ));
+        }
+
+        let mut untracked_files = 0usize;
+        let mut untracked_folders = 0usize;
+        let mut untracked_bytes = 0u64;
+        let mut sample_paths = Vec::with_capacity(to_untrack.len().min(15));
+        let mut conn = self.lock_conn();
+        let check_splits = self.may_have(TableHint::SplitBackups);
+        let check_rejected = self.may_have(TableHint::RejectedUploads);
+        let check_sessions = self.may_have(TableHint::TransferSessions);
+        let mut split_removed = 0usize;
+        let mut rejected_removed = 0usize;
+        let mut sessions_removed = 0usize;
+        {
+            let tx = conn.transaction()?;
+            {
+                let mut del_item_stmt = tx.prepare_cached(
+                    "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
+                )?;
+                let mut del_rej_stmt = if check_rejected {
+                    Some(tx.prepare_cached(
+                        "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    )?)
+                } else {
+                    None
+                };
+                let mut del_sess_stmt = if check_sessions {
+                    Some(tx.prepare_cached(
+                        "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    )?)
+                } else {
+                    None
+                };
+                let mut del_split_sess_stmt = if check_sessions && check_splits {
+                    Some(tx.prepare_cached(
+                        "DELETE FROM transfer_sessions
+                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                    )?)
+                } else {
+                    None
+                };
+                let mut del_split_by_folder_stmt = if check_splits {
+                    Some(tx.prepare_cached(
+                        "DELETE FROM split_backups WHERE split_folder_box_id = ?1;",
+                    )?)
+                } else {
+                    None
+                };
+                let mut del_split_by_rel_stmt = if check_splits {
+                    Some(tx.prepare_cached(
+                        "DELETE FROM split_backups WHERE sync_root_id = ?1 AND rel_path = ?2;",
+                    )?)
+                } else {
+                    None
+                };
+
+                for (box_id, rel_path, item_type, bytes) in &to_untrack {
+                    let removed = del_item_stmt.execute(params![box_id, sync_root_id])?;
+                    if let Some(ref mut rs) = del_rej_stmt {
+                        rejected_removed += rs.execute(params![sync_root_id, rel_path])?;
+                    }
+                    if let Some(ref mut ss) = del_sess_stmt {
+                        sessions_removed += ss.execute(params![sync_root_id, rel_path])?;
+                    }
+                    if check_splits {
+                        if let Some(ref mut sss) = del_split_sess_stmt {
+                            let split_lo = format!("{rel_path}#split:");
+                            let split_hi = format!("{rel_path}#split;");
+                            sessions_removed +=
+                                sss.execute(params![sync_root_id, split_lo, split_hi])?;
+                        }
+                        if let Some(ref mut ss) = del_split_by_folder_stmt {
+                            split_removed += ss.execute([box_id])?;
+                        }
+                    }
+                    if removed > 0 {
+                        match item_type {
+                            ItemType::File => {
+                                untracked_files += 1;
+                                untracked_bytes = untracked_bytes.saturating_add(*bytes);
+                            }
+                            ItemType::Folder => {
+                                untracked_folders += 1;
+                            }
+                        }
+                        if sample_paths.len() < 15 {
+                            sample_paths.push(rel_path.clone());
+                        }
+                    }
+                }
+                if let Some(ref mut rs) = del_rej_stmt {
+                    for rej_rel in &stale_rejected_rels {
+                        rejected_removed += rs.execute(params![sync_root_id, rej_rel])?;
+                    }
+                }
+                for split_rel in &stale_split_rels {
+                    if let Some(ref mut sss) = del_split_sess_stmt {
+                        let split_lo = format!("{split_rel}#split:");
+                        let split_hi = format!("{split_rel}#split;");
+                        sessions_removed +=
+                            sss.execute(params![sync_root_id, split_lo, split_hi])?;
+                    }
+                    if let Some(ref mut ss) = del_split_by_rel_stmt {
+                        split_removed += ss.execute(params![sync_root_id, split_rel])?;
+                    }
+                }
+            }
+            tx.commit()?;
+        }
+        if split_removed > 0 {
+            self.refresh_split_backups_hint_under_writer_lock(&conn);
+        }
+        if rejected_removed > 0 {
+            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
+        }
+        if sessions_removed > 0 {
+            self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
+        }
+        if (untracked_files + untracked_folders) > 0 {
+            if self.may_have(TableHint::MappedNames) {
+                self.refresh_mapped_names_hint_under_writer_lock(&conn);
+            }
+            if self.may_have(TableHint::WrappedBackups) {
+                self.refresh_wrapped_backups_hint_under_writer_lock(&conn);
+            }
+        }
+
+        let reclaimed_pages = if untracked_files + untracked_folders > 0 {
+            reclaim_space_conn(&conn)?
+        } else {
+            0
+        };
+
+        Ok((
+            kept_baseline,
+            UntrackIgnoredReport {
+                sync_root_id,
+                untracked_files,
+                untracked_folders,
+                untracked_bytes,
+                reclaimed_pages,
+                sample_paths,
+            },
+        ))
     }
 
     /// Counts tracked items matching `rel_path_prefix` (exact item + descendants), stopping early
@@ -1207,25 +1921,25 @@ impl StateStore {
             return Ok(0);
         };
         let conn = self.lock_read_conn();
-        let exact: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM tracked_items WHERE sync_root_id = ?1 AND rel_path = ?2;",
-            params![sync_root_id, trimmed],
-            |r| r.get(0),
-        )?;
+        let exact: i64 = conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM tracked_items WHERE sync_root_id = ?1 AND rel_path = ?2;",
+            )?
+            .query_row(params![sync_root_id, trimmed], |r| r.get(0))?;
         let exact_u = exact.max(0) as usize;
         if exact_u >= cap {
             return Ok(cap);
         }
         let rem = (cap - exact_u) as i64;
-        let desc: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM (
-                 SELECT 1 FROM tracked_items
-                 WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3
-                 LIMIT ?4
-             );",
-            params![sync_root_id, lower, upper, rem],
-            |r| r.get(0),
-        )?;
+        let desc: i64 = conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM (
+                     SELECT 1 FROM tracked_items
+                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3
+                     LIMIT ?4
+                 );",
+            )?
+            .query_row(params![sync_root_id, lower, upper, rem], |r| r.get(0))?;
         Ok((exact_u + desc.max(0) as usize).min(cap))
     }
 

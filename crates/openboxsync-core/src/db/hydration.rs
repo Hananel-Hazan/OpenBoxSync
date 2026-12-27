@@ -886,7 +886,7 @@ impl StateStore {
             return Ok(Vec::new());
         }
         let conn = self.lock_read_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
                     rejection_reason, last_error, created_at, updated_at
@@ -914,7 +914,7 @@ impl StateStore {
         let token_any = self.hint(TableHint::AnyDirtyStaging).begin_read();
         let token_act = self.hint(TableHint::DirtyStaging).begin_read();
         let conn = self.lock_read_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, sync_root_id, rel_path, parent_box_id, box_file_id, base_etag, base_sha1,
                     content_modified_at, staging_path, size, local_mtime_ns, dirty_state,
                     rejection_reason, last_error, created_at, updated_at
@@ -1476,7 +1476,8 @@ impl StateStore {
         Ok((updated, superseded_staging_path))
     }
 
-    /// Returns `true` if any live `dirty_staging_files` row still references `staging_path`.
+    /// Returns `true` if any live `dirty_staging_files` row still references `staging_path`
+    /// (backed by covering index `idx_dirty_staging_path`).
     pub fn has_dirty_staging_with_path(&self, staging_path: &str) -> Result<bool, DbError> {
         if !self.may_have(TableHint::AnyDirtyStaging) {
             return Ok(false);

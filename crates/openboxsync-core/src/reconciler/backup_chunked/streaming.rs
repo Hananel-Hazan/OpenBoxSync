@@ -138,12 +138,13 @@ impl SyncEngine {
         cached_mapped_rel_names: Option<&Arc<HashMap<String, String>>>,
     ) -> Result<CoalesceSubtreeStep, ReconcileError> {
         let small_subtree_cap = ctx.window_limit.clamp(1, MAX_COALESCED_SMALL_BATCH_ENTRIES);
-        let db_count = match self.store.count_tracked_items_under_prefix_capped(
+        let loaded_baseline = match self.store.list_tracked_items_by_prefix_capped(
             ctx.pass.root.id,
             dir_rel,
-            small_subtree_cap + 1,
+            small_subtree_cap,
         ) {
-            Ok(c) => c,
+            Ok(Some(rows)) => rows,
+            Ok(None) => return Ok(CoalesceSubtreeStep::NeedsSplit),
             Err(err) => {
                 ctx.pipeline
                     .abort_and_flush_best_effort(self, ctx.ckpt_key, ctx.pass.cancel)
@@ -151,9 +152,8 @@ impl SyncEngine {
                 return Err(err.into());
             }
         };
-        let probe_res = if db_count > small_subtree_cap {
-            SubtreeProbeResult::ExceedsLimit
-        } else {
+        let db_count = loaded_baseline.len();
+        let probe_res = {
             let store_for_lookup = Arc::clone(&self.store);
             let mapped_rel_names = cached_mapped_rel_names.map(Arc::clone);
             let root_id_for_lookup = ctx.pass.root.id;
@@ -264,37 +264,31 @@ impl SyncEngine {
             }
         }
 
-        let pre_untracked = if db_count > 0 || ctx.stream_state.root_may_have_rejected {
-            let untrack_rep = match self
-                .untrack_ignored_async(ctx.pass.root.id, ctx.pass.root_dir, Some(dir_rel), &[])
-                .await
-            {
-                Ok(r) => r,
-                Err(err) => {
-                    ctx.pipeline
-                        .abort_and_flush_best_effort(self, ctx.ckpt_key, ctx.pass.cancel)
-                        .await;
-                    return Err(err);
-                }
-            };
-            untrack_rep.untracked_files + untrack_rep.untracked_folders
-        } else {
-            0
+        let (kept_baseline, untrack_rep) = match self
+            .untrack_ignored_in_loaded_baseline_async(
+                ctx.pass.root.id,
+                ctx.pass.root_dir,
+                dir_rel,
+                Arc::clone(parent_ignore),
+                loaded_baseline,
+                ctx.stream_state.root_may_have_rejected,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                ctx.pipeline
+                    .abort_and_flush_best_effort(self, ctx.ckpt_key, ctx.pass.cancel)
+                    .await;
+                return Err(err);
+            }
         };
-        if db_count > 0 {
-            let baseline = match self
-                .store
-                .list_tracked_items_by_prefix(ctx.pass.root.id, dir_rel)
-            {
-                Ok(b) => b,
-                Err(err) => {
-                    ctx.pipeline
-                        .abort_and_flush_best_effort(self, ctx.ckpt_key, ctx.pass.cancel)
-                        .await;
-                    return Err(err.into());
-                }
-            };
-            ctx.stream_state.pending_small.baseline.extend(baseline);
+        let pre_untracked = untrack_rep.untracked_files + untrack_rep.untracked_folders;
+        if !kept_baseline.is_empty() {
+            ctx.stream_state
+                .pending_small
+                .baseline
+                .extend(kept_baseline);
         }
         ctx.stream_state
             .pending_small
@@ -536,16 +530,20 @@ impl SyncEngine {
                 || !direct_scan.case_collisions.is_empty()
                 || !direct_scan.invalid_names.is_empty()
             {
+                let had_rejected_before = ctx.stream_state.root_may_have_rejected;
                 if !direct_scan.case_collisions.is_empty() || !direct_scan.invalid_names.is_empty()
                 {
                     ctx.stream_state.root_may_have_rejected = true;
                 }
-                let existing_dir_rejected: Vec<RejectedUpload> = self
-                    .store
-                    .list_rejected_uploads_by_prefix(root.id, &dir_rel)?
-                    .into_iter()
-                    .filter(|r| parent_rel_of(&r.rel_path) == dir_rel.as_str())
-                    .collect();
+                let existing_dir_rejected: Vec<RejectedUpload> = if had_rejected_before {
+                    self.store
+                        .list_rejected_uploads_by_prefix(root.id, &dir_rel)?
+                        .into_iter()
+                        .filter(|r| parent_rel_of(&r.rel_path) == dir_rel.as_str())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 self.sync_scan_warnings(
                     root.id,
                     &existing_dir_rejected,
@@ -1026,11 +1024,12 @@ impl SyncEngine {
                 || !batch.case_collisions.is_empty()
                 || !batch.invalid_names.is_empty()
             {
+                let had_rejected_before = ctx.stream_state.root_may_have_rejected;
                 if !batch.case_collisions.is_empty() || !batch.invalid_names.is_empty() {
                     ctx.stream_state.root_may_have_rejected = true;
                 }
                 let mut existing_rejected = Vec::new();
-                if ctx.stream_state.root_may_have_rejected {
+                if had_rejected_before {
                     for pfx in &batch.prefixes {
                         match self.store.list_rejected_uploads_by_prefix(root.id, pfx) {
                             Ok(rows) => existing_rejected.extend(rows),

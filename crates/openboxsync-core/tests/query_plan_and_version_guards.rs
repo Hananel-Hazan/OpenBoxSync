@@ -386,6 +386,56 @@ fn test_critical_sqlite_queries_never_degrade_to_full_table_scan() {
              SET pattern = 'New/' || substr(pattern, 6)
              WHERE sync_root_id = 1 AND rule_type = 'rel_path' AND pattern >= 'Dept/' AND pattern < 'Dept0';",
         ),
+        (
+            "has_dirty_staging_with_path_indexed",
+            "SELECT EXISTS(SELECT 1 FROM dirty_staging_files WHERE staging_path = '/tmp/stg/1.bin');",
+        ),
+        (
+            "direct_files_in_name_range_typed_cached",
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at, remote_name
+             FROM tracked_items
+             WHERE parent_box_id = 'dir_001' AND sync_root_id = 1 AND item_type = 'file'
+               AND name > 'a.txt' AND name <= 'm.txt'
+             ORDER BY name ASC;",
+        ),
+        (
+            "direct_files_in_name_range_legacy_null_parent_cached",
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at, remote_name
+             FROM tracked_items
+             WHERE sync_root_id = 1 AND parent_box_id IS NULL AND item_type = 'file'
+               AND rel_path > 'Dept/a.txt' AND rel_path <= 'Dept/m.txt'
+               AND instr(substr(rel_path, 6), '/') = 0
+             ORDER BY rel_path ASC;",
+        ),
+        (
+            "direct_tracked_subfolders_root_sql_filtered",
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at, remote_name
+             FROM tracked_items
+             WHERE sync_root_id = 1
+               AND item_type = 'folder'
+               AND instr(rel_path, '/') = 0
+             ORDER BY rel_path ASC;",
+        ),
+        (
+            "direct_rejected_files_in_name_range_window",
+            "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                    signature, message, created_at, updated_at
+             FROM rejected_uploads
+             WHERE sync_root_id = 1 AND item_type = 'file'
+               AND rel_path > 'Dept/a.txt' AND rel_path <= 'Dept/m.txt'
+               AND instr(substr(rel_path, 6), '/') = 0
+             ORDER BY rel_path ASC;",
+        ),
+        (
+            "list_split_folder_box_ids_for_root",
+            "SELECT split_folder_box_id FROM split_backups WHERE sync_root_id = 1;",
+        ),
     ];
 
     for (label, sql) in hot_queries {
@@ -481,6 +531,185 @@ fn test_critical_sqlite_queries_never_degrade_to_full_table_scan() {
          WHERE priority <= 5 AND status IN ('queued', 'preempted')
          LIMIT 1;",
         "idx_pending_ops_status_sched",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "has_dirty_staging_with_path_uses_covering_index",
+        "SELECT EXISTS(SELECT 1 FROM dirty_staging_files WHERE staging_path = '/tmp/stg/1.bin');",
+        "COVERING INDEX idx_dirty_staging_path",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "direct_files_in_name_range_typed_uses_parent_v3_no_temp_btree",
+        "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                sync_state, last_synced_at, updated_at, remote_name
+         FROM tracked_items
+         WHERE parent_box_id = 'dir_001' AND sync_root_id = 1 AND item_type = 'file'
+           AND name > 'a.txt' AND name <= 'm.txt'
+         ORDER BY name ASC;",
+        "idx_tracked_items_parent_v3",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "direct_files_in_name_range_legacy_uses_null_parent_no_temp_btree",
+        "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                sync_state, last_synced_at, updated_at, remote_name
+         FROM tracked_items
+         WHERE sync_root_id = 1 AND parent_box_id IS NULL AND item_type = 'file'
+           AND rel_path > 'Dept/a.txt' AND rel_path <= 'Dept/m.txt'
+           AND instr(substr(rel_path, 6), '/') = 0
+         ORDER BY rel_path ASC;",
+        "idx_tracked_items_null_parent",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "direct_tracked_subfolders_root_filtered_uses_root_folders_no_temp_btree",
+        "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                sync_state, last_synced_at, updated_at, remote_name
+         FROM tracked_items
+         WHERE sync_root_id = 1 AND item_type = 'folder' AND instr(rel_path, '/') = 0
+         ORDER BY rel_path ASC;",
+        "idx_tracked_items_root_folders",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "direct_rejected_files_in_name_range_uses_unique_index_no_temp_btree",
+        "SELECT id, sync_root_id, rel_path, item_type, size, mtime_ns, reason,
+                signature, message, created_at, updated_at
+         FROM rejected_uploads
+         WHERE sync_root_id = 1 AND item_type = 'file'
+           AND rel_path > 'Dept/a.txt' AND rel_path <= 'Dept/m.txt'
+           AND instr(substr(rel_path, 6), '/') = 0
+         ORDER BY rel_path ASC;",
+        "sqlite_autoindex_rejected_uploads_1",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "list_split_folder_box_ids_for_root_uses_unique_index",
+        "SELECT split_folder_box_id FROM split_backups WHERE sync_root_id = 1;",
+        "sqlite_autoindex_split_backups_1",
+    );
+}
+
+#[test]
+fn test_dirty_staging_path_index_created_on_fresh_upgrade_and_legacy_v3_migration() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("dirty_staging_idx.sqlite");
+    let stg_path = tmp.path().join("staging/item-1.stg").display().to_string();
+
+    // 1. Fresh DB creates `idx_dirty_staging_path` and serves `has_dirty_staging_with_path`.
+    let store = StateStore::open(&db_path).unwrap();
+    let root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "0".to_string(),
+            name: "Online".to_string(),
+            sync_mode: SyncMode::OnlineOnly,
+            local_path: tmp.path().join("Online").display().to_string(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-dirty-idx".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+    store
+        .upsert_dirty_staging_file(&NewDirtyStagingFile {
+            sync_root_id: root.id,
+            rel_path: "docs/draft.txt".to_string(),
+            parent_box_id: "0".to_string(),
+            box_file_id: Some("f-1".to_string()),
+            base_etag: Some("1".to_string()),
+            base_sha1: None,
+            content_modified_at: None,
+            staging_path: stg_path.clone(),
+            size: 12,
+            local_mtime_ns: 100,
+            dirty_state: DirtyStagingState::PendingUpload,
+            rejection_reason: None,
+            last_error: None,
+        })
+        .unwrap();
+    assert!(store.has_dirty_staging_with_path(&stg_path).unwrap());
+    assert!(!store
+        .has_dirty_staging_with_path("/nonexistent/staging.bin")
+        .unwrap());
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "fresh_db_dirty_staging_path_index",
+        "SELECT EXISTS(SELECT 1 FROM dirty_staging_files WHERE staging_path = '/tmp/x');",
+        "COVERING INDEX idx_dirty_staging_path",
+    );
+    drop(store);
+
+    // 2. Existing DB missing `idx_dirty_staging_path` automatically creates it on reopen.
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch("DROP INDEX idx_dirty_staging_path;")
+            .unwrap();
+    }
+    let upgraded = StateStore::open(&db_path).unwrap();
+    upgraded.integrity_check().unwrap();
+    assert!(upgraded.has_dirty_staging_with_path(&stg_path).unwrap());
+    assert_query_plan_contains_without_temp_btree(
+        &upgraded,
+        "upgraded_db_dirty_staging_path_index",
+        "SELECT EXISTS(SELECT 1 FROM dirty_staging_files WHERE staging_path = '/tmp/x');",
+        "COVERING INDEX idx_dirty_staging_path",
+    );
+    drop(upgraded);
+
+    // 3. Legacy pre-v4 DB (table recreated by `migrate_v3_rejected_uploads_if_needed` AFTER
+    //    `SCHEMA_SQL`) also retains `idx_dirty_staging_path` and preserves existing rows.
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE dirty_staging_files;
+             CREATE TABLE dirty_staging_files (
+                 id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                 sync_root_id        INTEGER NOT NULL REFERENCES sync_roots(id) ON DELETE CASCADE,
+                 rel_path            TEXT NOT NULL,
+                 parent_box_id       TEXT NOT NULL,
+                 box_file_id         TEXT,
+                 base_etag           TEXT,
+                 base_sha1           TEXT,
+                 content_modified_at TEXT,
+                 staging_path        TEXT NOT NULL,
+                 size                INTEGER NOT NULL DEFAULT 0,
+                 local_mtime_ns      INTEGER NOT NULL DEFAULT 0,
+                 dirty_state         TEXT NOT NULL DEFAULT 'pending_upload'
+                                     CHECK (dirty_state IN ('pending_upload', 'uploading', 'rejected', 'conflict')),
+                 rejection_reason    TEXT CHECK (rejection_reason IS NULL OR rejection_reason IN ('forbidden', 'file_size_limit_exceeded', 'storage_quota_exceeded', 'name_conflict', 'case_collision')),
+                 last_error          TEXT,
+                 created_at          TEXT NOT NULL,
+                 updated_at          TEXT NOT NULL,
+                 UNIQUE(sync_root_id, rel_path)
+             );
+             CREATE INDEX idx_dirty_staging_root_state ON dirty_staging_files(sync_root_id, dirty_state);
+             CREATE INDEX idx_dirty_staging_box_file ON dirty_staging_files(sync_root_id, box_file_id);
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO dirty_staging_files (
+                 sync_root_id, rel_path, parent_box_id, box_file_id, staging_path,
+                 size, local_mtime_ns, dirty_state, created_at, updated_at
+             ) VALUES (?1, 'docs/legacy.txt', '0', 'f-legacy', ?2, 5, 1, 'pending_upload', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            rusqlite::params![root.id, stg_path],
+        )
+        .unwrap();
+    }
+    let migrated = StateStore::open(&db_path).unwrap();
+    migrated.integrity_check().unwrap();
+    assert!(migrated.has_dirty_staging_with_path(&stg_path).unwrap());
+    assert_query_plan_contains_without_temp_btree(
+        &migrated,
+        "legacy_v3_migrated_db_dirty_staging_path_index",
+        "SELECT EXISTS(SELECT 1 FROM dirty_staging_files WHERE staging_path = '/tmp/x');",
+        "COVERING INDEX idx_dirty_staging_path",
     );
 }
 

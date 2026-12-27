@@ -520,31 +520,47 @@ impl DaemonController {
         //    Step 4 already removed SQLite tracked rows for the subtree, so rolling back newly added
         //    exclusions on Step 5 failure is safe (parent will simply re-hydrate on next sync).
         let mount_table = self.current_mount_table();
-        let child_root = match openboxsync_core::startup::initialize_sync_root(
-            &self.store,
-            &mount_table,
-            &box_folder_id,
-            &folder_name,
-            SyncMode::OnlineOnly,
-            &target_dir,
-            None,
-        ) {
+        let store_c = Arc::clone(&self.store);
+        let fid_c = box_folder_id.clone();
+        let name_c = folder_name.clone();
+        let target_c = target_dir.clone();
+        let init_res = tokio::task::spawn_blocking(move || {
+            openboxsync_core::startup::initialize_sync_root(
+                &store_c,
+                &mount_table,
+                &fid_c,
+                &name_c,
+                SyncMode::OnlineOnly,
+                &target_c,
+                None,
+            )
+        })
+        .await
+        .map_err(|e| ("root_init_failed", e.to_string()))?;
+        let child_root = match init_res {
             Ok(root) => root,
             Err(e) => {
-                if !had_rel_path_rule {
-                    let _ = self.store.remove_exclusion_rule_by_key(
-                        parent_root.id,
-                        ExclusionRuleType::RelPath,
-                        &rel_path,
-                    );
-                }
-                if !had_box_id_rule {
-                    let _ = self.store.remove_exclusion_rule_by_key(
-                        parent_root.id,
-                        ExclusionRuleType::BoxItemId,
-                        &box_folder_id,
-                    );
-                }
+                let store_rb = Arc::clone(&self.store);
+                let parent_id = parent_root.id;
+                let rel_rb = rel_path.clone();
+                let fid_rb = box_folder_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if !had_rel_path_rule {
+                        let _ = store_rb.remove_exclusion_rule_by_key(
+                            parent_id,
+                            ExclusionRuleType::RelPath,
+                            &rel_rb,
+                        );
+                    }
+                    if !had_box_id_rule {
+                        let _ = store_rb.remove_exclusion_rule_by_key(
+                            parent_id,
+                            ExclusionRuleType::BoxItemId,
+                            &fid_rb,
+                        );
+                    }
+                })
+                .await;
                 self.sync_watcher_root_watch_subtree_async(parent_root.id, &rel_path)
                     .await;
                 return Err(("root_init_failed", e.to_string()));
@@ -555,23 +571,32 @@ impl DaemonController {
         self.sync_watcher_root_unwatch_async(parent_root.id).await;
         if let Err(e) = self.sync_online_only_mounts().await {
             let _ = self.mount_manager.unmount_root(child_root.id).await;
-            let _ = self.store.deselect_sync_root(child_root.id);
-            let _ = std::fs::remove_file(target_dir.join(ROOT_MARKER_FILENAME));
-            let _ = std::fs::remove_file(target_dir.join(LEGACY_ROOT_MARKER_FILENAME));
-            if !had_rel_path_rule {
-                let _ = self.store.remove_exclusion_rule_by_key(
-                    parent_root.id,
-                    ExclusionRuleType::RelPath,
-                    &rel_path,
-                );
-            }
-            if !had_box_id_rule {
-                let _ = self.store.remove_exclusion_rule_by_key(
-                    parent_root.id,
-                    ExclusionRuleType::BoxItemId,
-                    &box_folder_id,
-                );
-            }
+            let store_rb = Arc::clone(&self.store);
+            let child_id = child_root.id;
+            let parent_id = parent_root.id;
+            let target_rb = target_dir.clone();
+            let rel_rb = rel_path.clone();
+            let fid_rb = box_folder_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = store_rb.deselect_sync_root(child_id);
+                let _ = std::fs::remove_file(target_rb.join(ROOT_MARKER_FILENAME));
+                let _ = std::fs::remove_file(target_rb.join(LEGACY_ROOT_MARKER_FILENAME));
+                if !had_rel_path_rule {
+                    let _ = store_rb.remove_exclusion_rule_by_key(
+                        parent_id,
+                        ExclusionRuleType::RelPath,
+                        &rel_rb,
+                    );
+                }
+                if !had_box_id_rule {
+                    let _ = store_rb.remove_exclusion_rule_by_key(
+                        parent_id,
+                        ExclusionRuleType::BoxItemId,
+                        &fid_rb,
+                    );
+                }
+            })
+            .await;
             self.sync_watcher_root_watch_subtree_async(parent_root.id, &rel_path)
                 .await;
             return Err(("fuse_mount_failed", e.to_string()));
@@ -718,23 +743,31 @@ impl DaemonController {
         .await;
 
         // 4. Remove carved-out child `SyncRoot` row + remove parent `ExclusionRule`s.
-        self.store
-            .deselect_sync_root(child_root.id)
-            .map_err(|e| ("db_error", e.to_string()))?;
-
-        let parent_exclusions = self
-            .store
-            .list_exclusion_rules(parent_root.id)
-            .map_err(|e| ("db_error", e.to_string()))?;
-        for ex in parent_exclusions {
-            let matches_id = ex.rule_type == ExclusionRuleType::BoxItemId
-                && ex.pattern == child_root.box_folder_id;
-            let matches_rel = ex.rule_type == ExclusionRuleType::RelPath
-                && normalize_rel_path(&ex.pattern) == rel_in_parent;
-            if matches_id || matches_rel {
-                let _ = self.store.remove_exclusion_rule(ex.id);
+        let store_c = Arc::clone(&self.store);
+        let child_id = child_root.id;
+        let parent_id = parent_root.id;
+        let child_box_id = child_root.box_folder_id.clone();
+        let rel_in_parent_c = rel_in_parent.clone();
+        tokio::task::spawn_blocking(move || {
+            store_c
+                .deselect_sync_root(child_id)
+                .map_err(|e| ("db_error", e.to_string()))?;
+            let parent_exclusions = store_c
+                .list_exclusion_rules(parent_id)
+                .map_err(|e| ("db_error", e.to_string()))?;
+            for ex in parent_exclusions {
+                let matches_id =
+                    ex.rule_type == ExclusionRuleType::BoxItemId && ex.pattern == child_box_id;
+                let matches_rel = ex.rule_type == ExclusionRuleType::RelPath
+                    && normalize_rel_path(&ex.pattern) == rel_in_parent_c;
+                if matches_id || matches_rel {
+                    let _ = store_c.remove_exclusion_rule(ex.id);
+                }
             }
-        }
+            Ok::<(), (&'static str, String)>(())
+        })
+        .await
+        .map_err(|e| ("db_error", e.to_string()))??;
 
         // Sync watcher incrementally so even if hydration below fails transiently, the parent watch
         // state already reflects the removed child root and exclusions (zero sibling disk walk).

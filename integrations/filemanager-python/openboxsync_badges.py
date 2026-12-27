@@ -11,7 +11,7 @@ and XFCE (Thunar GIO emblems).
 from __future__ import annotations
 
 import argparse
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import json
 import os
 import pwd
@@ -1145,12 +1145,18 @@ if _GOBJECT is not None and _FM is not None:
     class _AsyncBadgeBatcher:
         """Coalesces GTK file-manager badge misses onto a single background worker thread."""
 
-        _MAX_CANCELLED_HANDLES = 1024
+        _MAX_CANCELLED_HANDLES = 4096
 
         def __init__(self) -> None:
             self._cond = threading.Condition()
-            self._pending: List[Tuple[str, object, object, object, object]] = []
-            self._cancelled: List[object] = []
+            self._pending: "deque[Tuple[str, object, object, object, object, int]]" = deque()
+            self._op_seq = 0
+            self._cancelled_hashable: "OrderedDict[object, int]" = OrderedDict()
+            self._cancelled_unhashable: List[Tuple[object, int]] = []
+            self._reenqueued_hashable: Dict[object, int] = {}
+            self._reenqueued_unhashable: List[Tuple[object, int]] = []
+            self._live_ops_hashable: Dict[object, List[int]] = {}
+            self._live_ops_unhashable: List[Tuple[object, List[int]]] = []
             self._worker = threading.Thread(
                 target=self._run_loop,
                 name="openboxsync-fm-badges",
@@ -1167,33 +1173,249 @@ if _GOBJECT is not None and _FM is not None:
             except Exception:
                 return False
 
-        def _remove_cancelled_locked(self, handle: object) -> bool:
-            if not self._cancelled:
+        @staticmethod
+        def _can_use_hash_table(handle: object) -> bool:
+            """Returns True when `handle` is safe for O(1) dict lookup under value equality.
+
+            C-extension wrappers (such as certain PyGObject boxed handles) may compare equal by
+            underlying C pointer while inheriting `object.__hash__` or returning `id(self)`.
+            Route those handles through the value-equality fallback list instead of dict lookup.
+            """
+            cls = type(handle)
+            try:
+                h = hash(handle)
+            except TypeError:
                 return False
-            removed = False
-            kept: List[object] = []
-            for existing in self._cancelled:
+            if cls.__eq__ is object.__eq__:
+                return True
+            if cls.__hash__ is object.__hash__:
+                return False
+            if h == id(handle) or h == object.__hash__(handle):
+                return False
+            return True
+
+        def _get_cancel_seq_locked(self, handle: object) -> Optional[int]:
+            if self._cancelled_hashable and self._can_use_hash_table(handle):
+                try:
+                    cseq = self._cancelled_hashable.get(handle)
+                    if cseq is not None:
+                        return cseq
+                except TypeError:
+                    pass
+            if self._cancelled_unhashable:
+                for existing, cseq in reversed(self._cancelled_unhashable):
+                    if self._handles_equal(existing, handle):
+                        return cseq
+            return None
+
+        def _get_reenqueued_seq_locked(self, handle: object) -> int:
+            if self._reenqueued_hashable and self._can_use_hash_table(handle):
+                try:
+                    rseq = self._reenqueued_hashable.get(handle)
+                    if rseq is not None:
+                        return rseq
+                except TypeError:
+                    pass
+            if self._reenqueued_unhashable:
+                for existing, rseq in reversed(self._reenqueued_unhashable):
+                    if self._handles_equal(existing, handle):
+                        return rseq
+            return 0
+
+        def _clear_reenqueued_locked(self, handle: object) -> None:
+            if self._reenqueued_hashable and self._can_use_hash_table(handle):
+                try:
+                    self._reenqueued_hashable.pop(handle, None)
+                except TypeError:
+                    pass
+            if self._reenqueued_unhashable:
+                self._reenqueued_unhashable = [
+                    pair
+                    for pair in self._reenqueued_unhashable
+                    if not self._handles_equal(pair[0], handle)
+                ]
+
+        def _add_live_op_locked(self, handle: object, op_seq: int) -> None:
+            if self._can_use_hash_table(handle):
+                try:
+                    seqs = self._live_ops_hashable.get(handle)
+                    if seqs is None:
+                        self._live_ops_hashable[handle] = [op_seq]
+                    else:
+                        seqs.append(op_seq)
+                    return
+                except TypeError:
+                    pass
+            for existing, seqs in self._live_ops_unhashable:
                 if self._handles_equal(existing, handle):
-                    removed = True
-                else:
-                    kept.append(existing)
-            if removed:
-                self._cancelled = kept
+                    seqs.append(op_seq)
+                    return
+            self._live_ops_unhashable.append((handle, [op_seq]))
+
+        def _remove_live_op_locked(self, handle: object, op_seq: Optional[int]) -> None:
+            if op_seq is None:
+                return
+            if self._live_ops_hashable and self._can_use_hash_table(handle):
+                try:
+                    seqs = self._live_ops_hashable.get(handle)
+                    if seqs is not None:
+                        try:
+                            seqs.remove(op_seq)
+                        except ValueError:
+                            pass
+                        if not seqs:
+                            self._live_ops_hashable.pop(handle, None)
+                        return
+                except TypeError:
+                    pass
+            if self._live_ops_unhashable:
+                kept: List[Tuple[object, List[int]]] = []
+                changed = False
+                for existing, seqs in self._live_ops_unhashable:
+                    if self._handles_equal(existing, handle):
+                        try:
+                            seqs.remove(op_seq)
+                            changed = True
+                        except ValueError:
+                            pass
+                        if seqs:
+                            kept.append((existing, seqs))
+                        else:
+                            changed = True
+                    else:
+                        kept.append((existing, seqs))
+                if changed:
+                    self._live_ops_unhashable = kept
+
+        def _has_live_op_at_or_before_locked(self, handle: object, max_seq: int) -> bool:
+            if self._live_ops_hashable and self._can_use_hash_table(handle):
+                try:
+                    seqs = self._live_ops_hashable.get(handle)
+                    if seqs is not None and any(s <= max_seq for s in seqs):
+                        return True
+                except TypeError:
+                    pass
+            if self._live_ops_unhashable:
+                for existing, seqs in self._live_ops_unhashable:
+                    if self._handles_equal(existing, handle) and any(s <= max_seq for s in seqs):
+                        return True
+            return False
+
+        def _remove_cancelled_locked(self, handle: object) -> bool:
+            removed = False
+            if self._cancelled_hashable and self._can_use_hash_table(handle):
+                try:
+                    if handle in self._cancelled_hashable:
+                        self._cancelled_hashable.pop(handle, None)
+                        removed = True
+                except TypeError:
+                    pass
+            if self._cancelled_unhashable:
+                kept: List[Tuple[object, int]] = []
+                for existing, cseq in self._cancelled_unhashable:
+                    if self._handles_equal(existing, handle):
+                        removed = True
+                    else:
+                        kept.append((existing, cseq))
+                if removed:
+                    self._cancelled_unhashable = kept
+            self._clear_reenqueued_locked(handle)
             return removed
 
-        def _add_cancelled_locked(self, handle: object) -> None:
-            self._remove_cancelled_locked(handle)
-            self._cancelled.append(handle)
-            overflow = len(self._cancelled) - self._MAX_CANCELLED_HANDLES
+        def _record_enqueue_locked(self, handle: object, op_seq: int) -> None:
+            cseq = self._get_cancel_seq_locked(handle)
+            if cseq is not None:
+                if not self._has_live_op_at_or_before_locked(handle, cseq):
+                    self._remove_cancelled_locked(handle)
+                elif self._can_use_hash_table(handle):
+                    try:
+                        self._reenqueued_hashable[handle] = op_seq
+                    except TypeError:
+                        self._reenqueued_unhashable = [
+                            pair
+                            for pair in self._reenqueued_unhashable
+                            if not self._handles_equal(pair[0], handle)
+                        ]
+                        self._reenqueued_unhashable.append((handle, op_seq))
+                else:
+                    self._reenqueued_unhashable = [
+                        pair
+                        for pair in self._reenqueued_unhashable
+                        if not self._handles_equal(pair[0], handle)
+                    ]
+                    self._reenqueued_unhashable.append((handle, op_seq))
+            self._add_live_op_locked(handle, op_seq)
+
+        def _add_cancelled_locked(self, handle: object, cancel_seq: int) -> None:
+            self._clear_reenqueued_locked(handle)
+            if self._can_use_hash_table(handle):
+                try:
+                    self._cancelled_hashable[handle] = cancel_seq
+                    self._cancelled_hashable.move_to_end(handle)
+                    while len(self._cancelled_hashable) > self._MAX_CANCELLED_HANDLES:
+                        evicted, _ = self._cancelled_hashable.popitem(last=False)
+                        self._reenqueued_hashable.pop(evicted, None)
+                    return
+                except TypeError:
+                    pass
+            self._cancelled_unhashable = [
+                pair
+                for pair in self._cancelled_unhashable
+                if not self._handles_equal(pair[0], handle)
+            ]
+            self._cancelled_unhashable.append((handle, cancel_seq))
+            overflow = len(self._cancelled_unhashable) - self._MAX_CANCELLED_HANDLES
             if overflow > 0:
-                del self._cancelled[:overflow]
+                del self._cancelled_unhashable[:overflow]
 
         def _is_cancelled_locked(self, handle: object) -> bool:
-            if not self._cancelled:
+            cseq = self._get_cancel_seq_locked(handle)
+            if cseq is None:
                 return False
-            return any(
-                self._handles_equal(existing, handle) for existing in self._cancelled
-            )
+            return cseq >= self._get_reenqueued_seq_locked(handle)
+
+        def _consume_cancelled_op_locked(
+            self, handle: object, op_seq: Optional[int], completing: bool = True
+        ) -> bool:
+            cseq = self._get_cancel_seq_locked(handle)
+            if cseq is None:
+                if completing:
+                    self._remove_live_op_locked(handle, op_seq)
+                return False
+            if op_seq is not None and op_seq > cseq:
+                if completing:
+                    self._remove_live_op_locked(handle, op_seq)
+                return False
+            rseq = self._get_reenqueued_seq_locked(handle)
+            if op_seq is None and rseq > cseq:
+                if completing:
+                    self._remove_live_op_locked(handle, op_seq)
+                return False
+            self._remove_live_op_locked(handle, op_seq)
+            if not self._has_live_op_at_or_before_locked(handle, cseq):
+                self._remove_cancelled_locked(handle)
+            return True
+
+        def _release_batch_ops(self, batch: Sequence[Tuple[object, ...]]) -> None:
+            with self._cond:
+                for item in batch:
+                    handle = item[2]
+                    op_seq: Optional[int] = item[5] if len(item) > 5 else None  # type: ignore[assignment]
+                    self._remove_live_op_locked(handle, op_seq)
+                    cseq = self._get_cancel_seq_locked(handle)
+                    if cseq is not None and not self._has_live_op_at_or_before_locked(handle, cseq):
+                        self._remove_cancelled_locked(handle)
+
+        def _drain_batch_locked(
+            self,
+        ) -> List[Tuple[str, object, object, object, object, int]]:
+            batch: List[Tuple[str, object, object, object, object, int]] = []
+            while self._pending and len(batch) < MAX_BADGE_QUERY_PATHS:
+                item = self._pending.popleft()
+                if self._consume_cancelled_op_locked(item[2], item[5], completing=False):
+                    continue
+                batch.append(item)
+            return batch
 
         def enqueue(
             self,
@@ -1204,33 +1426,33 @@ if _GOBJECT is not None and _FM is not None:
             file_info: object,
         ) -> None:
             with self._cond:
-                self._remove_cancelled_locked(handle)
+                self._op_seq += 1
+                op_seq = self._op_seq
+                self._record_enqueue_locked(handle, op_seq)
                 self._pending.append(
-                    (os.path.normpath(local_path), provider, handle, closure, file_info)
+                    (os.path.normpath(local_path), provider, handle, closure, file_info, op_seq)
                 )
                 self._cond.notify()
 
         def cancel(self, handle: object) -> None:
             with self._cond:
-                self._add_cancelled_locked(handle)
-                self._pending = [
-                    item
-                    for item in self._pending
-                    if not self._handles_equal(item[2], handle)
-                ]
+                self._op_seq += 1
+                self._add_cancelled_locked(handle, self._op_seq)
 
         def is_cancelled(self, handle: object) -> bool:
             with self._cond:
                 return self._is_cancelled_locked(handle)
 
-        def _consume_cancelled(self, handle: object) -> bool:
+        def _consume_cancelled(
+            self, handle: object, op_seq: Optional[int] = None
+        ) -> bool:
             with self._cond:
-                return self._remove_cancelled_locked(handle)
+                return self._consume_cancelled_op_locked(handle, op_seq)
 
         def _run_loop(self) -> None:
             global _SYNCING_OFFLINE_STREAK
             while True:
-                batch: List[Tuple[str, object, object, object, object]] = []
+                batch: List[Tuple[str, object, object, object, object, int]] = []
                 ipc_ok = False
                 stale_epoch = False
                 try:
@@ -1243,8 +1465,10 @@ if _GOBJECT is not None and _FM is not None:
                             if rem <= 0:
                                 break
                             self._cond.wait(timeout=rem)
-                        batch = self._pending[:MAX_BADGE_QUERY_PATHS]
-                        del self._pending[:MAX_BADGE_QUERY_PATHS]
+                        batch = self._drain_batch_locked()
+
+                    if not batch:
+                        continue
 
                     unique_paths = list(dict.fromkeys(item[0] for item in batch))
                     cfg = resolve_runtime_config()
@@ -1267,22 +1491,33 @@ if _GOBJECT is not None and _FM is not None:
                 except Exception:
                     pass
                 finally:
-                    if batch and _GLIB is not None:
-                        try:
-                            _GLIB.idle_add(
-                                self._complete_on_main_loop, batch, ipc_ok, stale_epoch
-                            )
-                        except Exception:
-                            pass
+                    if batch:
+                        scheduled = False
+                        if _GLIB is not None:
+                            try:
+                                _GLIB.idle_add(
+                                    self._complete_on_main_loop, batch, ipc_ok, stale_epoch
+                                )
+                                scheduled = True
+                            except Exception:
+                                pass
+                        if not scheduled:
+                            self._release_batch_ops(batch)
 
         def _complete_on_main_loop(
             self,
-            batch: List[Tuple[str, object, object, object, object]],
+            batch: Sequence[Tuple[object, ...]],
             ipc_ok: bool,
             stale_epoch: bool = False,
         ) -> bool:
-            for norm_path, provider, handle, closure, file_info in batch:
-                if self._consume_cancelled(handle):
+            for item in batch:
+                norm_path = str(item[0])
+                provider = item[1]
+                handle = item[2]
+                closure = item[3]
+                file_info = item[4]
+                op_seq: Optional[int] = item[5] if len(item) > 5 else None  # type: ignore[assignment]
+                if self._consume_cancelled(handle, op_seq):
                     continue
                 if not stale_epoch:
                     entry = _CACHE.get(norm_path)

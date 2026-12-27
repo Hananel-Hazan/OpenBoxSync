@@ -533,7 +533,7 @@ impl SyncEngine {
     pub(in crate::reconciler) async fn delete_remote_item_cancellable(
         &self,
         root: &SyncRoot,
-        has_split_backups: bool,
+        split_folder_ids: &HashSet<String>,
         box_id: &str,
         item_type: ItemType,
         etag: Option<&str>,
@@ -542,13 +542,10 @@ impl SyncEngine {
         let fut = async {
             match item_type {
                 ItemType::File => {
-                    if root.sync_mode == SyncMode::BackupUploadOnly && has_split_backups {
-                        if let Some(split_rec) = self.store.get_split_backup_by_folder_id(box_id)? {
-                            return Ok(self
-                                .client
-                                .delete_folder(&split_rec.split_folder_box_id, true, None)
-                                .await);
-                        }
+                    if root.sync_mode == SyncMode::BackupUploadOnly
+                        && split_folder_ids.contains(box_id)
+                    {
+                        return Ok(self.client.delete_folder(box_id, true, None).await);
                     }
                     Ok(self.client.delete_file(box_id, etag).await)
                 }
@@ -567,22 +564,6 @@ impl SyncEngine {
         } else {
             fut.await
         }
-    }
-
-    pub(in crate::reconciler) async fn delete_remote_item_or_split_backup(
-        &self,
-        root: &SyncRoot,
-        box_id: &str,
-        item_type: ItemType,
-        etag: Option<&str>,
-    ) -> Result<Result<(), BoxApiError>, ReconcileError> {
-        let has_split_backups = root.sync_mode == SyncMode::BackupUploadOnly
-            && self
-                .store
-                .has_split_backups_for_root(root.id)
-                .unwrap_or(false);
-        self.delete_remote_item_cancellable(root, has_split_backups, box_id, item_type, etag, None)
-            .await
     }
 
     fn lookup_deleted_mapped_parent(
@@ -640,6 +621,13 @@ impl SyncEngine {
         let base_ignore = self
             .store
             .load_root_ignore_filter(ctx.root.id, ctx.root_dir)?;
+        let split_folder_ids = if ctx.root.sync_mode == SyncMode::BackupUploadOnly {
+            self.store
+                .list_split_folder_box_ids_for_root(ctx.root.id)
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         let mut ignore_cache = AncestorBoxignoreCache::new(ctx.root_dir, &base_ignore);
         pre_replacement_deletes.sort_by(|a, b| match (a, b) {
             (
@@ -709,11 +697,13 @@ impl SyncEngine {
                 let deleted_mapped_parent =
                     self.lookup_deleted_mapped_parent(ctx.root, &box_id, &rel_path)?;
                 let res = self
-                    .delete_remote_item_or_split_backup(
+                    .delete_remote_item_cancellable(
                         ctx.root,
+                        &split_folder_ids,
                         &box_id,
                         item_type,
                         etag.as_deref(),
+                        ctx.cancel,
                     )
                     .await?;
                 match res {
@@ -797,7 +787,7 @@ impl SyncEngine {
         delete_remotes: &mut Vec<SyncAction>,
         non_delete_rel_paths: &[String],
         base_ignore: &IgnoreFilter,
-        has_split_backups: bool,
+        split_folder_ids: &HashSet<String>,
     ) -> Result<(), ReconcileError> {
         let delete_remote_ids: HashSet<String> = delete_remotes
             .iter()
@@ -898,16 +888,10 @@ impl SyncEngine {
             }) {
                 continue;
             }
-            if has_split_backups
-                && tracked_under.iter().any(|t| {
-                    t.item_type == ItemType::File
-                        && self
-                            .store
-                            .get_split_backup_by_folder_id(&t.box_id)
-                            .ok()
-                            .flatten()
-                            .is_some()
-                })
+            if !split_folder_ids.is_empty()
+                && tracked_under
+                    .iter()
+                    .any(|t| t.item_type == ItemType::File && split_folder_ids.contains(&t.box_id))
             {
                 continue;
             }
@@ -1240,18 +1224,20 @@ impl SyncEngine {
         let base_ignore = self
             .store
             .load_root_ignore_filter(ctx.root.id, ctx.root_dir)?;
-        let has_split_backups = ctx.root.sync_mode == SyncMode::BackupUploadOnly
-            && self
-                .store
-                .has_split_backups_for_root(ctx.root.id)
-                .unwrap_or(false);
+        let split_folder_ids = if ctx.root.sync_mode == SyncMode::BackupUploadOnly {
+            self.store
+                .list_split_folder_box_ids_for_root(ctx.root.id)
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
 
         self.try_recursive_folder_deletes_fast_path(
             ctx,
             &mut delete_remotes,
             non_delete_rel_paths,
             &base_ignore,
-            has_split_backups,
+            &split_folder_ids,
         )
         .await?;
 
@@ -1424,12 +1410,13 @@ impl SyncEngine {
                     let concurrency = self.effective_remote_delete_concurrency();
                     let root_ref = ctx.root;
                     let cancel_ref = ctx.cancel;
+                    let split_folder_ids_ref = &split_folder_ids;
                     let outcomes: Vec<_> =
                         stream::iter(api_wave.into_iter().map(|entry| async move {
                             let res = self
                                 .delete_remote_item_cancellable(
                                     root_ref,
-                                    has_split_backups,
+                                    split_folder_ids_ref,
                                     &entry.box_id,
                                     entry.item_type,
                                     entry.etag.as_deref(),

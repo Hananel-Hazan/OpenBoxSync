@@ -2131,3 +2131,130 @@ async fn test_pinned_edit_flush_failed_move_never_marks_stale_v1_hydrated_or_ser
     assert!(pin_after_v3.hydrated);
     assert_eq!(fs::read(&pin_path).unwrap(), v3_bytes);
 }
+
+#[tokio::test]
+async fn test_dirty_reclaim_space_is_debounced_batched_and_flushed_on_batch_end() {
+    let tmp = TempDir::new().unwrap();
+    let (app_paths, store, root, _mount_dir) = setup_env(&tmp);
+
+    let server = MockServer::start().await;
+    let upload_seq = Arc::new(AtomicUsize::new(0));
+    let upload_seq_c = Arc::clone(&upload_seq);
+    let parent_box_id = root.box_folder_id.clone();
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let id = upload_seq_c.fetch_add(1, Ordering::SeqCst) + 1;
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "entries": [{
+                    "type": "file",
+                    "id": format!("f-debounced-{id}"),
+                    "name": format!("batch_{id}.txt"),
+                    "etag": "1",
+                    "sha1": "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d",
+                    "size": 5,
+                    "content_modified_at": "2026-01-02T00:00:00Z",
+                    "parent": { "type": "folder", "id": parent_box_id }
+                }]
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let mgr = HydrationCacheManager::open(
+        app_paths,
+        Arc::clone(&store),
+        make_client(&server),
+        test_hydration_config(),
+    )
+    .unwrap();
+
+    // 1. Sub-batch discards (< 16) coalesce without running per-file `reclaim_space()`.
+    for i in 0..5 {
+        let rel = format!("sub_batch_{i}.txt");
+        let w = mgr
+            .open_writable_new(root.id, &root.box_folder_id, &rel, true)
+            .await
+            .unwrap();
+        w.write_at(0, b"hello").unwrap();
+        w.sync_and_close().unwrap();
+        assert!(mgr
+            .discard_dirty_staging(root.id, &rel, None)
+            .await
+            .unwrap()
+            .is_some());
+    }
+    assert_eq!(
+        mgr.debounced_reclaim_stats(),
+        (0, 5),
+        "5 discards below batch threshold must coalesce without immediate checkpointing"
+    );
+
+    // 2. Reaching the 16-op batch threshold triggers a single batched reclaim.
+    for i in 5..16 {
+        let rel = format!("sub_batch_{i}.txt");
+        let w = mgr
+            .open_writable_new(root.id, &root.box_folder_id, &rel, true)
+            .await
+            .unwrap();
+        w.write_at(0, b"hello").unwrap();
+        w.sync_and_close().unwrap();
+        assert!(mgr
+            .discard_dirty_staging(root.id, &rel, None)
+            .await
+            .unwrap()
+            .is_some());
+    }
+    assert_eq!(
+        mgr.debounced_reclaim_stats(),
+        (1, 0),
+        "16th reclaimable op must trigger exactly one batched reclaim_space()"
+    );
+
+    // 3. Sparse pending ops flush automatically via the coalesced idle timer.
+    for i in 0..2 {
+        let rel = format!("idle_{i}.txt");
+        let w = mgr
+            .open_writable_new(root.id, &root.box_folder_id, &rel, true)
+            .await
+            .unwrap();
+        w.write_at(0, b"hello").unwrap();
+        w.sync_and_close().unwrap();
+        assert!(mgr
+            .discard_dirty_staging(root.id, &rel, None)
+            .await
+            .unwrap()
+            .is_some());
+    }
+    assert_eq!(mgr.debounced_reclaim_stats(), (1, 2));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while mgr.debounced_reclaim_stats() != (2, 0) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "idle reclaim timer did not flush pending ops: {:?}",
+            mgr.debounced_reclaim_stats()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 4. `flush_all_dirty_files()` batches uploads and flushes reclaim cleanly at batch end.
+    for i in 1..=3 {
+        let rel = format!("batch_{i}.txt");
+        let w = mgr
+            .open_writable_new(root.id, &root.box_folder_id, &rel, true)
+            .await
+            .unwrap();
+        w.write_at(0, b"hello").unwrap();
+        w.sync_and_close().unwrap();
+    }
+    let outcomes = mgr.flush_all_dirty_files().await.unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes.iter().all(|(_, r)| r.is_ok()));
+    assert_eq!(
+        mgr.debounced_reclaim_stats(),
+        (3, 0),
+        "flush_all_dirty_files must run one batched reclaim at batch end"
+    );
+    let pragmas = store.pragma_status().unwrap();
+    assert_eq!(pragmas.freelist_count, 0);
+}

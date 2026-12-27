@@ -425,19 +425,27 @@ impl DaemonController {
                 .await;
             self.cleanup_staging_disk_files_for_root(child.id, None)
                 .await;
-            if let Some(rel) = relative_subpath_str(&parent_eff, effective_sync_root_path(child)) {
-                let _ = self.store.remove_exclusion_rule_by_key(
-                    existing.id,
-                    ExclusionRuleType::RelPath,
-                    &rel,
+            let rel_opt = relative_subpath_str(&parent_eff, effective_sync_root_path(child));
+            let store_c = Arc::clone(&self.store);
+            let existing_id = existing.id;
+            let child_id = child.id;
+            let child_box_id = child.box_folder_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(rel) = rel_opt {
+                    let _ = store_c.remove_exclusion_rule_by_key(
+                        existing_id,
+                        ExclusionRuleType::RelPath,
+                        &rel,
+                    );
+                }
+                let _ = store_c.remove_exclusion_rule_by_key(
+                    existing_id,
+                    ExclusionRuleType::BoxItemId,
+                    &child_box_id,
                 );
-            }
-            let _ = self.store.remove_exclusion_rule_by_key(
-                existing.id,
-                ExclusionRuleType::BoxItemId,
-                &child.box_folder_id,
-            );
-            let _ = self.store.deselect_sync_root(child.id);
+                let _ = store_c.deselect_sync_root(child_id);
+            })
+            .await;
         }
 
         let dehydrate_res = {
@@ -517,8 +525,13 @@ impl DaemonController {
                 .await?;
             self.cleanup_pinned_disk_files_for_root(existing.id, None)
                 .await;
-            let _ = self.store.delete_pinned_items_by_prefix(existing.id, "");
-            let _ = self.store.reclaim_space();
+            let store_c = Arc::clone(&self.store);
+            let existing_id = existing.id;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = store_c.delete_pinned_items_by_prefix(existing_id, "");
+                let _ = store_c.reclaim_space();
+            })
+            .await;
             hydrate_after_switch_to_disk = true;
         } else if old_mode == SyncMode::OnlineOnly
             && sync_mode == SyncMode::OnlineOnly
@@ -569,54 +582,59 @@ impl DaemonController {
 
     /// Keep multi-root Box subtrees mutually disjoint so an ancestor root (such as Box Root `"0"`)
     /// and a separately mapped child root (e.g., on an external drive) never compete over `box_id`s.
-    pub(super) fn ensure_disjoint_multi_root_exclusions(
+    pub(super) async fn ensure_disjoint_multi_root_exclusions(
         &self,
         new_root_id: i64,
         box_folder_id: &str,
         existing_roots: &[SyncRoot],
     ) {
-        if box_folder_id == "0" {
-            for other in existing_roots {
-                if other.id != new_root_id && other.box_folder_id != "0" {
-                    let _ = self.store.add_exclusion_rule(
-                        new_root_id,
-                        ExclusionRuleType::BoxItemId,
-                        &other.box_folder_id,
-                    );
-                }
-            }
-        } else {
-            let tracked_in_ancestor = self
-                .store
-                .get_tracked_item_by_box_id(box_folder_id)
-                .ok()
-                .flatten();
-            for other in existing_roots {
-                if other.id == new_root_id {
-                    continue;
-                }
-                let is_box_root = other.box_folder_id == "0";
-                let tracked_rel_in_other = tracked_in_ancestor
-                    .as_ref()
-                    .filter(|t| t.sync_root_id == other.id)
-                    .map(|t| t.rel_path.as_str());
-                if is_box_root || tracked_rel_in_other.is_some() {
-                    let _ = self.store.add_exclusion_rule(
-                        other.id,
-                        ExclusionRuleType::BoxItemId,
-                        box_folder_id,
-                    );
-                    if let Some(rel_pfx) = tracked_rel_in_other {
-                        let _ = self.store.add_exclusion_rule(
-                            other.id,
-                            ExclusionRuleType::RelPath,
-                            rel_pfx,
+        let store_c = Arc::clone(&self.store);
+        let box_folder_id_owned = box_folder_id.to_string();
+        let existing_owned = existing_roots.to_vec();
+        let _ = tokio::task::spawn_blocking(move || {
+            if box_folder_id_owned == "0" {
+                for other in &existing_owned {
+                    if other.id != new_root_id && other.box_folder_id != "0" {
+                        let _ = store_c.add_exclusion_rule(
+                            new_root_id,
+                            ExclusionRuleType::BoxItemId,
+                            &other.box_folder_id,
                         );
-                        let _ = self.store.deselect_subtree(other.id, rel_pfx);
+                    }
+                }
+            } else {
+                let tracked_in_ancestor = store_c
+                    .get_tracked_item_by_box_id(&box_folder_id_owned)
+                    .ok()
+                    .flatten();
+                for other in &existing_owned {
+                    if other.id == new_root_id {
+                        continue;
+                    }
+                    let is_box_root = other.box_folder_id == "0";
+                    let tracked_rel_in_other = tracked_in_ancestor
+                        .as_ref()
+                        .filter(|t| t.sync_root_id == other.id)
+                        .map(|t| t.rel_path.as_str());
+                    if is_box_root || tracked_rel_in_other.is_some() {
+                        let _ = store_c.add_exclusion_rule(
+                            other.id,
+                            ExclusionRuleType::BoxItemId,
+                            &box_folder_id_owned,
+                        );
+                        if let Some(rel_pfx) = tracked_rel_in_other {
+                            let _ = store_c.add_exclusion_rule(
+                                other.id,
+                                ExclusionRuleType::RelPath,
+                                rel_pfx,
+                            );
+                            let _ = store_c.deselect_subtree(other.id, rel_pfx);
+                        }
                     }
                 }
             }
-        }
+        })
+        .await;
     }
 
     /// If the user already authenticated with Box and adds/adopts a sync folder before clicking
@@ -740,19 +758,24 @@ impl DaemonController {
                 updated_mode
             }
         } else {
-            openboxsync_core::startup::initialize_sync_root(
-                &self.store,
-                &mount_table,
-                box_folder_id,
-                name,
-                sync_mode,
-                local_p,
-                local_override_path.map(|s| PathBuf::from(s.trim())),
-            )
+            let store_c = Arc::clone(&self.store);
+            let mt_c = mount_table.clone();
+            let fid_c = box_folder_id.to_string();
+            let name_c = name.to_string();
+            let local_c = local_p.to_path_buf();
+            let override_c = local_override_path.map(|s| PathBuf::from(s.trim()));
+            tokio::task::spawn_blocking(move || {
+                openboxsync_core::startup::initialize_sync_root(
+                    &store_c, &mt_c, &fid_c, &name_c, sync_mode, &local_c, override_c,
+                )
+            })
+            .await
+            .map_err(|e| ("root_init_failed", e.to_string()))?
             .map_err(|e| ("root_init_failed", e.to_string()))?
         };
 
-        self.ensure_disjoint_multi_root_exclusions(root.id, box_folder_id, &existing_roots);
+        self.ensure_disjoint_multi_root_exclusions(root.id, box_folder_id, &existing_roots)
+            .await;
         self.auto_complete_first_run_if_authenticated().await;
 
         if hydrate_after_switch_to_disk {

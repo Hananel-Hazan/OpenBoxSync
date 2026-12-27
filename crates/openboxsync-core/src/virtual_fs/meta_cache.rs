@@ -14,7 +14,7 @@ use crate::ignore::IgnoreFilter;
 use crate::ipc::PathBadgeStatus;
 use crate::virtual_fs::node_pins::NodePins;
 use crate::virtual_fs::overlay_index::OnlineOverlayIndex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -132,7 +132,7 @@ impl InodeRecord {
 
 #[derive(Debug, Clone)]
 pub struct CachedDirListing {
-    pub child_inos: Vec<u64>,
+    pub child_inos: BTreeSet<u64>,
     pub fetched_at: Instant,
     /// Set once the folder may have changed on Box: when to ask again. The old listing is still
     /// what the user sees for as long as Box cannot be reached.
@@ -522,7 +522,7 @@ impl MetadataTable {
         self.dir_cache.insert(
             folder_ino,
             CachedDirListing {
-                child_inos,
+                child_inos: child_inos.into_iter().collect(),
                 fetched_at: Instant::now(),
                 ask_again_at: None,
             },
@@ -611,7 +611,7 @@ impl MetadataTable {
                 }
             }
             if let Some(old_listing) = self.dir_cache.get_mut(&old_parent_ino) {
-                old_listing.child_inos.retain(|&c| c != src_ino);
+                old_listing.child_inos.remove(&src_ino);
             }
         }
 
@@ -624,9 +624,7 @@ impl MetadataTable {
             .or_default()
             .insert(src_ino);
         if let Some(new_listing) = self.dir_cache.get_mut(&new_parent_ino) {
-            if !new_listing.child_inos.contains(&src_ino) {
-                new_listing.child_inos.push(src_ino);
-            }
+            new_listing.child_inos.insert(src_ino);
         }
 
         if let Some(rec) = self.inodes.get_mut(&src_ino) {
@@ -713,7 +711,7 @@ impl MetadataTable {
             }
         }
         if let Some(parent_listing) = self.dir_cache.get_mut(&parent_ino) {
-            parent_listing.child_inos.retain(|&c| c != ino);
+            parent_listing.child_inos.remove(&ino);
         }
     }
 
@@ -745,7 +743,7 @@ impl MetadataTable {
             self.negative_cache_len = self.negative_cache_len.saturating_sub(removed_neg.len());
         }
         if let Some(parent_listing) = self.dir_cache.get_mut(&removed.parent_ino) {
-            parent_listing.child_inos.retain(|&c| c != ino);
+            parent_listing.child_inos.remove(&ino);
         }
         Some(removed)
     }
@@ -874,12 +872,20 @@ impl MetadataTable {
         self.evict_excess_if_needed()
     }
 
+    /// Target low-watermark size after a batch eviction pass (5% hysteresis below `max_entries`),
+    /// avoiding per-insert full-table scans once the table reaches `max_entries`.
+    #[inline]
+    pub fn eviction_low_watermark(&self) -> usize {
+        self.max_entries.saturating_sub(self.max_entries / 20)
+    }
+
     pub fn evict_excess_if_needed(&mut self) -> Vec<(u64, String)> {
         self.evict_excess_except(|_| false)
     }
 
-    /// Evicts least-recently-used clean leaves until the table fits `max_entries`: first entries the
-    /// kernel does not reference, then files, and folders last (a process may be working inside one).
+    /// Evicts least-recently-used clean leaves down to [`Self::eviction_low_watermark`] once the
+    /// table exceeds `max_entries`: first entries the kernel does not reference, then files, and
+    /// folders last (a process may be working inside one).
     fn evict_excess_except(
         &mut self,
         is_protected: impl Fn(&InodeRecord) -> bool,
@@ -887,6 +893,7 @@ impl MetadataTable {
         if self.inodes.len() <= self.max_entries {
             return Vec::new();
         }
+        let target_len = self.eviction_low_watermark();
 
         let dirty_sets = self
             .overlay
@@ -931,7 +938,7 @@ impl MetadataTable {
             .collect();
         drop(pins);
 
-        let to_evict = self.inodes.len().saturating_sub(self.max_entries);
+        let to_evict = self.inodes.len().saturating_sub(target_len);
         if to_evict == 0 || candidates.is_empty() {
             return Vec::new();
         }
@@ -944,7 +951,7 @@ impl MetadataTable {
 
         let mut kernel_invals = Vec::new();
         for &(nlookup_tier, _, victim_ino) in victims.iter() {
-            if self.inodes.len() <= self.max_entries {
+            if self.inodes.len() <= target_len {
                 break;
             }
             if let Some(rec) = self.inodes.get(&victim_ino) {
@@ -1128,9 +1135,9 @@ pub fn is_rel_strictly_under(candidate: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Precomputed `O(1)` lookup indices built once per [`eval_dir_rollup_in_meta`] invocation so
+/// Precomputed `O(1)` lookup indices built once per batch or [`eval_dir_rollup_in_meta`] call so
 /// deep directory badge roll-ups never scan `meta.inodes.values()` or `pinned_rows` per child.
-struct DirRollupIndex<'a> {
+pub struct DirRollupIndex<'a> {
     any_cached_file: bool,
     cached_strict_ancestors: HashSet<&'a str>,
     any_non_empty_pinned: bool,
@@ -1145,7 +1152,7 @@ struct DirRollupIndex<'a> {
 }
 
 impl<'a> DirRollupIndex<'a> {
-    fn build(
+    pub fn build(
         meta: &'a MetadataTable,
         pinned_rows: &'a [PinnedItem],
         resident_map: &HashMap<String, u64>,
@@ -1318,7 +1325,20 @@ pub fn eval_dir_rollup_in_meta(
     resident_map: &HashMap<String, u64>,
 ) -> PathBadgeStatus {
     let idx = DirRollupIndex::build(meta, pinned_rows, resident_map);
-    eval_dir_rollup_indexed(meta, dir_ino, dir_rel, folder_pinned, &idx, resident_map)
+    eval_dir_rollup_with_index(meta, dir_ino, dir_rel, folder_pinned, &idx, resident_map)
+}
+
+/// Evaluates recursive directory badge roll-up reusing a prebuilt [`DirRollupIndex`] across an
+/// entire mount batch so `resident_map` and `pinned_rows` are indexed only once per batch.
+pub fn eval_dir_rollup_with_index(
+    meta: &MetadataTable,
+    dir_ino: u64,
+    dir_rel: &str,
+    folder_pinned: bool,
+    idx: &DirRollupIndex<'_>,
+    resident_map: &HashMap<String, u64>,
+) -> PathBadgeStatus {
+    eval_dir_rollup_indexed(meta, dir_ino, dir_rel, folder_pinned, idx, resident_map)
 }
 
 fn eval_dir_rollup_indexed(
@@ -1501,7 +1521,10 @@ mod tests {
         let children = load_listing(&mut table, folder, "docs", 8);
 
         assert!(children.iter().all(|&c| table.get(c).is_some()));
-        assert_eq!(table.dir_cache[&folder].child_inos, children);
+        assert_eq!(
+            table.dir_cache[&folder].child_inos,
+            children.iter().copied().collect::<BTreeSet<u64>>()
+        );
         assert_eq!(table.inodes.len(), 16, "older entries make room instead");
     }
 
@@ -1672,7 +1695,7 @@ mod tests {
         meta.dir_cache.insert(
             VIRTUAL_ROOT_NODE_ID,
             CachedDirListing {
-                child_inos: vec![dir_cached, dir_cold, dir_pinned],
+                child_inos: [dir_cached, dir_cold, dir_pinned].into_iter().collect(),
                 fetched_at: Instant::now(),
                 ask_again_at: None,
             },
@@ -1878,5 +1901,94 @@ mod tests {
         assert!(table.inodes.len() <= 16);
         assert!(table.get(dir_a).is_some());
         assert!(table.get(sub_a).is_some());
+    }
+
+    #[test]
+    fn test_batch_eviction_hysteresis_and_large_flat_dir_child_set_ops() {
+        // 1. Batch low-watermark hysteresis (5% below max_entries = 100 -> target 95).
+        let mut table = MetadataTable::new("0", 100);
+        assert_eq!(table.eviction_low_watermark(), 95);
+        for i in 0..99 {
+            table.upsert_node(
+                VIRTUAL_ROOT_NODE_ID,
+                format!("seed_{i:03}.txt"),
+                format!("seed_{i:03}.txt"),
+                make_remote_file(&format!("b_seed_{i:03}")),
+            );
+        }
+        assert_eq!(table.inodes.len(), 100);
+
+        // Crossing max_entries triggers ONE batch eviction down to low_watermark (95).
+        let trigger_ino = table.upsert_node(
+            VIRTUAL_ROOT_NODE_ID,
+            "trigger.txt".to_string(),
+            "trigger.txt".to_string(),
+            make_remote_file("b_trigger"),
+        );
+        assert!(table.get(trigger_ino).is_some());
+        assert_eq!(
+            table.inodes.len(),
+            95,
+            "single overflow must batch-evict 5% down to low watermark"
+        );
+        let survivor_after_batch = table
+            .by_rel_path
+            .get("seed_006.txt")
+            .copied()
+            .expect("newer entry survives");
+        assert!(
+            !table.by_rel_path.contains_key("seed_000.txt"),
+            "oldest entries evicted first"
+        );
+
+        // Next 5 inserts fill 96..=100 without triggering another eviction pass.
+        for i in 0..5 {
+            table.upsert_node(
+                VIRTUAL_ROOT_NODE_ID,
+                format!("headroom_{i}.txt"),
+                format!("headroom_{i}.txt"),
+                make_remote_file(&format!("b_headroom_{i}")),
+            );
+        }
+        assert_eq!(table.inodes.len(), 100);
+        assert!(
+            table.get(survivor_after_batch).is_some(),
+            "inserts within hysteresis headroom must not trigger eviction"
+        );
+
+        // 2. Large flat directory child insertion, rename, unlink, and removal use O(log N) BTreeSet.
+        let mut wide_table = MetadataTable::new("0", 8_192);
+        let dir_a = add_folder(&mut wide_table, "wide_a");
+        let dir_b = add_folder(&mut wide_table, "wide_b");
+        let children = load_listing(&mut wide_table, dir_a, "wide_a", 4_000);
+        let _ = wide_table.commit_folder_listing(dir_b, Vec::new());
+        assert_eq!(wide_table.dir_cache[&dir_a].child_inos.len(), 4_000);
+
+        // Deterministic sorted order preserved.
+        let sorted_inos: Vec<u64> = wide_table.dir_cache[&dir_a]
+            .child_inos
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(sorted_inos, children);
+
+        // Rebind 500 children from dir_a -> dir_b, mark 500 unlinked, remove remaining 3,000.
+        for (i, &ino) in children.iter().enumerate() {
+            if i < 500 {
+                wide_table.rebind_inode_on_rename(
+                    ino,
+                    dir_b,
+                    format!("moved_{i}.txt"),
+                    format!("wide_b/moved_{i}.txt"),
+                    make_remote_file(&format!("wide_a_f{i}")),
+                );
+            } else if i < 1_000 {
+                wide_table.mark_inode_unlinked_while_open(ino);
+            } else {
+                wide_table.remove_inode_completely(ino);
+            }
+        }
+        assert!(wide_table.dir_cache[&dir_a].child_inos.is_empty());
+        assert_eq!(wide_table.dir_cache[&dir_b].child_inos.len(), 500);
     }
 }

@@ -3306,9 +3306,8 @@ async fn test_split_backup_mode_switch_reverse_collision_manifest_security_and_s
     use openboxsync_core::split_backup::{
         restore_split_backup_from_box_manifest, SplitBackupPartEntry, SPLIT_BACKUP_SCHEMA_VERSION,
     };
-    use sha2::{Digest as _, Sha256};
-
-    let sha256_hex = |data: &[u8]| hex::encode(Sha256::digest(data));
+    let sha256_hex =
+        |data: &[u8]| hex::encode(ring::digest::digest(&ring::digest::SHA256, data).as_ref());
 
     let tmp = TempDir::new().unwrap();
     let h = setup_backup_harness(&tmp, Some(512 * KIB), Some(512 * KIB), 512 * KIB, 0).await;

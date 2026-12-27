@@ -805,3 +805,600 @@ async fn test_upload_file_version_ambiguous_502_then_412_reconciliation_and_url_
         "Retry-After: 0 must fall back to non-zero base_retry_delay"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_idempotent_get_retries_on_mid_json_tcp_drop_and_post_does_not() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let get_cl_attempts = Arc::new(AtomicUsize::new(0));
+    let get_eof_attempts = Arc::new(AtomicUsize::new(0));
+    let post_attempts = Arc::new(AtomicUsize::new(0));
+    let reconcile_list_hits = Arc::new(AtomicUsize::new(0));
+
+    let cl_ctr = Arc::clone(&get_cl_attempts);
+    let eof_ctr = Arc::clone(&get_eof_attempts);
+    let post_ctr = Arc::clone(&post_attempts);
+    let list_ctr = Arc::clone(&reconcile_list_hits);
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cl_ctr = Arc::clone(&cl_ctr);
+            let eof_ctr = Arc::clone(&eof_ctr);
+            let post_ctr = Arc::clone(&post_ctr);
+            let list_ctr = Arc::clone(&list_ctr);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::with_capacity(1024);
+                let mut tmp = [0u8; 512];
+                loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() > 16 * 1024 {
+                        break;
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&req_buf);
+                let first_line = req_text.lines().next().unwrap_or("");
+
+                if first_line.starts_with("GET /2.0/files/f-drop-cl") {
+                    let attempt = cl_ctr.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        // Advertise 120 bytes, write partial JSON, and sever TCP mid-body.
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 120\r\nConnection: close\r\n\r\n{\"id\":\"f-drop-cl\",\"type\":\"file\",\"name\":\"par",
+                            )
+                            .await;
+                    } else {
+                        let body = r#"{"id":"f-drop-cl","type":"file","name":"recovered-cl.txt","size":12,"etag":"1"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                } else if first_line.starts_with("GET /2.0/files/f-drop-eof") {
+                    let attempt = eof_ctr.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        // Close without Content-Length mid-JSON so body read ends cleanly on EOF
+                        // and `serde_json` reports an EOF truncation error.
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"id\":\"f-drop-eof\",\"type\":\"file\",\"name\":\"tru",
+                            )
+                            .await;
+                    } else {
+                        let body = r#"{"id":"f-drop-eof","type":"file","name":"recovered-eof.txt","size":9,"etag":"2"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                } else if first_line.starts_with("POST /2.0/folders") {
+                    post_ctr.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 120\r\nConnection: close\r\n\r\n{\"id\":\"dir-1\",\"type\":\"folder\",\"na",
+                        )
+                        .await;
+                } else if first_line.starts_with("GET /2.0/folders/0/items") {
+                    list_ctr.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"entries":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let base_url = format!("http://{addr}");
+    let client = BoxApiClient::new(
+        Arc::new(TestBearerAuth::new("tok-drop")),
+        BoxApiConfig {
+            api_base_url: base_url.clone(),
+            upload_base_url: base_url,
+            max_retries: 2,
+            base_retry_delay: Duration::from_millis(15),
+            request_timeout: Duration::from_secs(5),
+        },
+    )
+    .unwrap();
+
+    let cl_entry = client.get_file_info("f-drop-cl").await.unwrap();
+    assert_eq!(cl_entry.id, "f-drop-cl");
+    assert_eq!(cl_entry.name, "recovered-cl.txt");
+    assert_eq!(get_cl_attempts.load(Ordering::SeqCst), 2);
+
+    let eof_entry = client.get_file_info("f-drop-eof").await.unwrap();
+    assert_eq!(eof_entry.id, "f-drop-eof");
+    assert_eq!(eof_entry.name, "recovered-eof.txt");
+    assert_eq!(get_eof_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(client.telemetry_snapshot().retries_total, 2);
+
+    // Non-idempotent POST must NOT retry on a mid-JSON TCP drop (would risk duplicate creation),
+    // and must mark `ambiguous_write_tracker` so reconciliation checks the parent folder once.
+    let post_err = client
+        .create_folder("0", "DoNotDuplicateFolder")
+        .await
+        .expect_err("truncated POST response must fail without retrying");
+    assert!(
+        matches!(post_err, BoxApiError::Http(_) | BoxApiError::Json(_)),
+        "expected transport/JSON error on truncated POST, got: {post_err:?}"
+    );
+    assert_eq!(
+        post_attempts.load(Ordering::SeqCst),
+        1,
+        "non-idempotent POST must not retry on mid-JSON body read drop"
+    );
+    assert_eq!(
+        reconcile_list_hits.load(Ordering::SeqCst),
+        1,
+        "truncated POST response must trigger ambiguous-write reconciliation lookup"
+    );
+    assert_eq!(client.telemetry_snapshot().retries_total, 2);
+
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_response_body_caps_reject_oversized_json_and_bound_error_bodies() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let big_cl_attempts = Arc::new(AtomicUsize::new(0));
+    let big_chunked_attempts = Arc::new(AtomicUsize::new(0));
+    let cl_ctr = Arc::clone(&big_cl_attempts);
+    let chunked_ctr = Arc::clone(&big_chunked_attempts);
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cl_ctr = Arc::clone(&cl_ctr);
+            let chunked_ctr = Arc::clone(&chunked_ctr);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::with_capacity(1024);
+                let mut tmp = [0u8; 512];
+                loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() > 16 * 1024 {
+                        break;
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&req_buf);
+                let first_line = req_text.lines().next().unwrap_or("");
+
+                if first_line.starts_with("GET /2.0/files/f-big-cl") {
+                    cl_ctr.fetch_add(1, Ordering::SeqCst);
+                    let pad = "a".repeat(300);
+                    let body = format!(r#"{{"id":"f-big-cl","type":"file","name":"{pad}"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /2.0/files/f-big-chunked") {
+                    chunked_ctr.fetch_add(1, Ordering::SeqCst);
+                    let chunk1 = format!(
+                        r#"{{"id":"f-big-chunked","type":"file","name":"{}"#,
+                        "b".repeat(60)
+                    );
+                    let chunk2 = format!(r#"{}"}}"#, "c".repeat(120));
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                        chunk1.len(),
+                        chunk1,
+                        chunk2.len(),
+                        chunk2
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /2.0/files/f-big-err") {
+                    let huge_err = "E".repeat(4096);
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{huge_err}",
+                        huge_err.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let base_url = format!("http://{addr}");
+    let client = BoxApiClient::new(
+        Arc::new(TestBearerAuth::new("tok-cap")),
+        BoxApiConfig {
+            api_base_url: base_url.clone(),
+            upload_base_url: base_url,
+            max_retries: 2,
+            base_retry_delay: Duration::from_millis(10),
+            request_timeout: Duration::from_secs(5),
+        },
+    )
+    .unwrap()
+    .with_max_json_response_bytes(128)
+    .with_max_error_body_bytes(64);
+
+    // 1. Oversized Content-Length JSON response rejected upfront without retrying.
+    let err_cl = client
+        .get_file_info("f-big-cl")
+        .await
+        .expect_err("oversized Content-Length JSON must be rejected");
+    match &err_cl {
+        BoxApiError::Http(msg) => assert!(
+            msg.contains("maximum allowed size"),
+            "expected size-cap error message, got: {msg}"
+        ),
+        other => panic!("expected BoxApiError::Http size-cap error, got: {other:?}"),
+    }
+    assert_eq!(
+        big_cl_attempts.load(Ordering::SeqCst),
+        1,
+        "size-cap rejection is permanent and must not be retried"
+    );
+
+    // 2. Oversized chunked JSON response without Content-Length rejected while streaming.
+    let err_chunked = client
+        .get_file_info("f-big-chunked")
+        .await
+        .expect_err("oversized chunked JSON must be rejected without OOM");
+    match &err_chunked {
+        BoxApiError::Http(msg) => assert!(
+            msg.contains("maximum allowed size"),
+            "expected size-cap error message, got: {msg}"
+        ),
+        other => panic!("expected BoxApiError::Http size-cap error, got: {other:?}"),
+    }
+    assert_eq!(
+        big_chunked_attempts.load(Ordering::SeqCst),
+        1,
+        "chunked size-cap rejection is permanent and must not be retried"
+    );
+
+    // 3. Oversized error response body is cleanly truncated at `max_error_body_bytes`.
+    let err_body = client
+        .get_file_info("f-big-err")
+        .await
+        .expect_err("400 error must return BoxApiError::Api");
+    match err_body {
+        BoxApiError::Api {
+            status, message, ..
+        } => {
+            assert_eq!(status, 400);
+            assert!(
+                !message.is_empty() && message.len() <= 64,
+                "error body must be bounded to <= 64 bytes, got {} bytes",
+                message.len()
+            );
+        }
+        other => panic!("expected BoxApiError::Api(400), got: {other:?}"),
+    }
+
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cached_cdn_redirect_honors_shutdown_cancel_and_429_cooldown() {
+    let server = MockServer::start().await;
+    let cdn_url = format!("{}/cdn/signed/f-cdn", server.uri());
+
+    let api_hits = Arc::new(AtomicUsize::new(0));
+    let cdn_hits = Arc::new(AtomicUsize::new(0));
+    // 0 = 206 fast, 1 = 206 slow (5s delay), 2 = 429 Retry-After: 1 (auto-flips back to 0)
+    let cdn_mode = Arc::new(AtomicUsize::new(0));
+
+    struct RedirectResponder {
+        api_hits: Arc<AtomicUsize>,
+        location: String,
+    }
+    impl Respond for RedirectResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            self.api_hits.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(302).insert_header("Location", self.location.as_str())
+        }
+    }
+
+    struct CdnResponder {
+        cdn_hits: Arc<AtomicUsize>,
+        mode: Arc<AtomicUsize>,
+    }
+    impl Respond for CdnResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            self.cdn_hits.fetch_add(1, Ordering::SeqCst);
+            match self.mode.load(Ordering::SeqCst) {
+                1 => ResponseTemplate::new(206)
+                    .set_delay(Duration::from_secs(5))
+                    .set_body_bytes(b"slow-cdn".as_slice()),
+                2 => {
+                    self.mode.store(0, Ordering::SeqCst);
+                    ResponseTemplate::new(429)
+                        .insert_header("Retry-After", "1")
+                        .set_body_string("CDN rate limit")
+                }
+                _ => ResponseTemplate::new(206).set_body_bytes(b"01234567".as_slice()),
+            }
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-cdn/content"))
+        .respond_with(RedirectResponder {
+            api_hits: Arc::clone(&api_hits),
+            location: cdn_url,
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/cdn/signed/f-cdn"))
+        .respond_with(CdnResponder {
+            cdn_hits: Arc::clone(&cdn_hits),
+            mode: Arc::clone(&cdn_mode),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-trigger-429"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "3")
+                .set_body_string("Too Many Requests"),
+        )
+        .mount(&server)
+        .await;
+
+    let cancel = CancelSignal::new();
+    let client = BoxApiClient::new(
+        Arc::new(TestBearerAuth::new("tok-cdn")),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 2,
+            base_retry_delay: Duration::from_millis(20),
+            request_timeout: Duration::from_secs(10),
+        },
+    )
+    .unwrap()
+    .with_shutdown_cancel(cancel.clone());
+
+    // 1. Prime redirect cache via API 302 -> CDN 206, then verify second range hits CDN directly.
+    let r1 = client
+        .download_file_byte_range("f-cdn", 0, 7, Some("etag-1"))
+        .await
+        .unwrap();
+    assert_eq!(r1.bytes().await.unwrap().as_ref(), b"01234567");
+    assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(cdn_hits.load(Ordering::SeqCst), 1);
+
+    let r2 = client
+        .download_file_byte_range("f-cdn", 8, 15, Some("etag-1"))
+        .await
+        .unwrap();
+    assert_eq!(r2.bytes().await.unwrap().as_ref(), b"01234567");
+    assert_eq!(
+        api_hits.load(Ordering::SeqCst),
+        1,
+        "cached CDN redirect must bypass api.box.com"
+    );
+    assert_eq!(cdn_hits.load(Ordering::SeqCst), 2);
+
+    // 2. Cached CDN returning 429 records account-wide cooldown, evicts cache, waits cooldown,
+    // and succeeds cleanly via fallback.
+    cdn_mode.store(2, Ordering::SeqCst);
+    let t_429 = Instant::now();
+    let r3 = client
+        .download_file_byte_range("f-cdn", 16, 23, Some("etag-1"))
+        .await
+        .unwrap();
+    assert_eq!(r3.bytes().await.unwrap().as_ref(), b"01234567");
+    assert!(
+        t_429.elapsed() >= Duration::from_millis(850),
+        "fallback after cached CDN 429 must honor recorded Retry-After cooldown (elapsed {:?})",
+        t_429.elapsed()
+    );
+    assert_eq!(client.telemetry_snapshot().rate_limited_total, 1);
+    assert_eq!(api_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(cdn_hits.load(Ordering::SeqCst), 4);
+
+    // 3. Mid-flight shutdown_cancel aborts slow cached CDN GET promptly.
+    cdn_mode.store(1, Ordering::SeqCst);
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel_trigger.cancel();
+    });
+    let t_cancel = Instant::now();
+    let err_inflight = client
+        .download_file_byte_range("f-cdn", 24, 31, Some("etag-1"))
+        .await
+        .expect_err("slow cached CDN GET must unwind on shutdown_cancel");
+    assert!(
+        matches!(err_inflight, BoxApiError::Cancelled),
+        "expected Cancelled, got: {err_inflight:?}"
+    );
+    assert!(
+        t_cancel.elapsed() < Duration::from_secs(1),
+        "mid-flight cached CDN cancel must unwind immediately, took {:?}",
+        t_cancel.elapsed()
+    );
+
+    // 4. Pre-cancelled client fails immediately without touching CDN or API.
+    let api_before = api_hits.load(Ordering::SeqCst);
+    let cdn_before = cdn_hits.load(Ordering::SeqCst);
+    let err_pre = client
+        .download_file_byte_range("f-cdn", 32, 39, Some("etag-1"))
+        .await
+        .expect_err("pre-cancelled cached CDN GET must fail immediately");
+    assert!(matches!(err_pre, BoxApiError::Cancelled));
+    assert_eq!(api_hits.load(Ordering::SeqCst), api_before);
+    assert_eq!(cdn_hits.load(Ordering::SeqCst), cdn_before);
+
+    // 5. Existing account-wide 429 cooldown blocks cached CDN GET and respects cancel during wait.
+    cdn_mode.store(0, Ordering::SeqCst);
+    let cancel2 = CancelSignal::new();
+    let client2 = BoxApiClient::new(
+        Arc::new(TestBearerAuth::new("tok-cdn-2")),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 0,
+            base_retry_delay: Duration::from_millis(20),
+            request_timeout: Duration::from_secs(10),
+        },
+    )
+    .unwrap()
+    .with_shutdown_cancel(cancel2.clone());
+
+    let prime = client2
+        .download_file_byte_range("f-cdn", 0, 7, Some("etag-2"))
+        .await
+        .unwrap();
+    assert_eq!(prime.bytes().await.unwrap().as_ref(), b"01234567");
+
+    // Record a 3-second general 429 cooldown without retrying.
+    let rl_err = client2
+        .get_file_info("f-trigger-429")
+        .await
+        .expect_err("expected 429 rate-limited response");
+    assert!(matches!(rl_err, BoxApiError::RateLimited { .. }));
+
+    let cdn_before_wait = cdn_hits.load(Ordering::SeqCst);
+    let cancel2_trigger = cancel2.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel2_trigger.cancel();
+    });
+    let t_wait = Instant::now();
+    let err_wait = client2
+        .download_file_byte_range("f-cdn", 8, 15, Some("etag-2"))
+        .await
+        .expect_err("cached CDN GET must wait on active 429 cooldown and honor cancel");
+    assert!(matches!(err_wait, BoxApiError::Cancelled));
+    assert!(t_wait.elapsed() < Duration::from_millis(800));
+    assert_eq!(
+        cdn_hits.load(Ordering::SeqCst),
+        cdn_before_wait,
+        "cached CDN GET must not fire while an account-wide 429 cooldown is active"
+    );
+}
+
+#[test]
+fn test_ring_sha256_matches_nist_vectors_across_migrated_helpers() {
+    use openboxsync_core::alerts::{
+        compute_alert_fingerprint, AlertEmailConfig, AlertTransportConfig, SendmailConfig,
+        WeeklyReportSchedule,
+    };
+    use openboxsync_core::disk_health::hash_disk_id;
+    use openboxsync_core::platform::windows_pipe_name_for_path;
+    use openboxsync_core::safe_namemap::sha256_name_tag;
+    use openboxsync_core::split_backup::{split_folder_name_for, SPLIT_BACKUP_FOLDER_SUFFIX};
+    use openboxsync_core::updater::sha256_hex;
+    use std::path::Path;
+
+    // 1. NIST FIPS 180-4 SHA-256 and SHA-512 known-answer vectors.
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        hex::encode(ring::digest::digest(&ring::digest::SHA512, b"abc").as_ref()),
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    );
+
+    // 2. safe_namemap::sha256_name_tag uses first 8 lowercase hex chars of SHA-256.
+    assert_eq!(sha256_name_tag("abc"), "ba7816bf");
+
+    // 3. split_backup::split_folder_name_for truncates >255-char names with SHA-256 8-hex tag.
+    let long_name = "x".repeat(260);
+    let split_dir = split_folder_name_for(&long_name);
+    let expected_tag = &sha256_hex(long_name.as_bytes())[..8];
+    assert!(split_dir.ends_with(&format!("-{expected_tag}{SPLIT_BACKUP_FOLDER_SUFFIX}")));
+    assert!(split_dir.chars().count() <= 255);
+
+    // 4. disk_health::hash_disk_id uses `disk-<first-16-hex>` of SHA-256("openboxsync-disk-id-v1:<id>").
+    let expected_disk_hex = sha256_hex(b"openboxsync-disk-id-v1:S4EMNX0N123456");
+    assert_eq!(
+        hash_disk_id("  S4EMNX0N123456 "),
+        format!("disk-{}", &expected_disk_hex[..16])
+    );
+
+    // 5. alerts::compute_alert_fingerprint hashes length-prefixed parts via SHA-256.
+    let mut expected_fp_input = Vec::new();
+    for part in ["disk_failing", "disk-1"] {
+        expected_fp_input.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        expected_fp_input.extend_from_slice(part.as_bytes());
+    }
+    assert_eq!(
+        compute_alert_fingerprint(&["disk_failing".to_string(), "disk-1".to_string()]),
+        sha256_hex(&expected_fp_input)
+    );
+
+    // 6. platform::windows_pipe_name_for_path produces deterministic SHA-256 pipe suffix.
+    let pipe = windows_pipe_name_for_path(Path::new("/nonexistent/openboxsync/run.sock"));
+    let pipe_suffix = pipe
+        .strip_prefix(r"\\.\pipe\openboxsync-")
+        .expect("pipe name must carry openboxsync prefix");
+    assert_eq!(pipe_suffix.len(), 24);
+    assert!(pipe_suffix.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(
+        pipe,
+        windows_pipe_name_for_path(Path::new("/nonexistent/openboxsync/./run.sock"))
+    );
+
+    // 7. alerts::AlertEmailConfig::transport_fingerprint produces 64-hex SHA-256 digest.
+    let cfg = AlertEmailConfig {
+        enabled: true,
+        recipients: vec!["ops@example.test".to_string()],
+        from_address: "alerts@example.test".to_string(),
+        from_name: None,
+        transport: AlertTransportConfig::Sendmail(SendmailConfig {
+            binary_path: Some("/usr/sbin/sendmail".to_string()),
+        }),
+        reminder_interval_secs: 86_400,
+        preferred_digest_hour_local: None,
+        send_resolved_emails: true,
+        weekly_report: WeeklyReportSchedule::default(),
+        verified: false,
+        verified_at: None,
+        verified_transport_fingerprint: None,
+        recipient_verifications: std::collections::BTreeMap::new(),
+        pending_challenges: std::collections::BTreeMap::new(),
+    };
+    let tfp = cfg.transport_fingerprint();
+    assert_eq!(tfp.len(), 64);
+    assert!(tfp.chars().all(|c| c.is_ascii_hexdigit()));
+    let mut expected_tfp_input = Vec::new();
+    expected_tfp_input.extend_from_slice(b"openboxsync-alert-fp-v1\0");
+    expected_tfp_input.extend_from_slice(b"alerts@example.test\0");
+    expected_tfp_input.extend_from_slice(b"ops@example.test,\0");
+    expected_tfp_input.extend_from_slice(b"sendmail\0/usr/sbin/sendmail");
+    assert_eq!(tfp, sha256_hex(&expected_tfp_input));
+}

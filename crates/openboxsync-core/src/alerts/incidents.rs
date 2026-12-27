@@ -365,19 +365,12 @@ pub struct AlertIncidentUpdate {
 /// Computes a deterministic compact hex fingerprint over a canonical sequence of strings (order-
 /// insensitive once sorted by caller) for upgrade-stable `--until-changed` alert comparison.
 pub fn compute_alert_fingerprint(parts: &[String]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     for part in parts {
-        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(&(part.len() as u64).to_le_bytes());
         hasher.update(part.as_bytes());
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+    hex::encode(hasher.finish().as_ref())
 }
 
 impl AlertIncidentUpdate {

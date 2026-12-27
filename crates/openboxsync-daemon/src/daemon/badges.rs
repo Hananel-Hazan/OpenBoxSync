@@ -1,6 +1,184 @@
 use super::*;
+use openboxsync_core::ignore::GlobalIgnoreConfig;
+use std::sync::OnceLock;
+use std::time::SystemTime;
+
+const BADGE_IGNORE_CACHE_MAX_ENTRIES: usize = 256;
+const BOXIGNORE_RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
+const BOXIGNORE_MAX_FRESH_FINGERPRINT_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BoxignoreFingerprint {
+    NotApplicable,
+    Missing,
+    Stat {
+        len: u64,
+        mtime_ns: i64,
+    },
+    FreshContent {
+        len: u64,
+        mtime_ns: i64,
+        bytes: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BadgeIgnoreFingerprint {
+    root_dir: Option<PathBuf>,
+    global: GlobalIgnoreConfig,
+    exclusions: Vec<(ExclusionRuleType, String)>,
+    boxignore: BoxignoreFingerprint,
+}
+
+#[derive(Default)]
+pub(super) struct BadgeIgnoreFilterCache {
+    entries: HashMap<(PathBuf, i64, bool), (BadgeIgnoreFingerprint, Arc<IgnoreFilter>)>,
+    #[cfg(test)]
+    compile_count: usize,
+}
+
+fn probe_boxignore_fingerprint(root_dir: &Path) -> BoxignoreFingerprint {
+    let path = root_dir.join(BOXIGNORE_FILENAME);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return BoxignoreFingerprint::Missing;
+    };
+    let len = meta.len();
+    let mtime_ns = metadata_mtime_ns(&meta).unwrap_or(0);
+    // Avoid false cache hits when `.boxignore` was edited within the coarse filesystem mtime
+    // granularity window by fingerprinting the raw bytes while the file is fresh.
+    let is_fresh = meta
+        .modified()
+        .ok()
+        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+        .is_none_or(|age| age < BOXIGNORE_RACY_MTIME_WINDOW);
+    if is_fresh && len <= BOXIGNORE_MAX_FRESH_FINGERPRINT_BYTES {
+        if let Ok(bytes) = std::fs::read(&path) {
+            return BoxignoreFingerprint::FreshContent {
+                len,
+                mtime_ns,
+                bytes,
+            };
+        }
+    }
+    BoxignoreFingerprint::Stat { len, mtime_ns }
+}
+
+impl BadgeIgnoreFilterCache {
+    pub(super) fn get_or_compile(
+        &mut self,
+        db_key: &Path,
+        root_id: i64,
+        root_dir: Option<&Path>,
+        global: &GlobalIgnoreConfig,
+        exclusion_rules: &[ExclusionRule],
+    ) -> Arc<IgnoreFilter> {
+        let is_online = root_dir.is_none();
+        let cache_key = (db_key.to_path_buf(), root_id, is_online);
+        let exclusions_sig: Vec<(ExclusionRuleType, String)> = exclusion_rules
+            .iter()
+            .map(|r| (r.rule_type, r.pattern.clone()))
+            .collect();
+        let boxignore_fp = match root_dir {
+            None => BoxignoreFingerprint::NotApplicable,
+            Some(dir) => probe_boxignore_fingerprint(dir),
+        };
+
+        if let Some((existing_fp, filter)) = self.entries.get(&cache_key) {
+            if existing_fp.root_dir.as_deref() == root_dir
+                && existing_fp.global == *global
+                && existing_fp.exclusions == exclusions_sig
+                && existing_fp.boxignore == boxignore_fp
+            {
+                return Arc::clone(filter);
+            }
+        }
+
+        let filter = match root_dir {
+            None => IgnoreFilter::from_global_and_exclusion_rules(global, exclusion_rules),
+            Some(dir) => match &boxignore_fp {
+                BoxignoreFingerprint::FreshContent { bytes, .. } => {
+                    let mut f = IgnoreFilter::from_global_and_exclusion_rules_for_root(
+                        Some(dir),
+                        global,
+                        exclusion_rules,
+                    );
+                    let content = String::from_utf8_lossy(bytes);
+                    f.add_boxignore_file("", &content);
+                    f
+                }
+                BoxignoreFingerprint::Missing | BoxignoreFingerprint::NotApplicable => {
+                    IgnoreFilter::from_global_and_exclusion_rules_for_root(
+                        Some(dir),
+                        global,
+                        exclusion_rules,
+                    )
+                }
+                BoxignoreFingerprint::Stat { .. } => {
+                    IgnoreFilter::load_from_root_with_global(dir, global, exclusion_rules)
+                }
+            },
+        };
+        #[cfg(test)]
+        {
+            self.compile_count += 1;
+        }
+        let filter_arc = Arc::new(filter);
+        if self.entries.len() >= BADGE_IGNORE_CACHE_MAX_ENTRIES
+            && !self.entries.contains_key(&cache_key)
+        {
+            self.entries.clear();
+        }
+        self.entries.insert(
+            cache_key,
+            (
+                BadgeIgnoreFingerprint {
+                    root_dir: root_dir.map(Path::to_path_buf),
+                    global: global.clone(),
+                    exclusions: exclusions_sig,
+                    boxignore: boxignore_fp,
+                },
+                Arc::clone(&filter_arc),
+            ),
+        );
+        filter_arc
+    }
+}
+
+fn shared_badge_ignore_cache() -> &'static StdMutex<BadgeIgnoreFilterCache> {
+    static CACHE: OnceLock<StdMutex<BadgeIgnoreFilterCache>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(BadgeIgnoreFilterCache::default()))
+}
+
+fn resolve_cached_badge_ignore_filter(
+    db_key: &Path,
+    root_id: i64,
+    root_dir: Option<&Path>,
+    global: &GlobalIgnoreConfig,
+    exclusion_rules: &[ExclusionRule],
+) -> Arc<IgnoreFilter> {
+    shared_badge_ignore_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_compile(db_key, root_id, root_dir, global, exclusion_rules)
+}
 
 impl DaemonController {
+    fn load_cached_badge_ignore_filter(&self, root: &SyncRoot) -> Arc<IgnoreFilter> {
+        let global = self.store.load_global_ignore_config().unwrap_or_default();
+        let exclusions = self.store.list_exclusion_rules(root.id).unwrap_or_default();
+        let root_dir = if root.sync_mode == SyncMode::OnlineOnly {
+            None
+        } else {
+            Some(effective_sync_root_path(root))
+        };
+        resolve_cached_badge_ignore_filter(
+            &self.paths.db_path(),
+            root.id,
+            root_dir,
+            &global,
+            &exclusions,
+        )
+    }
     pub(super) fn get_badges_status(&self) -> BadgesStatusDto {
         query_file_manager_badges_status(Some(&self.store), &self.paths, &self.env.real_user_home)
     }
@@ -171,7 +349,7 @@ impl DaemonController {
         hyd: &HydrationCacheManager,
     ) -> Result<bool, (&'static str, String)> {
         let norm_rel = rel_path.trim_matches('/');
-        let ignore = self.load_root_ignore_filter(root);
+        let ignore = self.load_cached_badge_ignore_filter(root);
 
         if norm_rel.is_empty() {
             if pinned {
@@ -312,6 +490,7 @@ impl DaemonController {
         // `spawn_blocking` pass (zero blocking calls on Tokio async workers, one SQLite batch
         // query per disk root, and cached mount/parent-canonicalization across the batch).
         let store_for_blocking = Arc::clone(&self.store);
+        let db_path_for_blocking = self.paths.db_path();
         let watcher_for_blocking = Arc::clone(&self.watcher);
         let ops_for_blocking = Arc::clone(&self.ops);
         let paths_owned: Vec<String> = paths.to_vec();
@@ -338,7 +517,7 @@ impl DaemonController {
             _permit: tokio::sync::OwnedSemaphorePermit,
             roots: Vec<SyncRoot>,
             slots: Vec<BatchSlot>,
-            online_ignore_cache: HashMap<i64, IgnoreFilter>,
+            online_ignore_cache: HashMap<i64, Arc<IgnoreFilter>>,
             outside_results: Vec<(usize, PathBadgeEntry)>,
             symlink_online_tasks: Vec<(usize, SyncRoot, String)>,
             disk_results: Vec<(usize, DiskSlotResult)>,
@@ -527,7 +706,16 @@ impl DaemonController {
                     }
                 }
 
-                let mut online_ignores: HashMap<i64, IgnoreFilter> =
+                let global_ignore_cfg =
+                    if !online_ids_for_ignore.is_empty() || !disk_ids_for_blocking.is_empty() {
+                        store_for_blocking
+                            .load_global_ignore_config()
+                            .unwrap_or_default()
+                    } else {
+                        GlobalIgnoreConfig::default()
+                    };
+
+                let mut online_ignores: HashMap<i64, Arc<IgnoreFilter>> =
                     HashMap::with_capacity(online_ids_for_ignore.len());
                 for r in &roots_for_blocking {
                     if blocking_cancel_check.load(std::sync::atomic::Ordering::Relaxed) {
@@ -542,11 +730,18 @@ impl DaemonController {
                         });
                     }
                     if online_ids_for_ignore.contains(&r.id) {
+                        let exclusions = store_for_blocking
+                            .list_exclusion_rules(r.id)
+                            .unwrap_or_default();
                         online_ignores.insert(
                             r.id,
-                            store_for_blocking
-                                .load_online_root_ignore_filter(r.id, None)
-                                .unwrap_or_default(),
+                            resolve_cached_badge_ignore_filter(
+                                &db_path_for_blocking,
+                                r.id,
+                                None,
+                                &global_ignore_cfg,
+                                &exclusions,
+                            ),
                         );
                     }
                 }
@@ -566,7 +761,7 @@ impl DaemonController {
                 let now = Utc::now();
                 const SMALL_SUBTREE_BADGE_LIMIT: usize = 256;
 
-                let mut disk_ignores: HashMap<i64, IgnoreFilter> =
+                let mut disk_ignores: HashMap<i64, Arc<IgnoreFilter>> =
                     HashMap::with_capacity(disk_ids_for_blocking.len());
                 let mut nested_online_by_disk: HashMap<i64, Vec<(i64, String)>> =
                     HashMap::with_capacity(disk_ids_for_blocking.len());
@@ -592,11 +787,18 @@ impl DaemonController {
                     }
                     let root_dir = effective_sync_root_path(r);
                     let lex_root_dir = openboxsync_core::startup::normalize_lexical_path(root_dir);
+                    let exclusions = store_for_blocking
+                        .list_exclusion_rules(r.id)
+                        .unwrap_or_default();
                     disk_ignores.insert(
                         r.id,
-                        store_for_blocking
-                            .load_root_ignore_filter(r.id, root_dir)
-                            .unwrap_or_default(),
+                        resolve_cached_badge_ignore_filter(
+                            &db_path_for_blocking,
+                            r.id,
+                            Some(root_dir),
+                            &global_ignore_cfg,
+                            &exclusions,
+                        ),
                     );
 
                     let nested_children: Vec<(i64, String)> = prepared_roots
@@ -767,17 +969,35 @@ impl DaemonController {
             final_entries[idx] = Some(entry);
         }
 
-        for (idx, slot) in slots.into_iter().enumerate() {
-            match slot {
-                BatchSlot::Resolved(e) => final_entries[idx] = Some(e),
-                BatchSlot::PendingOnlineOnly { root, rel_path } => {
-                    let raw = &paths[idx];
-                    let entry = if let Some(mount_res) = self
-                        .mount_manager
-                        .query_rel_path_badge(root.id, &rel_path)
-                        .await
-                    {
-                        match mount_res {
+        #[cfg(target_os = "linux")]
+        {
+            // Group `OnlineOnly` slots by `root.id` so each mounted FUSE root computes
+            // `resident_map` and `DirRollupIndex` once per batch instead of once per path.
+            let mut online_by_root: HashMap<i64, Vec<(usize, SyncRoot, String)>> = HashMap::new();
+            let mut fallback_online: Vec<(usize, SyncRoot, String)> = Vec::new();
+            for (idx, slot) in slots.into_iter().enumerate() {
+                match slot {
+                    BatchSlot::Resolved(e) => final_entries[idx] = Some(e),
+                    BatchSlot::PendingOnlineOnly { root, rel_path } => {
+                        online_by_root
+                            .entry(root.id)
+                            .or_default()
+                            .push((idx, root, rel_path));
+                    }
+                    BatchSlot::PendingUnmatched | BatchSlot::PendingDisk => {}
+                }
+            }
+
+            for (root_id, items) in online_by_root {
+                let rel_refs: Vec<&str> = items.iter().map(|(_, _, rel)| rel.as_str()).collect();
+                if let Some(batch_res) = self
+                    .mount_manager
+                    .query_rel_path_badges(root_id, &rel_refs)
+                    .await
+                {
+                    for ((idx, root, _), mount_res) in items.into_iter().zip(batch_res) {
+                        let raw = &paths[idx];
+                        let entry = match mount_res {
                             Ok((status, pinned, is_dir, detail)) => PathBadgeEntry {
                                 path: raw.clone(),
                                 status,
@@ -796,40 +1016,76 @@ impl DaemonController {
                                 is_dir: false,
                                 detail: None,
                             },
-                        }
-                    } else {
-                        let owned_ignore;
-                        let ignore = if rel_path.trim_matches('/').is_empty() {
-                            owned_ignore = IgnoreFilter::empty();
-                            &owned_ignore
-                        } else if let Some(cached) = online_ignore_cache.get(&root.id) {
-                            cached
-                        } else {
-                            owned_ignore = self.load_root_ignore_filter(&root);
-                            &owned_ignore
                         };
-                        if root.enabled
-                            && !self.mount_manager.is_initial_mounts_ready()
-                            && probe_fuse_available()
+                        final_entries[idx] = Some(entry);
+                    }
+                } else {
+                    fallback_online.extend(items);
+                }
+            }
+
+            for (idx, root, rel_path) in fallback_online {
+                let raw = &paths[idx];
+                let entry = self
+                    .resolve_unmounted_online_only_badge(
+                        raw,
+                        &root,
+                        &rel_path,
+                        &online_ignore_cache,
+                        engine.as_deref(),
+                        hyd.as_deref(),
+                    )
+                    .await;
+                final_entries[idx] = Some(entry);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            for (idx, slot) in slots.into_iter().enumerate() {
+                match slot {
+                    BatchSlot::Resolved(e) => final_entries[idx] = Some(e),
+                    BatchSlot::PendingOnlineOnly { root, rel_path } => {
+                        let raw = &paths[idx];
+                        let entry = if let Some(mount_res) = self
+                            .mount_manager
+                            .query_rel_path_badge(root.id, &rel_path)
+                            .await
                         {
-                            self.query_online_only_badge_fast_mounting(
-                                raw, &root, &rel_path, ignore,
-                            )
+                            match mount_res {
+                                Ok((status, pinned, is_dir, detail)) => PathBadgeEntry {
+                                    path: raw.clone(),
+                                    status,
+                                    pinned,
+                                    sync_mode: Some(root.sync_mode),
+                                    sync_root_id: Some(root.id),
+                                    is_dir,
+                                    detail,
+                                },
+                                Err(_) => PathBadgeEntry {
+                                    path: raw.clone(),
+                                    status: PathBadgeStatus::Untracked,
+                                    pinned: false,
+                                    sync_mode: Some(root.sync_mode),
+                                    sync_root_id: Some(root.id),
+                                    is_dir: false,
+                                    detail: None,
+                                },
+                            }
                         } else {
-                            self.query_online_only_badge_headless(
+                            self.resolve_unmounted_online_only_badge(
                                 raw,
                                 &root,
                                 &rel_path,
-                                ignore,
+                                &online_ignore_cache,
                                 engine.as_deref(),
                                 hyd.as_deref(),
                             )
                             .await
-                        }
-                    };
-                    final_entries[idx] = Some(entry);
+                        };
+                        final_entries[idx] = Some(entry);
+                    }
+                    BatchSlot::PendingUnmatched | BatchSlot::PendingDisk => {}
                 }
-                BatchSlot::PendingUnmatched | BatchSlot::PendingDisk => {}
             }
         }
 
@@ -850,6 +1106,34 @@ impl DaemonController {
             .collect();
         drop(_permit);
         Ok(out)
+    }
+
+    async fn resolve_unmounted_online_only_badge(
+        &self,
+        raw: &str,
+        root: &SyncRoot,
+        rel_path: &str,
+        online_ignore_cache: &HashMap<i64, Arc<IgnoreFilter>>,
+        engine: Option<&SyncEngine>,
+        hyd: Option<&HydrationCacheManager>,
+    ) -> PathBadgeEntry {
+        let empty_ignore;
+        let loaded_ignore;
+        let ignore: &IgnoreFilter = if rel_path.trim_matches('/').is_empty() {
+            empty_ignore = IgnoreFilter::empty();
+            &empty_ignore
+        } else if let Some(cached) = online_ignore_cache.get(&root.id) {
+            cached.as_ref()
+        } else {
+            loaded_ignore = self.load_cached_badge_ignore_filter(root);
+            loaded_ignore.as_ref()
+        };
+        if root.enabled && !self.mount_manager.is_initial_mounts_ready() && probe_fuse_available() {
+            self.query_online_only_badge_fast_mounting(raw, root, rel_path, ignore)
+        } else {
+            self.query_online_only_badge_headless(raw, root, rel_path, ignore, engine, hyd)
+                .await
+        }
     }
 
     pub(super) async fn query_single_path_badge(
@@ -888,17 +1172,21 @@ impl DaemonController {
                         },
                     };
                 }
-                let ignore = if rel_path.trim_matches('/').is_empty() {
-                    IgnoreFilter::empty()
+                let empty_ignore;
+                let cached_ignore;
+                let ignore: &IgnoreFilter = if rel_path.trim_matches('/').is_empty() {
+                    empty_ignore = IgnoreFilter::empty();
+                    &empty_ignore
                 } else {
-                    self.load_root_ignore_filter(&root)
+                    cached_ignore = self.load_cached_badge_ignore_filter(&root);
+                    cached_ignore.as_ref()
                 };
                 return self
                     .query_online_only_badge_headless(
                         raw_path,
                         &root,
                         &rel_path,
-                        &ignore,
+                        ignore,
                         Some(engine),
                         Some(hyd),
                     )
@@ -1317,7 +1605,7 @@ impl DaemonController {
                     {
                         (st, det)
                     } else if let Some(child) = all_roots.iter().find(|r| r.id == child_id) {
-                        let child_ignore = self.load_root_ignore_filter(child);
+                        let child_ignore = self.load_cached_badge_ignore_filter(child);
                         let child_path_str = effective_sync_root_path(child).to_string_lossy();
                         let headless = self
                             .query_online_only_badge_headless(
@@ -2079,4 +2367,81 @@ pub(super) async fn eval_remote_folder_rollup_headless(
         }
     }
     PathBadgeStatus::combine_children(statuses, false)
+}
+
+#[cfg(test)]
+mod badge_ignore_cache_tests {
+    use super::*;
+    use openboxsync_core::ignore::GlobalIgnoreRule;
+    use tempfile::TempDir;
+
+    fn make_excl(rule_type: ExclusionRuleType, pattern: &str) -> ExclusionRule {
+        ExclusionRule {
+            id: 1,
+            sync_root_id: 7,
+            rule_type,
+            pattern: pattern.to_string(),
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_badge_ignore_filter_cache_reuses_compiled_filter_and_invalidates_on_changes() {
+        let tmp = TempDir::new().unwrap();
+        let db_key = tmp.path().join("state.db");
+        let root_dir = tmp.path().join("SyncRoot");
+        std::fs::create_dir_all(&root_dir).unwrap();
+
+        let mut cache = BadgeIgnoreFilterCache::default();
+        let mut global = GlobalIgnoreConfig::default();
+        let mut excl = vec![make_excl(ExclusionRuleType::Glob, "*.bak")];
+
+        // 1. First query compiles once; repeated query hits cache with zero recompilation.
+        let f1 = cache.get_or_compile(&db_key, 7, Some(&root_dir), &global, &excl);
+        assert!(f1.should_ignore_local("notes.bak", false));
+        assert!(!f1.should_ignore_local("notes.log", false));
+        assert_eq!(cache.compile_count, 1);
+
+        let f2 = cache.get_or_compile(&db_key, 7, Some(&root_dir), &global, &excl);
+        assert!(
+            Arc::ptr_eq(&f1, &f2),
+            "unchanged rules must hit cached Arc<IgnoreFilter>"
+        );
+        assert_eq!(cache.compile_count, 1);
+
+        // 2. Adding a global ignore rule invalidates & recompiles immediately.
+        global.custom_rules.push(GlobalIgnoreRule {
+            id: 1,
+            pattern: "*.log".to_string(),
+            enabled: true,
+            created_at: "2026-12-26T00:00:00Z".to_string(),
+        });
+        let f3 = cache.get_or_compile(&db_key, 7, Some(&root_dir), &global, &excl);
+        assert!(f3.should_ignore_local("notes.log", false));
+        assert_eq!(cache.compile_count, 2);
+
+        // 3. Changing per-root exclusion rules invalidates & recompiles.
+        excl.push(make_excl(ExclusionRuleType::RelPath, "Private"));
+        let f4 = cache.get_or_compile(&db_key, 7, Some(&root_dir), &global, &excl);
+        assert!(f4.should_ignore_local("Private/secret.txt", false));
+        assert_eq!(cache.compile_count, 3);
+
+        // 4. Creating and modifying `.boxignore` (even same byte length within coarse mtime window)
+        //    invalidates & recompiles cleanly, while unchanged reads stay cached.
+        let boxignore_path = root_dir.join(BOXIGNORE_FILENAME);
+        std::fs::write(&boxignore_path, "*.tmp\n").unwrap();
+        let f5 = cache.get_or_compile(&db_key, 7, Some(&root_dir), &global, &excl);
+        assert!(f5.should_ignore_local("scratch.tmp", false));
+        assert_eq!(cache.compile_count, 4);
+
+        let f5_hit = cache.get_or_compile(&db_key, 7, Some(&root_dir), &global, &excl);
+        assert!(Arc::ptr_eq(&f5, &f5_hit));
+        assert_eq!(cache.compile_count, 4);
+
+        std::fs::write(&boxignore_path, "*.csv\n").unwrap();
+        let f6 = cache.get_or_compile(&db_key, 7, Some(&root_dir), &global, &excl);
+        assert!(f6.should_ignore_local("table.csv", false));
+        assert!(!f6.should_ignore_local("scratch.tmp", false));
+        assert_eq!(cache.compile_count, 5);
+    }
 }

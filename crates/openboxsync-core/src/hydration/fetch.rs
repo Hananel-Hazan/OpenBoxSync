@@ -8,11 +8,14 @@ use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use reqwest::header::{CONTENT_RANGE, ETAG};
 use reqwest::StatusCode;
+#[cfg(unix)]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::watch;
@@ -40,6 +43,390 @@ pub(super) struct VerifiedRemoteDownloadRequest<'a> {
     pub(super) dir: &'a Path,
     pub(super) target_path: &'a Path,
     pub(super) strict_perms: bool,
+}
+
+#[cfg(unix)]
+const MAX_CACHED_READ_HANDLES: usize = 32;
+#[cfg(unix)]
+const READ_HANDLE_ACTIVE_TTL: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const READ_HANDLE_IDLE_REAP_TTL: Duration = Duration::from_secs(1);
+
+#[cfg(unix)]
+struct CachedReadHandle {
+    file: Arc<fs::File>,
+    box_file_id: String,
+    version_tag: String,
+    is_block: bool,
+    last_used: std::time::Instant,
+    lru_seq: u64,
+}
+
+/// Bounded read-only file-descriptor cache for immutable `.blk` and hydrated `.pin` files.
+///
+/// On Unix, reuses `Arc<fs::File>` with stateless `pread64` (`FileExt::read_at`) across
+/// consecutive 128 KiB FUSE slices, avoiding per-slice `open`/`close` syscalls while dropping
+/// handles immediately on close/eviction/invalidation and reaping unreferenced handles after idle.
+/// On non-Unix platforms (Windows), remains an empty pass-through so cached open handles never
+/// conflict with `remove_file`/`rename` sharing rules.
+#[derive(Default)]
+pub(super) struct ReadHandleCache {
+    #[cfg(unix)]
+    entries: HashMap<PathBuf, CachedReadHandle>,
+    #[cfg(unix)]
+    next_seq: u64,
+    #[cfg(unix)]
+    reaper_scheduled: bool,
+}
+
+impl ReadHandleCache {
+    #[cfg(unix)]
+    fn get_if_fresh(
+        &mut self,
+        path: &Path,
+        expected_version: &str,
+        now: std::time::Instant,
+    ) -> Option<Arc<fs::File>> {
+        let valid = self.entries.get(path).is_some_and(|e| {
+            e.version_tag == expected_version
+                && now.saturating_duration_since(e.last_used) <= READ_HANDLE_ACTIVE_TTL
+        });
+        if !valid {
+            self.entries.remove(path);
+            return None;
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        let entry = self.entries.get_mut(path)?;
+        entry.last_used = now;
+        entry.lru_seq = seq;
+        Some(Arc::clone(&entry.file))
+    }
+
+    #[cfg(unix)]
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        box_file_id: String,
+        version_tag: String,
+        is_block: bool,
+        file: Arc<fs::File>,
+        now: std::time::Instant,
+    ) -> bool {
+        self.entries
+            .retain(|_, e| now.saturating_duration_since(e.last_used) <= READ_HANDLE_ACTIVE_TTL);
+        while self.entries.len() >= MAX_CACHED_READ_HANDLES && !self.entries.contains_key(&path) {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.lru_seq)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = oldest else {
+                break;
+            };
+            self.entries.remove(&victim);
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.entries.insert(
+            path,
+            CachedReadHandle {
+                file,
+                box_file_id,
+                version_tag,
+                is_block,
+                last_used: now,
+                lru_seq: seq,
+            },
+        );
+        if !self.reaper_scheduled {
+            self.reaper_scheduled = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn has_fresh_handle(
+        &self,
+        path: &Path,
+        expected_version: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        self.entries.get(path).is_some_and(|e| {
+            e.version_tag == expected_version
+                && now.saturating_duration_since(e.last_used) <= READ_HANDLE_ACTIVE_TTL
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn has_fresh_handle(
+        &self,
+        _path: &Path,
+        _expected_version: &str,
+        _now: std::time::Instant,
+    ) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn len(&self) -> usize {
+        0
+    }
+
+    #[cfg(unix)]
+    pub(super) fn evict_path(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn evict_path(&mut self, _path: &Path) {}
+
+    #[cfg(unix)]
+    pub(super) fn evict_paths(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            self.entries.remove(p);
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn evict_paths(&mut self, _paths: &[PathBuf]) {}
+
+    #[cfg(unix)]
+    pub(super) fn evict_box_file(&mut self, box_file_id: &str) {
+        self.entries.retain(|_, e| e.box_file_id != box_file_id);
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn evict_box_file(&mut self, _box_file_id: &str) {}
+
+    #[cfg(unix)]
+    pub(super) fn prune_stale_blocks(&mut self, live_block_paths: &HashSet<PathBuf>) {
+        self.entries
+            .retain(|p, e| !e.is_block || live_block_paths.contains(p));
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn prune_stale_blocks(&mut self, _live_block_paths: &HashSet<PathBuf>) {}
+
+    #[cfg(unix)]
+    fn reap_idle_and_stale(
+        &mut self,
+        active_readers: &HashSet<String>,
+        live_block_paths: &HashSet<PathBuf>,
+        now: std::time::Instant,
+    ) -> bool {
+        self.entries.retain(|path, entry| {
+            if entry.is_block && !live_block_paths.contains(path) {
+                return false;
+            }
+            let elapsed = now.saturating_duration_since(entry.last_used);
+            if active_readers.contains(&entry.box_file_id) {
+                elapsed <= READ_HANDLE_ACTIVE_TTL
+            } else {
+                elapsed < READ_HANDLE_IDLE_REAP_TTL
+            }
+        });
+        if self.entries.is_empty() {
+            self.reaper_scheduled = false;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+pub(super) fn pin_read_version_tag(
+    expected_size: Option<i64>,
+    expected_etag: Option<&str>,
+    expected_sha1: Option<&str>,
+) -> String {
+    format!(
+        "pin:{}:{}:{}",
+        expected_size.unwrap_or(0),
+        expected_etag.unwrap_or(""),
+        expected_sha1.unwrap_or(""),
+    )
+}
+
+#[cfg(unix)]
+fn spawn_read_handle_reaper_if_needed(
+    read_handles: &Arc<Mutex<ReadHandleCache>>,
+    reaper_ctx: Option<(Weak<HydrationCacheManager>, tokio::runtime::Handle)>,
+) {
+    let Some((weak, rt)) = reaper_ctx else {
+        read_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reaper_scheduled = false;
+        return;
+    };
+    rt.spawn(async move {
+        loop {
+            tokio::time::sleep(READ_HANDLE_IDLE_REAP_TTL).await;
+            let Some(mgr) = weak.upgrade() else {
+                return;
+            };
+            let active_readers = mgr.active_cloud_reader_ids();
+            let live_blocks = mgr.live_block_paths();
+            let keep_running = mgr
+                .read_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reap_idle_and_stale(&active_readers, &live_blocks, std::time::Instant::now());
+            if !keep_running {
+                break;
+            }
+        }
+    });
+}
+
+#[cfg(unix)]
+fn read_file_slice_pread(file: &fs::File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file.read_at(&mut buf[total..], offset + total as u64) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(unix)]
+fn read_cached_block_slice(
+    read_handles: &Arc<Mutex<ReadHandleCache>>,
+    path: &Path,
+    box_file_id: &str,
+    version_tag: &str,
+    offset: u64,
+    want: usize,
+    reaper_ctx: Option<(Weak<HydrationCacheManager>, tokio::runtime::Handle)>,
+) -> io::Result<Vec<u8>> {
+    let now = std::time::Instant::now();
+    let cached = read_handles
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_if_fresh(path, version_tag, now);
+    let file = match cached {
+        Some(f) => f,
+        None => {
+            let opened = Arc::new(fs::File::open(path)?);
+            let spawn_reaper = read_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    path.to_path_buf(),
+                    box_file_id.to_string(),
+                    version_tag.to_string(),
+                    true,
+                    Arc::clone(&opened),
+                    now,
+                );
+            if spawn_reaper {
+                spawn_read_handle_reaper_if_needed(read_handles, reaper_ctx);
+            }
+            opened
+        }
+    };
+    let mut tmp = vec![0u8; want];
+    let n = read_file_slice_pread(&file, offset, &mut tmp)?;
+    tmp.truncate(n);
+    Ok(tmp)
+}
+
+#[cfg(not(unix))]
+fn read_cached_block_slice(
+    _read_handles: &Arc<Mutex<ReadHandleCache>>,
+    path: &Path,
+    _box_file_id: &str,
+    _version_tag: &str,
+    offset: u64,
+    want: usize,
+    _reaper_ctx: Option<(Weak<HydrationCacheManager>, tokio::runtime::Handle)>,
+) -> io::Result<Vec<u8>> {
+    let mut tmp = vec![0u8; want];
+    let n = read_local_file_slice(path, offset, &mut tmp)?;
+    tmp.truncate(n);
+    Ok(tmp)
+}
+
+#[cfg(unix)]
+fn read_cached_pin_slice(
+    read_handles: &Arc<Mutex<ReadHandleCache>>,
+    path: &Path,
+    box_file_id: &str,
+    version_tag: &str,
+    offset: u64,
+    want: usize,
+    reaper_ctx: Option<(Weak<HydrationCacheManager>, tokio::runtime::Handle)>,
+) -> io::Result<Option<Vec<u8>>> {
+    let now = std::time::Instant::now();
+    let cached = read_handles
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_if_fresh(path, version_tag, now);
+    let file = match cached {
+        Some(f) => f,
+        None => {
+            let f = match fs::File::open(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                return Ok(None);
+            }
+            let opened = Arc::new(f);
+            let spawn_reaper = read_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    path.to_path_buf(),
+                    box_file_id.to_string(),
+                    version_tag.to_string(),
+                    false,
+                    Arc::clone(&opened),
+                    now,
+                );
+            if spawn_reaper {
+                spawn_read_handle_reaper_if_needed(read_handles, reaper_ctx);
+            }
+            opened
+        }
+    };
+    let mut tmp = vec![0u8; want];
+    let n = read_file_slice_pread(&file, offset, &mut tmp)?;
+    tmp.truncate(n);
+    Ok(Some(tmp))
+}
+
+#[cfg(not(unix))]
+fn read_cached_pin_slice(
+    _read_handles: &Arc<Mutex<ReadHandleCache>>,
+    path: &Path,
+    _box_file_id: &str,
+    _version_tag: &str,
+    offset: u64,
+    want: usize,
+    _reaper_ctx: Option<(Weak<HydrationCacheManager>, tokio::runtime::Handle)>,
+) -> io::Result<Option<Vec<u8>>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let mut tmp = vec![0u8; want];
+    let n = read_local_file_slice(path, offset, &mut tmp)?;
+    tmp.truncate(n);
+    Ok(Some(tmp))
 }
 
 impl HydrationCacheManager {
@@ -211,15 +598,25 @@ impl HydrationCacheManager {
                 if etag_matches {
                     if let Some(ref p_str) = pin.pinned_path {
                         let p_path = PathBuf::from(p_str);
+                        let read_handles = Arc::clone(&self.read_handles);
+                        let box_id = spec.box_file_id.clone();
+                        let version_tag = pin_read_version_tag(
+                            pin.expected_size,
+                            pin.expected_etag.as_deref(),
+                            pin.expected_sha1.as_deref(),
+                        );
+                        let reaper_ctx = self.read_handle_reaper_ctx();
                         let read_opt =
                             tokio::task::spawn_blocking(move || -> io::Result<Option<Vec<u8>>> {
-                                if !p_path.is_file() {
-                                    return Ok(None);
-                                }
-                                let mut tmp = vec![0u8; want];
-                                let n = read_local_file_slice(&p_path, offset, &mut tmp)?;
-                                tmp.truncate(n);
-                                Ok(Some(tmp))
+                                read_cached_pin_slice(
+                                    &read_handles,
+                                    &p_path,
+                                    &box_id,
+                                    &version_tag,
+                                    offset,
+                                    want,
+                                    reaper_ctx,
+                                )
                             })
                             .await
                             .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
@@ -387,25 +784,36 @@ impl HydrationCacheManager {
                         key: hit_key.clone(),
                     };
                     let failed_path = path.clone();
+                    let read_handles = Arc::clone(&self.read_handles);
+                    let box_id = hit_key.box_file_id.clone();
+                    let version_tag = format!("blk:{}:{}", hit_key.etag_tag, hit_key.block_idx);
+                    let reaper_ctx = self.read_handle_reaper_ctx();
                     let read_res = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
                         let _mig = mig_guard;
                         let _reader = reader_guard;
-                        let mut tmp = vec![0u8; want];
-                        let n = read_local_file_slice(&path, in_block_offset as u64, &mut tmp)?;
-                        tmp.truncate(n);
+                        let bytes = read_cached_block_slice(
+                            &read_handles,
+                            &path,
+                            &box_id,
+                            &version_tag,
+                            in_block_offset as u64,
+                            want,
+                            reaper_ctx,
+                        )?;
                         if refresh_mtime {
                             let _ = OpenOptions::new()
                                 .write(true)
                                 .open(&path)
                                 .and_then(|f| f.set_modified(SystemTime::now()));
                         }
-                        Ok(tmp)
+                        Ok(bytes)
                     })
                     .await
                     .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))?;
                     match read_res {
                         Ok(bytes) => return Ok(bytes),
                         Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            self.evict_read_handle_for_path(&failed_path);
                             // Backing `.blk` file was removed externally; drop stale pool entry
                             // only if it still points to `failed_path`, then re-fetch.
                             let mut pool = self.lock_pool();
@@ -568,6 +976,7 @@ impl HydrationCacheManager {
 
             let status = resp.status();
             if status == StatusCode::RANGE_NOT_SATISFIABLE && block_start < spec.size {
+                self.evict_read_handles_for_file(&spec.box_file_id);
                 self.invalidate_file_blocks_except_etag(&spec.box_file_id, None);
                 return Err(changed_while_reading(spec, block_start));
             }
@@ -595,6 +1004,7 @@ impl HydrationCacheManager {
             };
 
             if etag_changed_mid_read {
+                self.evict_read_handles_for_file(&spec.box_file_id);
                 self.invalidate_file_blocks_except_etag(&spec.box_file_id, resp_etag.as_deref());
                 // Never stitch block N of v2 onto blocks 0..N-1 of v1, and never re-download
                 // O(N^2) bytes from offset 0 on every chunk when a remote file changed mid-stream.
@@ -715,6 +1125,7 @@ impl HydrationCacheManager {
                 };
 
                 let pool_for_write = Arc::clone(&self.pool);
+                let read_handles_for_write = Arc::clone(&self.read_handles);
                 let blk_dir_for_write = blk_dir.clone();
                 let blk_path_for_write = blk_path.clone();
                 let data_for_write = data.clone();
@@ -729,12 +1140,22 @@ impl HydrationCacheManager {
 
                 let write_res = tokio::task::spawn_blocking(move || -> io::Result<()> {
                     let _mig = mig_guard;
+                    if !evicted_paths.is_empty() {
+                        read_handles_for_write
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .evict_paths(&evicted_paths);
+                    }
                     for p in evicted_paths {
                         let _ = fs::remove_file(p);
                     }
                     if cancelled.load(Ordering::Acquire) {
                         return Ok(());
                     }
+                    read_handles_for_write
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .evict_path(&blk_path_for_write);
                     write_cache_file_atomic_with_sync(
                         &blk_dir_for_write,
                         &blk_path_for_write,
@@ -777,8 +1198,16 @@ impl HydrationCacheManager {
                         }
                     }
                     if aborted_after_write {
+                        read_handles_for_write
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .evict_path(&blk_path_for_write);
                         let _ = fs::remove_file(&blk_path_for_write);
                     } else if let Some(old_path) = prev_to_unlink {
+                        read_handles_for_write
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .evict_path(&old_path);
                         let _ = fs::remove_file(old_path);
                     }
                     Ok(())
@@ -1179,5 +1608,212 @@ mod tests {
             .unwrap();
         assert_eq!(n, 4);
         assert_eq!(&buf, b"bcde");
+    }
+
+    #[tokio::test]
+    async fn test_read_handle_cache_reuses_evicts_on_close_and_invalidates_updated_pin() {
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+        app_paths.ensure_dirs().unwrap();
+        let store = Arc::new(StateStore::open_in_app_paths(&app_paths).unwrap());
+        let mount_dir = tmp.path().join("BoxMount");
+        let mounts = MountTable::from_mount_points(["/"]);
+        let root = initialize_sync_root(
+            &store,
+            &mounts,
+            "1000",
+            "CloudBox",
+            SyncMode::OnlineOnly,
+            &mount_dir,
+            None,
+        )
+        .unwrap();
+
+        let payload_v1: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
+        let payload_v2: Vec<u8> = (100u8..=255).cycle().take(1024).collect();
+        let mut h1 = FastSha1::new();
+        h1.update(&payload_v1);
+        let sha1_v1 = hex::encode(h1.finalize().as_ref());
+        let mut h2 = FastSha1::new();
+        h2.update(&payload_v2);
+        let sha1_v2 = hex::encode(h2.finalize().as_ref());
+
+        let server = MockServer::start().await;
+        let payload_v1_c = payload_v1.clone();
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/f-blk-reuse/content"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("ETag", "\"1\"")
+                    .insert_header("Content-Range", "bytes 0-1023/1024")
+                    .set_body_bytes(payload_v1_c),
+            )
+            .mount(&server)
+            .await;
+
+        let payload_v1_pin = payload_v1.clone();
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/f-pin-reuse/content"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"1\"")
+                    .set_body_bytes(payload_v1_pin),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/files/f-pin-reuse/content"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [{
+                    "type": "file",
+                    "id": "f-pin-reuse",
+                    "name": "pinned.bin",
+                    "etag": "2",
+                    "sha1": sha1_v2,
+                    "size": payload_v2.len(),
+                    "content_modified_at": "2026-01-02T00:00:00Z",
+                    "parent": { "type": "folder", "id": root.box_folder_id }
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(
+            BoxApiClient::new(
+                Arc::new(DummyAuth),
+                BoxApiConfig {
+                    api_base_url: server.uri(),
+                    upload_base_url: server.uri(),
+                    max_retries: 0,
+                    base_retry_delay: Duration::from_millis(1),
+                    request_timeout: Duration::from_secs(10),
+                },
+            )
+            .unwrap(),
+        );
+        let mgr = HydrationCacheManager::open(
+            app_paths,
+            Arc::clone(&store),
+            client,
+            HydrationConfig {
+                block_size_bytes: 4096,
+                ..HydrationConfig::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Consecutive reads on a cached `.blk` file reuse 1 handle and drop it on reader close.
+        let blk_spec = RemoteFileSpec {
+            sync_root_id: root.id,
+            box_file_id: "f-blk-reuse".to_string(),
+            parent_box_id: root.box_folder_id.clone(),
+            rel_path: "stream.bin".to_string(),
+            size: payload_v1.len() as u64,
+            sha1: Some(sha1_v1.clone()),
+            etag: Some("1".to_string()),
+            content_modified_at: None,
+        };
+        mgr.register_open_cloud_reader("f-blk-reuse");
+        let mut slice = vec![0u8; 128];
+        // First read populates block 0 from Box.
+        assert_eq!(mgr.read_at(&blk_spec, 0, &mut slice).await.unwrap(), 128);
+        assert_eq!(slice, &payload_v1[0..128]);
+        // Subsequent reads hit disk block 0 and reuse a single cached handle on Unix.
+        for chunk in 1..4usize {
+            let off = (chunk * 128) as u64;
+            assert_eq!(mgr.read_at(&blk_spec, off, &mut slice).await.unwrap(), 128);
+            assert_eq!(slice, &payload_v1[chunk * 128..(chunk + 1) * 128]);
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            mgr.cached_read_handle_count(),
+            1,
+            "consecutive reads from one .blk file must reuse a single cached handle"
+        );
+        mgr.unregister_open_cloud_reader("f-blk-reuse");
+        assert_eq!(
+            mgr.cached_read_handle_count(),
+            0,
+            "closing the last open cloud reader must immediately drop cached read handles"
+        );
+
+        // 2. Pinned `.pin` file reuses a cached read handle, and updating via MoveToPin
+        //    invalidates the cached handle so updated v2 bytes are served immediately.
+        let pin_spec_v1 = RemoteFileSpec {
+            sync_root_id: root.id,
+            box_file_id: "f-pin-reuse".to_string(),
+            parent_box_id: root.box_folder_id.clone(),
+            rel_path: "pinned.bin".to_string(),
+            size: payload_v1.len() as u64,
+            sha1: Some(sha1_v1),
+            etag: Some("1".to_string()),
+            content_modified_at: None,
+        };
+        let pinned = mgr.pin_file_offline(&pin_spec_v1).await.unwrap();
+        assert!(pinned.hydrated);
+        #[cfg(unix)]
+        let pin_path = PathBuf::from(pinned.pinned_path.expect("pinned_path"));
+        mgr.register_open_cloud_reader("f-pin-reuse");
+        for chunk in 0..3usize {
+            let off = (chunk * 128) as u64;
+            assert_eq!(
+                mgr.read_at(&pin_spec_v1, off, &mut slice).await.unwrap(),
+                128
+            );
+            assert_eq!(slice, &payload_v1[chunk * 128..(chunk + 1) * 128]);
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(mgr.cached_read_handle_count(), 1);
+            assert!(mgr.has_cached_pin_read_handle(
+                &pin_path,
+                pinned.expected_size,
+                pinned.expected_etag.as_deref(),
+                pinned.expected_sha1.as_deref(),
+            ));
+        }
+
+        // Edit and flush the pinned file (MoveToPin overwrites `pin_path` with v2).
+        let w = mgr
+            .open_writable_existing(&pin_spec_v1, true)
+            .await
+            .unwrap();
+        w.write_at(0, &payload_v2).unwrap();
+        w.sync_and_close().unwrap();
+        mgr.flush_dirty_file(root.id, "pinned.bin").await.unwrap();
+
+        let pin_spec_v2 = RemoteFileSpec {
+            size: payload_v2.len() as u64,
+            sha1: Some(sha1_v2),
+            etag: Some("2".to_string()),
+            ..pin_spec_v1
+        };
+        assert_eq!(mgr.read_at(&pin_spec_v2, 0, &mut slice).await.unwrap(), 128);
+        assert_eq!(
+            slice,
+            &payload_v2[0..128],
+            "updated pinned file must never serve stale bytes from an invalidated handle"
+        );
+        mgr.unregister_open_cloud_reader("f-pin-reuse");
+        assert_eq!(mgr.cached_read_handle_count(), 0);
+
+        // 3. Unreferenced reads (no open cloud reader) still reap back to 0 handles on idle.
+        assert_eq!(
+            mgr.read_at(&pin_spec_v2, 128, &mut slice).await.unwrap(),
+            128
+        );
+        assert_eq!(slice, &payload_v2[128..256]);
+        #[cfg(unix)]
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            while mgr.cached_read_handle_count() > 0 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "unreferenced cached read handle did not reap after idle"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
     }
 }

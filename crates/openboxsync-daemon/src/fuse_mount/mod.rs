@@ -24,8 +24,11 @@ pub use openboxsync_core::virtual_fs::{
     DEFAULT_NEW_FILE_FLUSH_COALESCE, VIRTUAL_NOINDEX_FILENAME, XDG_ROBOTS_INDEX_XATTR,
 };
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -53,9 +56,106 @@ fn read_tgid_from_proc_status(pid: u32) -> Option<u32> {
     None
 }
 
-/// Resolves the Linux caller identity for `pid` across `/proc/<tid>/comm`, `/proc/<tgid>/comm`,
-/// and `/proc/<tgid>/cmdline`.
-pub fn read_proc_caller_comm(pid: u32) -> Option<String> {
+const CALLER_COMM_CACHE_TTL: Duration = Duration::from_secs(2);
+const CALLER_COMM_CACHE_MAX_ENTRIES: usize = 256;
+
+struct CallerCommCacheEntry {
+    comm: String,
+    expires_at: Instant,
+    last_used_seq: u64,
+}
+
+#[derive(Default)]
+struct CallerCommCache {
+    entries: HashMap<u32, CallerCommCacheEntry>,
+    next_seq: u64,
+}
+
+impl CallerCommCache {
+    fn lookup(&mut self, pid: u32, now: Instant) -> Option<String> {
+        let valid = self
+            .entries
+            .get(&pid)
+            .is_some_and(|entry| entry.expires_at > now);
+        if !valid {
+            self.entries.remove(&pid);
+            return None;
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        let entry = self.entries.get_mut(&pid)?;
+        entry.last_used_seq = seq;
+        Some(entry.comm.clone())
+    }
+
+    fn insert_with_cap(
+        &mut self,
+        pid: u32,
+        comm: String,
+        now: Instant,
+        ttl: Duration,
+        max_entries: usize,
+    ) {
+        if max_entries == 0 || ttl.is_zero() {
+            return;
+        }
+        if self.entries.len() >= max_entries {
+            self.entries.retain(|_, entry| entry.expires_at > now);
+        }
+        while self.entries.len() >= max_entries && !self.entries.contains_key(&pid) {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(&k, _)| k);
+            let Some(victim) = oldest else {
+                break;
+            };
+            self.entries.remove(&victim);
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.entries.insert(
+            pid,
+            CallerCommCacheEntry {
+                comm,
+                expires_at: now + ttl,
+                last_used_seq: seq,
+            },
+        );
+    }
+
+    fn lookup_or_resolve_with<F>(
+        cache: &StdMutex<Self>,
+        pid: u32,
+        now: Instant,
+        ttl: Duration,
+        max_entries: usize,
+        resolve: F,
+    ) -> Option<String>
+    where
+        F: FnOnce(u32) -> Option<String>,
+    {
+        if pid == 0 {
+            return None;
+        }
+        if let Some(hit) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(pid, now)
+        {
+            return Some(hit);
+        }
+        let resolved = resolve(pid)?;
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert_with_cap(pid, resolved.clone(), now, ttl, max_entries);
+        Some(resolved)
+    }
+}
+
+fn read_proc_caller_comm_uncached(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
@@ -72,6 +172,22 @@ pub fn read_proc_caller_comm(pid: u32) -> Option<String> {
         thread_comm.as_deref(),
         process_comm.as_deref(),
         cmdline.as_deref(),
+    )
+}
+
+/// Resolves the Linux caller identity for `pid` across `/proc/<tid>/comm`, `/proc/<tgid>/comm`,
+/// and `/proc/<tgid>/cmdline`, briefly caching positive resolutions in a bounded TTL cache so
+/// repeated FUSE requests from the same process avoid per-call `/proc` reads.
+pub fn read_proc_caller_comm(pid: u32) -> Option<String> {
+    static CACHE: OnceLock<StdMutex<CallerCommCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| StdMutex::new(CallerCommCache::default()));
+    CallerCommCache::lookup_or_resolve_with(
+        cache,
+        pid,
+        Instant::now(),
+        CALLER_COMM_CACHE_TTL,
+        CALLER_COMM_CACHE_MAX_ENTRIES,
+        read_proc_caller_comm_uncached,
     )
 }
 
@@ -290,5 +406,98 @@ mod tests {
         );
         // Explicit custom/test caps are respected verbatim
         assert_eq!(manager::effective_per_mount_metadata_budget(64, 50), 64);
+    }
+
+    #[test]
+    fn test_caller_comm_cache_reuses_hits_expires_ttl_skips_none_and_bounds_capacity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = StdMutex::new(CallerCommCache::default());
+        let calls = AtomicUsize::new(0);
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(2);
+
+        // pid == 0 never invokes the resolver.
+        assert_eq!(
+            CallerCommCache::lookup_or_resolve_with(&cache, 0, t0, ttl, 4, |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some("ignored".to_string())
+            }),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // First lookup populates cache; repeat within TTL hits without calling resolver.
+        assert_eq!(
+            CallerCommCache::lookup_or_resolve_with(&cache, 100, t0, ttl, 4, |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some("dolphin".to_string())
+            })
+            .as_deref(),
+            Some("dolphin")
+        );
+        assert_eq!(
+            CallerCommCache::lookup_or_resolve_with(
+                &cache,
+                100,
+                t0 + Duration::from_millis(500),
+                ttl,
+                4,
+                |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Some("stale".to_string())
+                },
+            )
+            .as_deref(),
+            Some("dolphin")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // After TTL expiry, PID is re-resolved safely (handling PID reuse).
+        assert_eq!(
+            CallerCommCache::lookup_or_resolve_with(
+                &cache,
+                100,
+                t0 + Duration::from_secs(3),
+                ttl,
+                4,
+                |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Some("kio_thumbnail".to_string())
+                },
+            )
+            .as_deref(),
+            Some("kio_thumbnail")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Negative (`None`) resolutions are never cached.
+        let t1 = t0 + Duration::from_secs(3);
+        assert_eq!(
+            CallerCommCache::lookup_or_resolve_with(&cache, 200, t1, ttl, 4, |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            CallerCommCache::lookup_or_resolve_with(&cache, 200, t1, ttl, 4, |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some("revived".to_string())
+            })
+            .as_deref(),
+            Some("revived")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // Bounded capacity evicts LRU entries and never grows past `max_entries`.
+        for pid in 300u32..310 {
+            let name = format!("proc-{pid}");
+            let res = CallerCommCache::lookup_or_resolve_with(&cache, pid, t1, ttl, 4, |_| {
+                Some(name.clone())
+            });
+            assert_eq!(res.as_deref(), Some(name.as_str()));
+        }
+        assert!(cache.lock().unwrap().entries.len() <= 4);
     }
 }

@@ -17,8 +17,8 @@ use crate::ipc::{DaemonStatus, QueueMetricsDto, TransferSettingsDto};
 use crate::paths::{AppPaths, RealUserHome};
 use crate::startup::{effective_sync_root_path, probe_fuse_available};
 use chrono::Utc;
+use ring::digest as ring_digest;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -803,7 +803,8 @@ pub fn export_diagnostic_bundle_zip(
             .ok()
             .flatten()
             .unwrap_or_else(|| "unknown".to_string());
-        let digest = hex::encode(Sha256::digest(mid.as_bytes()));
+        let digest =
+            hex::encode(ring_digest::digest(&ring_digest::SHA256, mid.as_bytes()).as_ref());
         digest[..12].to_string()
     };
 

@@ -215,7 +215,12 @@ impl DaemonController {
                     return Err(("io_error", e));
                 }
             }
-            match self.store.deselect_sync_root(root_id) {
+            let store_c = Arc::clone(&self.store);
+            let deselect_res =
+                tokio::task::spawn_blocking(move || store_c.deselect_sync_root(root_id))
+                    .await
+                    .map_err(|e| ("db_error", e.to_string()))?;
+            match deselect_res {
                 Ok(rep) => rep,
                 Err(e) => {
                     let _ = self.sync_online_only_mounts().await;
@@ -230,7 +235,12 @@ impl DaemonController {
                 .await;
             self.cleanup_staging_disk_files_for_root(child.id, None)
                 .await;
-            let _ = self.store.deselect_sync_root(child.id);
+            let store_c = Arc::clone(&self.store);
+            let child_id = child.id;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = store_c.deselect_sync_root(child_id);
+            })
+            .await;
         }
 
         self.sync_watcher_from_store_async().await;
@@ -277,38 +287,46 @@ impl DaemonController {
                 .await;
             self.cleanup_staging_disk_files_for_root(root.id, Some(trimmed))
                 .await;
-            if let Some(engine) = self.current_engine().await {
-                if let Ok((entry, _)) =
-                    resolve_remote_entry_by_rel_path(&engine.client, &root.box_folder_id, trimmed)
-                        .await
-                {
-                    let _ = self.store.add_exclusion_rule(
-                        root.id,
-                        ExclusionRuleType::BoxItemId,
-                        &entry.id,
-                    );
+            let resolved_box_id = if let Some(engine) = self.current_engine().await {
+                resolve_remote_entry_by_rel_path(&engine.client, &root.box_folder_id, trimmed)
+                    .await
+                    .ok()
+                    .map(|(entry, _)| entry.id)
+            } else {
+                None
+            };
+            let store_c = Arc::clone(&self.store);
+            let root_id_c = root.id;
+            let root_name_c = root.name.clone();
+            let trimmed_owned = trimmed.to_string();
+            let rep = tokio::task::spawn_blocking(move || {
+                if let Some(ref box_id) = resolved_box_id {
+                    let _ =
+                        store_c.add_exclusion_rule(root_id_c, ExclusionRuleType::BoxItemId, box_id);
                 }
-            }
-            self.store
-                .add_exclusion_rule(root.id, ExclusionRuleType::RelPath, trimmed)
-                .map_err(|e| ("db_error", e.to_string()))?;
-            let rep = self
-                .store
-                .deselect_subtree(root.id, trimmed)
-                .map_err(|e| ("db_error", e.to_string()))?;
-            let _ = self.store.reclaim_space();
-            let _ = self.store.log_activity(&NewActivityEntry {
-                level: ActivityLevel::Info,
-                category: "subtree_deselected".to_string(),
-                sync_root_id: Some(root.id),
-                box_id: None,
-                rel_path: Some(trimmed.to_string()),
-                message: format!(
-                    "Skipped '{}' inside '{}' ({} item(s) cleared, {} DB page(s) reclaimed)",
-                    trimmed, root.name, rep.deleted_items, rep.reclaimed_pages
-                ),
-                details_json: None,
-            });
+                store_c
+                    .add_exclusion_rule(root_id_c, ExclusionRuleType::RelPath, &trimmed_owned)
+                    .map_err(|e| ("db_error", e.to_string()))?;
+                let rep = store_c
+                    .deselect_subtree(root_id_c, &trimmed_owned)
+                    .map_err(|e| ("db_error", e.to_string()))?;
+                let _ = store_c.reclaim_space();
+                let _ = store_c.log_activity(&NewActivityEntry {
+                    level: ActivityLevel::Info,
+                    category: "subtree_deselected".to_string(),
+                    sync_root_id: Some(root_id_c),
+                    box_id: None,
+                    rel_path: Some(trimmed_owned.clone()),
+                    message: format!(
+                        "Skipped '{}' inside '{}' ({} item(s) cleared, {} DB page(s) reclaimed)",
+                        trimmed_owned, root_name_c, rep.deleted_items, rep.reclaimed_pages
+                    ),
+                    details_json: None,
+                });
+                Ok::<_, (&'static str, String)>(rep)
+            })
+            .await
+            .map_err(|e| ("db_error", e.to_string()))??;
             self.mount_manager
                 .invalidate_for_ignore_change(Some(root.id))
                 .await;
@@ -409,24 +427,30 @@ impl DaemonController {
                         .await;
                     self.cleanup_staging_disk_files_for_root(child.id, None)
                         .await;
-                    if let Some(child_rel) =
+                    let child_rel_norm =
                         relative_subpath_str(&parent_eff, effective_sync_root_path(child))
-                    {
-                        let child_rel_norm = normalize_rel_path(&child_rel);
-                        if child_rel_norm != trimmed {
-                            let _ = self.store.remove_exclusion_rule_by_key(
-                                root.id,
+                            .map(|r| normalize_rel_path(&r))
+                            .filter(|r| *r != trimmed);
+                    let store_c = Arc::clone(&self.store);
+                    let parent_id = root.id;
+                    let child_id = child.id;
+                    let child_box_id = child.box_folder_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(rel_norm) = child_rel_norm {
+                            let _ = store_c.remove_exclusion_rule_by_key(
+                                parent_id,
                                 ExclusionRuleType::RelPath,
-                                &child_rel_norm,
+                                &rel_norm,
                             );
                         }
-                    }
-                    let _ = self.store.remove_exclusion_rule_by_key(
-                        root.id,
-                        ExclusionRuleType::BoxItemId,
-                        &child.box_folder_id,
-                    );
-                    let _ = self.store.deselect_sync_root(child.id);
+                        let _ = store_c.remove_exclusion_rule_by_key(
+                            parent_id,
+                            ExclusionRuleType::BoxItemId,
+                            &child_box_id,
+                        );
+                        let _ = store_c.deselect_sync_root(child_id);
+                    })
+                    .await;
                 }
                 self.sync_watcher_root_unwatch_async(root.id).await;
                 let _ = self.store.log_activity(&NewActivityEntry {
@@ -874,28 +898,35 @@ impl DaemonController {
                         self.cleanup_pinned_disk_files_for_root(root.id, None).await;
                         self.cleanup_staging_disk_files_for_root(root.id, None)
                             .await;
-                        let _ = self.store.add_exclusion_rule(
-                            parent_root.id,
-                            ExclusionRuleType::BoxItemId,
-                            &root.box_folder_id,
-                        );
-                        let _ = self.store.add_exclusion_rule(
-                            parent_root.id,
-                            ExclusionRuleType::RelPath,
-                            &normalize_rel_path(&rel_in_parent),
-                        );
+                        let store_c = Arc::clone(&self.store);
+                        let parent_id = parent_root.id;
+                        let child_id = root.id;
+                        let child_box_id = root.box_folder_id.clone();
+                        let norm_rel_in_parent = normalize_rel_path(&rel_in_parent);
                         let root_eff_rm = root_eff.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = store_c.add_exclusion_rule(
+                                parent_id,
+                                ExclusionRuleType::BoxItemId,
+                                &child_box_id,
+                            );
+                            let _ = store_c.add_exclusion_rule(
+                                parent_id,
+                                ExclusionRuleType::RelPath,
+                                &norm_rel_in_parent,
+                            );
                             let _ = std::fs::remove_file(root_eff_rm.join(ROOT_MARKER_FILENAME));
                             let _ =
                                 std::fs::remove_file(root_eff_rm.join(LEGACY_ROOT_MARKER_FILENAME));
                             let _ = std::fs::remove_dir(&root_eff_rm);
+                            store_c
+                                .deselect_sync_root(child_id)
+                                .map_err(|e| ("db_error", e.to_string()))?;
+                            let _ = store_c.reclaim_space();
+                            Ok::<(), (&'static str, String)>(())
                         })
-                        .await;
-                        self.store
-                            .deselect_sync_root(root.id)
-                            .map_err(|e| ("db_error", e.to_string()))?;
-                        let _ = self.store.reclaim_space();
+                        .await
+                        .map_err(|e| ("db_error", e.to_string()))??;
                         self.sync_watcher_root_unwatch_async(parent_root.id).await;
                         self.refresh_tray().await;
                         let msg =

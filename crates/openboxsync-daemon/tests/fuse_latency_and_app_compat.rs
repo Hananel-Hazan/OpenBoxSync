@@ -1021,7 +1021,7 @@ fn test_eval_dir_rollup_10k_inodes_100_subdirs_sub_10ms_budget() {
     meta.dir_cache.insert(
         1,
         CachedDirListing {
-            child_inos: top_child_inos,
+            child_inos: top_child_inos.into_iter().collect(),
             fetched_at: Instant::now(),
             ask_again_at: None,
         },

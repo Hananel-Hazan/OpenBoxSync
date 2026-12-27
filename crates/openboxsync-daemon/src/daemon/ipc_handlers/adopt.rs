@@ -1004,7 +1004,8 @@ impl DaemonController {
             report.sync_root.id,
             trimmed_fid,
             &existing_roots,
-        );
+        )
+        .await;
         self.auto_complete_first_run_if_authenticated().await;
 
         self.sync_watcher_from_store_async().await;

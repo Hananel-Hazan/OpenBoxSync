@@ -9,6 +9,48 @@ use crate::reconciler::scanner::extract_dev_ino;
 use crate::reconciler::*;
 
 impl SyncEngine {
+    /// Filters and untracks ignored rows from an already-loaded `baseline` slice using the
+    /// already-compiled ancestor [`IgnoreFilter`] without recompiling global/ancestor `GlobSet`
+    /// DFAs or rescanning `tracked_items`.
+    pub(super) async fn untrack_ignored_in_loaded_baseline_async(
+        &self,
+        root_id: i64,
+        root_dir: &Path,
+        dir_rel: &str,
+        compiled_parent_ignore: Arc<IgnoreFilter>,
+        baseline: Vec<TrackedItem>,
+        root_may_have_rejected: bool,
+    ) -> Result<(Vec<TrackedItem>, UntrackIgnoredReport), ReconcileError> {
+        if baseline.is_empty()
+            && !root_may_have_rejected
+            && !self.store.has_split_backups_for_root(root_id)?
+        {
+            return Ok((
+                baseline,
+                UntrackIgnoredReport {
+                    sync_root_id: root_id,
+                    ..Default::default()
+                },
+            ));
+        }
+        let store = Arc::clone(&self.store);
+        let root_dir_owned = root_dir.to_path_buf();
+        let dir_rel_owned = dir_rel.to_string();
+        tokio::task::spawn_blocking(move || {
+            store.untrack_ignored_in_loaded_baseline(
+                root_id,
+                &root_dir_owned,
+                &dir_rel_owned,
+                compiled_parent_ignore.as_ref(),
+                baseline,
+                root_may_have_rejected,
+            )
+        })
+        .await
+        .map_err(|e| ReconcileError::Io(io::Error::other(e.to_string())))?
+        .map_err(ReconcileError::from)
+    }
+
     /// Ensures a split directory `dir_rel` exists on Box and in SQLite `tracked_items` before
     /// its direct files or child subdirectories are streamed. Returns `(Some(box_id), report)`
     /// when ready, or `(None, report)` when creation was rejected (e.g. `403`) or skipped.
@@ -356,12 +398,12 @@ impl SyncEngine {
                     })
                 }
                 ReconcileOutcome::Planned { actions } => {
-                    let rejected = if self.store.has_rejected_uploads_for_root(root.id)? {
-                        match rejected_scope {
-                            RejectedScope::Prefix(prefix) => self
-                                .store
-                                .list_rejected_uploads_by_prefix(root.id, prefix)?,
-                            RejectedScope::MultiplePrefixes(prefixes) => {
+                    let rejected = match rejected_scope {
+                        RejectedScope::Prefix(prefix) => self
+                            .store
+                            .list_rejected_uploads_by_prefix(root.id, prefix)?,
+                        RejectedScope::MultiplePrefixes(prefixes) => {
+                            if self.store.has_rejected_uploads_for_root(root.id)? {
                                 let mut out = Vec::new();
                                 for prefix in prefixes {
                                     out.extend(
@@ -370,26 +412,17 @@ impl SyncEngine {
                                     );
                                 }
                                 out
+                            } else {
+                                Vec::new()
                             }
-                            RejectedScope::FilesInWindow {
-                                dir_rel,
-                                after,
-                                up_to,
-                            } => self
-                                .store
-                                .list_rejected_uploads_by_prefix(root.id, dir_rel)?
-                                .into_iter()
-                                .filter(|r| {
-                                    let name = r.rel_path.rsplit('/').next().unwrap_or("");
-                                    r.item_type == ItemType::File
-                                        && parent_rel_of(&r.rel_path) == dir_rel
-                                        && after.is_none_or(|after| name > after)
-                                        && up_to.is_none_or(|up_to| name <= up_to)
-                                })
-                                .collect(),
                         }
-                    } else {
-                        Vec::new()
+                        RejectedScope::FilesInWindow {
+                            dir_rel,
+                            after,
+                            up_to,
+                        } => self.store.list_direct_rejected_files_in_name_range(
+                            root.id, dir_rel, after, up_to,
+                        )?,
                     };
                     let filtered_actions = self.filter_unchanged_rejected_actions(
                         root.id,

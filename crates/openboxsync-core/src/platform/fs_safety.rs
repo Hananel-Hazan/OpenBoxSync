@@ -1,5 +1,5 @@
 use crate::desktop_args::xml_escape;
-use sha2::{Digest, Sha256};
+use ring::digest as ring_digest;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -790,8 +790,8 @@ pub fn windows_pipe_name_for_path(socket_path: &Path) -> String {
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_ascii_lowercase();
-    let digest = Sha256::digest(canonical.as_bytes());
-    let short_hex = hex::encode(&digest[..12]);
+    let digest = ring_digest::digest(&ring_digest::SHA256, canonical.as_bytes());
+    let short_hex = hex::encode(&digest.as_ref()[..12]);
     format!(r"\\.\pipe\openboxsync-{short_hex}")
 }
 

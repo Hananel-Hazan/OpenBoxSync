@@ -51,6 +51,12 @@ const SHORT_TEST_TIMEOUT_THRESHOLD: Duration = Duration::from_secs(30);
 /// Default ceiling for Box's `/2.0/events` realtime long-poll requests (Box advertises
 /// `retry_timeout` around `610s`; we allow headroom above that with no 120s `read_timeout`).
 pub const DEFAULT_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(660);
+/// Hard upper bound (`16 MiB`) for buffered Box API JSON response bodies so a corrupted or
+/// malicious upstream payload cannot OOM the daemon.
+pub const MAX_BOX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard upper bound (`64 KiB`) for buffered error response bodies inspected for Box error codes
+/// or WAF HTML detection.
+pub const MAX_BOX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct BoxApiConfig {
@@ -641,6 +647,10 @@ struct RequestRetryPolicy<'a> {
     /// `true` for idempotent methods (`GET`, `HEAD`, `OPTIONS`, `DELETE`, `PUT`, and `/plan`)
     /// where mid-flight TCP/HTTP2 resets or broken pipes are safe to retry transparently.
     idempotent: bool,
+    /// `true` when a mid-JSON TCP drop / truncated body AFTER receiving a `2xx` response header
+    /// can be safely re-issued without duplicating side effects (`GET`, `HEAD`, `OPTIONS`,
+    /// `/plan`, and byte-addressed upload parts).
+    retry_body_read: bool,
     /// Optional per-request total deadline. `None` for streaming downloads that rely on
     /// `connect_timeout` + `read_timeout` so multi-GB transfers never abort while actively flowing.
     total_timeout: Option<Duration>,
@@ -648,6 +658,19 @@ struct RequestRetryPolicy<'a> {
     /// outcome (such as a response timeout or `5xx` gateway error) so mutating callers can
     /// reconcile server state cleanly if a retry hits `409 item_name_in_use`.
     ambiguous_write_tracker: Option<&'a AtomicBool>,
+}
+
+enum JsonResponseError {
+    BodyRead(BoxApiError),
+    Permanent(BoxApiError),
+}
+
+impl JsonResponseError {
+    fn into_error(self) -> BoxApiError {
+        match self {
+            Self::BodyRead(err) | Self::Permanent(err) => err,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1018,6 +1041,10 @@ pub struct BoxApiClient {
     cached_max_upload_size_bytes: Arc<AtomicU64>,
     /// Client-wide shutdown cancellation signal so active `429`/retry sleeps abort immediately on stop.
     shutdown_cancel: CancelSignal,
+    /// Maximum buffered byte length accepted for Box API JSON responses.
+    max_json_response_bytes: usize,
+    /// Maximum buffered byte length read when inspecting error responses.
+    max_error_body_bytes: usize,
 }
 
 impl BoxApiClient {
@@ -1058,11 +1085,25 @@ impl BoxApiClient {
             bandwidth: Arc::new(BandwidthLimiter::default()),
             cached_max_upload_size_bytes: Arc::new(AtomicU64::new(0)),
             shutdown_cancel: CancelSignal::new(),
+            max_json_response_bytes: MAX_BOX_JSON_RESPONSE_BYTES,
+            max_error_body_bytes: MAX_BOX_ERROR_BODY_BYTES,
         })
     }
 
     pub fn with_bandwidth_limiter(mut self, limiter: Arc<BandwidthLimiter>) -> Self {
         self.bandwidth = limiter;
+        self
+    }
+
+    /// Overrides the maximum buffered byte size for JSON responses (clamped to `>= 1`).
+    pub fn with_max_json_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_json_response_bytes = max_bytes.max(1);
+        self
+    }
+
+    /// Overrides the maximum buffered byte size read from error responses (clamped to `>= 1`).
+    pub fn with_max_error_body_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_error_body_bytes = max_bytes.max(1);
         self
     }
 
@@ -1847,6 +1888,7 @@ impl BoxApiClient {
         let policy = RequestRetryPolicy {
             allow_416: false,
             idempotent: false,
+            retry_body_read: false,
             total_timeout: Some(self.config.request_timeout),
             ambiguous_write_tracker: Some(&had_ambiguous),
         };
@@ -2222,6 +2264,7 @@ impl BoxApiClient {
                 RequestRetryPolicy {
                     allow_416: false,
                     idempotent: false,
+                    retry_body_read: false,
                     total_timeout: Some(upload_timeout),
                     ambiguous_write_tracker: Some(&had_ambiguous),
                 },
@@ -2365,6 +2408,7 @@ impl BoxApiClient {
                 RequestRetryPolicy {
                     allow_416: false,
                     idempotent: false,
+                    retry_body_read: false,
                     total_timeout: Some(upload_timeout),
                     ambiguous_write_tracker: Some(&had_ambiguous),
                 },
@@ -2510,6 +2554,7 @@ impl BoxApiClient {
             RequestRetryPolicy {
                 allow_416: false,
                 idempotent: true,
+                retry_body_read: true,
                 total_timeout: Some(self.config.request_timeout),
                 ambiguous_write_tracker: None,
             },
@@ -2544,6 +2589,7 @@ impl BoxApiClient {
                     RequestRetryPolicy {
                         allow_416: false,
                         idempotent: true,
+                        retry_body_read: true,
                         total_timeout: Some(part_timeout),
                         ambiguous_write_tracker: None,
                     },
@@ -2657,6 +2703,7 @@ impl BoxApiClient {
                     RequestRetryPolicy {
                         allow_416: false,
                         idempotent: false,
+                        retry_body_read: false,
                         total_timeout: Some(self.config.request_timeout),
                         ambiguous_write_tracker: Some(&had_ambiguous),
                     },
@@ -2827,31 +2874,65 @@ impl BoxApiClient {
                 }
             };
             if let Some(signed_url) = cached_signed {
-                if self.active_rate_limit_cooldown_remaining().is_none() {
-                    let direct_res = self
+                if !self
+                    .wait_for_rate_limit_cooldown_in_bucket(RateLimitBucket::General, None)
+                    .await
+                {
+                    return Err(BoxApiError::Cancelled);
+                }
+                let direct_res = tokio::select! {
+                    biased;
+                    _ = self.shutdown_cancel.cancelled() => return Err(BoxApiError::Cancelled),
+                    res = self
                         .http
                         .get(&signed_url)
                         .headers(headers.clone())
-                        .send()
-                        .await;
-                    match direct_res {
-                        Ok(resp)
-                            if matches!(
-                                resp.status(),
-                                StatusCode::PARTIAL_CONTENT
-                                    | StatusCode::OK
-                                    | StatusCode::RANGE_NOT_SATISFIABLE
-                            ) =>
-                        {
-                            return Ok(resp);
+                        .send() => res,
+                };
+                match direct_res {
+                    Ok(resp)
+                        if matches!(
+                            resp.status(),
+                            StatusCode::PARTIAL_CONTENT
+                                | StatusCode::OK
+                                | StatusCode::RANGE_NOT_SATISFIABLE
+                        ) =>
+                    {
+                        self.telemetry
+                            .box_responses_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok(resp);
+                    }
+                    Ok(resp) if resp.status() == StatusCode::TOO_MANY_REQUESTS => {
+                        self.telemetry
+                            .rate_limited_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        let retry_after = parse_retry_after(resp.headers());
+                        let cooldown = retry_after
+                            .filter(|&s| s > 0)
+                            .map(Duration::from_secs)
+                            .unwrap_or_else(|| backoff_delay(self.config.base_retry_delay, 0))
+                            .min(MAX_RATE_LIMIT_COOLDOWN);
+                        self.record_rate_limit_cooldown_in_bucket(
+                            RateLimitBucket::General,
+                            cooldown,
+                            retry_after,
+                        );
+                        let mut cache = self
+                            .download_redirect_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        cache.remove(&(file_id.to_string(), clean_etag));
+                    }
+                    _ => {
+                        if self.shutdown_cancel.is_cancelled() {
+                            return Err(BoxApiError::Cancelled);
                         }
-                        _ => {
-                            let mut cache = self
-                                .download_redirect_cache
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            cache.remove(&(file_id.to_string(), clean_etag));
-                        }
+                        let mut cache = self
+                            .download_redirect_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        cache.remove(&(file_id.to_string(), clean_etag));
                     }
                 }
             }
@@ -2904,6 +2985,7 @@ impl BoxApiClient {
         let policy = RequestRetryPolicy {
             allow_416: false,
             idempotent: is_idempotent_method(&method),
+            retry_body_read: matches!(method, Method::GET | Method::HEAD | Method::OPTIONS),
             total_timeout: Some(self.config.request_timeout),
             ambiguous_write_tracker: None,
         };
@@ -2930,6 +3012,7 @@ impl BoxApiClient {
         let policy = RequestRetryPolicy {
             allow_416: false,
             idempotent: is_idempotent_method(&method),
+            retry_body_read: false,
             total_timeout: Some(self.config.request_timeout),
             ambiguous_write_tracker: None,
         };
@@ -2948,11 +3031,7 @@ impl BoxApiClient {
                 policy,
             )
             .await?;
-        tokio::select! {
-            biased;
-            _ = self.shutdown_cancel.cancelled() => return Err(BoxApiError::Cancelled),
-            _ = resp.bytes() => {}
-        }
+        let _ = self.read_response_text_lossy_cancellable(resp).await?;
         Ok(())
     }
 
@@ -2980,31 +3059,103 @@ impl BoxApiClient {
 
     async fn read_response_text_lossy_cancellable(
         &self,
-        resp: Response,
+        mut resp: Response,
     ) -> Result<String, BoxApiError> {
         if self.shutdown_cancel.is_cancelled() {
             return Err(BoxApiError::Cancelled);
         }
-        tokio::select! {
-            biased;
-            _ = self.shutdown_cancel.cancelled() => Err(BoxApiError::Cancelled),
-            res = resp.text() => Ok(res.unwrap_or_default()),
+        let cap = self.max_error_body_bytes;
+        let initial_cap = resp
+            .content_length()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+            .min(cap)
+            .min(8 * 1024);
+        let mut buf = Vec::with_capacity(initial_cap);
+        while buf.len() < cap {
+            let chunk_res = tokio::select! {
+                biased;
+                _ = self.shutdown_cancel.cancelled() => return Err(BoxApiError::Cancelled),
+                res = resp.chunk() => res,
+            };
+            match chunk_res {
+                Ok(Some(chunk)) => {
+                    let remaining = cap - buf.len();
+                    let take = chunk.len().min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
         }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    async fn parse_json_response_capped_cancellable<T: serde::de::DeserializeOwned>(
+        &self,
+        mut resp: Response,
+        max_bytes: usize,
+    ) -> Result<T, JsonResponseError> {
+        if self.shutdown_cancel.is_cancelled() {
+            return Err(JsonResponseError::Permanent(BoxApiError::Cancelled));
+        }
+        if let Some(cl) = resp.content_length() {
+            if cl > max_bytes as u64 {
+                return Err(JsonResponseError::Permanent(BoxApiError::Http(format!(
+                    "Box API JSON response exceeded maximum allowed size ({cl} > {max_bytes} bytes)"
+                ))));
+            }
+        }
+        let initial_cap = resp
+            .content_length()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+            .min(max_bytes)
+            .min(64 * 1024);
+        let mut buf = Vec::with_capacity(initial_cap);
+        loop {
+            let chunk_res = tokio::select! {
+                biased;
+                _ = self.shutdown_cancel.cancelled() => {
+                    return Err(JsonResponseError::Permanent(BoxApiError::Cancelled));
+                }
+                res = resp.chunk() => res,
+            };
+            match chunk_res {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > max_bytes {
+                        return Err(JsonResponseError::Permanent(BoxApiError::Http(format!(
+                            "Box API JSON response exceeded maximum allowed size ({max_bytes} bytes)"
+                        ))));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    return Err(JsonResponseError::BodyRead(BoxApiError::Http(
+                        format_reqwest_error(&err, ""),
+                    )));
+                }
+            }
+        }
+        serde_json::from_slice(&buf).map_err(|err| {
+            if err.is_eof() {
+                JsonResponseError::BodyRead(BoxApiError::Json(err))
+            } else {
+                JsonResponseError::Permanent(BoxApiError::Json(err))
+            }
+        })
     }
 
     async fn parse_json_response_cancellable<T: serde::de::DeserializeOwned>(
         &self,
         resp: Response,
     ) -> Result<T, BoxApiError> {
-        if self.shutdown_cancel.is_cancelled() {
-            return Err(BoxApiError::Cancelled);
-        }
-        let body = tokio::select! {
-            biased;
-            _ = self.shutdown_cancel.cancelled() => return Err(BoxApiError::Cancelled),
-            res = resp.text() => res.map_err(|e| BoxApiError::Http(format_reqwest_error(&e, "")))?,
-        };
-        Ok(serde_json::from_str(&body)?)
+        self.parse_json_response_capped_cancellable(resp, self.max_json_response_bytes)
+            .await
+            .map_err(JsonResponseError::into_error)
     }
 
     async fn execute_json_with_policy<T, F>(
@@ -3016,8 +3167,49 @@ impl BoxApiClient {
         T: serde::de::DeserializeOwned,
         F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
     {
-        let resp = self.send_with_retry_inner(build_req, policy).await?;
-        self.parse_json_response_cancellable(resp).await
+        let mut start_attempt = 0usize;
+        loop {
+            if self.shutdown_cancel.is_cancelled() {
+                return Err(BoxApiError::Cancelled);
+            }
+            let (resp, used_attempt) = self
+                .send_with_retry_from(start_attempt, &build_req, policy)
+                .await?;
+            match self
+                .parse_json_response_capped_cancellable(resp, self.max_json_response_bytes)
+                .await
+            {
+                Ok(parsed) => return Ok(parsed),
+                Err(JsonResponseError::BodyRead(err))
+                    if policy.retry_body_read && used_attempt < self.config.max_retries =>
+                {
+                    self.telemetry.retries_total.fetch_add(1, Ordering::Relaxed);
+                    let base_delay = backoff_delay(self.config.base_retry_delay, used_attempt)
+                        .min(Duration::from_secs(30));
+                    let sleep_for = base_delay + rate_limit_jitter(base_delay);
+                    tracing::warn!(
+                        attempt = used_attempt + 1,
+                        max_retries = self.config.max_retries,
+                        delay_ms = sleep_for.as_millis() as u64,
+                        error = %err,
+                        "transient Box API JSON body read error on idempotent request; retrying"
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = self.shutdown_cancel.cancelled() => return Err(BoxApiError::Cancelled),
+                        _ = tokio::time::sleep(sleep_for) => {}
+                    }
+                    start_attempt = used_attempt + 1;
+                }
+                Err(JsonResponseError::BodyRead(err)) => {
+                    if let Some(flag) = policy.ambiguous_write_tracker {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    return Err(err);
+                }
+                Err(JsonResponseError::Permanent(err)) => return Err(err),
+            }
+        }
     }
 
     async fn send_with_retry_allowing_416<F>(&self, build_req: F) -> Result<Response, BoxApiError>
@@ -3029,6 +3221,7 @@ impl BoxApiClient {
             RequestRetryPolicy {
                 allow_416: true,
                 idempotent: true,
+                retry_body_read: false,
                 // Streaming file downloads use `connect_timeout` + `read_timeout` so multi-GB
                 // downloads never abort mid-stream while data is actively flowing.
                 total_timeout: None,
@@ -3046,10 +3239,23 @@ impl BoxApiClient {
     where
         F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
     {
+        let (resp, _) = self.send_with_retry_from(0, build_req, policy).await?;
+        Ok(resp)
+    }
+
+    async fn send_with_retry_from<F>(
+        &self,
+        start_attempt: usize,
+        build_req: F,
+        policy: RequestRetryPolicy<'_>,
+    ) -> Result<(Response, usize), BoxApiError>
+    where
+        F: Fn() -> Result<reqwest::RequestBuilder, BoxApiError>,
+    {
         let mut refreshed_after_401 = false;
         let mut token = self.access_token_cancellable().await?;
 
-        for attempt in 0..=self.config.max_retries {
+        for attempt in start_attempt..=self.config.max_retries {
             if self.shutdown_cancel.is_cancelled() {
                 return Err(BoxApiError::Cancelled);
             }
@@ -3135,7 +3341,7 @@ impl BoxApiClient {
                 self.telemetry
                     .box_responses_total
                     .fetch_add(1, Ordering::Relaxed);
-                return Ok(resp);
+                return Ok((resp, attempt));
             }
 
             if status.is_server_error() {

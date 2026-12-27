@@ -303,6 +303,43 @@ impl StateStore {
         Ok(out)
     }
 
+    /// Batch-loads all `split_folder_box_id` values for `sync_root_id` in one indexed query
+    /// (`sqlite_autoindex_split_backups_1`), avoiding N+1 `get_split_backup_by_folder_id` lookups
+    /// during remote folder/file deletion.
+    pub fn list_split_folder_box_ids_for_root(
+        &self,
+        sync_root_id: i64,
+    ) -> Result<std::collections::HashSet<String>, DbError> {
+        if !self.may_have(TableHint::SplitBackups) {
+            return Ok(std::collections::HashSet::new());
+        }
+        let token = self.hint(TableHint::SplitBackups).begin_read();
+        let conn = self.lock_read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT split_folder_box_id
+             FROM split_backups
+             WHERE sync_root_id = ?1;",
+        )?;
+        let mut rows = stmt.query([sync_root_id])?;
+        let mut out = std::collections::HashSet::new();
+        while let Some(row) = rows.next()? {
+            out.insert(row.get::<_, String>(0)?);
+        }
+        if out.is_empty() {
+            let any_global: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM split_backups LIMIT 1);",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(true);
+            if !any_global {
+                self.hint(TableHint::SplitBackups).clear_if_unchanged(token);
+            }
+        }
+        Ok(out)
+    }
+
     /// Batch-loads `(split_folder_box_id -> split_folder_name)` for direct children of
     /// `(sync_root_id, parent_box_id)`, avoiding N+1 lookups while building `.openboxsync-namemap.json`.
     pub fn list_split_folder_names_in_parent(
@@ -501,9 +538,21 @@ mod tests {
             .unwrap();
         assert_eq!(by_rel.id, rec.id);
 
+        let split_ids = store.list_split_folder_box_ids_for_root(root_id).unwrap();
+        assert_eq!(split_ids.len(), 1);
+        assert!(split_ids.contains("split-dir-1"));
+        assert!(store
+            .list_split_folder_box_ids_for_root(root_id + 999)
+            .unwrap()
+            .is_empty());
+
         // Removing the sync root cascades split_backups and cleans meta policy key.
         store.deselect_sync_root(root_id).unwrap();
         assert!(!store.has_split_backups_for_root(root_id).unwrap());
+        assert!(store
+            .list_split_folder_box_ids_for_root(root_id)
+            .unwrap()
+            .is_empty());
         assert_eq!(
             store.get_root_oversized_file_policy(root_id).unwrap(),
             OversizedFilePolicy::Skip

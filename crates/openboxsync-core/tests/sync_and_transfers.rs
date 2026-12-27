@@ -20,8 +20,8 @@ use openboxsync_core::transfers::{
     boxpart_path_for, download_file_resumable, upload_file_smart, DownloadRequest, ReplacePolicy,
     TransferConfig, TransferError, UploadRequest,
 };
+use ring::digest as ring_digest;
 use sha1::{Digest as _, Sha1};
-use sha2::Sha512;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -200,9 +200,13 @@ async fn test_delta_plan_uploads_only_single_modified_part_and_commits() {
                 let offset = p["offset"].as_u64().unwrap();
                 let size = p["size"].as_u64().unwrap();
                 let sha512 = p["sha512"].as_str().unwrap().to_string();
-                let expected_sha512 = hex::encode(Sha512::digest(
-                    &payload[offset as usize..(offset + size) as usize],
-                ));
+                let expected_sha512 = hex::encode(
+                    ring_digest::digest(
+                        &ring_digest::SHA512,
+                        &payload[offset as usize..(offset + size) as usize],
+                    )
+                    .as_ref(),
+                );
                 assert_eq!(sha512, expected_sha512);
                 if idx == 2 {
                     misses.push(serde_json::json!({ "offset": offset, "size": size }));
