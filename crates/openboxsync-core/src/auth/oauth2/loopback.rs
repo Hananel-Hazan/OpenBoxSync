@@ -23,9 +23,7 @@ pub(super) struct LoopbackCallbackResult {
     pub(super) auth_code: String,
 }
 
-async fn read_loopback_request(
-    mut stream: TcpStream,
-) -> Option<(TcpStream, String)> {
+async fn read_loopback_request(mut stream: TcpStream) -> Option<(TcpStream, String)> {
     let mut buf = vec![0u8; MAX_CALLBACK_REQUEST_BYTES];
     let n = tokio::time::timeout(SILENT_BROWSER_CONNECTION, stream.read(&mut buf))
         .await
@@ -36,7 +34,11 @@ async fn read_loopback_request(
     }
     let req_str = String::from_utf8_lossy(&buf[..n]);
     let first_line = req_str.lines().next().unwrap_or_default();
-    let raw_target = first_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let raw_target = first_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .to_string();
     Some((stream, raw_target))
 }
 
@@ -328,7 +330,6 @@ pub fn parse_manual_authorization_input(
     Ok(cleaned)
 }
 
-
 async fn wait_for_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
     match cancel_rx {
         Some(rx) => {
@@ -338,12 +339,7 @@ async fn wait_for_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
     }
 }
 
-pub(super) async fn send_http_html(
-    stream: &mut TcpStream,
-    status: &str,
-    title: &str,
-    body: &str,
-) {
+pub(super) async fn send_http_html(stream: &mut TcpStream, status: &str, title: &str, body: &str) {
     let html = format!(
         "<!doctype html><html><head><meta charset='utf-8'><title>{title}</title></head>\
          <body style='font-family:sans-serif;max-width:640px;margin:48px auto;padding:16px'>\

@@ -3539,6 +3539,8 @@ mod tests {
         let (rebind, add) = dirs_to_watch(&desired, &watched);
         #[cfg(not(windows))]
         assert_eq!(rebind, vec![PathBuf::from("/root/a")]);
+        #[cfg(windows)]
+        assert!(rebind.is_empty());
         assert_eq!(add, vec![PathBuf::from("/root/c")]);
     }
 }

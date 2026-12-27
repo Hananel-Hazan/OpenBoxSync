@@ -7,9 +7,7 @@ use openboxsync_core::transfers::boxpart_path_for;
 use std::fs;
 use std::sync::Arc;
 
-#[path = "support/synced_computer.rs"]
-mod synced_computer;
-use synced_computer::*;
+use openboxsync_test_support::synced_computer::*;
 
 #[tokio::test]
 async fn test_new_file_renamed_after_unrecorded_upload_keeps_only_its_new_name() {

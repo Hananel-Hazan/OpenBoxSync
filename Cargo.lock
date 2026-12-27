@@ -2584,6 +2584,7 @@ dependencies = [
  "globset",
  "hex",
  "libc",
+ "openboxsync-test-support",
  "rand 0.8.8",
  "reqwest",
  "ring",
@@ -2623,6 +2624,7 @@ dependencies = [
  "notify",
  "notify-rust",
  "openboxsync-core",
+ "openboxsync-test-support",
  "serde",
  "serde_json",
  "sha1",
@@ -2634,6 +2636,22 @@ dependencies = [
  "windows-sys 0.59.0",
  "wiremock",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "openboxsync-test-support"
+version = "0.7.10"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "openboxsync-core",
+ "serde_json",
+ "sha1",
+ "tempfile",
+ "tokio",
+ "wiremock",
 ]
 
 [[package]]

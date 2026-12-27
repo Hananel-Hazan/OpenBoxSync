@@ -783,7 +783,13 @@ impl HydrationCacheManager {
             let scr_dir_io = scr_dir.clone();
             let scr_path_io = scr_path.clone();
             tokio::task::spawn_blocking(move || {
-                write_cache_file_atomic_with_sync(&scr_dir_io, &scr_path_io, &[], strict_perms, false)
+                write_cache_file_atomic_with_sync(
+                    &scr_dir_io,
+                    &scr_path_io,
+                    &[],
+                    strict_perms,
+                    false,
+                )
             })
             .await
             .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
@@ -841,9 +847,10 @@ impl HydrationCacheManager {
         }
 
         let scr_meta_path = scr_path.clone();
-        let len = tokio::task::spawn_blocking(move || fs::metadata(&scr_meta_path).map(|m| m.len()))
-            .await
-            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+        let len =
+            tokio::task::spawn_blocking(move || fs::metadata(&scr_meta_path).map(|m| m.len()))
+                .await
+                .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
         let _ = scr_guard.take();
         Ok((scr_path, len))
     }

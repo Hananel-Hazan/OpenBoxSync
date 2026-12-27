@@ -3,10 +3,6 @@
 //! recovers alone: nothing lost, nothing doubled, nothing undone.
 #![cfg(target_os = "linux")]
 
-#[path = "../../openboxsync-core/tests/support/live_mock_box.rs"]
-mod live_mock_box;
-
-use live_mock_box::{LiveMockBoxResponder, LiveMockBoxState};
 use openboxsync_core::auth::oauth2::{OAuth2ClientConfig, StoredOAuth2Tokens};
 use openboxsync_core::db::{StateStore, SyncMode};
 use openboxsync_core::ipc::{
@@ -18,6 +14,7 @@ use openboxsync_core::startup::{
     fuse_connections_at, initialize_sync_root, read_host_machine_id,
     require_or_probe_fuse_for_tests, MountTable, ROOT_MARKER_FILENAME,
 };
+use openboxsync_test_support::live_mock_box::{self, LiveMockBoxResponder, LiveMockBoxState};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -740,10 +737,26 @@ async fn kill_at_random_moments(damages_records: bool) {
     let bench = Bench::new(&roots).await;
     let _unmount = Unmount(bench.dir("Online"));
 
-    let seed = env_number("OPENBOXSYNC_SUDDEN_STOP_SEED").unwrap_or_else(|| {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        now.unwrap().as_nanos() as u64 | 1
-    });
+    let seed = match std::env::var("OPENBOXSYNC_SUDDEN_STOP_SEED")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .as_deref()
+    {
+        Some(raw) if raw.eq_ignore_ascii_case("random") => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            now.unwrap().as_nanos() as u64 | 1
+        }
+        Some(raw) if !raw.is_empty() => raw
+            .parse::<u64>()
+            .unwrap_or_else(|_| panic!("invalid OPENBOXSYNC_SUDDEN_STOP_SEED={raw:?}")),
+        _ => {
+            if damages_records {
+                0x5EED_0002_u64
+            } else {
+                0x5EED_0001_u64
+            }
+        }
+    };
     let rounds = env_number("OPENBOXSYNC_SUDDEN_STOP_ROUNDS").unwrap_or(12);
     eprintln!("OPENBOXSYNC_SUDDEN_STOP_SEED={seed}");
     let mut rng = Rng(seed);
@@ -1603,7 +1616,9 @@ async fn test_kept_offline_rebinds_renamed_items_and_refreshes_stale_ancestors()
         let mut on_box = bench.state.lock().unwrap();
         let parent_id = on_box.seed_folder(ONLINE, "parent").id;
         let kept_id = on_box.seed_folder(&parent_id, "kept").id;
-        let alpha_id = on_box.seed_file(&kept_id, "alpha.txt", b"ALPHA".to_vec()).id;
+        let alpha_id = on_box
+            .seed_file(&kept_id, "alpha.txt", b"ALPHA".to_vec())
+            .id;
         let beta_id = on_box.seed_file(&kept_id, "beta.txt", b"BETA".to_vec()).id;
         (parent_id, kept_id, alpha_id, beta_id)
     };

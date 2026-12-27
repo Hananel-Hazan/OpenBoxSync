@@ -25,6 +25,7 @@ pub use self::config_snapshot::{
     ConfigImportRootPlan, ConfigImportValidationIssue, HydrationConfigSnapshot, RootConfigSnapshot,
     RootExclusionRuleSnapshot, APP_CONFIG_SNAPSHOT_VERSION,
 };
+pub use self::crash_journal::{UnconfirmedMove, UnconfirmedTransfer, WithdrawnUpload};
 pub use self::hydration::{
     DirtyStagingFile, DirtyStagingState, HydrationSettings, NewDirtyStagingFile, NewPinnedItem,
     PinnedItem,
@@ -33,6 +34,7 @@ pub use self::ignore::{
     ExclusionRule, NoisyFolderCandidate, NoisyFolderKind, NoisyFolderThresholds,
     TrackedIgnorePreview, UntrackIgnoredReport,
 };
+pub use self::retry_issues::{BlockedChange, SkipProblem, BLOCKED_CHANGE_RETRY_SECS};
 pub use self::split_backups::{
     SplitBackupPartRecord, SplitBackupRecord, SplitBackupState, UpsertSplitBackup,
 };
@@ -40,11 +42,10 @@ pub use self::tracked::{
     DiskRootBadgeBatchSnapshot, FolderSubtreeRelocation, TrackedItem, TrackedItemCheck,
     TransferSession, UploadOutcomeCommit,
 };
-pub use self::crash_journal::{UnconfirmedMove, UnconfirmedTransfer, WithdrawnUpload};
-pub use self::retry_issues::{BlockedChange, SkipProblem, BLOCKED_CHANGE_RETRY_SECS};
 pub use self::wrapped_backups::{UpsertWrappedBackup, WrappedBackupRecord};
 use std::sync::atomic::AtomicBool;
 
+use self::crash_journal::UnconfirmedBatcher;
 use self::schema::{
     add_unsent_move_mark_if_needed, migrate_v1_sync_roots_if_needed,
     migrate_v2_lean_indexes_if_needed, migrate_v3_rejected_uploads_if_needed,
@@ -52,7 +53,6 @@ use self::schema::{
     migrate_v6_drop_redundant_indexes_if_needed, migrate_v7_folder_listings_rowid_if_needed,
     normalize_db_path, reclaim_space_conn, SCHEMA_SQL,
 };
-use self::crash_journal::UnconfirmedBatcher;
 use crate::ignore::IgnoreFilter;
 use crate::paths::{ensure_dir_0700, AppPaths};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -1982,8 +1982,10 @@ impl StateStore {
                         list.push(folder_id.clone());
                     }
                 }
-                out.removed_splits =
-                    tx.execute("DELETE FROM split_backups WHERE sync_root_id = ?1;", [root_id])?;
+                out.removed_splits = tx.execute(
+                    "DELETE FROM split_backups WHERE sync_root_id = ?1;",
+                    [root_id],
+                )?;
                 if self.may_have(TableHint::TransferSessions) {
                     let _ = tx.execute(
                         "DELETE FROM transfer_sessions
@@ -2030,7 +2032,8 @@ impl StateStore {
                     out.removed_mapped += del_exact.execute(params![box_id, root_id])?;
                     if item_type_s == "folder" {
                         if let Some((_, lower, upper)) = tracked::rel_path_prefix_bounds(rel_path) {
-                            out.removed_mapped += del_desc.execute(params![root_id, lower, upper])?;
+                            out.removed_mapped +=
+                                del_desc.execute(params![root_id, lower, upper])?;
                         }
                     }
                 }

@@ -840,4 +840,3 @@ pub fn is_linux_system_etc_root(root_dir: &Path) -> bool {
         false
     }
 }
-

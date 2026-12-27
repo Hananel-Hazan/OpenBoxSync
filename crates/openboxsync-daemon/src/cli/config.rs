@@ -951,7 +951,9 @@ fn restart_systemd_system_service() -> Result<()> {
     let out = std::process::Command::new("systemctl")
         .args(["restart", SYSTEM_SERVICE_UNIT_NAME])
         .output()
-        .with_context(|| format!("failed to invoke `systemctl restart {SYSTEM_SERVICE_UNIT_NAME}`"))?;
+        .with_context(|| {
+            format!("failed to invoke `systemctl restart {SYSTEM_SERVICE_UNIT_NAME}`")
+        })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!(
@@ -987,12 +989,13 @@ where
 
     if should_restart_service {
         if let Err(restart_err) = restart_service() {
-            let rollback_res = rollback_from_prev_binary(&outcome.appimage_path).and_then(|restored| {
-                if restored {
-                    ensure_system_binary_executable_permissions(&outcome.appimage_path)?;
-                }
-                Ok(restored)
-            });
+            let rollback_res =
+                rollback_from_prev_binary(&outcome.appimage_path).and_then(|restored| {
+                    if restored {
+                        ensure_system_binary_executable_permissions(&outcome.appimage_path)?;
+                    }
+                    Ok(restored)
+                });
             match rollback_res {
                 Ok(true) => {
                     let _ = restart_service();
@@ -1061,12 +1064,9 @@ async fn apply_system_service_update(
     if restarted && daemon_running {
         for _ in 0..80 {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if let Ok(IpcResponse::Ok(IpcPayload::Status(st))) = IpcClient::send_with_timeout(
-                sock,
-                &IpcRequest::Status,
-                Duration::from_millis(500),
-            )
-            .await
+            if let Ok(IpcResponse::Ok(IpcPayload::Status(st))) =
+                IpcClient::send_with_timeout(sock, &IpcRequest::Status, Duration::from_millis(500))
+                    .await
             {
                 if old_pid.is_none_or(|prev| st.pid != prev) {
                     break;
@@ -1349,7 +1349,10 @@ mod system_update_tests {
         .unwrap();
         assert!(restarted);
         assert_eq!(restarts, 1);
-        assert!(!prev.exists(), ".prev backup should be swept after clean restart");
+        assert!(
+            !prev.exists(),
+            ".prev backup should be swept after clean restart"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1383,7 +1386,10 @@ mod system_update_tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("rolled back"));
-        assert_eq!(attempts, 2, "must restart recovered previous binary after rollback");
+        assert_eq!(
+            attempts, 2,
+            "must restart recovered previous binary after rollback"
+        );
         assert_eq!(std::fs::read(&bin).unwrap(), b"working-old-binary");
     }
 }

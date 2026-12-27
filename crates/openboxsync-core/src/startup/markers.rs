@@ -281,4 +281,3 @@ pub fn bring_marker_into_folder(
         Err(err) => Err(io::Error::other(err)),
     }
 }
-

@@ -4,9 +4,7 @@
 use openboxsync_core::db::SyncMode;
 use std::collections::BTreeSet;
 
-#[path = "support/synced_computer.rs"]
-mod synced_computer;
-use synced_computer::*;
+use openboxsync_test_support::synced_computer::*;
 
 /// The files of a large folder are sent in groups.
 #[tokio::test]

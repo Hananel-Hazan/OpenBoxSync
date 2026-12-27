@@ -1074,11 +1074,7 @@ pub(crate) fn overview_hero_summary(status: &DaemonStatus) -> (&'static str, &'s
             Tone::Warning,
         )
     } else {
-        friendly_status_summary(
-            status.phase,
-            status.active_transfers.len(),
-            show_last_error,
-        )
+        friendly_status_summary(status.phase, status.active_transfers.len(), show_last_error)
     }
 }
 

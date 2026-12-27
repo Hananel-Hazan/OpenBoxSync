@@ -80,7 +80,6 @@ pub enum IgnorePatternError {
     InvalidGlob { pattern: String, reason: String },
 }
 
-
 /// User-configured global ignore pattern persisted in SQLite `global_ignore_rules`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalIgnoreRule {
@@ -161,4 +160,3 @@ pub enum BoxignoreDiffKind {
     /// At least one previous rule was removed, reordered, or a `!negation` rule was added.
     RelaxedOrReordered,
 }
-

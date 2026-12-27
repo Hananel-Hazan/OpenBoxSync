@@ -2687,7 +2687,10 @@ impl StateStore {
             }
         }
         for (changed, hint) in [
-            (counts.unconfirmed_transfers, TableHint::UnconfirmedTransfers),
+            (
+                counts.unconfirmed_transfers,
+                TableHint::UnconfirmedTransfers,
+            ),
             (counts.unconfirmed_moves, TableHint::UnconfirmedMoves),
             (counts.withdrawn_uploads, TableHint::WithdrawnUploads),
             (counts.kept_folders, TableHint::KeptFolders),

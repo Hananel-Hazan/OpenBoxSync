@@ -412,4 +412,3 @@ pub fn set_desktop_shortcut_enabled(
         }
     }
 }
-

@@ -32,7 +32,11 @@ impl<T> Default for TokenCacheState<T> {
 /// Returns `true` if a token obtained at `obtained_at` with lifetime `expires_in` seconds is
 /// already expired or expires within `margin_secs`.
 #[inline]
-pub(crate) fn is_token_expiring_within(obtained_at: i64, expires_in: i64, margin_secs: i64) -> bool {
+pub(crate) fn is_token_expiring_within(
+    obtained_at: i64,
+    expires_in: i64,
+    margin_secs: i64,
+) -> bool {
     let expires_at = obtained_at.saturating_add(expires_in);
     Utc::now().timestamp() >= expires_at.saturating_sub(margin_secs)
 }
@@ -67,7 +71,10 @@ pub(crate) fn load_json_secret_tolerating_corrupt<T: DeserializeOwned>(
 }
 
 /// Atomically persists a JSON secret file with `0600` permissions.
-pub(crate) fn save_json_secret_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), AuthError> {
+pub(crate) fn save_json_secret_atomic<T: Serialize>(
+    path: &Path,
+    value: &T,
+) -> Result<(), AuthError> {
     let bytes = serde_json::to_vec_pretty(value)?;
     write_secret_file_atomic(path, &bytes)?;
     Ok(())

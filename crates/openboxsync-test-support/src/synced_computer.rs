@@ -24,9 +24,8 @@ use tempfile::TempDir;
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer};
 
-#[path = "live_mock_box.rs"]
-pub mod live_mock_box;
-use live_mock_box::{sha1_hex, LiveMockBoxResponder, LiveMockBoxState};
+pub use crate::live_mock_box;
+use crate::live_mock_box::{sha1_hex, LiveMockBoxResponder, LiveMockBoxState};
 
 pub const ROOT: &str = "0";
 pub const PART_SIZE: u64 = 32 * 1024;

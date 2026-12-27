@@ -237,14 +237,22 @@ impl Drop for BrokenDisk {
 
 fn serve(device: &OwnedFd, files: &Mutex<Files>, stop: &AtomicBool) {
     let mut buf = vec![0u8; FUSE_READ_BUF_BYTES];
+    let raw_fd = device.as_raw_fd();
     while !stop.load(Ordering::Relaxed) {
-        let packet = match read_one_fuse_packet(device.as_raw_fd(), &mut buf) {
+        let mut pfd = libc::pollfd {
+            fd: raw_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
+        if ready <= 0 {
+            continue;
+        }
+        let packet = match read_one_fuse_packet(raw_fd, &mut buf) {
             Ok(Some(packet)) => packet,
             Ok(None) => return,
-            Err(_) => {
-                std::thread::sleep(std::time::Duration::from_micros(200));
-                continue;
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => continue,
         };
         let header: FuseInHeader = try_read_pod(&packet).unwrap();
         if matches!(
@@ -255,8 +263,8 @@ fn serve(device: &OwnedFd, files: &Mutex<Files>, stop: &AtomicBool) {
         }
         let body = &packet[size_of::<FuseInHeader>()..];
         match files.lock().unwrap().answer(&header, body) {
-            Ok(reply) => write_fuse_reply(device.as_raw_fd(), header.unique, &reply),
-            Err(errno) => write_fuse_error(device.as_raw_fd(), header.unique, errno),
+            Ok(reply) => write_fuse_reply(raw_fd, header.unique, &reply),
+            Err(errno) => write_fuse_error(raw_fd, header.unique, errno),
         }
     }
 }

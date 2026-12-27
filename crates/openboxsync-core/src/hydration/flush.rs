@@ -152,7 +152,11 @@ impl<'a> DirtyUploadTxn<'a> {
                 Err(err) => Err(err),
             };
         }
-        if self.mgr.free_name_on_box(&self.snapshot.dirty, &upload_res).await {
+        if self
+            .mgr
+            .free_name_on_box(&self.snapshot.dirty, &upload_res)
+            .await
+        {
             upload_res = self.mgr.send_edit(&mut self.snapshot).await;
         }
         if let Some(own) = self

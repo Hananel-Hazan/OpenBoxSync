@@ -1,0 +1,19 @@
+[package]
+name = "openboxsync-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Shared dev-only mock Box server and virtual-computer harness for OpenBoxSync tests."
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+hex.workspace = true
+openboxsync-core = { path = "../openboxsync-core" }
+serde_json.workspace = true
+sha1.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+wiremock.workspace = true

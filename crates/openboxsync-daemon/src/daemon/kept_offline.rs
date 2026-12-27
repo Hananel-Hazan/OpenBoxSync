@@ -194,7 +194,10 @@ impl Refresh<'_> {
 
     /// Rebinds a batch of renamed/moved pinned items in two phases so cyclic swaps
     /// (`a <-> b` or `dir1 <-> dir2`) never clobber each other's `rel_path`.
-    fn rebind_renamed_pins(&self, renames: &[(String, String, String, bool)]) -> Result<(), HydrationError> {
+    fn rebind_renamed_pins(
+        &self,
+        renames: &[(String, String, String, bool)],
+    ) -> Result<(), HydrationError> {
         if renames.is_empty() {
             return Ok(());
         }

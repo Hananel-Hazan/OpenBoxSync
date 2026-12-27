@@ -2,11 +2,7 @@
 //! on a change (a folder on hold or switched off, a pause, an error, an outage) must not make it
 //! forget the change.
 
-#[path = "../../openboxsync-core/tests/support/live_mock_box.rs"]
-mod live_mock_box;
-
 use async_trait::async_trait;
-use live_mock_box::{LiveMockBoxResponder, LiveMockBoxState};
 use openboxsync_core::auth::{AuthError, AuthProvider};
 use openboxsync_core::db::{StateStore, SyncMode, SyncRoot};
 use openboxsync_core::ipc::{
@@ -18,6 +14,7 @@ use openboxsync_core::startup::{
     initialize_sync_root, MountTable, StartupEnvironment, DEFAULT_STALE_BOXPART_AGE,
 };
 use openboxsync_daemon::daemon::{start_daemon, DaemonConfig, DaemonHandle};
+use openboxsync_test_support::live_mock_box::{LiveMockBoxResponder, LiveMockBoxState};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -606,6 +603,7 @@ async fn test_a_file_that_could_not_be_read_is_sent_once_it_can_be() {
         desk.wait_for("the end of the note", || skipped().is_empty())
             .await;
         daemon.shutdown();
+        daemon.wait().await;
     }
 }
 
@@ -667,6 +665,7 @@ async fn test_syncing_stops_when_box_refuses_the_sign_in_and_goes_on_by_itself()
     })
     .await;
     program.shutdown();
+    program.wait().await;
 }
 
 /// Reading the sign-in again asks Box who the user is. One bad answer to that must not last.
@@ -724,6 +723,7 @@ async fn test_a_start_without_network_does_not_ask_for_a_new_sign_in() {
         })
         .await;
         program.shutdown();
+        program.wait().await;
     }
 }
 
@@ -757,6 +757,7 @@ async fn test_changes_made_while_the_computer_was_off_for_weeks_arrive() {
         })
         .await;
         program.shutdown();
+        program.wait().await;
     }
 }
 

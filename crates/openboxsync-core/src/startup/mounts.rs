@@ -4,9 +4,9 @@ use crate::db::{DbError, StateStore, SyncRoot};
 #[cfg(unix)]
 use crate::paths::sanitize_host_command_env;
 use crate::paths::{AppPaths, RealUserHome};
+use crate::platform::metadata_device_id;
 #[cfg(target_os = "linux")]
 use crate::platform::FuseConnection;
-use crate::platform::metadata_device_id;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -283,7 +283,6 @@ pub fn sweep_orphaned_fuse_mounts(
 
     unmounted
 }
-
 
 /// Single mount record parsed from `/proc/self/mountinfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -904,4 +903,3 @@ pub fn normalize_lexical_path(path: &Path) -> PathBuf {
     }
     out
 }
-

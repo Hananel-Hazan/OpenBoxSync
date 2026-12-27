@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/openboxsync-core",
     "crates/openboxsync-daemon",
+    "crates/openboxsync-test-support",
     "crates/openboxsync-ui",
 ]
 

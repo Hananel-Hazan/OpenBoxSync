@@ -1101,9 +1101,9 @@ impl PipelineWorkerState {
                             self.pending_slices[idx].remaining_heavy.saturating_sub(1);
                     }
                 }
-                let flags =
-                    self.agg
-                        .record(&handles.store, &mut self.dirty_namemap_parents, kind);
+                let flags = self
+                    .agg
+                    .record(&handles.store, &mut self.dirty_namemap_parents, kind);
                 if flags.uploaded {
                     self.committed_heavy_uploads += 1;
                     self.actions_since_ckpt += 1;

@@ -552,14 +552,12 @@ impl DaemonController {
                     // back off exponentially when the EXACT same error repeats across passes.
                     let nb = OperationCoordinator::compute_retry_not_before(retry_attempt, true);
                     let reset_attempts = retry_attempt <= 1;
-                    let _ = self
-                        .store
-                        .requeue_pending_operation_with_backoff_options(
-                            op.id,
-                            &err_msg,
-                            nb,
-                            reset_attempts,
-                        );
+                    let _ = self.store.requeue_pending_operation_with_backoff_options(
+                        op.id,
+                        &err_msg,
+                        nb,
+                        reset_attempts,
+                    );
                 }
             }
         }

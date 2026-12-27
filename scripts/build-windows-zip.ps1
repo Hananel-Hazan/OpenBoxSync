@@ -27,9 +27,9 @@ Push-Location $RepoRoot
 try {
     if (-not $SkipBuild) {
         Write-Host "==> Building Windows release binaries (openboxsync.exe + openboxsync-ui.exe)..."
-        & cargo build --release --workspace
+        & cargo build --release -p openboxsync-daemon -p openboxsync-ui
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release --workspace failed with exit code $LASTEXITCODE"
+            throw "cargo build --release -p openboxsync-daemon -p openboxsync-ui failed with exit code $LASTEXITCODE"
         }
     }
 

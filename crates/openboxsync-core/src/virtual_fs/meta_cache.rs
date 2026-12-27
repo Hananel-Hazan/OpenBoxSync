@@ -931,10 +931,19 @@ impl MetadataTable {
             .collect();
         drop(pins);
 
-        candidates.sort_unstable();
+        let to_evict = self.inodes.len().saturating_sub(self.max_entries);
+        if to_evict == 0 || candidates.is_empty() {
+            return Vec::new();
+        }
+        let victims = if to_evict < candidates.len() {
+            let (before, _, _) = candidates.select_nth_unstable(to_evict);
+            before
+        } else {
+            &mut candidates[..]
+        };
 
         let mut kernel_invals = Vec::new();
-        for (nlookup_tier, _, victim_ino) in candidates {
+        for &(nlookup_tier, _, victim_ino) in victims.iter() {
             if self.inodes.len() <= self.max_entries {
                 break;
             }

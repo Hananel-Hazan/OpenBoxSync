@@ -174,7 +174,7 @@ if [ "$ARCH" != "$HOST_ARCH" ]; then
   fi
 fi
 
-CARGO_BUILD_ARGS=(--release --workspace)
+CARGO_BUILD_ARGS=(--release -p openboxsync-daemon -p openboxsync-ui)
 if [ -n "$TARGET" ]; then
   CARGO_BUILD_ARGS+=(--target "$TARGET")
   BIN_DIR="$ROOT_DIR/target/$TARGET/release"

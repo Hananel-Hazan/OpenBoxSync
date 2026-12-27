@@ -1,7 +1,6 @@
 //! What happens after the program's own records were damaged and an older copy took their place.
 
-#[path = "support/synced_computer.rs"]
-mod synced_computer;
+use openboxsync_test_support::synced_computer;
 
 use openboxsync_core::db::safe_copy::restore_safe_copy;
 use openboxsync_core::db::{DbError, SyncMode};

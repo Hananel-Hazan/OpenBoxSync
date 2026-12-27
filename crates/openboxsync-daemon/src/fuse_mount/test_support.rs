@@ -15,10 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wiremock::{Mock, MockServer};
 
-#[path = "../../../openboxsync-core/tests/support/live_mock_box.rs"]
-mod live_mock_box;
-use live_mock_box::LiveMockBoxResponder;
-pub(super) use live_mock_box::{sha1_hex, LiveMockBoxState};
+use openboxsync_test_support::live_mock_box::LiveMockBoxResponder;
+pub(super) use openboxsync_test_support::live_mock_box::{sha1_hex, LiveMockBoxState};
 
 struct SignedIn;
 

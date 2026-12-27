@@ -70,7 +70,9 @@ impl ParentSiblings {
                 if validate_box_item_name(sib_name).is_ok()
                     && local_exact.insert(sib_name.to_string())
                 {
-                    *local_lower_counts.entry(sib_name.to_lowercase()).or_insert(0) += 1;
+                    *local_lower_counts
+                        .entry(sib_name.to_lowercase())
+                        .or_insert(0) += 1;
                 }
             }
         }
@@ -139,9 +141,8 @@ impl ParentSiblings {
             .filter(|name| self.local_exact.contains(*name))
             .map(str::to_lowercase);
         let excluded_tracked_lower = exclude_box_id.and_then(|id| self.tracked_by_box_id.get(id));
-        let mut out = HashSet::with_capacity(
-            self.local_lower_counts.len() + self.tracked_lower_counts.len(),
-        );
+        let mut out =
+            HashSet::with_capacity(self.local_lower_counts.len() + self.tracked_lower_counts.len());
         for (lower, &count) in &self.local_lower_counts {
             let effective = if excluded_local_lower.as_deref() == Some(lower.as_str()) {
                 count.saturating_sub(1)

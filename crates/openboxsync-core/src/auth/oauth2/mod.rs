@@ -429,7 +429,10 @@ impl NativeOAuth2Provider {
         })
     }
 
-    pub(super) async fn adopt_new_sign_in(&self, tokens: &StoredOAuth2Tokens) -> Result<(), AuthError> {
+    pub(super) async fn adopt_new_sign_in(
+        &self,
+        tokens: &StoredOAuth2Tokens,
+    ) -> Result<(), AuthError> {
         let mut state = self.state.lock().await;
         let _file_lock = acquire_oauth2_tokens_lock(&self.tokens_path).await?;
         tokens.save(&self.tokens_path)?;
@@ -665,7 +668,6 @@ impl NativeOAuth2Provider {
             .await
     }
 
-
     pub(super) async fn post_token_form(
         &self,
         params: &[(&'static str, &str)],
@@ -896,7 +898,6 @@ impl AuthProvider for NativeOAuth2Provider {
     }
 }
 
-
 fn load_tokens_tolerating_corrupt(path: &Path) -> Result<Option<StoredOAuth2Tokens>, AuthError> {
     load_json_secret_tolerating_corrupt(path, "OAuth2")
 }
@@ -924,4 +925,3 @@ fn format_oauth_token_error_body(body: &str) -> String {
     }
     crate::truncate_utf8(body.trim(), 300)
 }
-

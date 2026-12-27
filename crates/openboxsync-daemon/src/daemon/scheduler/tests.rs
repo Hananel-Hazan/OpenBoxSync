@@ -1,8 +1,8 @@
 #[cfg(test)]
 mod fast_root_priority_tests {
-    use super::super::*;
-    use super::super::low_freq::*;
     use super::super::super::*;
+    use super::super::low_freq::*;
+    use super::super::*;
     use openboxsync_core::db::{ItemType, NewSyncRoot, SyncState, TrackedItem};
     use tempfile::TempDir;
 
@@ -1261,7 +1261,9 @@ mod coordinator_and_health_regression_tests {
         // Pause so coordinator doesn't immediately execute the queued retry before we inspect.
         ctrl.pause_sync().await;
 
-        let resp = ctrl.handle_retry_failed_items(Some(root_id), Vec::new()).await;
+        let resp = ctrl
+            .handle_retry_failed_items(Some(root_id), Vec::new())
+            .await;
         match resp {
             IpcResponse::Ok(IpcPayload::RetryFailedItemsResult {
                 retried_items,

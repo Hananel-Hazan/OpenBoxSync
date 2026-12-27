@@ -384,4 +384,3 @@ pub(super) fn parse_pattern_rule(
         raw_pattern: raw.to_string(),
     })
 }
-

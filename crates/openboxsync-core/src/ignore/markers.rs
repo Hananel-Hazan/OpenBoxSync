@@ -278,4 +278,3 @@ pub fn detected_env_or_cache_reason(dir_disk_path: &Path) -> Option<&'static str
 pub fn is_detected_env_or_cache_dir(dir_disk_path: &Path) -> bool {
     detected_env_or_cache_reason(dir_disk_path).is_some()
 }
-

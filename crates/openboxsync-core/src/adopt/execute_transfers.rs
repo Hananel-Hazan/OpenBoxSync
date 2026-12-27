@@ -511,8 +511,6 @@ async fn execute_modified_use_local(
     }
 }
 
-
-
 async fn execute_upload_new(
     ctx: &AdoptTransferContext<'_>,
     rel_path: String,
@@ -681,8 +679,6 @@ async fn execute_upload_new(
         Err(err) => Err(AdoptionError::Transfer(err)),
     }
 }
-
-
 
 async fn execute_download_cloud(
     ctx: &AdoptTransferContext<'_>,
@@ -902,6 +898,8 @@ mod defer_io_tests {
         assert!(!should_defer_adopt_transfer_error(&AdoptionError::Io(
             io::Error::new(io::ErrorKind::OutOfMemory, "oom")
         )));
-        assert!(!should_defer_adopt_transfer_error(&AdoptionError::Cancelled));
+        assert!(!should_defer_adopt_transfer_error(
+            &AdoptionError::Cancelled
+        ));
     }
 }

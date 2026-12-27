@@ -940,10 +940,7 @@ where
     } else if active_unsnoozed > 0 {
         format!("ATTENTION ({active_unsnoozed} active issue(s))")
     } else if !report.open_issues.is_empty() {
-        format!(
-            "OPEN ISSUES ({} acknowledged)",
-            report.open_issues.len()
-        )
+        format!("OPEN ISSUES ({} acknowledged)", report.open_issues.len())
     } else {
         "Healthy".to_string()
     };

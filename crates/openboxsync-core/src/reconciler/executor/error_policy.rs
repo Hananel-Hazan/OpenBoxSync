@@ -196,7 +196,9 @@ impl UploadPolicy {
 
 pub(super) enum UploadFailureDecision {
     RetryWithWafWrap,
-    RetryWithSplit { reactive_cap: u64 },
+    RetryWithSplit {
+        reactive_cap: u64,
+    },
     RetryWithReactiveSafeMap,
     Rejected {
         reason: UploadRejectionReason,

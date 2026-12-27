@@ -4,9 +4,7 @@
 use openboxsync_core::db::SyncMode;
 use std::fs;
 
-#[path = "support/synced_computer.rs"]
-mod synced_computer;
-use synced_computer::*;
+use openboxsync_test_support::synced_computer::*;
 
 const MODES: [SyncMode; 2] = [SyncMode::ActiveTwoWay, SyncMode::LowFreqClone];
 

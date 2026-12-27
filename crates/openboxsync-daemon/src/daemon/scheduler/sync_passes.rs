@@ -293,7 +293,10 @@ impl DaemonController {
 
     /// Shows the folders that a round of changes from Box could not update, and compares them in
     /// full next.
-    pub(in crate::daemon) async fn report_failed_event_roots(&self, failed_roots: &[(i64, String)]) {
+    pub(in crate::daemon) async fn report_failed_event_roots(
+        &self,
+        failed_roots: &[(i64, String)],
+    ) {
         if let Some((_, message)) = failed_roots.first() {
             self.record_sync_error(&WorkFailure::from(message.clone()))
                 .await;

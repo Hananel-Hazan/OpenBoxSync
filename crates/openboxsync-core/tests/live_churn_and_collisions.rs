@@ -19,9 +19,9 @@ use tempfile::TempDir;
 use wiremock::matchers::any;
 use wiremock::{Mock, MockServer};
 
-#[path = "support/live_mock_box.rs"]
-mod live_mock_box;
-use live_mock_box::{sha1_hex, LiveMockBoxResponder, LiveMockBoxState, RequestHook};
+use openboxsync_test_support::live_mock_box::{
+    sha1_hex, LiveMockBoxResponder, LiveMockBoxState, RequestHook,
+};
 
 struct StaticAuth;
 
@@ -1096,4 +1096,65 @@ async fn test_stress_live_os_mutator_concurrent_with_backup_and_twoway_sync_unde
             "zero leaked file descriptors under sync_dir"
         );
     }
+}
+
+/// Regression gate: `BackupUploadOnly` small and chunked uploads must use `DurabilityMode::None`
+/// and never journal rows into `unconfirmed_transfers` (eliminating per-file fsync storms).
+#[tokio::test]
+async fn test_backup_upload_only_skips_unconfirmed_transfer_journal() {
+    let tmp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(LiveMockBoxState::new(
+        server.uri(),
+        "0",
+        32 * 1024,
+    )));
+    let (store, root, sync_dir, engine) = setup_engine(
+        &tmp,
+        &server,
+        SyncMode::BackupUploadOnly,
+        64 * 1024,
+        32 * 1024,
+    );
+
+    let observed_unconfirmed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let store_hook = Arc::clone(&store);
+    let observed_hook = Arc::clone(&observed_unconfirmed);
+    let root_id = root.id;
+    let hook: RequestHook = Arc::new(move |method, path, _| {
+        if method == "POST"
+            && (path.ends_with("/files/content") || path.ends_with("/commit"))
+            && !store_hook
+                .list_unconfirmed_transfers(root_id)
+                .unwrap_or_default()
+                .is_empty()
+        {
+            observed_hook.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    Mock::given(any())
+        .respond_with(LiveMockBoxResponder::new(Arc::clone(&state)).with_hook(hook))
+        .mount(&server)
+        .await;
+
+    fs::write(sync_dir.join("small.txt"), b"small-backup-payload").unwrap();
+    fs::write(sync_dir.join("chunked.bin"), vec![0x5Au8; 96 * 1024]).unwrap();
+
+    engine.reconcile_local_full_disk_diff(&root).await.unwrap();
+
+    assert_eq!(
+        observed_unconfirmed.load(Ordering::SeqCst),
+        0,
+        "BackupUploadOnly must not write unconfirmed_transfers during small or chunked uploads"
+    );
+    assert!(
+        store
+            .list_unconfirmed_transfers(root.id)
+            .unwrap()
+            .is_empty(),
+        "unconfirmed_transfers must remain empty after BackupUploadOnly pass"
+    );
+    let remote = state.lock().unwrap().collect_rel_files("0");
+    assert_eq!(remote["small.txt"].1, b"small-backup-payload");
+    assert_eq!(remote["chunked.bin"].1.len(), 96 * 1024);
 }

@@ -534,7 +534,8 @@ mod tests {
         assert!(!proc_stat_indicates_dead(running, None));
 
         let healthy_d = "1234 (openboxsync) D 1 1234 1234 0 -1 4194304 0 0";
-        let healthy_status = "State:\tD (disk sleep)\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n";
+        let healthy_status =
+            "State:\tD (disk sleep)\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n";
         assert!(!proc_stat_indicates_dead(healthy_d, Some(healthy_status)));
 
         // Zombie and dead states are dead.
@@ -552,10 +553,12 @@ mod tests {
         assert!(proc_stat_indicates_dead(exiting_d, Some(healthy_status)));
 
         // 'D'-state process with pending `SIGKILL` (bit 8 = 0x100) in `SigPnd` or `ShdPnd` is dead.
-        let sigkill_status = "State:\tD (disk sleep)\nSigPnd:\t0000000000000100\nShdPnd:\t0000000000000000\n";
+        let sigkill_status =
+            "State:\tD (disk sleep)\nSigPnd:\t0000000000000100\nShdPnd:\t0000000000000000\n";
         assert!(proc_stat_indicates_dead(healthy_d, Some(sigkill_status)));
 
-        let shdkill_status = "State:\tD (disk sleep)\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000100\n";
+        let shdkill_status =
+            "State:\tD (disk sleep)\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000100\n";
         assert!(proc_stat_indicates_dead(healthy_d, Some(shdkill_status)));
 
         // Process name containing parentheses parses via `rsplit_once(") ")`.

@@ -1,11 +1,7 @@
 #![cfg(target_os = "linux")]
 
-#[path = "../../openboxsync-core/tests/support/live_mock_box.rs"]
-mod live_mock_box;
-
 use async_trait::async_trait;
 use chrono::{NaiveDate, Utc};
-use live_mock_box::{LiveMockBoxResponder, LiveMockBoxState};
 use openboxsync_core::auth::{AuthError, AuthProvider};
 use openboxsync_core::box_api::{BoxApiClient, BoxApiConfig};
 use openboxsync_core::db::{HydrationSettings, StateStore, SyncMode};
@@ -27,6 +23,7 @@ use openboxsync_daemon::fuse_mount::{
     OnlineOnlyMountConfig, OnlineOnlyMountHandle, VIRTUAL_NOINDEX_FILENAME, XDG_ROBOTS_INDEX_XATTR,
 };
 use openboxsync_daemon::notifications::{NotificationUrgency, Notifier};
+use openboxsync_test_support::live_mock_box::{LiveMockBoxResponder, LiveMockBoxState};
 use serde_json::json;
 use sha1::{Digest, Sha1};
 use std::ffi::CString;

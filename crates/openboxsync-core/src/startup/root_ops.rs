@@ -404,7 +404,6 @@ pub fn validate_cache_path_not_in_sync_roots(
     Ok(())
 }
 
-
 /// Refreshes `(local_dev, local_ino)` (or clears them to `(None, None)` on non-POSIX-inode mounts
 /// such as `exFAT`/`NTFS`/`FUSE`/`CIFS`) for all tracked items currently present on disk in `root_id`.
 /// When `refresh_matching_size_mtime` is `true` (e.g., after a cross-device copy whose destination
@@ -1248,4 +1247,3 @@ pub fn initialize_sync_root(
 
     Ok(root)
 }
-
