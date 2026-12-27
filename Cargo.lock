@@ -2697,6 +2697,7 @@ dependencies = [
  "chrono",
  "hex",
  "openboxsync-core",
+ "ring",
  "serde_json",
  "sha1",
  "tempfile",

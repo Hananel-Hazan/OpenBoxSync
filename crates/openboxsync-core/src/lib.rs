@@ -13,6 +13,7 @@ pub mod hydration;
 pub mod ignore;
 pub mod ipc;
 pub mod logging;
+pub mod offline_ops;
 pub mod pacing;
 pub mod paths;
 pub mod platform;

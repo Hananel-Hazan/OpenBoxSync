@@ -352,7 +352,7 @@ where
 {
     let sock = paths.socket_path();
     if args.metrics {
-        return crate::cli_metrics::print_prometheus_metrics_to_stdout(
+        return super::metrics::print_prometheus_metrics_to_stdout(
             paths,
             system_mode,
             allow_default_system_fallback,

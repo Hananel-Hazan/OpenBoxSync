@@ -750,8 +750,7 @@ pub async fn run_setup_command(ctx: SetupRuntimeContext<'_>, args: SetupCommandA
 
     let real_home = RealUserHome::resolve()?;
     if (ctx.headless_mode || ctx.system_mode) && !is_alert_email_verified_in_paths(ctx.paths) {
-        let suggested =
-            crate::cli_alerts::probe_suggested_box_email(ctx.paths, ctx.api_base_url).await;
+        let suggested = super::alerts::probe_suggested_box_email(ctx.paths, ctx.api_base_url).await;
         let suggest_note = suggested
             .as_deref()
             .map(|e| format!(" Suggested recipient from your Box account: {e}."))

@@ -227,10 +227,10 @@ pub enum RootsSubcommand {
     SetDeletePolicy(RootsSetDeletePolicyArgs),
     /// Set oversized-file handling policy for a `backup-upload-only` root (`skip` default, `split` adaptive, or `split:<SIZE>` / `--part-size <SIZE>`)
     #[command(visible_alias = "oversized-policy")]
-    SetOversizedPolicy(crate::cli_split::SetOversizedPolicyArgs),
+    SetOversizedPolicy(super::split::SetOversizedPolicyArgs),
     /// Set Box-incompatible filename handling policy for a `backup-upload-only` root (`skip` default, or `safe-map`)
     #[command(visible_alias = "name-policy")]
-    SetNamePolicy(crate::cli_split::SetNamePolicyArgs),
+    SetNamePolicy(super::split::SetNamePolicyArgs),
 }
 
 #[derive(Args, Debug)]
@@ -393,7 +393,7 @@ pub async fn run_roots_command(
             run_roots_set_delete_policy(paths, &sock, system_mode, dp_args).await
         }
         RootsSubcommand::SetOversizedPolicy(op_args) => {
-            Box::pin(crate::cli_split::run_set_oversized_policy(
+            Box::pin(super::split::run_set_oversized_policy(
                 paths,
                 system_mode,
                 op_args,
@@ -401,7 +401,7 @@ pub async fn run_roots_command(
             .await
         }
         RootsSubcommand::SetNamePolicy(np_args) => {
-            Box::pin(crate::cli_split::run_set_name_policy(
+            Box::pin(super::split::run_set_name_policy(
                 paths,
                 system_mode,
                 np_args,

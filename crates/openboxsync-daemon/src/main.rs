@@ -1,49 +1,31 @@
 mod cli;
-mod cli_alerts;
-mod cli_disks;
-mod cli_ignore_audit;
-mod cli_metrics;
-mod cli_ops;
-mod cli_recipe;
-mod cli_report;
-mod cli_share;
-mod cli_split;
 #[cfg(target_os = "linux")]
 mod runtime_exe;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use cli::{
-    decode_and_resolve_cli_path, print_status, run_adopt_command, run_analyze_root_command,
-    run_auth_test_command, run_badges_command, run_bandwidth_command, run_cache_command,
-    run_circuit_breaker_command, run_cloud_here_command, run_conflicts_command,
-    run_deselect_subtree_command, run_health_check, run_ignore_command,
+    decode_and_resolve_cli_path, print_status, run_activity_command, run_adopt_command,
+    run_alerts_command, run_analyze_root_command, run_auth_test_command, run_badges_command,
+    run_bandwidth_command, run_cache_command, run_circuit_breaker_command, run_cloud_here_command,
+    run_config_command, run_conflicts_command, run_deselect_subtree_command,
+    run_diagnostics_command, run_disks_command, run_health_check, run_ignore_command,
     run_include_subtree_command, run_ipc_command, run_ls_command, run_make_online_only_command,
-    run_pin_command, run_query_badges_command, run_recovery_command, run_refresh_command,
-    run_rename_root_command, run_restore_command, run_restore_local_command, run_roots_command,
-    run_service_command, run_setup_command, run_status_command, run_sync_command,
-    run_unsync_command, run_update_command, AdoptArgs, AnalyzeRootArgs, AuthTestCommandArgs,
-    BadgesCommandArgs, BandwidthCommandArgs, CacheCommandArgs, CircuitBreakerArgs, CloudHereArgs,
-    ConflictsCommandArgs, DeselectSubtreeArgs, IgnoreCommandArgs, IncludeSubtreeArgs,
-    LsCommandArgs, OutputArgs, PinPathsArgs, QueryBadgesArgs, RecoveryCommandArgs,
-    RefreshPathsArgs, RenameRootArgs, RestoreCommandArgs, RootsCommandArgs, ServiceCommandArgs,
-    ServiceRuntimeContext, SetupCommandArgs, SetupRuntimeContext, StatusCommandArgs,
-    SubtreePathArgs, TargetRootArgs, UnsyncPathsArgs, UpdateCommandArgs,
+    run_metrics_command, run_open_web_command, run_pin_command, run_query_badges_command,
+    run_recipe_command, run_recovery_command, run_refresh_command, run_rename_root_command,
+    run_report_command, run_restore_command, run_restore_local_command, run_restore_split,
+    run_roots_command, run_service_command, run_setup_command, run_share_command,
+    run_share_link_command, run_status_command, run_sync_command, run_unsync_command,
+    run_update_command, ActivityCommandArgs, AdoptArgs, AlertsCommandArgs, AnalyzeRootArgs,
+    AuthTestCommandArgs, BadgesCommandArgs, BandwidthCommandArgs, CacheCommandArgs,
+    CircuitBreakerArgs, CloudHereArgs, ConfigCommandArgs, ConflictsCommandArgs,
+    DeselectSubtreeArgs, DiagnosticsCommandArgs, DisksCommandArgs, IgnoreCommandArgs,
+    IncludeSubtreeArgs, LsCommandArgs, MetricsCommandArgs, OpenWebArgs, OutputArgs, PinPathsArgs,
+    QueryBadgesArgs, RecipeCommandArgs, RecoveryCommandArgs, RefreshPathsArgs, RenameRootArgs,
+    ReportCommandArgs, RestoreCommandArgs, RestoreSplitArgs, RootsCommandArgs, ServiceCommandArgs,
+    ServiceRuntimeContext, SetupCommandArgs, SetupRuntimeContext, ShareCommandArgs, ShareLinkArgs,
+    StatusCommandArgs, SubtreePathArgs, TargetRootArgs, UnsyncPathsArgs, UpdateCommandArgs,
 };
-use cli_alerts::{run_alerts_command, AlertsCommandArgs};
-use cli_disks::{run_disks_command, DisksCommandArgs};
-use cli_metrics::{run_metrics_command, MetricsCommandArgs};
-use cli_ops::{
-    run_activity_command, run_config_command, run_diagnostics_command, ActivityCommandArgs,
-    ConfigCommandArgs, DiagnosticsCommandArgs,
-};
-use cli_recipe::{run_recipe_command, RecipeCommandArgs};
-use cli_report::{run_report_command, ReportCommandArgs};
-use cli_share::{
-    run_open_web_command, run_share_command, run_share_link_command, OpenWebArgs, ShareCommandArgs,
-    ShareLinkArgs,
-};
-use cli_split::{run_restore_split, RestoreSplitArgs};
 use mimalloc::MiMalloc;
 use openboxsync_core::box_api::{DEFAULT_BOX_API_BASE_URL, DEFAULT_BOX_UPLOAD_BASE_URL};
 use openboxsync_core::ipc::{is_socket_alive, IpcRequest};

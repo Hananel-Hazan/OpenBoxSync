@@ -1,11 +1,20 @@
 //! Modular CLI command definitions and runners for `openboxsync`.
 
+pub mod alerts;
 pub mod auth_setup;
 pub mod config;
+pub mod disks;
 pub mod ignore;
+pub mod ignore_audit;
+pub mod metrics;
 pub mod mount_adopt;
+pub mod ops;
+pub mod recipe;
+pub mod report;
 pub mod roots;
 pub mod service;
+pub mod share;
+pub mod split;
 pub mod status;
 pub mod sync_ops;
 
@@ -30,6 +39,7 @@ use openboxsync_daemon::daemon::resolve_auth_provider;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use self::alerts::{run_alerts_command, AlertsCommandArgs};
 pub use self::auth_setup::{
     run_auth_test_command, run_setup_command, AuthTestCommandArgs, SetupCommandArgs,
     SetupRuntimeContext,
@@ -37,14 +47,22 @@ pub use self::auth_setup::{
 pub use self::config::{
     run_bandwidth_command, run_update_command, BandwidthCommandArgs, UpdateCommandArgs,
 };
+pub use self::disks::{run_disks_command, DisksCommandArgs};
 pub use self::ignore::{
     run_analyze_root_command, run_ignore_command, AnalyzeRootArgs, IgnoreCommandArgs,
 };
+pub use self::metrics::{run_metrics_command, MetricsCommandArgs};
 pub use self::mount_adopt::{
     run_adopt_command, run_badges_command, run_cache_command, run_make_online_only_command,
     run_query_badges_command, run_restore_local_command, AdoptArgs, BadgesCommandArgs,
     CacheCommandArgs, QueryBadgesArgs, SubtreePathArgs,
 };
+pub use self::ops::{
+    run_activity_command, run_config_command, run_diagnostics_command, ActivityCommandArgs,
+    ConfigCommandArgs, DiagnosticsCommandArgs,
+};
+pub use self::recipe::{run_recipe_command, RecipeCommandArgs};
+pub use self::report::{run_report_command, ReportCommandArgs};
 pub use self::roots::{
     run_deselect_subtree_command, run_include_subtree_command, run_ls_command,
     run_rename_root_command, run_roots_command, DeselectSubtreeArgs, IncludeSubtreeArgs,
@@ -55,6 +73,11 @@ pub use self::service::{
     run_service_command, CircuitBreakerArgs, ConflictsCommandArgs, RecoveryCommandArgs,
     RestoreCommandArgs, ServiceCommandArgs, ServiceRuntimeContext,
 };
+pub use self::share::{
+    run_open_web_command, run_share_command, run_share_link_command, OpenWebArgs, ShareCommandArgs,
+    ShareLinkArgs,
+};
+pub use self::split::{run_restore_split, RestoreSplitArgs};
 pub use self::status::{print_status, run_health_check, run_status_command, StatusCommandArgs};
 pub use self::sync_ops::{
     run_cloud_here_command, run_pin_command, run_refresh_command, run_sync_command,

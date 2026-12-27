@@ -8,6 +8,7 @@ pub mod folders;
 pub mod overview;
 pub mod recovery;
 pub mod settings;
+pub mod settings_ignore;
 pub mod settings_ops;
 pub mod settings_pacing;
 pub mod setup;

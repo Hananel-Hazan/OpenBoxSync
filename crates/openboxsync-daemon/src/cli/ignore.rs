@@ -1,7 +1,7 @@
 //! Ignore rules, presets, profiles, live path testing (`ignore`), and heavy/noisy folder advisor (`analyze-root`).
 
+use super::ignore_audit::{run_ignore_audit_command_async, IgnoreAuditArgs};
 use super::LONG_IPC_TIMEOUT;
-use crate::cli_ignore_audit::{run_ignore_audit_command_async, IgnoreAuditArgs};
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use openboxsync_core::db::StateStore;
