@@ -390,11 +390,17 @@ impl DaemonController {
     pub(in crate::daemon) async fn run_disk_health_check_pass(
         &self,
     ) -> openboxsync_core::disk_health::DiskHealthSnapshotDto {
-        let cache_dir = self
-            .store
-            .load_hydration_settings(&self.paths)
-            .map(|s| s.cache_dir)
-            .unwrap_or_else(|_| self.paths.default_hydration_cache_dir());
+        let store_for_cfg = Arc::clone(&self.store);
+        let paths_for_cfg = self.paths.clone();
+        let cache_dir = tokio::task::spawn_blocking(move || {
+            store_for_cfg
+                .load_hydration_settings(&paths_for_cfg)
+                .map(|s| s.cache_dir)
+                .unwrap_or_else(|_| paths_for_cfg.default_hydration_cache_dir())
+        })
+        .await
+        .unwrap_or_else(|_| self.paths.default_hydration_cache_dir());
+
         let mut mon = self.disk_health_state.lock().await;
         let (inputs, present_mounts, configured_roles) =
             crate::disk_health::probe_monitored_local_disks(
@@ -404,15 +410,34 @@ impl DaemonController {
                 &mut mon,
             )
             .await;
-        let (snapshot, desktop_alerts, alerts_changed) =
-            crate::disk_health::reconcile_disk_health_pass(
-                &self.store,
-                &inputs,
-                &present_mounts,
-                &configured_roles,
-                Utc::now(),
-                &mut mon,
-            );
+
+        // Offload synchronous SQLite reconciliation onto the blocking pool so write-lock
+        // contention during heavy backup scans never stalls Tokio async worker threads.
+        // Clone the tiny monitor state so cancellation mid-await never loses prior anchors.
+        let store_for_rec = Arc::clone(&self.store);
+        let mut mon_copy = mon.clone();
+        let (mon_back, snapshot, desktop_alerts, alerts_changed) =
+            tokio::task::spawn_blocking(move || {
+                let (snap, alerts, changed) = crate::disk_health::reconcile_disk_health_pass(
+                    &store_for_rec,
+                    &inputs,
+                    &present_mounts,
+                    &configured_roles,
+                    Utc::now(),
+                    &mut mon_copy,
+                );
+                (mon_copy, snap, alerts, changed)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    mon.clone(),
+                    openboxsync_core::disk_health::DiskHealthSnapshotDto::default(),
+                    Vec::new(),
+                    false,
+                )
+            });
+        *mon = mon_back;
         drop(mon);
 
         for alert in desktop_alerts {

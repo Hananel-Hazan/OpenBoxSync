@@ -1006,7 +1006,10 @@ impl SystemBackupPublicStatus {
                 .map(|a| a.open_incidents_count)
                 .unwrap_or(0),
             unsnoozed_alert_incidents: None,
-            disk_health: status.disk_health.clone(),
+            disk_health: status
+                .disk_health
+                .as_ref()
+                .map(|dh| dh.sanitized_for_public_status()),
             max_upload_size_bytes: status.max_upload_size_bytes,
             last_sync_at: status.last_sync_at.clone(),
             updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),

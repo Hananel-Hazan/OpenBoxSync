@@ -5,27 +5,34 @@
 
 use chrono::{Duration, FixedOffset, TimeZone, Utc};
 use openboxsync_core::alerts::{
-    build_backup_status_report, render_report_html, render_report_plain_text, AlertIncidentKind,
-    AlertIncidentSeverity, AlertIncidentStatus, WeeklyReportSchedule,
+    build_backup_status_report, compose_alert_email_message_with_mode,
+    compose_backup_status_report_email, render_report_html, render_report_plain_text,
+    AlertEmailConfig, AlertIncidentKind, AlertIncidentSeverity, AlertIncidentStatus,
+    WeeklyReportSchedule,
 };
-use openboxsync_core::db::StateStore;
+use openboxsync_core::db::retry_issues::SkipProblem;
+use openboxsync_core::db::{NewSyncRoot, StateStore, SyncMode};
 use openboxsync_core::diagnostics::{export_diagnostic_bundle_zip, DiagnosticBundleOptions};
 use openboxsync_core::disk_health::{
     hash_disk_id, AtaSmartAttribute, AtaSmartSnapshot, DiskBusKind, DiskHealthState,
-    DiskProbeInput, DiskSmartProbe, DISK_HEALTH_DAILY_RETENTION_DAYS,
+    DiskIoStatCounter, DiskProbeInput, DiskSmartProbe, DISK_HEALTH_DAILY_RETENTION_DAYS,
 };
 use openboxsync_core::ipc::{DaemonPhase, IpcClient, IpcPayload, IpcRequest, IpcResponse};
 use openboxsync_core::paths::{AppPaths, RealUserHome};
 use openboxsync_core::service::SystemBackupPublicStatus;
 use openboxsync_core::startup::{MountTable, StartupEnvironment};
 use openboxsync_daemon::daemon::{start_daemon, DaemonConfig};
+use openboxsync_daemon::disk_health::udisks2::pick_udisks2_block_dev_name;
 use openboxsync_daemon::disk_health::{
-    probe_monitored_local_disks, reconcile_disk_health_pass, DiskHealthMonitorState,
+    attribute_disk_faults_to_locations, is_location_unmounted_for_mount_point,
+    match_prior_disk_for_unavailable_probe, probe_monitored_local_disks,
+    reconcile_disk_health_pass, DiskHealthMonitorState, MonitoredLocation,
 };
 use openboxsync_daemon::tray::{TraySnapshot, TrayVisualState};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
-use std::time::SystemTime;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
 use tempfile::TempDir;
 
 fn ata_attr(
@@ -276,9 +283,25 @@ fn test_disk_health_acknowledge_wakes_only_on_worse_and_unavailable_never_closes
         .unwrap()
         .read_to_end(&mut zip_bytes)
         .unwrap();
-    let as_lossy = String::from_utf8_lossy(&zip_bytes);
-    assert!(!as_lossy.contains(secret_serial));
-    assert!(!as_lossy.contains("NEW-DISK-001"));
+    let entries =
+        openboxsync_core::archive::read_zip_entries(&zip_bytes, 16 * 1024 * 1024).unwrap();
+    let disk_health_json = entries
+        .iter()
+        .find(|(name, _)| name == "disk_health.json")
+        .map(|(_, data)| String::from_utf8_lossy(data).into_owned())
+        .expect("disk_health.json must be present in diagnostic bundle");
+    assert!(disk_health_json.contains("WDC WD4003FFBX"));
+    for (name, data) in &entries {
+        let text = String::from_utf8_lossy(data);
+        assert!(
+            !text.contains(secret_serial),
+            "{name} leaked raw serial {secret_serial}"
+        );
+        assert!(
+            !text.contains("NEW-DISK-001"),
+            "{name} leaked raw serial NEW-DISK-001"
+        );
+    }
 }
 
 #[test]
@@ -462,4 +485,304 @@ async fn test_live_local_disk_probe_reads_without_root_or_serials() {
         &mut mon,
     );
     assert_eq!(snap.disks.len(), inputs.len());
+}
+
+#[test]
+fn test_udisks2_device_precedence_submount_faults_unmounted_guard_and_io_anchor() {
+    // 1. UDisks2 `Device` ("/dev/sda") must win over symlink `PreferredDevice` ("/dev/disk/by-id/...").
+    assert_eq!(
+        pick_udisks2_block_dev_name(
+            Some("/dev/sda"),
+            Some("/dev/disk/by-id/ata-TOSHIBA_HDWD130_XYZ"),
+        ),
+        Some("sda".to_string())
+    );
+    assert_eq!(
+        pick_udisks2_block_dev_name(None, Some("/dev/nvme0n1")),
+        Some("nvme0n1".to_string())
+    );
+
+    // 2. Submount vs parent-root read-fault attribution must NEVER cross-blame sibling disks.
+    let locs = vec![
+        MonitoredLocation {
+            path: PathBuf::from("/mnt/main"),
+            role: "Synced: Main".to_string(),
+            sync_root_id: Some(1),
+            submount_rel_prefix: None,
+            parent_root_path: None,
+            expected_mount_point: Some(PathBuf::from("/mnt/main")),
+            allow_ancestor_fallback: false,
+        },
+        MonitoredLocation {
+            path: PathBuf::from("/mnt/main/subdisk"),
+            role: "Synced: Main (subdisk)".to_string(),
+            sync_root_id: Some(1),
+            submount_rel_prefix: Some("subdisk".to_string()),
+            parent_root_path: Some(PathBuf::from("/mnt/main")),
+            expected_mount_point: None,
+            allow_ancestor_fallback: false,
+        },
+    ];
+    let mut faults = HashMap::new();
+    faults.insert(
+        1i64,
+        vec![
+            "top_bad.bin".to_string(),
+            "subdisk/inner_bad1.bin".to_string(),
+            "subdisk/inner_bad2.bin".to_string(),
+            "subdisk/inner_bad3.bin".to_string(),
+            "subdisk_other/not_submount.bin".to_string(),
+        ],
+    );
+    let counts = attribute_disk_faults_to_locations(&locs, &faults);
+    assert_eq!(
+        counts,
+        vec![2, 3],
+        "parent disk gets 2 faults (top_bad + subdisk_other), submount disk gets 3"
+    );
+
+    // 3. Unmounted external root (`/mnt/data0` falling onto `/`) and unmounted submount
+    //    falling onto its parent mount must both be detected and skipped.
+    assert!(is_location_unmounted_for_mount_point(
+        &locs[0],
+        Path::new("/"),
+        None,
+    ));
+    assert!(!is_location_unmounted_for_mount_point(
+        &locs[0],
+        Path::new("/mnt/main"),
+        None,
+    ));
+    assert!(is_location_unmounted_for_mount_point(
+        &locs[1],
+        Path::new("/mnt/main"),
+        Some(Path::new("/mnt/main")),
+    ));
+    assert!(!is_location_unmounted_for_mount_point(
+        &locs[1],
+        Path::new("/mnt/main/subdisk"),
+        Some(Path::new("/mnt/main")),
+    ));
+
+    // 4. Manual refresh (< 60s) and quiet 15m interval (< 200 reads) must preserve I/O anchor.
+    let mut mon = DiskHealthMonitorState::default();
+    let t0 = Instant::now();
+    let c0 = DiskIoStatCounter {
+        reads_completed: 1_000,
+        read_time_ms: 10_000,
+        writes_completed: 100,
+        write_time_ms: 1_000,
+        io_time_ms: 5_000,
+    };
+    assert!(mon.record_io_sample("disk-a", c0, t0).is_none());
+
+    // Manual refresh 30s later: returns None and MUST keep t0 anchor intact.
+    let c_30s = DiskIoStatCounter {
+        reads_completed: 1_050,
+        read_time_ms: 10_500,
+        ..c0
+    };
+    assert!(mon
+        .record_io_sample("disk-a", c_30s, t0 + std::time::Duration::from_secs(30))
+        .is_none());
+
+    // Quiet 15m poll (only 120 reads since t0): returns None and keeps t0 anchor for 30m.
+    let c_15m = DiskIoStatCounter {
+        reads_completed: 1_120,
+        read_time_ms: 11_200,
+        ..c0
+    };
+    assert!(mon
+        .record_io_sample("disk-a", c_15m, t0 + std::time::Duration::from_secs(900))
+        .is_none());
+
+    // Next 15m poll (250 reads since t0): emits a valid delta instead of being starved!
+    let c_30m = DiskIoStatCounter {
+        reads_completed: 1_250,
+        read_time_ms: 12_500,
+        ..c0
+    };
+    let delta = mon
+        .record_io_sample("disk-a", c_30m, t0 + std::time::Duration::from_secs(1800))
+        .expect("preserved anchor must yield valid latency delta");
+    assert_eq!(delta.reads, 250);
+    assert_eq!(delta.read_time_ms, 2_500);
+}
+
+#[test]
+fn test_udisks2_outage_reuses_prior_id_and_privacy_and_timed_snooze_stay_consistent() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("state"));
+    paths.ensure_dirs().unwrap();
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+
+    // Seed a sync root with a sensitive name and submount path to verify privacy scrubbing.
+    let root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "box-123".to_string(),
+            name: "SecretClientFolder".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            local_path: "/mnt/data0".to_string(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-secret".to_string(),
+            expected_mount_point: Some("/mnt/data0".to_string()),
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 26, 10, 0, 0).unwrap();
+    store
+        .note_skipped_path_deferred(root.id, "sub/a.bin", SkipProblem::DiskFault, "eio", now)
+        .unwrap();
+    let fault_map = store.list_disk_fault_paths_by_root().unwrap();
+    assert_eq!(
+        fault_map.get(&root.id),
+        Some(&vec!["sub/a.bin".to_string()])
+    );
+
+    let present: HashSet<String> = ["/mnt/data0".to_string()].into_iter().collect();
+    let roles: HashSet<String> =
+        ["Synced: SecretClientFolder (private/nested/subdisk)".to_string()]
+            .into_iter()
+            .collect();
+    let mut mon = DiskHealthMonitorState::default();
+
+    let mut input = failing_toshiba_input("RAW-SER-123", 450, 240, 316.0, 55_804);
+    input.roles = vec!["Synced: SecretClientFolder (private/nested/subdisk)".to_string()];
+    let disk_id = input.disk_id.clone();
+    let inc_key = AlertIncidentKind::DiskHealth.disk_key(&disk_id);
+
+    let (snap1, _, changed1) =
+        reconcile_disk_health_pass(&store, &[input.clone()], &present, &roles, now, &mut mon);
+    assert!(changed1);
+    assert_eq!(snap1.failing_count, 1);
+
+    // 1. Simulate UDisks2 outage: matching prior record by mount point reuses exact `disk_id`.
+    let prior = store.list_disk_health_records(true).unwrap();
+    let mps: BTreeSet<String> = ["/mnt/data0".to_string()].into_iter().collect();
+    let matched = match_prior_disk_for_unavailable_probe(&mps, &prior).unwrap();
+    assert_eq!(matched.0, disk_id);
+
+    // 2. Timed snooze (`--for 7d`): report must show `[snoozed]` and NOT `[OpenBoxSync][Attention]`,
+    //    and subsequent unchanged disk probes must return `alerts_changed == false`.
+    store
+        .snooze_alert_incident(&inc_key, 7 * 86_400, now + Duration::minutes(1))
+        .unwrap();
+    let (_, popups_snoozed, changed_snoozed) = reconcile_disk_health_pass(
+        &store,
+        &[input],
+        &present,
+        &roles,
+        now + Duration::minutes(15),
+        &mut mon,
+    );
+    assert!(popups_snoozed.is_empty());
+    assert!(
+        !changed_snoozed,
+        "unchanged snoozed disk must not wake alert dispatcher every 15 minutes"
+    );
+
+    let est = FixedOffset::west_opt(5 * 3600).unwrap();
+    let report = build_backup_status_report(
+        &store,
+        "StudentsServer",
+        &WeeklyReportSchedule::default(),
+        true,
+        true,
+        &(now + Duration::minutes(15)).with_timezone(&est),
+    )
+    .unwrap();
+    assert!(report.disks[0].snoozed);
+    let plain = render_report_plain_text(&report, &est);
+    let html = render_report_html(&report, &est);
+    assert!(plain.contains("[snoozed]"));
+    assert!(html.contains("(snoozed)"));
+    let cfg = AlertEmailConfig {
+        enabled: true,
+        recipients: vec!["admin@example.com".to_string()],
+        from_address: "alerts@example.com".to_string(),
+        from_name: None,
+        transport: openboxsync_core::alerts::AlertTransportConfig::Sendmail(
+            openboxsync_core::alerts::SendmailConfig::default(),
+        ),
+        reminder_interval_secs: 86_400,
+        preferred_digest_hour_local: None,
+        send_resolved_emails: true,
+        weekly_report: WeeklyReportSchedule::default(),
+        verified: true,
+        verified_at: None,
+        verified_transport_fingerprint: None,
+        recipient_verifications: std::collections::BTreeMap::new(),
+        pending_challenges: std::collections::BTreeMap::new(),
+    };
+    let report_email = compose_backup_status_report_email(&cfg, &report, &est);
+    assert!(
+        !report_email.subject.contains("[Attention]"),
+        "snoozed disk must not trigger Attention subject, got: {}",
+        report_email.subject
+    );
+
+    // 3. Alert digest email includes `openboxsync disks` guidance.
+    let open_incs = store.list_open_alert_incidents().unwrap();
+    let alert_email = compose_alert_email_message_with_mode(
+        &cfg,
+        "StudentsServer",
+        &open_incs,
+        false,
+        None,
+        true,
+        now,
+    );
+    assert!(
+        alert_email
+            .body_text
+            .contains("sudo openboxsync --system disks"),
+        "disk alert email should include disk CLI guidance: {}",
+        alert_email.body_text
+    );
+
+    // 4. Diagnostic bundle MUST anonymize root name & submount path in `disk_health.json`!
+    let zip_path = tmp.path().join("diag-privacy.zip");
+    export_diagnostic_bundle_zip(
+        &paths,
+        &store,
+        None,
+        &zip_path,
+        &DiagnosticBundleOptions { include_perf: true },
+    )
+    .unwrap();
+    let mut zip_bytes = Vec::new();
+    std::fs::File::open(&zip_path)
+        .unwrap()
+        .read_to_end(&mut zip_bytes)
+        .unwrap();
+    let entries =
+        openboxsync_core::archive::read_zip_entries(&zip_bytes, 16 * 1024 * 1024).unwrap();
+    let disk_health_json = entries
+        .iter()
+        .find(|(name, _)| name == "disk_health.json")
+        .map(|(_, data)| String::from_utf8_lossy(data).into_owned())
+        .expect("disk_health.json must be present in diagnostic bundle");
+    for (name, data) in &entries {
+        let text = String::from_utf8_lossy(data);
+        assert!(
+            !text.contains("SecretClientFolder"),
+            "{name} leaked sync root name: {text}"
+        );
+        assert!(
+            !text.contains("private/nested/subdisk"),
+            "{name} leaked submount relative path: {text}"
+        );
+    }
+    assert!(
+        disk_health_json.contains("Synced: Root #1 (submount)"),
+        "expected anonymized submount role in disk_health.json, got:\n{disk_health_json}"
+    );
+
+    // 5. Public status summary strips submount relative path (`private/nested/subdisk`).
+    let summary = store.build_disk_health_summary(now).unwrap().unwrap();
+    let pub_summary = summary.sanitized_for_public_status();
+    let pub_json = serde_json::to_string(&pub_summary).unwrap();
+    assert!(!pub_json.contains("private/nested/subdisk"));
+    assert!(pub_json.contains("Synced: SecretClientFolder (submount)"));
 }

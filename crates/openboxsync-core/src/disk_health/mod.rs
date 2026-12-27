@@ -32,6 +32,14 @@ pub const DISK_SLOWNESS_MIN_BASELINE_DAYS: usize = 7;
 /// slowness ("over days", never a single busy afternoon).
 pub const DISK_SLOWNESS_RECENT_DAYS: usize = 3;
 
+/// Maximum age (days) of the latest active day in a load bucket before old slowness samples are
+/// considered stale and cleared.
+pub const DISK_SLOWNESS_MAX_STALE_DAYS: i64 = 7;
+
+/// Maximum calendar span (days before `today`) within which all `DISK_SLOWNESS_RECENT_DAYS` slow
+/// active days must occur so isolated busy days spread across months never trigger slowness.
+pub const DISK_SLOWNESS_RECENT_SPAN_DAYS: i64 = 14;
+
 /// Minimum reads in a single daily bucket before that day contributes to slowness analysis.
 pub const DISK_SLOWNESS_MIN_READS_PER_DAY: u64 = 500;
 
@@ -290,6 +298,8 @@ pub struct DiskAlertWatermark {
     pub severity: Option<DiskHealthState>,
     pub smart_failing: bool,
     pub bad_sectors_max: u64,
+    #[serde(default)]
+    pub reported_uncorrectable_max: u64,
     pub media_errors_max: u64,
     pub fs_errors_max: u64,
     pub udma_crc_grew_max: u64,
@@ -298,6 +308,8 @@ pub struct DiskAlertWatermark {
     pub wear_band: u8,
     pub read_fault_files_max: u64,
     pub slowness_active: bool,
+    #[serde(default)]
+    pub critical_warnings_seen: Vec<String>,
     pub reason_codes: Vec<String>,
 }
 
@@ -454,6 +466,66 @@ pub struct DiskHealthSummaryDto {
     pub disks: Vec<DiskHealthEntryDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checked_at: Option<String>,
+}
+
+impl DiskHealthSummaryDto {
+    /// Converts a full [`DiskHealthSnapshotDto`] into a compact [`DiskHealthSummaryDto`],
+    /// returning `None` when no local disks are monitored.
+    pub fn from_snapshot(snap: &DiskHealthSnapshotDto) -> Option<Self> {
+        if snap.disks.is_empty() {
+            return None;
+        }
+        let worst_state = if snap.failing_count > 0 {
+            Some(DiskHealthState::Failing)
+        } else if snap.watch_count > 0 {
+            Some(DiskHealthState::Watch)
+        } else if snap.unavailable_count > 0 {
+            Some(DiskHealthState::Unavailable)
+        } else {
+            Some(DiskHealthState::Healthy)
+        };
+        Some(Self {
+            monitored_count: snap.disks.len(),
+            healthy_count: snap.healthy_count,
+            watch_count: snap.watch_count,
+            failing_count: snap.failing_count,
+            unavailable_count: snap.unavailable_count,
+            unacknowledged_trouble_count: snap.unacknowledged_trouble_count,
+            worst_state,
+            disks: snap.disks.clone(),
+            last_checked_at: snap.last_checked_at.clone(),
+        })
+    }
+
+    /// Returns a path-free copy suitable for world-readable `public-status.json` (`0644`),
+    /// stripping nested submount relative directory paths from disk `roles`.
+    pub fn sanitized_for_public_status(&self) -> Self {
+        let mut out = self.clone();
+        for disk in &mut out.disks {
+            let mut deduped = Vec::with_capacity(disk.roles.len());
+            for role in &disk.roles {
+                let clean = sanitize_role_for_public_status(role);
+                if !deduped.contains(&clean) {
+                    deduped.push(clean);
+                }
+            }
+            disk.roles = deduped;
+        }
+        out
+    }
+}
+
+/// Strips nested submount relative paths from a disk role string (`"Synced: Backup (a/b)"` ->
+/// `"Synced: Backup (submount)"`) so `public-status.json` remains strictly path-free.
+pub fn sanitize_role_for_public_status(role: &str) -> String {
+    if let Some(rest) = role.strip_prefix("Synced: ") {
+        if let Some((root_part, sub_part)) = rest.rsplit_once(" (") {
+            if sub_part.ends_with(')') && !root_part.is_empty() {
+                return format!("Synced: {root_part} (submount)");
+            }
+        }
+    }
+    role.to_string()
 }
 
 /// Computes a privacy-safe, non-reversible 64-bit hex disk identifier (`disk-<16hex>`) from raw

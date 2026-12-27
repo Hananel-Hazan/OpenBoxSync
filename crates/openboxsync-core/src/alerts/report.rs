@@ -127,6 +127,8 @@ pub struct DiskStatusReportRow {
     pub state_label: String,
     #[serde(default)]
     pub acknowledged: bool,
+    #[serde(default)]
+    pub snoozed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bad_sectors: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -719,6 +721,7 @@ pub fn build_backup_status_report<Tz: TimeZone>(
                 state: d.state,
                 state_label: d.state_label,
                 acknowledged: d.acknowledged,
+                snoozed: d.snoozed,
                 bad_sectors: d.bad_sectors,
                 bad_sectors_delta: d.bad_sectors_delta,
                 temperature_c: d.temperature_c,
@@ -993,7 +996,7 @@ where
     let unacked_disk_trouble = report
         .disks
         .iter()
-        .filter(|d| d.state.is_trouble() && !d.acknowledged)
+        .filter(|d| d.state.is_trouble() && !d.acknowledged && !d.snoozed)
         .count();
     let any_disk_trouble = report.disks.iter().any(|d| d.state.is_trouble());
     let health_label = if report.paused_roots_count > 0 {
@@ -1132,6 +1135,8 @@ where
         for d in &report.disks {
             let state_cell = if d.acknowledged && d.state.is_trouble() {
                 format!("{} [ack]", d.state_label)
+            } else if d.snoozed && d.state.is_trouble() {
+                format!("{} [snoozed]", d.state_label)
             } else {
                 d.state_label.clone()
             };
@@ -1251,7 +1256,7 @@ where
     let unacked_disk_trouble = report
         .disks
         .iter()
-        .filter(|d| d.state.is_trouble() && !d.acknowledged)
+        .filter(|d| d.state.is_trouble() && !d.acknowledged && !d.snoozed)
         .count();
     let any_disk_trouble = report.disks.iter().any(|d| d.state.is_trouble());
     let (badge_bg, badge_fg, badge_text) = if report.paused_roots_count > 0 {
@@ -1419,6 +1424,8 @@ where
             };
             let state_txt = if d.acknowledged && d.state.is_trouble() {
                 format!("{} (acknowledged)", d.state_label)
+            } else if d.snoozed && d.state.is_trouble() {
+                format!("{} (snoozed)", d.state_label)
             } else {
                 d.state_label.clone()
             };
@@ -1546,7 +1553,7 @@ where
     let unacked_disk_trouble = report
         .disks
         .iter()
-        .filter(|d| d.state.is_trouble() && !d.acknowledged)
+        .filter(|d| d.state.is_trouble() && !d.acknowledged && !d.snoozed)
         .count();
     let tag = if report.paused_roots_count > 0 || active_unsnoozed > 0 || unacked_disk_trouble > 0 {
         "[OpenBoxSync][Attention]"

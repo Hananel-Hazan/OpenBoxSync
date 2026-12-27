@@ -50,6 +50,8 @@ pub struct DiagnosticBundleReport {
 pub struct DiagnosticRedactionContext {
     /// `(raw_root_path, "<SYNC_ROOT_N>")` sorted longest-first so nested roots match first.
     pub sync_roots: Vec<(String, String)>,
+    /// `(raw_root_name, "Root #N")` sorted longest-first for scrubbing disk roles in alerts/logs.
+    pub sync_root_names: Vec<(String, String)>,
     pub state_root_variants: Vec<String>,
     pub user_home_variants: Vec<String>,
     pub known_emails: Vec<String>,
@@ -64,10 +66,15 @@ impl DiagnosticRedactionContext {
     ) -> Self {
         let mut ctx = Self::default();
 
-        // Sync roots (longest-first, both OS-native and forward-slash forms).
+        // Sync roots (longest-first, both OS-native and forward-slash forms) and root names.
         let mut root_pairs: Vec<(String, String)> = Vec::new();
+        let mut root_names: Vec<(String, String)> = Vec::new();
         for (idx, root) in roots.iter().enumerate() {
             let tag = format!("<SYNC_ROOT_{}>", idx + 1);
+            let trimmed_name = root.name.trim();
+            if !trimmed_name.is_empty() {
+                root_names.push((trimmed_name.to_string(), format!("Root #{}", idx + 1)));
+            }
             let eff = effective_sync_root_path(root);
             for raw in [
                 eff.display().to_string(),
@@ -87,6 +94,9 @@ impl DiagnosticRedactionContext {
         root_pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
         root_pairs.dedup_by(|a, b| a.0 == b.0);
         ctx.sync_roots = root_pairs;
+        root_names.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        root_names.dedup_by(|a, b| a.0 == b.0);
+        ctx.sync_root_names = root_names;
 
         // State root path variants.
         let sr = paths
@@ -197,6 +207,9 @@ pub fn scrub_diagnostic_text(raw: &str, ctx: &DiagnosticRedactionContext) -> Str
 
     // Scrub structured path/filename fields emitted by tracing/logging (`rel_path=...`, etc.).
     s = scrub_structured_path_fields(&s);
+
+    // Scrub `Synced: <root_name> (<submount_rel>)` disk-role strings across alerts, status, and logs.
+    s = scrub_disk_role_strings(&s, ctx);
 
     // Replace state root and real OS user home prefixes.
     for sr in &ctx.state_root_variants {
@@ -416,6 +429,126 @@ fn scrub_structured_path_fields(input: &str) -> String {
         s = out;
     }
     s
+}
+
+fn scrub_disk_role_strings(input: &str, ctx: &DiagnosticRedactionContext) -> String {
+    const PREFIX: &str = "Synced: ";
+    if !input.contains(PREFIX) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(PREFIX) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + PREFIX.len()..];
+
+        // Keep already-anonymized `Synced: Root #N` / `Synced: Root` tokens idempotent.
+        if let Some(after_root) = after.strip_prefix("Root") {
+            let mut end = "Root".len();
+            if let Some(after_hash) = after_root.strip_prefix(" #") {
+                let digits = after_hash
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                if digits > 0 {
+                    end += 2 + digits;
+                }
+            }
+            if after[end..].starts_with(" (submount)") {
+                end += " (submount)".len();
+            }
+            let next_byte = after.as_bytes().get(end).copied();
+            if next_byte.is_none()
+                || matches!(next_byte, Some(b',' | b')' | b'"' | b'\'' | b'\n' | b'\r'))
+            {
+                out.push_str(PREFIX);
+                out.push_str(&after[..end]);
+                rest = &after[end..];
+                continue;
+            }
+        }
+
+        // First try matching a known configured sync root name (sorted longest-first).
+        let mut matched_known: Option<(usize, &str)> = None;
+        for (raw_name, anon_label) in &ctx.sync_root_names {
+            if let Some(tail) = after.strip_prefix(raw_name.as_str()) {
+                let valid_boundary = tail.is_empty()
+                    || tail.starts_with(" (")
+                    || tail.starts_with(',')
+                    || tail.starts_with(')')
+                    || tail.starts_with('"')
+                    || tail.starts_with('\'')
+                    || tail.starts_with('\n')
+                    || tail.starts_with('\r');
+                if valid_boundary {
+                    matched_known = Some((raw_name.len(), anon_label.as_str()));
+                    break;
+                }
+            }
+        }
+
+        if let Some((name_len, anon_label)) = matched_known {
+            out.push_str(PREFIX);
+            out.push_str(anon_label);
+            let tail = &after[name_len..];
+            if let Some(sub_tail) = tail.strip_prefix(" (") {
+                // Consume balanced `(<submount_rel>)`.
+                let mut depth = 1usize;
+                let mut consumed = 0usize;
+                for (off, ch) in sub_tail.char_indices() {
+                    if ch == '\n' || ch == '\r' || ch == '"' || ch == '\'' {
+                        break;
+                    }
+                    consumed = off + ch.len_utf8();
+                    if ch == '(' {
+                        depth += 1;
+                    } else if ch == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                if depth == 0 {
+                    out.push_str(" (submount)");
+                    rest = &sub_tail[consumed..];
+                } else {
+                    rest = tail;
+                }
+            } else {
+                rest = tail;
+            }
+            continue;
+        }
+
+        // Fallback for removed/historical root names: scan until delimiter at paren depth 0.
+        let mut depth = 0usize;
+        let mut saw_submount = false;
+        let mut end = 0usize;
+        for (off, ch) in after.char_indices() {
+            if depth == 0 && matches!(ch, ',' | ')' | '"' | '\'' | '\n' | '\r') {
+                break;
+            }
+            if ch == '(' {
+                if depth == 0 && off > 0 && after[..off].ends_with(' ') {
+                    saw_submount = true;
+                }
+                depth += 1;
+            } else if ch == ')' {
+                depth = depth.saturating_sub(1);
+            }
+            end = off + ch.len_utf8();
+        }
+        out.push_str(PREFIX);
+        if saw_submount {
+            out.push_str("Root (submount)");
+        } else {
+            out.push_str("Root");
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_email_char(b: u8) -> bool {
@@ -1023,6 +1156,7 @@ mod tests {
                 "/home/alice/Box/Taxes".to_string(),
                 "<SYNC_ROOT_1>".to_string(),
             )],
+            sync_root_names: vec![("Taxes".to_string(), "Root #1".to_string())],
             state_root_variants: vec!["/home/alice/.local/share/openboxsync".to_string()],
             user_home_variants: vec!["/home/alice".to_string()],
             known_emails: vec!["alice@example.org".to_string()],
@@ -1070,6 +1204,7 @@ mod tests {
                 "/home/alice/Box/Taxes".to_string(),
                 "<SYNC_ROOT_1>".to_string(),
             )],
+            sync_root_names: vec![("Taxes".to_string(), "Root #1".to_string())],
             state_root_variants: Vec::new(),
             user_home_variants: vec!["/home/alice".to_string()],
             known_emails: Vec::new(),

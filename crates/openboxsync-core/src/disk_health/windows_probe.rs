@@ -46,6 +46,8 @@ pub fn parse_nvme_health_log_page(buf: &[u8]) -> Option<NvmeSmartSnapshot> {
     let spare_thresh_pct = Some(buf[4]);
     let percent_used = Some(buf[5]);
     let poh_lo = u64::from_le_bytes(buf[128..136].try_into().ok()?);
+    let poh_hi = u64::from_le_bytes(buf[136..144].try_into().ok()?);
+    let power_on_hours = if poh_hi > 0 { u64::MAX } else { poh_lo };
     let media_lo = u64::from_le_bytes(buf[160..168].try_into().ok()?);
     let media_hi = u64::from_le_bytes(buf[168..176].try_into().ok()?);
     let media_errors = if media_hi > 0 { u64::MAX } else { media_lo };
@@ -59,7 +61,7 @@ pub fn parse_nvme_health_log_page(buf: &[u8]) -> Option<NvmeSmartSnapshot> {
         percent_used,
         media_errors: Some(media_errors),
         num_err_log_entries: Some(err_log_lo),
-        power_on_hours: Some(poh_lo),
+        power_on_hours: Some(power_on_hours),
         temperature_kelvin: (temp_k > 0).then_some(temp_k),
         selftest_status: None,
     })
@@ -109,20 +111,41 @@ pub fn parse_windows_predict_failure(buf: &[u8], temp_c: Option<i16>) -> Option<
     })
 }
 
-/// Parses a Windows `STORAGE_TEMPERATURE_DATA_DESCRIPTOR` buffer (returns first sensor Celsius).
+/// Parses a Windows `STORAGE_TEMPERATURE_DATA_DESCRIPTOR` buffer (returns first valid sensor
+/// Celsius reading across all reported `STORAGE_TEMPERATURE_INFO` entries).
+///
 /// Header is 24 bytes (`Version`, `Size`, `CriticalTemperature`, `WarningTemperature`, `InfoCount`,
-/// `Reserved0`, `Reserved1`, `Reserved2`), followed by `STORAGE_TEMPERATURE_INFO` entries where
-/// `Temperature` (i16, Celsius) sits at offset `+2` inside each 16-byte entry.
+/// `Reserved0`, `Reserved1`, `Reserved2`), followed by 16-byte `STORAGE_TEMPERATURE_INFO` entries
+/// where `Temperature` (i16, Celsius, or `0x8000` / `-32768` when not reported) sits at `+2`.
 pub fn parse_windows_temperature_descriptor(buf: &[u8]) -> Option<i16> {
     if buf.len() < 40 {
         return None;
     }
-    let info_count = u16::from_le_bytes([buf[12], buf[13]]);
+    let info_count = usize::from(u16::from_le_bytes([buf[12], buf[13]]));
     if info_count == 0 {
         return None;
     }
-    let temp_c = i16::from_le_bytes([buf[26], buf[27]]);
-    (-50..=150).contains(&temp_c).then_some(temp_c)
+    for idx in 0..info_count {
+        let entry_start = 24usize.saturating_add(idx.saturating_mul(16));
+        if entry_start.saturating_add(16) > buf.len() {
+            break;
+        }
+        let temp_c = i16::from_le_bytes([buf[entry_start + 2], buf[entry_start + 3]]);
+        if (-40..=150).contains(&temp_c) {
+            return Some(temp_c);
+        }
+    }
+    None
+}
+
+/// Parses a Windows `DEVICE_SEEK_PENALTY_DESCRIPTOR` (`StorageDeviceSeekPenaltyProperty`, ID 7):
+/// `Version` (u32), `Size` (u32), `IncursSeekPenalty` (BOOLEAN u8 at offset 8).
+/// Returns `Some(true)` for SSD (no seek penalty), `Some(false)` for spinning HDD.
+pub fn parse_windows_seek_penalty_is_ssd(buf: &[u8]) -> Option<bool> {
+    if buf.len() < 9 {
+        return None;
+    }
+    Some(buf[8] == 0)
 }
 
 #[cfg(windows)]
@@ -134,11 +157,12 @@ pub mod live {
     use std::path::Path;
     use std::ptr;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_MORE_DATA, GENERIC_READ, HANDLE,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetDriveTypeW, GetVolumePathNameW, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING,
+        CreateFileW, GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -152,6 +176,7 @@ pub mod live {
     const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
 
     const STORAGE_DEVICE_PROPERTY: u32 = 0;
+    const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
     const STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY: u32 = 50;
     const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 52;
     const PROPERTY_STANDARD_QUERY: u32 = 0;
@@ -199,6 +224,9 @@ pub mod live {
     pub struct WindowsPhysicalDiskProbe {
         pub disk_number: u32,
         pub disk_id: String,
+        /// `true` when `disk_id` was derived from a verified hardware serial number rather than a
+        /// positional `PhysicalDriveN` fallback.
+        pub has_hardware_id: bool,
         pub display_name: String,
         pub bus_kind: DiskBusKind,
         pub is_ssd: Option<bool>,
@@ -231,16 +259,38 @@ pub mod live {
             return None;
         }
 
-        let trimmed = vol_root.trim_end_matches('\\');
-        let vol_dev = if trimmed.starts_with(r"\\?\") {
-            trimmed.to_string()
+        // Resolve the canonical `\\?\Volume{GUID}` path via `GetVolumeNameForVolumeMountPointW`
+        // so NTFS directory mount points (`C:\mnt\disk2\`) work just like drive letters (`C:\`).
+        // Fall back to `\\.\X:` only for drive-letter mounts without a volume GUID (e.g. subst).
+        let mut vol_guid_buf = vec![0u16; 128];
+        let vol_dev = if unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                vol_buf.as_ptr(),
+                vol_guid_buf.as_mut_ptr(),
+                vol_guid_buf.len() as u32,
+            )
+        } != 0
+        {
+            let gnul = vol_guid_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(vol_guid_buf.len());
+            String::from_utf16_lossy(&vol_guid_buf[..gnul])
+                .trim_end_matches('\\')
+                .to_string()
         } else {
-            format!(r"\\.\{trimmed}")
+            let trimmed = vol_root.trim_end_matches('\\');
+            let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+            if stripped.len() == 2 && stripped.ends_with(':') {
+                format!(r"\\.\{stripped}")
+            } else {
+                return None;
+            }
         };
         let handle = open_device(&vol_dev, 0).ok()?;
         let mut out_buf = vec![0u8; 512];
         let mut bytes_ret = 0u32;
-        let ok = unsafe {
+        let mut ok = unsafe {
             DeviceIoControl(
                 handle.0,
                 IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
@@ -252,7 +302,24 @@ pub mod live {
                 ptr::null_mut(),
             )
         };
-        if ok == 0 || bytes_ret < 16 {
+        if ok == 0 && unsafe { GetLastError() } == ERROR_MORE_DATA {
+            out_buf.resize(4096, 0);
+            bytes_ret = 0;
+            ok = unsafe {
+                DeviceIoControl(
+                    handle.0,
+                    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                    ptr::null(),
+                    0,
+                    out_buf.as_mut_ptr().cast(),
+                    out_buf.len() as u32,
+                    &mut bytes_ret,
+                    ptr::null_mut(),
+                )
+            };
+        }
+        let ret_len = (bytes_ret as usize).min(out_buf.len());
+        if ok == 0 || ret_len < 16 {
             return None;
         }
         let count = u32::from_le_bytes(out_buf[0..4].try_into().ok()?) as usize;
@@ -260,8 +327,8 @@ pub mod live {
         // `VOLUME_DISK_EXTENTS`: `NumberOfDiskExtents` (u32), 4-byte padding, then array of
         // 24-byte `DISK_EXTENT` structs whose first 4 bytes are `DiskNumber`.
         for idx in 0..count {
-            let offset = 8 + idx * 24;
-            if offset + 4 <= bytes_ret as usize {
+            let offset = 8usize.saturating_add(idx.saturating_mul(24));
+            if offset.saturating_add(4) <= ret_len {
                 let n = u32::from_le_bytes(out_buf[offset..offset + 4].try_into().ok()?);
                 if !nums.contains(&n) {
                     nums.push(n);
@@ -293,17 +360,18 @@ pub mod live {
                 ptr::null_mut(),
             )
         };
-        if ok == 0 || (ret as usize) < 40 {
+        let ret_len = (ret as usize).min(out.len());
+        if ok == 0 || ret_len < 40 {
             return (String::new(), DiskBusKind::Unknown, None);
         }
         let read_cstr = |off_idx: usize| -> String {
             let off =
                 u32::from_le_bytes(out[off_idx..off_idx + 4].try_into().unwrap_or([0, 0, 0, 0]))
                     as usize;
-            if off == 0 || off >= ret as usize {
+            if off == 0 || off >= ret_len {
                 return String::new();
             }
-            let slice = &out[off..ret as usize];
+            let slice = &out[off..ret_len];
             let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
             String::from_utf8_lossy(&slice[..end]).trim().to_string()
         };
@@ -324,6 +392,53 @@ pub mod live {
             (true, true) => String::new(),
         };
         (model, bus_kind, (!serial.is_empty()).then_some(serial))
+    }
+
+    fn query_is_ssd_seek_penalty(handle: HANDLE) -> Option<bool> {
+        let mut query = [0u8; 12];
+        query[0..4].copy_from_slice(&STORAGE_DEVICE_SEEK_PENALTY_PROPERTY.to_le_bytes());
+        query[4..8].copy_from_slice(&PROPERTY_STANDARD_QUERY.to_le_bytes());
+        let mut out = [0u8; 32];
+        let mut ret = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                query.as_ptr().cast(),
+                query.len() as u32,
+                out.as_mut_ptr().cast(),
+                out.len() as u32,
+                &mut ret,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let ret_len = (ret as usize).min(out.len());
+        parse_windows_seek_penalty_is_ssd(&out[..ret_len])
+    }
+
+    fn query_predict_failure(handle: HANDLE, temp_c: Option<i16>) -> Result<DiskSmartProbe, u32> {
+        let mut pred_buf = vec![0u8; 516];
+        let mut ret = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_PREDICT_FAILURE,
+                ptr::null(),
+                0,
+                pred_buf.as_mut_ptr().cast(),
+                pred_buf.len() as u32,
+                &mut ret,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(unsafe { GetLastError() });
+        }
+        let ret_len = (ret as usize).min(pred_buf.len());
+        parse_windows_predict_failure(&pred_buf[..ret_len], temp_c).ok_or(0)
     }
 
     fn query_temperature_c(handle: HANDLE) -> Option<i16> {
@@ -347,7 +462,8 @@ pub mod live {
         if ok == 0 {
             return None;
         }
-        parse_windows_temperature_descriptor(&out[..ret as usize])
+        let ret_len = (ret as usize).min(out.len());
+        parse_windows_temperature_descriptor(&out[..ret_len])
     }
 
     fn query_nvme_health_log(handle: HANDLE) -> Result<NvmeSmartSnapshot, u32> {
@@ -382,15 +498,16 @@ pub mod live {
         }
         // Output starts with `STORAGE_PROTOCOL_DATA_DESCRIPTOR` (Version u32, Size u32, then
         // `STORAGE_PROTOCOL_SPECIFIC_DATA` 40 bytes, then 512-byte log page at `8 + ProtocolDataOffset`).
-        if (ret as usize) < 8 + 40 {
+        let ret_len = (ret as usize).min(buf.len());
+        if ret_len < 8 + 40 {
             return Err(0);
         }
         let out_off = u32::from_le_bytes(buf[24..28].try_into().unwrap_or([0; 4])) as usize;
         let log_start = 8usize.saturating_add(out_off);
-        if out_off < 40 || (ret as usize) < log_start.saturating_add(192) {
+        if out_off < 40 || ret_len < log_start.saturating_add(192) {
             return Err(0);
         }
-        parse_nvme_health_log_page(&buf[log_start..ret as usize]).ok_or(0)
+        parse_nvme_health_log_page(&buf[log_start..ret_len]).ok_or(0)
     }
 
     fn query_disk_performance(handle: HANDLE) -> Option<DiskIoStatCounter> {
@@ -411,7 +528,8 @@ pub mod live {
         if ok == 0 {
             return None;
         }
-        parse_windows_disk_performance(&out[..ret as usize])
+        let ret_len = (ret as usize).min(out.len());
+        parse_windows_disk_performance(&out[..ret_len])
     }
 
     /// Probes one Windows physical drive (`\\.\PhysicalDriveN`), returning `Unavailable` when
@@ -430,6 +548,7 @@ pub mod live {
                 return WindowsPhysicalDiskProbe {
                     disk_number,
                     disk_id: hash_disk_id(&format!("win-disk:{disk_number}")),
+                    has_hardware_id: false,
                     display_name: fallback_name,
                     bus_kind: DiskBusKind::Unknown,
                     is_ssd: None,
@@ -441,62 +560,81 @@ pub mod live {
 
         let (raw_model, bus_kind, serial_opt) = query_device_descriptor(handle.0);
         let display_name = sanitize_disk_display_name(&raw_model, &fallback_name);
+        let has_hardware_id = serial_opt.is_some();
         let raw_id = match serial_opt {
             Some(ref s) => format!("win:{display_name}:{s}"),
             None => format!("win-disk:{disk_number}:{display_name}"),
         };
         let disk_id = hash_disk_id(&raw_id);
-        let is_ssd = (bus_kind == DiskBusKind::Nvme).then_some(true);
+        let is_ssd = if bus_kind == DiskBusKind::Nvme {
+            Some(true)
+        } else {
+            query_is_ssd_seek_penalty(handle.0)
+        };
         let io_stat = query_disk_performance(handle.0);
         let temp_c = query_temperature_c(handle.0);
 
         let smart = if bus_kind == DiskBusKind::Nvme {
-            match query_nvme_health_log(handle.0) {
+            let nvme_res = match query_nvme_health_log(handle.0) {
+                Ok(nvme) => Ok(nvme),
+                Err(code) if code == ERROR_ACCESS_DENIED => open_device(&dev_path, GENERIC_READ)
+                    .and_then(|rd_handle| query_nvme_health_log(rd_handle.0)),
+                Err(code) => Err(code),
+            };
+            match nvme_res {
                 Ok(nvme) => DiskSmartProbe::Nvme(nvme),
-                Err(code) => {
-                    let reason = if code == ERROR_ACCESS_DENIED {
-                        "SMART requires administrator privileges on Windows".to_string()
-                    } else {
-                        "NVMe SMART health log could not be read on Windows".to_string()
+                Err(nvme_err) => {
+                    // USB-NVMe enclosures and RAID/RST controllers may fail raw NVMe log pages
+                    // while still supporting `IOCTL_STORAGE_PREDICT_FAILURE`.
+                    let pred_res = match query_predict_failure(handle.0, temp_c) {
+                        Ok(p) => Ok(p),
+                        Err(code) if code == ERROR_ACCESS_DENIED => {
+                            open_device(&dev_path, GENERIC_READ)
+                                .and_then(|rd| query_predict_failure(rd.0, temp_c))
+                        }
+                        Err(code) => Err(code),
                     };
-                    DiskSmartProbe::Unavailable { reason }
+                    match pred_res {
+                        Ok(p) => p,
+                        Err(pred_err) => {
+                            let reason = if nvme_err == ERROR_ACCESS_DENIED
+                                || pred_err == ERROR_ACCESS_DENIED
+                            {
+                                "SMART requires administrator privileges on Windows".to_string()
+                            } else {
+                                "NVMe SMART health log could not be read on Windows".to_string()
+                            };
+                            DiskSmartProbe::Unavailable { reason }
+                        }
+                    }
                 }
             }
         } else {
-            let mut pred_buf = vec![0u8; 516];
-            let mut ret = 0u32;
-            let ok = unsafe {
-                DeviceIoControl(
-                    handle.0,
-                    IOCTL_STORAGE_PREDICT_FAILURE,
-                    ptr::null(),
-                    0,
-                    pred_buf.as_mut_ptr().cast(),
-                    pred_buf.len() as u32,
-                    &mut ret,
-                    ptr::null_mut(),
-                )
+            let pred_res = match query_predict_failure(handle.0, temp_c) {
+                Ok(p) => Ok(p),
+                Err(code) if code == ERROR_ACCESS_DENIED => open_device(&dev_path, GENERIC_READ)
+                    .and_then(|rd| query_predict_failure(rd.0, temp_c)),
+                Err(code) => Err(code),
             };
-            if ok != 0 {
-                parse_windows_predict_failure(&pred_buf[..ret as usize], temp_c).unwrap_or_else(
-                    || DiskSmartProbe::Unavailable {
-                        reason: "SMART failure prediction returned no data".to_string(),
-                    },
-                )
-            } else {
-                let code = unsafe { GetLastError() };
-                let reason = if code == ERROR_ACCESS_DENIED {
-                    "SMART requires administrator privileges on Windows".to_string()
-                } else {
-                    "SMART telemetry is not available for this disk on Windows".to_string()
-                };
-                DiskSmartProbe::Unavailable { reason }
+            match pred_res {
+                Ok(p) => p,
+                Err(code) => {
+                    let reason = if code == ERROR_ACCESS_DENIED {
+                        "SMART requires administrator privileges on Windows".to_string()
+                    } else if code == 0 {
+                        "SMART failure prediction returned no data".to_string()
+                    } else {
+                        "SMART telemetry is not available for this disk on Windows".to_string()
+                    };
+                    DiskSmartProbe::Unavailable { reason }
+                }
             }
         };
 
         WindowsPhysicalDiskProbe {
             disk_number,
             disk_id,
+            has_hardware_id,
             display_name,
             bus_kind,
             is_ssd,

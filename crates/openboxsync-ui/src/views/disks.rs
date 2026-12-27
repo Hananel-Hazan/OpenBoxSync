@@ -21,11 +21,14 @@ fn disk_list_for_display(
     state: &UiAppState,
     status: &DaemonStatus,
 ) -> (Vec<DiskHealthEntryDto>, Option<String>) {
-    if let Some(ref snap) = state.disk_health_snapshot {
-        return (snap.disks.clone(), snap.last_checked_at.clone());
-    }
+    // Prefer `status.disk_health` as the single live source of truth (updated both by periodic
+    // `Status` polls and immediately on `DiskHealthLoaded`), falling back to `state.disk_health_snapshot`
+    // only when `status.disk_health` is empty so Overview's Hero, Banner, and Disks card never diverge.
     if let Some(ref summary) = status.disk_health {
         return (summary.disks.clone(), summary.last_checked_at.clone());
+    }
+    if let Some(ref snap) = state.disk_health_snapshot {
+        return (snap.disks.clone(), snap.last_checked_at.clone());
     }
     (Vec::new(), None)
 }
@@ -310,4 +313,141 @@ pub fn render_disk_health_card(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::ActiveTab;
+    use openboxsync_core::disk_health::{DiskBusKind, DiskHealthSnapshotDto, DiskHealthSummaryDto};
+    use openboxsync_core::ipc::DaemonPhase;
+    use openboxsync_core::paths::AppPaths;
+    use std::path::PathBuf;
+
+    fn sample_entry(name: &str, state: DiskHealthState, acknowledged: bool) -> DiskHealthEntryDto {
+        DiskHealthEntryDto {
+            disk_id: "d1".to_string(),
+            incident_key: "disk_health:d1".to_string(),
+            display_name: name.to_string(),
+            bus_kind: DiskBusKind::Ata,
+            is_ssd: Some(false),
+            roles: vec!["Synced: Archive".to_string()],
+            state,
+            state_label: state.display_label().to_string(),
+            smart_available: state != DiskHealthState::Unavailable,
+            summary: "test".to_string(),
+            reasons: Vec::new(),
+            bad_sectors: Some(0),
+            bad_sectors_delta: Some(0),
+            reallocated_sectors: Some(0),
+            pending_sectors: Some(0),
+            offline_uncorrectable: Some(0),
+            media_errors: None,
+            udma_crc_errors: Some(0),
+            wear_used_pct: None,
+            avail_spare_pct: None,
+            spare_thresh_pct: None,
+            temperature_c: Some(35),
+            power_on_hours: Some(1000),
+            fs_errors: 0,
+            read_fault_files: 0,
+            slowness_active: false,
+            slowness_detail: None,
+            acknowledged,
+            snoozed: acknowledged,
+            last_checked_at: "2026-04-01T12:00:00Z".to_string(),
+        }
+    }
+
+    fn sample_status() -> DaemonStatus {
+        DaemonStatus {
+            pid: 1234,
+            version: Some(openboxsync_core::APP_VERSION.to_string()),
+            uptime_secs: 30,
+            state_root: "/tmp/state".to_string(),
+            phase: DaemonPhase::Idle,
+            paused: false,
+            headless_mode: false,
+            system_mode: false,
+            autostart_enabled: false,
+            desktop_shortcut_enabled: false,
+            badges_enabled: false,
+            notification_mode: openboxsync_core::ipc::NotificationMode::default(),
+            default_shared_link_access: openboxsync_core::sharing::SharedLinkAccess::default(),
+            allowed_shared_link_access_levels: Vec::new(),
+            auth_configured: true,
+            auth_health: openboxsync_core::startup::AuthHealth::Healthy,
+            watched_roots_count: 0,
+            roots: Vec::new(),
+            queue: openboxsync_core::ipc::QueueMetricsDto::default(),
+            active_transfers: Vec::new(),
+            recent_transfers: Vec::new(),
+            active_operation: None,
+            queued_operations: Vec::new(),
+            queued_operations_total: 0,
+            pending_conflicts: 0,
+            rejected_uploads_count: 0,
+            warnings: Vec::new(),
+            recovery_issues: Vec::new(),
+            circuit_breaker: None,
+            waiting_folders: Vec::new(),
+            circuit_breakers: Vec::new(),
+            move_rejections: Vec::new(),
+            update_status: None,
+            transfer_settings: None,
+            api_telemetry: None,
+            alert_email: None,
+            disk_health: None,
+            max_upload_size_bytes: None,
+            last_sync_at: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn disk_list_prefers_live_status_summary_over_stale_snapshot() {
+        let mut state = UiAppState::new(
+            AppPaths::from_root(PathBuf::from("/tmp/obs-ui-disk-test")),
+            ActiveTab::Overview,
+        );
+        state.disk_health_snapshot = Some(DiskHealthSnapshotDto {
+            last_checked_at: Some("2026-04-01T10:00:00Z".to_string()),
+            disks: vec![sample_entry(
+                "Old Snapshot",
+                DiskHealthState::Failing,
+                false,
+            )],
+            failing_count: 1,
+            watch_count: 0,
+            unavailable_count: 0,
+            healthy_count: 0,
+            unacknowledged_trouble_count: 1,
+        });
+
+        let mut status = sample_status();
+        status.disk_health = Some(DiskHealthSummaryDto {
+            monitored_count: 1,
+            healthy_count: 1,
+            failing_count: 0,
+            watch_count: 0,
+            unavailable_count: 0,
+            unacknowledged_trouble_count: 0,
+            worst_state: Some(DiskHealthState::Healthy),
+            last_checked_at: Some("2026-04-01T12:00:00Z".to_string()),
+            disks: vec![sample_entry("Live Polled", DiskHealthState::Healthy, false)],
+        });
+
+        let (disks, ts) = disk_list_for_display(&state, &status);
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0].display_name, "Live Polled");
+        assert_eq!(disks[0].state, DiskHealthState::Healthy);
+        assert_eq!(ts.as_deref(), Some("2026-04-01T12:00:00Z"));
+
+        // Falls back to explicit snapshot when live status has not populated disk_health yet.
+        status.disk_health = None;
+        let (fallback, fallback_ts) = disk_list_for_display(&state, &status);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].display_name, "Old Snapshot");
+        assert_eq!(fallback_ts.as_deref(), Some("2026-04-01T10:00:00Z"));
+    }
 }

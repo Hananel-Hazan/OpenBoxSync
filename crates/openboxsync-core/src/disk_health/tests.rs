@@ -1,15 +1,15 @@
 use super::evaluate::{
-    compute_io_interval_delta, detect_lasting_slowness, detect_replaced_or_retired_disks,
-    evaluate_disk_health,
+    compute_io_interval_delta, detect_lasting_slowness, detect_lasting_slowness_at,
+    detect_replaced_or_retired_disks, evaluate_disk_health,
 };
 use super::linux_sysfs::{
     find_mount_for_path, is_non_local_disk_fstype, parse_detailed_mountinfo,
-    parse_ext4_errors_count, parse_sys_block_stat, resolve_physical_block_devices,
-    MockSysfsTopology,
+    parse_ext4_errors_count, parse_sys_block_stat, resolve_mount_physical_block_devices,
+    resolve_physical_block_devices, MockSysfsTopology,
 };
 use super::windows_probe::{
     parse_nvme_health_log_page, parse_windows_disk_performance, parse_windows_predict_failure,
-    parse_windows_temperature_descriptor,
+    parse_windows_seek_penalty_is_ssd, parse_windows_temperature_descriptor,
 };
 use super::*;
 use crate::alerts::AlertIncidentSeverity;
@@ -678,4 +678,320 @@ fn test_detect_replaced_vs_unplugged_disk() {
         &configured_roles,
     );
     assert_eq!(retired_replaced, vec![old_eval.record.disk_id]);
+}
+
+#[test]
+fn test_btrfs_single_and_multidevice_raid_resolve_despite_zero_major() {
+    let mi = "\
+29 1 0:25 /@ / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,compress=zstd:1
+30 29 0:40 / /mnt/pool rw,relatime - btrfs /dev/mapper/crypt_a rw
+";
+    let entries = parse_detailed_mountinfo(mi);
+    let mut topo = MockSysfsTopology::default();
+    topo.mount_source_to_name
+        .insert("/dev/nvme0n1p2".to_string(), "nvme0n1p2".to_string());
+    topo.mount_source_to_name
+        .insert("/dev/mapper/crypt_a".to_string(), "dm-1".to_string());
+    topo.btrfs_pools
+        .push(vec!["dm-1".to_string(), "sdb1".to_string()]);
+    topo.slaves
+        .insert("dm-1".to_string(), vec!["sda1".to_string()]);
+    topo.part_to_parent
+        .insert("nvme0n1p2".to_string(), "nvme0n1".to_string());
+    topo.part_to_parent
+        .insert("sda1".to_string(), "sda".to_string());
+    topo.part_to_parent
+        .insert("sdb1".to_string(), "sdb".to_string());
+
+    let (m_single, p_single) = resolve_mount_physical_block_devices(&topo, &entries[0]);
+    assert_eq!(m_single, vec!["nvme0n1p2"]);
+    assert_eq!(p_single, vec!["nvme0n1"]);
+
+    let (m_raid, p_raid) = resolve_mount_physical_block_devices(&topo, &entries[1]);
+    assert_eq!(m_raid, vec!["dm-1", "sdb1"]);
+    assert_eq!(p_raid, vec!["sda", "sdb"]);
+}
+
+#[test]
+fn test_stale_and_scattered_slowness_never_false_alarm() {
+    let base_day = chrono::NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+    let mut old_slow: Vec<DiskDailyHistoryRow> = (0..10)
+        .map(|d| DiskDailyHistoryRow {
+            disk_id: "disk-old-slow".to_string(),
+            day_utc: (base_day + Duration::days(d))
+                .format("%Y-%m-%d")
+                .to_string(),
+            heavy_reads: 2_000,
+            heavy_read_ms: 20_000, // 10 ms baseline
+            ..Default::default()
+        })
+        .collect();
+    for d in 10..13 {
+        old_slow.push(DiskDailyHistoryRow {
+            disk_id: "disk-old-slow".to_string(),
+            day_utc: (base_day + Duration::days(d))
+                .format("%Y-%m-%d")
+                .to_string(),
+            heavy_reads: 2_000,
+            heavy_read_ms: 100_000, // 50 ms slow for 3 days in October
+            ..Default::default()
+        });
+    }
+    // On Oct 13 (right when the slowness occurred), it IS active.
+    assert!(detect_lasting_slowness_at(&old_slow, base_day + Duration::days(12)).is_some());
+    // 30 days later (heavy bucket idle since, disk normal in light load), stale slowness MUST clear!
+    assert!(
+        detect_lasting_slowness_at(&old_slow, base_day + Duration::days(42)).is_none(),
+        "stale slowness from 30 days ago must not keep warning"
+    );
+
+    // 3 isolated slow days spaced 20 days apart (outside 14-day recent span) must NOT warn.
+    let mut scattered: Vec<DiskDailyHistoryRow> = (0..10)
+        .map(|d| DiskDailyHistoryRow {
+            disk_id: "disk-scattered".to_string(),
+            day_utc: (base_day + Duration::days(d))
+                .format("%Y-%m-%d")
+                .to_string(),
+            medium_reads: 2_000,
+            medium_read_ms: 20_000,
+            ..Default::default()
+        })
+        .collect();
+    for offset in [15, 35, 55] {
+        scattered.push(DiskDailyHistoryRow {
+            disk_id: "disk-scattered".to_string(),
+            day_utc: (base_day + Duration::days(offset))
+                .format("%Y-%m-%d")
+                .to_string(),
+            medium_reads: 2_000,
+            medium_read_ms: 100_000,
+            ..Default::default()
+        });
+    }
+    assert!(
+        detect_lasting_slowness_at(&scattered, base_day + Duration::days(55)).is_none(),
+        "3 isolated slow days spread 20 days apart must not trigger lasting slowness"
+    );
+}
+
+#[test]
+fn test_ata_uncollected_smart_id180_id231_guards_and_watermark_wakes() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 26, 6, 0, 0).unwrap();
+
+    // 1. Uncollected ATA SMART (smart_updated_unix=None, attrs empty) with default num_bad_sectors=0
+    //    must report Unavailable ("Cannot be checked"), NEVER Healthy.
+    let uncollected = DiskProbeInput {
+        disk_id: hash_disk_id("uncollected-ata"),
+        display_name: "WDC WD20EZBX".to_string(),
+        bus_kind: DiskBusKind::Ata,
+        is_ssd: Some(false),
+        roles: vec!["Records".to_string()],
+        mount_points: vec!["/".to_string()],
+        smart: DiskSmartProbe::Ata(AtaSmartSnapshot {
+            smart_supported: true,
+            smart_enabled: true,
+            smart_updated_unix: None,
+            num_bad_sectors: 0,
+            ..Default::default()
+        }),
+        fs_errors: 0,
+        read_fault_files: 0,
+        io_delta: None,
+    };
+    let eval_uncol = evaluate_disk_health(&uncollected, None, &[], now);
+    assert_eq!(eval_uncol.record.state, DiskHealthState::Unavailable);
+
+    // 2. Healthy SSD with vendor ID 180 (non-unused name or healthy value=100, raw=0) and ID 231
+    //    repurposed as Temperature_Celsius (value=10, unit=4 mK) must stay Healthy!
+    let vendor_quirk_ssd = DiskProbeInput {
+        disk_id: hash_disk_id("vendor-quirk-ssd"),
+        display_name: "Kingston SA400S37".to_string(),
+        bus_kind: DiskBusKind::Ata,
+        is_ssd: Some(true),
+        roles: vec!["Records".to_string()],
+        mount_points: vec!["/".to_string()],
+        smart: DiskSmartProbe::Ata(AtaSmartSnapshot {
+            smart_supported: true,
+            smart_enabled: true,
+            smart_updated_unix: Some(1_798_265_350),
+            num_bad_sectors: 0,
+            attributes: vec![
+                ata_attr(5, "reallocated-sector-count", 100, 10, 0, 3),
+                ata_attr(180, "unused-reserved-blocks", 100, 10, 0, 1),
+                ata_attr(231, "temperature-celsius", 10, 0, 283_150, 4),
+            ],
+            ..Default::default()
+        }),
+        fs_errors: 0,
+        read_fault_files: 0,
+        io_delta: None,
+    };
+    let eval_quirk = evaluate_disk_health(&vendor_quirk_ssd, None, &[], now);
+    assert_eq!(
+        eval_quirk.record.state,
+        DiskHealthState::Healthy,
+        "healthy SSD with ID 180 value=100 and ID 231 temperature must stay Healthy, got {:?}",
+        eval_quirk.record.reasons
+    );
+    assert_eq!(eval_quirk.record.wear_used_pct, None);
+
+    // 3. Reported uncorrectable (ID 187) growth from 2 -> 6 must change watermark fingerprint!
+    let mut rep_unc_disk = DiskProbeInput {
+        disk_id: hash_disk_id("id187-disk"),
+        display_name: "ST4000VN008".to_string(),
+        bus_kind: DiskBusKind::Ata,
+        is_ssd: Some(false),
+        roles: vec!["Synced: Data".to_string()],
+        mount_points: vec!["/mnt/data".to_string()],
+        smart: DiskSmartProbe::Ata(AtaSmartSnapshot {
+            smart_supported: true,
+            smart_enabled: true,
+            smart_updated_unix: Some(1_798_265_350),
+            num_bad_sectors: 0,
+            attributes: vec![
+                ata_attr(5, "reallocated-sector-count", 100, 10, 0, 3),
+                ata_attr(187, "reported-uncorrect", 98, 0, 2, 1),
+            ],
+            ..Default::default()
+        }),
+        fs_errors: 0,
+        read_fault_files: 0,
+        io_delta: None,
+    };
+    let e1 = evaluate_disk_health(&rep_unc_disk, None, &[], now);
+    assert_eq!(e1.record.state, DiskHealthState::Watch);
+    if let DiskSmartProbe::Ata(ref mut a) = rep_unc_disk.smart {
+        a.attributes[1].pretty = 6;
+    }
+    let e2 = evaluate_disk_health(
+        &rep_unc_disk,
+        Some(&e1.record),
+        &[e1.updated_today],
+        now + Duration::hours(1),
+    );
+    assert_ne!(
+        e1.alert_fingerprint, e2.alert_fingerprint,
+        "ID 187 reported-uncorrectable growth must change watermark fingerprint"
+    );
+
+    // 4. NVMe critical warning escalation (`reliability` -> `reliability` + `read_only`) must wake Acknowledge!
+    let mut nvme = DiskProbeInput {
+        disk_id: hash_disk_id("nvme-cw-escalate"),
+        display_name: "Samsung 980 PRO".to_string(),
+        bus_kind: DiskBusKind::Nvme,
+        is_ssd: Some(true),
+        roles: vec!["Records".to_string()],
+        mount_points: vec!["/".to_string()],
+        smart: DiskSmartProbe::Nvme(NvmeSmartSnapshot {
+            smart_updated_unix: Some(1_798_265_350),
+            critical_warnings: vec!["reliability".to_string()],
+            avail_spare_pct: Some(100),
+            spare_thresh_pct: Some(10),
+            percent_used: Some(10),
+            media_errors: Some(0),
+            ..Default::default()
+        }),
+        fs_errors: 0,
+        read_fault_files: 0,
+        io_delta: None,
+    };
+    let n1 = evaluate_disk_health(&nvme, None, &[], now);
+    assert_eq!(n1.record.state, DiskHealthState::Failing);
+    if let DiskSmartProbe::Nvme(ref mut s) = nvme.smart {
+        s.critical_warnings.push("read_only".to_string());
+    }
+    let n2 = evaluate_disk_health(
+        &nvme,
+        Some(&n1.record),
+        &[n1.updated_today],
+        now + Duration::hours(1),
+    );
+    assert_ne!(
+        n1.alert_fingerprint, n2.alert_fingerprint,
+        "new NVMe critical warning flag (read_only) must wake Acknowledge"
+    );
+}
+
+#[test]
+fn test_unavailable_fallback_never_retires_failing_disk_and_removed_root_does_retire() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 26, 6, 0, 0).unwrap();
+    let old_input = sample_toshiba_failing_input(450, 240, 316.0, 55_804);
+    let old_eval = evaluate_disk_health(&old_input, None, &[], now);
+
+    // Case 1: UDisks2 outage produces a DIFFERENT fallback `disk_id` with `smart_available = false`
+    //         on the same mount `/mnt/data0`. Must NOT retire the failing disk!
+    let fallback_unavail = DiskProbeInput {
+        disk_id: hash_disk_id("sysfs:/sys/devices/pci/sdb:TOSHIBA HDWD130"),
+        display_name: "TOSHIBA HDWD130".to_string(),
+        bus_kind: DiskBusKind::Ata,
+        is_ssd: Some(false),
+        roles: vec!["Synced: data0".to_string()],
+        mount_points: vec!["/mnt/data0".to_string()],
+        smart: DiskSmartProbe::Unavailable {
+            reason: "UDisks2 query timed out".to_string(),
+        },
+        fs_errors: 0,
+        read_fault_files: 0,
+        io_delta: None,
+    };
+    let unavail_eval =
+        evaluate_disk_health(&fallback_unavail, None, &[], now + Duration::minutes(15));
+    let present: HashSet<String> = ["/mnt/data0".to_string()].into_iter().collect();
+    let roles: HashSet<String> = ["Synced: data0".to_string()].into_iter().collect();
+    let retired_on_outage = detect_replaced_or_retired_disks(
+        std::slice::from_ref(&old_eval.record),
+        &[unavail_eval.record],
+        &present,
+        &roles,
+    );
+    assert!(
+        retired_on_outage.is_empty(),
+        "Unavailable fallback probe must NEVER retire an existing failing disk"
+    );
+
+    // Case 2: User permanently removes sync root `data0` (its role leaves `configured_roles`,
+    //         and its mount is no longer probed so `present` is empty) -> MUST retire cleanly!
+    let empty_present: HashSet<String> = HashSet::new();
+    let other_roles: HashSet<String> = ["Records".to_string(), "Cache".to_string()]
+        .into_iter()
+        .collect();
+    let retired_removed = detect_replaced_or_retired_disks(
+        std::slice::from_ref(&old_eval.record),
+        &[],
+        &empty_present,
+        &other_roles,
+    );
+    assert_eq!(
+        retired_removed,
+        vec![old_eval.record.disk_id],
+        "permanently removed sync root must retire its old disk record"
+    );
+}
+
+#[test]
+fn test_windows_multi_sensor_temp_seek_penalty_and_public_role_sanitization() {
+    // Sensor 0 = 0x8000 (-32768 not reported), sensor 1 = 44 C.
+    let mut temp_buf = vec![0u8; 24 + 32];
+    temp_buf[12..14].copy_from_slice(&2u16.to_le_bytes());
+    temp_buf[26..28].copy_from_slice(&i16::MIN.to_le_bytes());
+    temp_buf[24 + 16 + 2..24 + 16 + 4].copy_from_slice(&44i16.to_le_bytes());
+    assert_eq!(parse_windows_temperature_descriptor(&temp_buf), Some(44));
+
+    // DEVICE_SEEK_PENALTY_DESCRIPTOR: byte 8 == 0 -> SSD, byte 8 == 1 -> HDD.
+    let mut ssd_buf = [0u8; 12];
+    ssd_buf[8] = 0;
+    assert_eq!(parse_windows_seek_penalty_is_ssd(&ssd_buf), Some(true));
+    ssd_buf[8] = 1;
+    assert_eq!(parse_windows_seek_penalty_is_ssd(&ssd_buf), Some(false));
+
+    // Public status role sanitization strips submount relative directory paths.
+    assert_eq!(
+        sanitize_role_for_public_status("Synced: HomeBackups (alice/private/subdisk)"),
+        "Synced: HomeBackups (submount)"
+    );
+    assert_eq!(
+        sanitize_role_for_public_status("Synced: HomeBackups"),
+        "Synced: HomeBackups"
+    );
+    assert_eq!(sanitize_role_for_public_status("Cache"), "Cache");
 }

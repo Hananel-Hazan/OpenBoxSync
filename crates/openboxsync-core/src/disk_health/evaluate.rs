@@ -6,8 +6,9 @@ use super::{
     DiskProbeInput, DiskSmartProbe, NvmeSmartSnapshot, DISK_BAD_SECTORS_CRITICAL_THRESHOLD,
     DISK_GROWTH_WINDOW_DAYS, DISK_NVME_MEDIA_ERRORS_CRITICAL_THRESHOLD,
     DISK_PENDING_OR_UNCORRECTABLE_CRITICAL_THRESHOLD, DISK_READ_FAULT_FILES_CRITICAL_THRESHOLD,
-    DISK_SLOWNESS_MIN_BASELINE_DAYS, DISK_SLOWNESS_MIN_EXTRA_MS, DISK_SLOWNESS_MIN_READS_PER_DAY,
-    DISK_SLOWNESS_MIN_READS_PER_INTERVAL, DISK_SLOWNESS_MULTIPLIER, DISK_SLOWNESS_RECENT_DAYS,
+    DISK_SLOWNESS_MAX_STALE_DAYS, DISK_SLOWNESS_MIN_BASELINE_DAYS, DISK_SLOWNESS_MIN_EXTRA_MS,
+    DISK_SLOWNESS_MIN_READS_PER_DAY, DISK_SLOWNESS_MIN_READS_PER_INTERVAL,
+    DISK_SLOWNESS_MULTIPLIER, DISK_SLOWNESS_RECENT_DAYS, DISK_SLOWNESS_RECENT_SPAN_DAYS,
     DISK_SSD_WEAR_WATCH_PERCENT,
 };
 use crate::alerts::{compute_alert_fingerprint, AlertIncidentSeverity};
@@ -152,10 +153,7 @@ fn extract_ata_metrics(snap: &AtaSmartSnapshot, is_ssd: Option<bool>) -> Extract
             ..Default::default()
         };
     }
-    if snap.smart_updated_unix.unwrap_or(0) == 0
-        && snap.attributes.is_empty()
-        && snap.num_bad_sectors < 0
-    {
+    if snap.smart_updated_unix.unwrap_or(0) == 0 && snap.attributes.is_empty() {
         return ExtractedSmartMetrics {
             available: false,
             unavailable_reason: Some("SMART readings have not been collected yet".to_string()),
@@ -207,10 +205,15 @@ fn extract_ata_metrics(snap: &AtaSmartSnapshot, is_ssd: Option<bool>) -> Extract
     // SSD-only wear & spare indicators (never apply to spinning HDDs where IDs 177/202 mean
     // unrelated things).
     if is_ssd == Some(true) {
-        // ID 231 (SSD_Life_Left), ID 233 (Media_Wearout_Indicator), ID 177 (Wear_Leveling_Count)
+        // ID 231 (SSD_Life_Left), ID 233 (Media_Wearout_Indicator), ID 177 (Wear_Leveling_Count).
+        // Guard against vendors that repurpose ID 231 as a temperature sensor (unit=mK or "temp" name).
         let mut wear_pct: Option<u8> = None;
         for id in [231u8, 233, 177] {
             if let Some(a) = find_ata_attr(&snap.attributes, id) {
+                if id == 231 && (a.pretty_unit == 4 || a.name.to_ascii_lowercase().contains("temp"))
+                {
+                    continue;
+                }
                 if (0..=100).contains(&a.value) {
                     wear_pct = Some((100 - a.value) as u8);
                     break;
@@ -245,7 +248,12 @@ fn extract_ata_metrics(snap: &AtaSmartSnapshot, is_ssd: Option<bool>) -> Extract
             }
         }
         if let Some(a) = find_ata_attr(&snap.attributes, 180) {
-            if a.pretty == 0 {
+            let name_lc = a.name.to_ascii_lowercase();
+            let is_unused_reserved_attr = name_lc.contains("unused")
+                && (name_lc.contains("reserved") || name_lc.contains("rsvd"));
+            let normalized_clearly_healthy =
+                a.value >= 50 && (a.threshold <= 0 || a.value > a.threshold);
+            if a.pretty == 0 && is_unused_reserved_attr && !normalized_clearly_healthy {
                 m.spare_exhausted = true;
             }
         }
@@ -352,24 +360,47 @@ fn median_f64(values: &mut [f64]) -> Option<f64> {
 }
 
 /// Compares a disk's recent daily read wait times against its own historical baseline **in the
-/// same I/O load bucket** over multiple days.
+/// same I/O load bucket** over multiple recent days.
 ///
 /// Returns `Some(human_detail)` when lasting slowness is detected; alone this is only ever `Watch`.
 pub fn detect_lasting_slowness(history_asc: &[DiskDailyHistoryRow]) -> Option<String> {
+    let today = history_asc
+        .iter()
+        .filter_map(|r| parse_day_utc(&r.day_utc))
+        .max()?;
+    detect_lasting_slowness_at(history_asc, today)
+}
+
+/// Date-aware lasting slowness detector that ignores stale slow periods older than
+/// `DISK_SLOWNESS_MAX_STALE_DAYS` and isolated slow days spread beyond
+/// `DISK_SLOWNESS_RECENT_SPAN_DAYS`.
+pub fn detect_lasting_slowness_at(
+    history_asc: &[DiskDailyHistoryRow],
+    today: NaiveDate,
+) -> Option<String> {
     if history_asc.len() < DISK_SLOWNESS_MIN_BASELINE_DAYS + DISK_SLOWNESS_RECENT_DAYS {
         return None;
     }
+
+    let stale_cutoff = today - Duration::days(DISK_SLOWNESS_MAX_STALE_DAYS);
+    let span_cutoff = today - Duration::days(DISK_SLOWNESS_RECENT_SPAN_DAYS);
 
     for bucket in [
         DiskLoadBucket::Light,
         DiskLoadBucket::Medium,
         DiskLoadBucket::Heavy,
     ] {
-        let mut active_days: Vec<(&str, f64)> = Vec::new();
+        let mut active_days: Vec<(NaiveDate, f64)> = Vec::new();
         for row in history_asc {
+            let Some(day) = parse_day_utc(&row.day_utc) else {
+                continue;
+            };
+            if day > today {
+                continue;
+            }
             let (reads, read_ms) = row.bucket_stats(bucket);
             if reads >= DISK_SLOWNESS_MIN_READS_PER_DAY {
-                active_days.push((&row.day_utc, read_ms as f64 / reads as f64));
+                active_days.push((day, read_ms as f64 / reads as f64));
             }
         }
         if active_days.len() < DISK_SLOWNESS_MIN_BASELINE_DAYS + DISK_SLOWNESS_RECENT_DAYS {
@@ -378,6 +409,16 @@ pub fn detect_lasting_slowness(history_asc: &[DiskDailyHistoryRow]) -> Option<St
         let split_at = active_days.len() - DISK_SLOWNESS_RECENT_DAYS;
         let baseline_slice = &active_days[..split_at];
         let recent_slice = &active_days[split_at..];
+
+        // Require the slow period to actually be recent and clustered, never an old 3-day spike
+        // from months ago that lingered because this load bucket has been idle since.
+        let oldest_recent = recent_slice.first().map(|(d, _)| *d);
+        let newest_recent = recent_slice.last().map(|(d, _)| *d);
+        if newest_recent.is_none_or(|d| d < stale_cutoff)
+            || oldest_recent.is_none_or(|d| d < span_cutoff)
+        {
+            continue;
+        }
 
         let mut baseline_vals: Vec<f64> = baseline_slice.iter().map(|(_, ms)| *ms).collect();
         let Some(baseline_median) = median_f64(&mut baseline_vals) else {
@@ -430,7 +471,11 @@ pub fn compute_bad_sectors_delta(
         .filter(|r| parse_day_utc(&r.day_utc).is_some_and(|d| d >= cutoff && d <= today))
         .find_map(|r| r.bad_sectors_min)
         .or(baseline);
-    reference.map(|ref_val| cur as i64 - ref_val as i64)
+    reference.map(|ref_val| {
+        let cur_i = cur.min(i64::MAX as u64) as i64;
+        let ref_i = ref_val.min(i64::MAX as u64) as i64;
+        cur_i.saturating_sub(ref_i)
+    })
 }
 
 fn min_in_window<F>(
@@ -726,8 +771,8 @@ pub fn evaluate_disk_health(
         }
     }
 
-    // Lasting slowness (same disk vs its own past at similar load, over days; Watch only).
-    let slowness_detail = detect_lasting_slowness(&history_asc);
+    // Lasting slowness (same disk vs its own past at similar load, over recent days; Watch only).
+    let slowness_detail = detect_lasting_slowness_at(&history_asc, today_date);
     let slowness_active = slowness_detail.is_some();
     if let Some(ref detail) = slowness_detail {
         reasons.push(DiskHealthReason {
@@ -790,6 +835,12 @@ pub fn evaluate_disk_health(
             _ => DiskHealthState::Watch,
         };
         let crc_grew = reasons.iter().any(|r| r.code == "cable_errors_growing");
+        let mut cw_seen: BTreeSet<String> = prev_wm
+            .map(|w| w.critical_warnings_seen.iter().cloned().collect())
+            .unwrap_or_default();
+        for lbl in &smart.critical_warning_labels {
+            cw_seen.insert(lbl.clone());
+        }
         DiskAlertWatermark {
             severity: Some(eff_sev),
             smart_failing: prev_wm.is_some_and(|w| w.smart_failing)
@@ -799,6 +850,9 @@ pub fn evaluate_disk_health(
             bad_sectors_max: prev_wm
                 .map_or(0, |w| w.bad_sectors_max)
                 .max(smart.bad_sectors_total.unwrap_or(0)),
+            reported_uncorrectable_max: prev_wm
+                .map_or(0, |w| w.reported_uncorrectable_max)
+                .max(smart.reported_uncorrectable.unwrap_or(0)),
             media_errors_max: prev_wm
                 .map_or(0, |w| w.media_errors_max)
                 .max(smart.media_errors.unwrap_or(0)),
@@ -818,6 +872,7 @@ pub fn evaluate_disk_health(
                 .map_or(0, |w| w.read_fault_files_max)
                 .max(input.read_fault_files),
             slowness_active: prev_wm.is_some_and(|w| w.slowness_active) || slowness_active,
+            critical_warnings_seen: cw_seen.into_iter().collect(),
             reason_codes: codes.into_iter().collect(),
         }
     };
@@ -962,6 +1017,7 @@ fn compute_watermark_fingerprint(disk_id: &str, wm: &DiskAlertWatermark) -> Stri
         ),
         format!("smart_fail={}", wm.smart_failing),
         format!("bad={}", wm.bad_sectors_max),
+        format!("rep_unc={}", wm.reported_uncorrectable_max),
         format!("media={}", wm.media_errors_max),
         format!("fs={}", wm.fs_errors_max),
         format!("crc={}", wm.udma_crc_grew_max),
@@ -969,6 +1025,7 @@ fn compute_watermark_fingerprint(disk_id: &str, wm: &DiskAlertWatermark) -> Stri
         format!("wear={}", wm.wear_band),
         format!("faults={}", wm.read_fault_files_max),
         format!("slow={}", wm.slowness_active),
+        format!("nvme_cw={}", wm.critical_warnings_seen.join(",")),
         format!("codes={}", wm.reason_codes.join(",")),
     ];
     compute_alert_fingerprint(&parts)
@@ -983,14 +1040,21 @@ fn compute_watermark_fingerprint(disk_id: &str, wm: &DiskAlertWatermark) -> Stri
 pub fn detect_replaced_or_retired_disks(
     previous_records: &[DiskHealthRecord],
     current_records: &[DiskHealthRecord],
-    all_monitored_mounts_currently_present: &HashSet<String>,
+    _all_monitored_mounts_currently_present: &HashSet<String>,
     all_configured_roles: &HashSet<String>,
 ) -> Vec<String> {
     let current_ids: HashSet<&str> = current_records.iter().map(|r| r.disk_id.as_str()).collect();
 
-    // Mount points currently backed by a verified physical disk (with SMART readable or a brand
-    // new physical hardware hash).
-    let replaced_mount_points: HashSet<&str> = current_records
+    // Mount points currently backed by a verified SMART-readable replacement physical disk.
+    // An `Unavailable` fallback probe (for example when UDisks2 stops/times out or Windows
+    // CreateFileW fails transiently) NEVER counts as proving that an existing failing/monitored
+    // disk was physically replaced.
+    let verified_replaced_mount_points: HashSet<&str> = current_records
+        .iter()
+        .filter(|r| r.smart_available)
+        .flat_map(|r| r.mount_points.iter().map(String::as_str))
+        .collect();
+    let any_current_mount_points: HashSet<&str> = current_records
         .iter()
         .flat_map(|r| r.mount_points.iter().map(String::as_str))
         .collect();
@@ -1001,29 +1065,30 @@ pub fn detect_replaced_or_retired_disks(
             continue;
         }
         // Case 1: Every mount point previously held by `prev` is currently mounted AND backed by
-        // another disk now -> `prev` was physically replaced!
+        // a different verified physical disk now -> `prev` was physically replaced.
+        // Never allow an `Unavailable` fallback to retire a previously SMART-tracked or troubled disk.
+        let replacement_pool = if prev.smart_available || prev.state.is_trouble() {
+            &verified_replaced_mount_points
+        } else {
+            &any_current_mount_points
+        };
         let all_mounts_replaced = !prev.mount_points.is_empty()
             && prev
                 .mount_points
                 .iter()
-                .all(|mp| replaced_mount_points.contains(mp.as_str()));
+                .all(|mp| replacement_pool.contains(mp.as_str()));
 
-        // Case 2: None of `prev`'s previously monitored roles exist in config anymore (for example,
-        // the user permanently removed that sync root), AND none of its mounts are just missing.
+        // Case 2: None of `prev`'s previously monitored roles exist in configuration anymore (for
+        // example, the user permanently removed or disabled that sync root). Temporarily unplugged
+        // enabled roots and known submounts still keep their roles in `all_configured_roles`, so
+        // they are never retired while unplugged.
         let all_roles_removed = !prev.roles.is_empty()
             && prev
                 .roles
                 .iter()
                 .all(|role| !all_configured_roles.contains(role));
 
-        // Guard: if a disk's mount is simply absent (temporarily disconnected USB/backup drive)
-        // and its sync root is still configured, NEVER resolve its alert!
-        let mount_merely_unplugged = prev
-            .mount_points
-            .iter()
-            .any(|mp| !all_monitored_mounts_currently_present.contains(mp));
-
-        if all_mounts_replaced || (all_roles_removed && !mount_merely_unplugged) {
+        if all_mounts_replaced || all_roles_removed {
             retired.push(prev.disk_id.clone());
         }
     }

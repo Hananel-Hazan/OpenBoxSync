@@ -797,6 +797,9 @@ pub fn compose_alert_email_message_with_mode(
     let has_conflicts = incidents
         .iter()
         .any(|i| i.kind == AlertIncidentKind::ConflictPendingUser);
+    let has_disk_health = incidents
+        .iter()
+        .any(|i| i.kind == AlertIncidentKind::DiskHealth);
     let rejected_incidents: Vec<&AlertIncident> = incidents
         .iter()
         .filter(|i| i.kind == AlertIncidentKind::RejectedUploads)
@@ -823,6 +826,11 @@ pub fn compose_alert_email_message_with_mode(
     if has_conflicts {
         body.push_str(&format!(
             "- Review large conflicts:     {admin_cmd} conflicts list\n"
+        ));
+    }
+    if has_disk_health {
+        body.push_str(&format!(
+            "- Inspect local disk health:  {admin_cmd} disks\n"
         ));
     }
     if !rejected_incidents.is_empty() {

@@ -216,6 +216,11 @@ impl OpenBoxSyncUiApp {
                 if let Some(ref ts) = status.transfer_settings {
                     self.state.transfer_pacing_ui.sync_from_dto(ts, false);
                 }
+                if status.disk_health.is_some() {
+                    // Fresh `DaemonStatus` carries the live disk health list; clear any older
+                    // cached snapshot so Overview's Hero, Warning Banner, and Disks card stay in sync.
+                    self.state.disk_health_snapshot = None;
+                }
                 self.state.daemon_status = Some(status);
                 self.state.daemon_starting_until = None;
                 self.state.daemon_stopped_by_user = false;
@@ -1049,21 +1054,26 @@ impl OpenBoxSyncUiApp {
                     self.bridge.refresh_disk_health(false);
                 }
                 Err(err) => {
-                    self.state.alert_email_ui.feedback = Some((
-                        false,
-                        friendly_action_error(None, &err, self.state.show_technical()),
-                    ));
+                    let friendly = friendly_action_error(None, &err, self.state.show_technical());
+                    self.state.alert_email_ui.feedback = Some((false, friendly.clone()));
+                    self.state.banner = Some((true, friendly));
                 }
             },
             UiEvent::DiskHealthLoaded(res) => {
                 self.state.disk_health_refresh_in_flight = false;
                 match res {
                     Ok(snap) => {
+                        if let Some(ref mut st) = self.state.daemon_status {
+                            st.disk_health =
+                                openboxsync_core::disk_health::DiskHealthSummaryDto::from_snapshot(
+                                    &snap,
+                                );
+                        }
                         self.state.disk_health_snapshot = Some(snap);
                     }
                     Err(err) => {
                         self.state.banner = Some((
-                            false,
+                            true,
                             friendly_action_error(None, &err, self.state.show_technical()),
                         ));
                     }

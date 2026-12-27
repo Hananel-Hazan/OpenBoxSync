@@ -215,6 +215,56 @@ pub trait SysfsBlockTopology {
     /// Lists lower-layer block devices under `/sys/block/<dev_name>/slaves/` (used for `dm-*`
     /// LUKS/LVM/multipath and `md*` software RAID).
     fn slave_devices(&self, dev_name: &str) -> Vec<String>;
+
+    /// Fallback block-device resolver from `/proc/self/mountinfo` `mount_source` (e.g.
+    /// `"/dev/nvme0n1p2"` or `"/dev/mapper/cryptroot"`) for filesystems like Btrfs whose
+    /// mountinfo `(major, minor)` uses an anonymous `0:N` superblock device number.
+    fn block_name_for_mount_source(&self, _mount_source: &str) -> Option<String> {
+        None
+    }
+
+    /// For multi-device Btrfs filesystems, returns all member block device names listed under
+    /// `/sys/fs/btrfs/<fs_uuid>/devices/` that belong to the pool containing `dev_name`.
+    fn btrfs_pool_block_devices(&self, _dev_name: &str) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Resolves a parsed local [`DetailedMountEntry`] to `(mounted_block_devs, physical_whole_disks)`.
+///
+/// Handles standard block mounts (`major:minor` -> `/sys/dev/block`), anonymous-superblock mounts
+/// such as Btrfs (`major == 0`, falling back to `mount_source`), multi-device Btrfs pools
+/// (`/sys/fs/btrfs/*/devices/`), partitions, LUKS/LVM (`dm-*`), and MD-RAID (`md*`).
+pub fn resolve_mount_physical_block_devices(
+    topo: &dyn SysfsBlockTopology,
+    mount: &DetailedMountEntry,
+) -> (Vec<String>, Vec<String>) {
+    let primary = topo
+        .block_name_for_devno(mount.major, mount.minor)
+        .or_else(|| topo.block_name_for_mount_source(&mount.mount_source));
+    let Some(primary_dev) = primary else {
+        return (Vec::new(), Vec::new());
+    };
+
+    let mut mounted_devs: BTreeSet<String> = BTreeSet::new();
+    mounted_devs.insert(primary_dev.clone());
+    if mount.fstype.eq_ignore_ascii_case("btrfs") {
+        for peer in topo.btrfs_pool_block_devices(&primary_dev) {
+            mounted_devs.insert(peer);
+        }
+    }
+
+    let mut physical: BTreeSet<String> = BTreeSet::new();
+    for mdev in &mounted_devs {
+        for pdev in resolve_physical_block_devices(topo, mdev) {
+            physical.insert(pdev);
+        }
+    }
+
+    (
+        mounted_devs.into_iter().collect(),
+        physical.into_iter().collect(),
+    )
 }
 
 /// Walks down partitions, DM/LUKS/LVM, and MD RAID stacks to collect every underlying physical
@@ -312,6 +362,43 @@ impl SysfsBlockTopology for LiveLinuxSysfs {
         out.sort();
         out
     }
+
+    fn block_name_for_mount_source(&self, mount_source: &str) -> Option<String> {
+        let src = mount_source.trim();
+        if !src.starts_with("/dev/") {
+            return None;
+        }
+        let target = std::fs::canonicalize(src).ok()?;
+        let name = target.file_name()?.to_str()?;
+        if PathBuf::from(format!("/sys/class/block/{name}")).exists() {
+            Some(name.to_string())
+        } else {
+            None
+        }
+    }
+
+    fn btrfs_pool_block_devices(&self, dev_name: &str) -> Vec<String> {
+        let Ok(pools) = std::fs::read_dir("/sys/fs/btrfs") else {
+            return Vec::new();
+        };
+        for pool in pools.flatten() {
+            let devices_dir = pool.path().join("devices");
+            let Ok(entries) = std::fs::read_dir(devices_dir) else {
+                continue;
+            };
+            let mut members = Vec::new();
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    members.push(name.to_string());
+                }
+            }
+            if members.iter().any(|m| m == dev_name) {
+                members.sort();
+                return members;
+            }
+        }
+        Vec::new()
+    }
 }
 
 /// Reads `/sys/block/<dev>/stat` on Linux.
@@ -365,6 +452,8 @@ pub fn read_linux_sysfs_disk_fallback_info(dev_name: &str) -> (String, Option<bo
 #[derive(Debug, Default)]
 pub struct MockSysfsTopology {
     pub devno_to_name: HashMap<(u32, u32), String>,
+    pub mount_source_to_name: HashMap<String, String>,
+    pub btrfs_pools: Vec<Vec<String>>,
     pub part_to_parent: HashMap<String, String>,
     pub slaves: HashMap<String, Vec<String>>,
 }
@@ -380,5 +469,18 @@ impl SysfsBlockTopology for MockSysfsTopology {
 
     fn slave_devices(&self, dev_name: &str) -> Vec<String> {
         self.slaves.get(dev_name).cloned().unwrap_or_default()
+    }
+
+    fn block_name_for_mount_source(&self, mount_source: &str) -> Option<String> {
+        self.mount_source_to_name.get(mount_source).cloned()
+    }
+
+    fn btrfs_pool_block_devices(&self, dev_name: &str) -> Vec<String> {
+        for pool in &self.btrfs_pools {
+            if pool.iter().any(|m| m == dev_name) {
+                return pool.clone();
+            }
+        }
+        Vec::new()
     }
 }

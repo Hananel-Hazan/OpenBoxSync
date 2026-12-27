@@ -41,6 +41,20 @@ pub fn normalize_dev_basename(raw_dev: &str) -> Option<String> {
     Some(name.to_string())
 }
 
+/// Picks the kernel whole-disk block device name for a UDisks2 `Block` object.
+///
+/// Always prefers the canonical `Device` path (e.g. `"/dev/sda"` or `"/dev/nvme0n1"`) over
+/// `PreferredDevice` (which udev/multipath rules may set to `"/dev/disk/by-id/..."` or
+/// `"/dev/mapper/..."`, neither of which matches `/sys/block/<kname>`).
+pub fn pick_udisks2_block_dev_name(
+    device: Option<&str>,
+    preferred_device: Option<&str>,
+) -> Option<String> {
+    device
+        .and_then(normalize_dev_basename)
+        .or_else(|| preferred_device.and_then(normalize_dev_basename))
+}
+
 /// Maps raw UDisks2 drive identity fields to a privacy-safe `disk-<16hex>` ID without ever
 /// exposing the serial number.
 pub fn derive_udisks2_disk_id(
@@ -95,6 +109,7 @@ pub mod live {
     use openboxsync_core::disk_health::{
         sanitize_disk_display_name, AtaSmartSnapshot, NvmeSmartSnapshot,
     };
+    use std::collections::HashSet;
     use std::time::Duration;
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
@@ -218,9 +233,14 @@ pub mod live {
         }
     }
 
-    /// Queries `org.freedesktop.UDisks2` over the Linux system D-Bus with a strict 5-second
-    /// budget. Never calls `SmartUpdate` or wakes sleeping drives.
-    pub async fn query_udisks2_snapshot() -> Result<Udisks2Snapshot, String> {
+    /// Queries `org.freedesktop.UDisks2` over the Linux system D-Bus with a strict 10-second
+    /// overall budget and 3-second per-drive concurrent attribute reads. When `needed_block_devs`
+    /// is provided, only drives backing those monitored whole-disk block devices are queried for
+    /// cached SMART attributes so slow unrelated host drives cannot time out monitored disks.
+    /// Never calls `SmartUpdate` or wakes sleeping drives.
+    pub async fn query_udisks2_snapshot(
+        needed_block_devs: Option<&HashSet<String>>,
+    ) -> Result<Udisks2Snapshot, String> {
         let fut = async {
             let conn = zbus::Connection::system()
                 .await
@@ -262,10 +282,14 @@ pub mod live {
                 if drive_path == "/" || drive_path.is_empty() {
                     continue;
                 }
-                let dev_str = prop_bytes_to_str(block_props, "PreferredDevice")
-                    .or_else(|| prop_bytes_to_str(block_props, "Device"))
-                    .unwrap_or_default();
-                if let Some(dev_name) = normalize_dev_basename(&dev_str) {
+                let raw_dev = prop_bytes_to_str(block_props, "Device");
+                let raw_pref = prop_bytes_to_str(block_props, "PreferredDevice");
+                if let Some(dev_name) =
+                    pick_udisks2_block_dev_name(raw_dev.as_deref(), raw_pref.as_deref())
+                {
+                    if needed_block_devs.is_some_and(|need| !need.contains(&dev_name)) {
+                        continue;
+                    }
                     drive_to_first_block
                         .entry(drive_path.clone())
                         .or_insert_with(|| dev_name.clone());
@@ -273,7 +297,66 @@ pub mod live {
                 }
             }
 
-            // Build `Udisks2DriveInfo` for each drive object referenced by a whole block device.
+            // Launch cached `SmartGetAttributes` reads concurrently across only monitored drives
+            // so one slow/stalled drive cannot burn the overall D-Bus timeout for sibling drives.
+            enum AttrFetchResult {
+                Nvme(String, HashMap<String, OwnedValue>),
+                Ata(String, Vec<AtaSmartAttribute>),
+            }
+
+            let mut attr_tasks: tokio::task::JoinSet<AttrFetchResult> = tokio::task::JoinSet::new();
+            for (obj_path, ifaces) in &objects {
+                let path_str = obj_path.as_str();
+                if !drive_to_first_block.contains_key(path_str) {
+                    continue;
+                }
+                let nvme_props = ifaces
+                    .iter()
+                    .find(|(k, _)| k.as_str() == IFACE_NVME_CTRL)
+                    .map(|(_, v)| v);
+                let ata_props = ifaces
+                    .iter()
+                    .find(|(k, _)| k.as_str() == IFACE_DRIVE_ATA)
+                    .map(|(_, v)| v);
+                if let Some(nvme) = nvme_props {
+                    if prop_u64(nvme, "SmartUpdated").is_some_and(|u| u > 0) {
+                        let c = conn.clone();
+                        let p = path_str.to_string();
+                        attr_tasks.spawn(async move {
+                            let map = fetch_nvme_attributes(&c, &p).await;
+                            AttrFetchResult::Nvme(p, map)
+                        });
+                    }
+                } else if let Some(ata) = ata_props {
+                    let supported = prop_bool(ata, "SmartSupported").unwrap_or(false);
+                    let updated = prop_u64(ata, "SmartUpdated").is_some_and(|u| u > 0);
+                    if supported && updated {
+                        let c = conn.clone();
+                        let p = path_str.to_string();
+                        attr_tasks.spawn(async move {
+                            let attrs = fetch_ata_attributes(&c, &p).await;
+                            AttrFetchResult::Ata(p, attrs)
+                        });
+                    }
+                }
+            }
+
+            let mut nvme_attrs_by_drive: HashMap<String, HashMap<String, OwnedValue>> =
+                HashMap::new();
+            let mut ata_attrs_by_drive: HashMap<String, Vec<AtaSmartAttribute>> = HashMap::new();
+            while let Some(joined) = attr_tasks.join_next().await {
+                match joined {
+                    Ok(AttrFetchResult::Nvme(p, map)) => {
+                        nvme_attrs_by_drive.insert(p, map);
+                    }
+                    Ok(AttrFetchResult::Ata(p, attrs)) => {
+                        ata_attrs_by_drive.insert(p, attrs);
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            // Build `Udisks2DriveInfo` for each monitored drive object.
             let mut drives_by_path: HashMap<String, Udisks2DriveInfo> = HashMap::new();
             for (obj_path, ifaces) in &objects {
                 let path_str = obj_path.as_str();
@@ -321,11 +404,7 @@ pub mod live {
 
                 let (bus_kind, effective_is_ssd, smart) = if let Some(nvme) = nvme_props {
                     let updated = prop_u64(nvme, "SmartUpdated").filter(|&u| u > 0);
-                    let attrs = if updated.is_some() {
-                        fetch_nvme_attributes(&conn, path_str).await
-                    } else {
-                        HashMap::new()
-                    };
+                    let attrs = nvme_attrs_by_drive.remove(path_str).unwrap_or_default();
                     let snap = NvmeSmartSnapshot {
                         smart_updated_unix: updated,
                         critical_warnings: prop_vec_str(nvme, "SmartCriticalWarning"),
@@ -344,11 +423,7 @@ pub mod live {
                     let supported = prop_bool(ata, "SmartSupported").unwrap_or(false);
                     let enabled = prop_bool(ata, "SmartEnabled").unwrap_or(false);
                     let updated = prop_u64(ata, "SmartUpdated").filter(|&u| u > 0);
-                    let attributes = if supported && updated.is_some() {
-                        fetch_ata_attributes(&conn, path_str).await
-                    } else {
-                        Vec::new()
-                    };
+                    let attributes = ata_attrs_by_drive.remove(path_str).unwrap_or_default();
                     let snap = AtaSmartSnapshot {
                         smart_supported: supported,
                         smart_enabled: enabled,
@@ -401,7 +476,7 @@ pub mod live {
             Ok(Udisks2Snapshot { by_block_dev })
         };
 
-        tokio::time::timeout(Duration::from_secs(5), fut)
+        tokio::time::timeout(Duration::from_secs(10), fut)
             .await
             .map_err(|_| "UDisks2 query timed out".to_string())?
     }

@@ -178,6 +178,21 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
                 dh.failing_count,
                 dh.unavailable_count
             );
+            for d in &dh.disks {
+                if d.state != openboxsync_core::disk_health::DiskHealthState::Healthy {
+                    let ack_tag = if d.acknowledged {
+                        " [acknowledged]"
+                    } else if d.snoozed {
+                        " [snoozed]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "    - [{}] {}{ack_tag}: {}",
+                        d.state_label, d.display_name, d.summary
+                    );
+                }
+            }
         }
     }
     if let Some(deletes) = pub_status.circuit_breaker_deletes {
@@ -658,6 +673,8 @@ pub fn print_status(status: &DaemonStatus) {
                 if d.state != openboxsync_core::disk_health::DiskHealthState::Healthy {
                     let ack_tag = if d.acknowledged {
                         " [acknowledged]"
+                    } else if d.snoozed {
+                        " [snoozed]"
                     } else {
                         ""
                     };

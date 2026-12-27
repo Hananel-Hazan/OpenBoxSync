@@ -114,6 +114,29 @@ fn row_to_daily_history(row: &rusqlite::Row<'_>) -> rusqlite::Result<DiskDailyHi
 }
 
 impl StateStore {
+    /// Lists relative paths of local files currently recorded with `problem = 'disk_fault'` in
+    /// `skipped_paths`, grouped by `sync_root_id`, so callers can attribute read faults to the
+    /// exact backing disk (distinguishing parent sync roots from mounted submounts). Zero SQLite
+    /// queries when `skipped_paths` is empty.
+    pub fn list_disk_fault_paths_by_root(&self) -> Result<HashMap<i64, Vec<String>>, DbError> {
+        if !self.may_have(TableHint::SkippedPaths) {
+            return Ok(HashMap::new());
+        }
+        let conn = self.lock_read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT sync_root_id, rel_path
+             FROM skipped_paths
+             WHERE problem = 'disk_fault';",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+        for row in rows {
+            let (root_id, rel_path) = row?;
+            out.entry(root_id).or_default().push(rel_path);
+        }
+        Ok(out)
+    }
+
     /// Counts distinct local files currently recorded with `problem = 'disk_fault'` in
     /// `skipped_paths`, grouped by `sync_root_id`. Zero SQLite queries when `skipped_paths` is empty.
     pub fn count_disk_fault_paths_by_root(&self) -> Result<HashMap<i64, u64>, DbError> {
@@ -526,28 +549,6 @@ impl StateStore {
         now: DateTime<Utc>,
     ) -> Result<Option<DiskHealthSummaryDto>, DbError> {
         let snap = self.build_disk_health_snapshot(now)?;
-        if snap.disks.is_empty() {
-            return Ok(None);
-        }
-        let worst_state = if snap.failing_count > 0 {
-            Some(DiskHealthState::Failing)
-        } else if snap.watch_count > 0 {
-            Some(DiskHealthState::Watch)
-        } else if snap.unavailable_count > 0 {
-            Some(DiskHealthState::Unavailable)
-        } else {
-            Some(DiskHealthState::Healthy)
-        };
-        Ok(Some(DiskHealthSummaryDto {
-            monitored_count: snap.disks.len(),
-            healthy_count: snap.healthy_count,
-            watch_count: snap.watch_count,
-            failing_count: snap.failing_count,
-            unavailable_count: snap.unavailable_count,
-            unacknowledged_trouble_count: snap.unacknowledged_trouble_count,
-            worst_state,
-            disks: snap.disks,
-            last_checked_at: snap.last_checked_at,
-        }))
+        Ok(DiskHealthSummaryDto::from_snapshot(&snap))
     }
 }
