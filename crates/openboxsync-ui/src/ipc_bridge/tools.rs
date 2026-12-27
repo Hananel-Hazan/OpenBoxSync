@@ -552,6 +552,19 @@ impl IpcBridge {
     }
 
     pub fn ack_alert_incident(&self, incident_key: String, snooze_secs: u64) {
+        self.send_ack_alert_incident(incident_key, Some(snooze_secs), false);
+    }
+
+    pub fn acknowledge_alert_incident_until_changed(&self, incident_key: String) {
+        self.send_ack_alert_incident(incident_key, None, true);
+    }
+
+    fn send_ack_alert_incident(
+        &self,
+        incident_key: String,
+        snooze_secs: Option<u64>,
+        until_changed: bool,
+    ) {
         let sock = self.paths.socket_path();
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
@@ -560,8 +573,8 @@ impl IpcBridge {
                 &sock,
                 &IpcRequest::AckAlertIncident {
                     incident_key,
-                    snooze_secs: Some(snooze_secs),
-                    until_changed: false,
+                    snooze_secs,
+                    until_changed,
                 },
             )
             .await

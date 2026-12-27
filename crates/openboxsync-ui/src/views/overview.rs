@@ -7,7 +7,8 @@ use crate::theme::{
 };
 use openboxsync_core::db::{SyncMode, TransferDirection};
 use openboxsync_core::ipc::{
-    ActiveTransferSummary, DaemonPhase, MoveRejectionNotice, RecentTransferSummary, UpdateStatusDto,
+    ActiveTransferSummary, DaemonPhase, DaemonStatus, MoveRejectionNotice, RecentTransferSummary,
+    UpdateStatusDto,
 };
 use openboxsync_core::paths::open_url_on_host;
 
@@ -24,12 +25,9 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                 return;
             };
 
-            let (headline, subtitle, tone) =
-                friendly_status_summary(
-                    status.phase,
-                    status.active_transfers.len(),
-                    status.last_error.is_some(),
-                );
+            let show_last_error = status.last_error.is_some() && status.active_transfers.is_empty();
+            let has_waiting_folders = !status.waiting_folders.is_empty();
+            let (headline, subtitle, tone) = overview_hero_summary(&status);
 
             // 1. Hero status card
             card_frame(palette, density).show(ui, |ui| {
@@ -51,12 +49,16 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                                 .strong(),
                         );
                         ui.label(egui::RichText::new(subtitle).color(palette.text_muted));
-                        if let (DaemonPhase::Idle, Some(err)) = (status.phase, &status.last_error) {
-                            ui.label(
-                                egui::RichText::new(bidi_display(err).as_ref())
-                                    .color(palette.text_muted)
-                                    .small(),
-                            );
+                        if show_last_error {
+                            if let (DaemonPhase::Idle, Some(err)) =
+                                (status.phase, &status.last_error)
+                            {
+                                ui.label(
+                                    egui::RichText::new(bidi_display(err).as_ref())
+                                        .color(palette.text_muted)
+                                        .small(),
+                                );
+                            }
                         }
                         if let Some(ref last_sync) = status.last_sync_at {
                             ui.add_space(2.0);
@@ -128,6 +130,13 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                                 }
                             }
                             _ => {
+                                if has_waiting_folders
+                                    && ui
+                                        .add(primary_button(palette, "Review Waiting Folders"))
+                                        .clicked()
+                                {
+                                    state.active_tab = ActiveTab::Recovery;
+                                }
                                 if status.pending_conflicts > 0
                                     && ui
                                         .add(primary_button(
@@ -1051,4 +1060,139 @@ pub fn format_with_commas(n: u64) -> String {
         out.push(ch);
     }
     out.chars().rev().collect()
+}
+
+pub(crate) fn overview_hero_summary(status: &DaemonStatus) -> (&'static str, &'static str, Tone) {
+    let show_last_error = status.last_error.is_some() && status.active_transfers.is_empty();
+    if !status.waiting_folders.is_empty()
+        && status.phase == DaemonPhase::Idle
+        && status.active_transfers.is_empty()
+    {
+        (
+            "Some folders are waiting",
+            "One or more folders need a connected drive or attention. Your other folders continue syncing normally.",
+            Tone::Warning,
+        )
+    } else {
+        friendly_status_summary(
+            status.phase,
+            status.active_transfers.len(),
+            show_last_error,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{
+        friendly_action_error, is_daemon_socket_down_error, is_daemon_still_working_error,
+        is_daemon_timeout_error,
+    };
+    use openboxsync_core::ipc::IpcError;
+    use openboxsync_core::startup::RecoveryIssue;
+    use std::path::PathBuf;
+
+    fn sample_status() -> DaemonStatus {
+        DaemonStatus {
+            pid: 1234,
+            version: Some(openboxsync_core::APP_VERSION.to_string()),
+            uptime_secs: 30,
+            state_root: "/tmp/state".to_string(),
+            phase: DaemonPhase::Idle,
+            paused: false,
+            headless_mode: false,
+            system_mode: false,
+            autostart_enabled: false,
+            desktop_shortcut_enabled: false,
+            badges_enabled: false,
+            notification_mode: openboxsync_core::ipc::NotificationMode::default(),
+            default_shared_link_access: openboxsync_core::sharing::SharedLinkAccess::default(),
+            allowed_shared_link_access_levels: Vec::new(),
+            auth_configured: true,
+            auth_health: openboxsync_core::startup::AuthHealth::Healthy,
+            watched_roots_count: 0,
+            roots: Vec::new(),
+            queue: openboxsync_core::ipc::QueueMetricsDto::default(),
+            active_transfers: Vec::new(),
+            recent_transfers: Vec::new(),
+            active_operation: None,
+            queued_operations: Vec::new(),
+            queued_operations_total: 0,
+            pending_conflicts: 0,
+            rejected_uploads_count: 0,
+            warnings: Vec::new(),
+            recovery_issues: Vec::new(),
+            circuit_breaker: None,
+            waiting_folders: Vec::new(),
+            circuit_breakers: Vec::new(),
+            move_rejections: Vec::new(),
+            update_status: None,
+            transfer_settings: None,
+            api_telemetry: None,
+            alert_email: None,
+            max_upload_size_bytes: None,
+            last_sync_at: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn test_overview_hero_warns_on_waiting_folders_and_gates_last_error_on_active_transfers() {
+        let mut st = sample_status();
+        let (title, _, tone) = overview_hero_summary(&st);
+        assert_eq!(tone, Tone::Success);
+        assert_eq!(title, "Everything is up to date");
+
+        // Waiting folders during Idle show a Warning hero instead of falsely claiming up-to-date.
+        st.waiting_folders.push(RecoveryIssue::SyncRootMissing {
+            root_id: 7,
+            path: PathBuf::from("/mnt/usb/Work"),
+        });
+        let (title, _, tone) = overview_hero_summary(&st);
+        assert_eq!(tone, Tone::Warning);
+        assert_eq!(title, "Some folders are waiting");
+
+        // Active transfers override stale `last_error` so syncing shows Info rather than retrying.
+        st.waiting_folders.clear();
+        st.last_error = Some("previous transient network blip".to_string());
+        let (_, _, idle_err_tone) = overview_hero_summary(&st);
+        assert_eq!(idle_err_tone, Tone::Warning);
+
+        st.active_transfers.push(ActiveTransferSummary {
+            sync_root_id: 1,
+            rel_path: "big.bin".to_string(),
+            local_dir_path: Some("/tmp/box".to_string()),
+            direction: TransferDirection::Upload,
+            total_bytes: 100,
+            completed_bytes: 50,
+            completed_parts: 1,
+            total_parts: 2,
+            updated_at: "2026-04-06T12:00:00Z".to_string(),
+        });
+        let (sync_title, _, sync_tone) = overview_hero_summary(&st);
+        assert_eq!(sync_tone, Tone::Info);
+        assert_eq!(sync_title, "Syncing your files...");
+    }
+
+    #[test]
+    fn test_ipc_timeout_vs_still_working_classification_and_friendly_messages() {
+        let timeout_msg = IpcError::Timeout.to_string();
+        let working_msg = IpcError::StillWorking.to_string();
+
+        assert!(is_daemon_timeout_error(&timeout_msg));
+        assert!(!is_daemon_still_working_error(&timeout_msg));
+        assert!(!is_daemon_socket_down_error(&timeout_msg));
+
+        assert!(is_daemon_still_working_error(&working_msg));
+        assert!(!is_daemon_timeout_error(&working_msg));
+        assert!(!is_daemon_socket_down_error(&working_msg));
+
+        let friendly_working = friendly_action_error(None, &working_msg, false);
+        assert!(is_daemon_still_working_error(&friendly_working));
+        assert!(friendly_working.contains("background"));
+
+        let friendly_timeout = friendly_action_error(None, &timeout_msg, false);
+        assert!(friendly_timeout.contains("try again"));
+    }
 }

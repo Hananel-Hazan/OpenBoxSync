@@ -1588,6 +1588,121 @@ async fn test_a_folder_kept_offline_follows_the_changes_on_box() {
     assert!(status.success(), "{status}\n{}", bench.log());
 }
 
+/// Renaming files (including cyclic swaps), the kept folder itself, or an unpinned ancestor
+/// on Box must rebind `pinned_items.rel_path` in place and refresh stale ancestor listings so
+/// the renamed hierarchy stays reachable completely offline after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_kept_offline_rebinds_renamed_items_and_refreshes_stale_ancestors() {
+    if !require_or_probe_fuse_for_tests() {
+        return;
+    }
+    let bench = Bench::new(&[(ONLINE, "Online", SyncMode::OnlineOnly)]).await;
+    let online = bench.dir("Online");
+    let _unmount = Unmount(online.clone());
+    let (parent_id, kept_id, alpha_id, beta_id) = {
+        let mut on_box = bench.state.lock().unwrap();
+        let parent_id = on_box.seed_folder(ONLINE, "parent").id;
+        let kept_id = on_box.seed_folder(&parent_id, "kept").id;
+        let alpha_id = on_box.seed_file(&kept_id, "alpha.txt", b"ALPHA".to_vec()).id;
+        let beta_id = on_box.seed_file(&kept_id, "beta.txt", b"BETA".to_vec()).id;
+        (parent_id, kept_id, alpha_id, beta_id)
+    };
+    let mut program = bench.start();
+    bench.wait_ready(&mut program).await;
+    bench.wait_mounted("Online").await;
+    bench
+        .ask(IpcRequest::SetPathPinned {
+            path: online.join("parent/kept").to_string_lossy().into_owned(),
+            pinned: true,
+        })
+        .await;
+
+    let copies = bench.paths.default_hydration_cache_dir().join("pinned");
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let mut found: Vec<String> = fs::read_dir(&copies)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|file| fs::read_to_string(file.path()).ok())
+            .collect();
+        found.sort();
+        if found == ["ALPHA", "BETA"] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{found:?}\n{}", bench.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Rename unpinned ancestor `parent` -> `parent_v2`, kept folder `kept` -> `kept_v2`,
+    // and cyclically swap `alpha.txt` <-> `beta.txt` on Box.
+    {
+        let mut on_box = bench.state.lock().unwrap();
+        let parent = on_box.folders.get_mut(&parent_id).unwrap();
+        parent.name = "parent_v2".to_string();
+        parent.etag += 1;
+        let kept = on_box.folders.get_mut(&kept_id).unwrap();
+        kept.name = "kept_v2".to_string();
+        kept.etag += 1;
+        let alpha = on_box.files.get_mut(&alpha_id).unwrap();
+        alpha.name = "beta.txt".to_string();
+        alpha.etag += 1;
+        let beta = on_box.files.get_mut(&beta_id).unwrap();
+        beta.name = "alpha.txt".to_string();
+        beta.etag += 1;
+    }
+
+    // Wait until SQLite reflects the rebound rel_paths AND refreshed root ancestor listing.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let store = StateStore::open_in_app_paths(&bench.paths).unwrap();
+        let root_id = store.list_sync_roots().unwrap()[0].id;
+        let a_pin = store.get_pinned_item_by_box_id(root_id, &alpha_id).unwrap();
+        let b_pin = store.get_pinned_item_by_box_id(root_id, &beta_id).unwrap();
+        let root_listing = store.load_folder_listing(root_id, ONLINE).unwrap();
+        let root_has_v2 = root_listing
+            .as_ref()
+            .is_some_and(|items| items.iter().any(|e| e.name == "parent_v2"));
+        if a_pin.as_ref().map(|p| p.rel_path.as_str()) == Some("parent_v2/kept_v2/beta.txt")
+            && b_pin.as_ref().map(|p| p.rel_path.as_str()) == Some("parent_v2/kept_v2/alpha.txt")
+            && root_has_v2
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a={a_pin:?} b={b_pin:?} root_has_v2={root_has_v2}\n{}",
+            bench.log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Restart completely offline and confirm the renamed paths read the swapped payloads cleanly.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    program.signal(libc::SIGTERM);
+    program.wait_exit().await;
+    bench.state.lock().unwrap().offline = true;
+    let mut program = bench.start();
+    bench.wait_ready(&mut program).await;
+    bench.wait_mounted("Online").await;
+    let read = {
+        let online = online.clone();
+        tokio::task::spawn_blocking(move || {
+            [
+                fs::read_to_string(online.join("parent_v2/kept_v2/alpha.txt")),
+                fs::read_to_string(online.join("parent_v2/kept_v2/beta.txt")),
+            ]
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(read.map(|r| r.unwrap()), ["BETA", "ALPHA"]);
+    program.signal(libc::SIGTERM);
+    let status = program.wait_exit().await;
+    assert!(status.success(), "{status}\n{}", bench.log());
+}
+
 /// While Box is asked to create a folder, the kernel keeps the parent folder locked for the program
 /// that asked. News from Box about that parent makes OpenBoxSync wait for the same lock. If it stops
 /// right then, the kernel lets neither of the two go on, not even after a kill.

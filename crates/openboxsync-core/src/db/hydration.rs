@@ -1815,6 +1815,35 @@ impl StateStore {
         tx.commit()?;
         Ok(updated)
     }
+
+    /// Updates a single `pinned_items.rel_path` row identified by `(sync_root_id, box_id)`
+    /// without touching siblings or descendants (safe under cyclic file name swaps).
+    pub fn update_pinned_item_rel_path(
+        &self,
+        sync_root_id: i64,
+        box_id: &str,
+        new_rel_path: &str,
+    ) -> Result<bool, DbError> {
+        if !self.may_have(TableHint::PinnedItems) {
+            return Ok(false);
+        }
+        let new_norm = new_rel_path.trim_matches('/');
+        if new_norm.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.lock_conn();
+        if !self.may_have(TableHint::PinnedItems) {
+            return Ok(false);
+        }
+        let now = format_utc(Utc::now());
+        let changed = conn.execute(
+            "UPDATE pinned_items
+             SET rel_path = ?1, updated_at = ?2
+             WHERE sync_root_id = ?3 AND box_id = ?4 AND rel_path <> ?1;",
+            params![new_norm, now, sync_root_id, box_id],
+        )?;
+        Ok(changed > 0)
+    }
 }
 
 pub(super) fn row_to_pinned_item(row: &rusqlite::Row<'_>) -> Result<PinnedItem, DbError> {

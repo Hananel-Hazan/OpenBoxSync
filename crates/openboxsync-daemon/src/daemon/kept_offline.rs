@@ -15,6 +15,10 @@ pub(super) struct KeptOffline {
     due: AtomicBool,
     /// News from Box was lost: compare also the files that are not in a kept folder.
     compare_files: AtomicBool,
+    /// News from Box was lost: refresh all cached ancestor listings along pinned paths.
+    refresh_all_ancestors: AtomicBool,
+    /// Box folder IDs whose cached `folder_listings` may be stale due to recent Box events.
+    stale_ancestors: std::sync::Mutex<HashSet<String>>,
     /// Taken by the one pass that runs; how long to wait after a failure, and until when.
     pause: Mutex<(Duration, Option<Instant>)>,
 }
@@ -24,6 +28,8 @@ impl Default for KeptOffline {
         Self {
             due: AtomicBool::new(true),
             compare_files: AtomicBool::new(false),
+            refresh_all_ancestors: AtomicBool::new(false),
+            stale_ancestors: std::sync::Mutex::new(HashSet::new()),
             pause: Mutex::new((SHORTEST_WAIT, None)),
         }
     }
@@ -35,6 +41,8 @@ struct Refresh<'a> {
     hyd: Arc<HydrationCacheManager>,
     root: &'a SyncRoot,
     ignore: IgnoreFilter,
+    refresh_all_ancestors: bool,
+    stale_ancestors: &'a HashSet<String>,
 }
 
 impl DaemonController {
@@ -58,6 +66,18 @@ impl DaemonController {
             self.kept_offline
                 .compare_files
                 .store(true, Ordering::SeqCst);
+            self.kept_offline
+                .refresh_all_ancestors
+                .store(true, Ordering::SeqCst);
+        } else if !folders.is_empty() {
+            let mut stale = self
+                .kept_offline
+                .stale_ancestors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in &folders {
+                stale.insert((*id).to_string());
+            }
         }
         self.kept_offline.due.store(true, Ordering::SeqCst);
         self.hydration_wake.notify_one();
@@ -96,9 +116,21 @@ impl DaemonController {
             }
             kept.due.store(false, Ordering::SeqCst);
             let compare_files = kept.compare_files.swap(false, Ordering::SeqCst);
+            let refresh_all_ancestors = kept.refresh_all_ancestors.swap(false, Ordering::SeqCst);
+            let stale_ancestors = {
+                let mut guard = kept
+                    .stale_ancestors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            };
             let result = tokio::select! {
                 _ = ctrl.shutdown_cancel.cancelled() => return,
-                result = ctrl.refresh_kept_offline_now(compare_files) => result,
+                result = ctrl.refresh_kept_offline_now(
+                    compare_files,
+                    refresh_all_ancestors,
+                    &stale_ancestors,
+                ) => result,
             };
             let wait = pause.0;
             *pause = (SHORTEST_WAIT, None);
@@ -106,12 +138,26 @@ impl DaemonController {
                 tracing::warn!(error = %err, "could not update all files kept offline; will try again");
                 kept.due.store(true, Ordering::SeqCst);
                 kept.compare_files.fetch_or(compare_files, Ordering::SeqCst);
+                kept.refresh_all_ancestors
+                    .fetch_or(refresh_all_ancestors, Ordering::SeqCst);
+                if !stale_ancestors.is_empty() {
+                    let mut guard = kept
+                        .stale_ancestors
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.extend(stale_ancestors);
+                }
                 *pause = ((wait * 2).min(LONGEST_WAIT), Some(Instant::now() + wait));
             }
         });
     }
 
-    async fn refresh_kept_offline_now(&self, compare_files: bool) -> Result<(), HydrationError> {
+    async fn refresh_kept_offline_now(
+        &self,
+        compare_files: bool,
+        refresh_all_ancestors: bool,
+        stale_ancestors: &HashSet<String>,
+    ) -> Result<(), HydrationError> {
         let (Some(engine), Some(hyd)) =
             (self.current_engine().await, self.current_hydration().await)
         else {
@@ -128,6 +174,8 @@ impl DaemonController {
                 hyd: Arc::clone(&hyd),
                 root: &root,
                 ignore: self.load_root_ignore_filter(&root),
+                refresh_all_ancestors,
+                stale_ancestors,
             };
             result = refresh.folders().await.and(result);
             result = refresh.files(compare_files).await.and(result);
@@ -142,6 +190,32 @@ impl Refresh<'_> {
     fn pin(&self, box_id: &str) -> Result<Option<PinnedItem>, HydrationError> {
         let store = &self.ctrl.store;
         Ok(store.get_pinned_item_by_box_id(self.root.id, box_id)?)
+    }
+
+    /// Rebinds a batch of renamed/moved pinned items in two phases so cyclic swaps
+    /// (`a <-> b` or `dir1 <-> dir2`) never clobber each other's `rel_path`.
+    fn rebind_renamed_pins(&self, renames: &[(String, String, String, bool)]) -> Result<(), HydrationError> {
+        if renames.is_empty() {
+            return Ok(());
+        }
+        let store = &self.ctrl.store;
+        for (box_id, old_rel, _, is_folder) in renames {
+            let tmp = format!("__openboxsync_rebind_{box_id}__");
+            if *is_folder {
+                store.rebind_pinned_items_prefix(self.root.id, old_rel, &tmp)?;
+            } else {
+                store.update_pinned_item_rel_path(self.root.id, box_id, &tmp)?;
+            }
+        }
+        for (box_id, _, new_rel, is_folder) in renames {
+            let tmp = format!("__openboxsync_rebind_{box_id}__");
+            if *is_folder {
+                store.rebind_pinned_items_prefix(self.root.id, &tmp, new_rel)?;
+            } else {
+                store.update_pinned_item_rel_path(self.root.id, box_id, new_rel)?;
+            }
+        }
+        Ok(())
     }
 
     /// Lists each outdated folder again. New folders in it count as outdated too.
@@ -172,45 +246,68 @@ impl Refresh<'_> {
         let store = &self.ctrl.store;
         store.save_folder_listing(self.root.id, &folder.box_id, &items)?;
         let mut result = Ok(());
+        let mut kept_entries: Vec<(&BoxEntry, String)> = Vec::with_capacity(items.len());
+        let mut kept_on_box: HashMap<&str, String> = HashMap::with_capacity(items.len());
         for item in &items {
             let rel = if folder.rel_path.is_empty() {
                 item.name.clone()
             } else {
                 format!("{}/{}", folder.rel_path, item.name)
             };
-            let ignore = &self.ignore;
-            if ignore.should_ignore_remote(&item.id, &item.item_type, &rel, &item.name) {
+            if self
+                .ignore
+                .should_ignore_remote(&item.id, &item.item_type, &rel, &item.name)
+            {
                 continue;
             }
-            let known = self.pin(&item.id)?.filter(|p| p.rel_path == rel);
+            kept_on_box.insert(item.id.as_str(), rel.clone());
+            kept_entries.push((item, rel));
+        }
+
+        // First prune direct children that disappeared from Box or became ignored so they
+        // cannot collide with renamed items moving into their former names.
+        let below = store.list_pinned_items_by_prefix(self.root.id, &folder.rel_path)?;
+        for pin in below {
+            let parent = pin.rel_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            if parent == folder.rel_path
+                && pin.box_id != folder.box_id
+                && !kept_on_box.contains_key(pin.box_id.as_str())
+            {
+                self.forget_gone(pin).await?;
+            }
+        }
+
+        // Next update `rel_path` in place for any pinned child that was renamed/moved on Box.
+        let mut renames: Vec<(String, String, String, bool)> = Vec::new();
+        for (item, rel) in &kept_entries {
+            if let Some(prev) = self.pin(&item.id)? {
+                if prev.rel_path != *rel {
+                    renames.push((
+                        item.id.clone(),
+                        prev.rel_path,
+                        rel.clone(),
+                        prev.item_type == ItemType::Folder,
+                    ));
+                }
+            }
+        }
+        self.rebind_renamed_pins(&renames)?;
+
+        for (item, rel) in &kept_entries {
+            let known = self.pin(&item.id)?;
             if self.pin(&folder.box_id)?.is_none() {
                 return Ok(()); // No longer wanted offline.
             }
             if item.item_type == "folder" {
                 if known.is_none() {
-                    self.hyd.pin_folder_offline(self.root.id, &item.id, &rel)?;
-                    let store = &self.ctrl.store;
+                    self.hyd.pin_folder_offline(self.root.id, &item.id, rel)?;
                     store.mark_kept_folders_outdated(Some(&[item.id.as_str()]))?;
                 }
             } else if item.item_type == "file"
                 && known.is_none_or(|p| !p.hydrated || p.expected_etag != item.etag)
             {
-                let spec = RemoteFileSpec::from_box_entry(self.root.id, &rel, &folder.box_id, item);
+                let spec = RemoteFileSpec::from_box_entry(self.root.id, rel, &folder.box_id, item);
                 result = self.fetch(&spec, Some(&folder.box_id)).await.and(result);
-            }
-        }
-        let on_box: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
-        let below = self
-            .ctrl
-            .store
-            .list_pinned_items_by_prefix(self.root.id, &folder.rel_path)?;
-        for pin in below {
-            let parent = pin.rel_path.rsplit_once('/').map_or("", |(dir, _)| dir);
-            if parent == folder.rel_path
-                && pin.box_id != folder.box_id
-                && !on_box.contains(pin.box_id.as_str())
-            {
-                self.forget_gone(pin).await?;
             }
         }
         result
@@ -243,67 +340,271 @@ impl Refresh<'_> {
                     continue;
                 }
             };
+            let (parent_rel, current_name) = pin
+                .rel_path
+                .rsplit_once('/')
+                .map_or(("", pin.rel_path.as_str()), |(d, n)| (d, n));
+            let effective_rel = if !entry.name.is_empty() && entry.name != current_name {
+                let new_rel = if parent_rel.is_empty() {
+                    entry.name.clone()
+                } else {
+                    format!("{parent_rel}/{}", entry.name)
+                };
+                self.ctrl
+                    .store
+                    .update_pinned_item_rel_path(self.root.id, &pin.box_id, &new_rel)?;
+                new_rel
+            } else {
+                pin.rel_path.clone()
+            };
             if !pin.hydrated || pin.expected_etag != entry.etag {
                 let parent = entry.parent.as_ref().map_or("", |p| p.id.as_str());
                 let spec =
-                    RemoteFileSpec::from_box_entry(self.root.id, &pin.rel_path, parent, &entry);
+                    RemoteFileSpec::from_box_entry(self.root.id, &effective_rel, parent, &entry);
                 result = self.fetch(&spec, None).await.and(result);
             }
         }
         result
     }
 
+    /// Walks `parent.id` links on Box to recover a pinned item's current relative path under
+    /// `self.root.box_folder_id`. Returns `Ok(None)` if the item was deleted or moved outside
+    /// this sync root.
+    async fn resolve_rel_path_from_box(
+        &self,
+        pin: &PinnedItem,
+    ) -> Result<Option<String>, HydrationError> {
+        let entry = match pin.item_type {
+            ItemType::Folder => self.client.get_folder_info(&pin.box_id).await,
+            ItemType::File => self.client.get_file_info(&pin.box_id).await,
+        };
+        let entry = match entry {
+            Ok(e) => e,
+            Err(BoxApiError::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let mut parts = vec![entry.name];
+        let mut parent_id = entry.parent.map(|p| p.id);
+        for _ in 0..64 {
+            let Some(pid) = parent_id else {
+                return Ok(None);
+            };
+            if pid == self.root.box_folder_id {
+                parts.reverse();
+                return Ok(Some(parts.join("/")));
+            }
+            let anc = match self.client.get_folder_info(&pid).await {
+                Ok(a) => a,
+                Err(BoxApiError::NotFound(_)) => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            parts.push(anc.name);
+            parent_id = anc.parent.map(|p| p.id);
+        }
+        Ok(None)
+    }
+
     /// Makes sure that everything kept offline can be reached from the top without Box.
     async fn remember_the_way(&self) -> Result<(), HydrationError> {
         let store = &self.ctrl.store;
-        let pins = store.list_pinned_items_for_root(self.root.id)?;
-        let mut on_the_way: BTreeSet<&str> = BTreeSet::new();
-        for pin in &pins {
-            on_the_way.extend(
-                pin.rel_path
-                    .match_indices('/')
-                    .map(|(i, _)| &pin.rel_path[..i]),
-            );
-            on_the_way.extend((!pin.rel_path.is_empty()).then_some(""));
-        }
-        let is_folder = |p: &&PinnedItem| p.item_type == ItemType::Folder;
-        let mut needed: Vec<String> = Vec::new();
-        for folder in pins.iter().filter(is_folder) {
-            needed.push(folder.box_id.clone());
-            if store
-                .load_folder_listing(self.root.id, &folder.box_id)?
-                .is_none()
-            {
-                self.list_and_remember(&folder.box_id).await?;
+        for pass in 0..2 {
+            let pins = store.list_pinned_items_for_root(self.root.id)?;
+            let mut on_the_way: BTreeSet<String> = BTreeSet::new();
+            let mut expected_children: HashMap<String, HashSet<(&'static str, String)>> =
+                HashMap::new();
+            for pin in &pins {
+                for (i, _) in pin.rel_path.match_indices('/') {
+                    on_the_way.insert(pin.rel_path[..i].to_string());
+                }
+                if !pin.rel_path.is_empty() {
+                    on_the_way.insert(String::new());
+                    let (anc, child) = pin
+                        .rel_path
+                        .rsplit_once('/')
+                        .map_or(("", pin.rel_path.as_str()), |(p, n)| (p, n));
+                    let kind = match pin.item_type {
+                        ItemType::Folder => "folder",
+                        ItemType::File => "file",
+                    };
+                    expected_children
+                        .entry(anc.to_string())
+                        .or_default()
+                        .insert((kind, child.to_string()));
+                }
             }
-        }
-        let mut folder_ids: HashMap<String, String> = HashMap::new();
-        for rel in on_the_way {
-            let id = if rel.is_empty() {
-                Some(&self.root.box_folder_id)
-            } else {
-                folder_ids.get(rel)
-            };
-            let Some(id) = id.cloned() else {
-                continue;
-            };
-            let known = store.load_folder_listing(self.root.id, &id)?;
-            let items = match known {
-                Some(items) => items,
-                None => self.list_and_remember(&id).await?,
-            };
-            for item in items.into_iter().filter(|i| i.item_type == "folder") {
-                let below = if rel.is_empty() {
-                    item.name
+            let anc_dirs: Vec<String> = on_the_way.iter().cloned().collect();
+            for rel in &anc_dirs {
+                if !rel.is_empty() {
+                    let (anc, child) = rel
+                        .rsplit_once('/')
+                        .map_or(("", rel.as_str()), |(p, n)| (p, n));
+                    expected_children
+                        .entry(anc.to_string())
+                        .or_default()
+                        .insert(("folder", child.to_string()));
+                }
+            }
+
+            let is_folder = |p: &&PinnedItem| p.item_type == ItemType::Folder;
+            let mut needed: Vec<String> = Vec::new();
+            for folder in pins.iter().filter(is_folder) {
+                needed.push(folder.box_id.clone());
+                if store
+                    .load_folder_listing(self.root.id, &folder.box_id)?
+                    .is_none()
+                {
+                    self.list_and_remember(&folder.box_id).await?;
+                }
+            }
+            let mut folder_ids: HashMap<String, String> = HashMap::new();
+            let mut missing_ancestors: Vec<String> = Vec::new();
+            let mut rebound_any = false;
+            for rel in &on_the_way {
+                let id = if rel.is_empty() {
+                    Some(&self.root.box_folder_id)
                 } else {
-                    format!("{rel}/{}", item.name)
+                    folder_ids.get(rel)
                 };
-                folder_ids.insert(below, item.id);
+                let Some(id) = id.cloned() else {
+                    missing_ancestors.push(rel.clone());
+                    continue;
+                };
+                let known = store.load_folder_listing(self.root.id, &id)?;
+                let needs_refresh = self.refresh_all_ancestors
+                    || self.stale_ancestors.contains(&id)
+                    || match known.as_ref() {
+                        None => true,
+                        Some(cached) => expected_children.get(rel).is_some_and(|want| {
+                            want.iter().any(|(kind, child_name)| {
+                                !cached
+                                    .iter()
+                                    .any(|e| e.item_type == *kind && e.name == *child_name)
+                            })
+                        }),
+                    };
+                let items = if needs_refresh {
+                    self.list_and_remember(&id).await?
+                } else {
+                    known.clone().unwrap_or_default()
+                };
+                // If an ancestor refresh reveals that a pinned child or an unpinned ancestor
+                // folder along the way was renamed on Box, update `pinned_items.rel_path` in place.
+                if needs_refresh {
+                    let mut renames: Vec<(String, String, String, bool)> = Vec::new();
+                    let mut seen_ids: HashSet<String> = HashSet::new();
+                    for item in &items {
+                        let below = if rel.is_empty() {
+                            item.name.clone()
+                        } else {
+                            format!("{rel}/{}", item.name)
+                        };
+                        if let Some(prev) = self.pin(&item.id)? {
+                            if prev.rel_path != below {
+                                seen_ids.insert(item.id.clone());
+                                renames.push((
+                                    item.id.clone(),
+                                    prev.rel_path,
+                                    below,
+                                    prev.item_type == ItemType::Folder,
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(prev_items) = known.as_ref() {
+                        let prev_folders: HashMap<&str, &str> = prev_items
+                            .iter()
+                            .filter(|e| e.item_type == "folder")
+                            .map(|e| (e.id.as_str(), e.name.as_str()))
+                            .collect();
+                        for item in items.iter().filter(|i| i.item_type == "folder") {
+                            if seen_ids.contains(&item.id) {
+                                continue;
+                            }
+                            if let Some(old_name) = prev_folders.get(item.id.as_str()) {
+                                if *old_name != item.name.as_str() {
+                                    let old_rel = if rel.is_empty() {
+                                        (*old_name).to_string()
+                                    } else {
+                                        format!("{rel}/{old_name}")
+                                    };
+                                    let new_rel = if rel.is_empty() {
+                                        item.name.clone()
+                                    } else {
+                                        format!("{rel}/{}", item.name)
+                                    };
+                                    renames.push((item.id.clone(), old_rel, new_rel, true));
+                                }
+                            }
+                        }
+                    }
+                    if !renames.is_empty() {
+                        self.rebind_renamed_pins(&renames)?;
+                        rebound_any = true;
+                    }
+                }
+                for item in items.into_iter().filter(|i| i.item_type == "folder") {
+                    let below = if rel.is_empty() {
+                        item.name
+                    } else {
+                        format!("{rel}/{}", item.name)
+                    };
+                    folder_ids.insert(below, item.id);
+                }
+                needed.push(id);
             }
-            needed.push(id);
+
+            // Fallback when an unpinned ancestor was renamed/moved (even before its listing
+            // was ever cached): resolve affected top-most pinned roots directly via Box
+            // parent chains so their `rel_path` and descendant pins rebind cleanly.
+            if !missing_ancestors.is_empty() && pass == 0 {
+                let mut sorted_pins: Vec<&PinnedItem> = pins
+                    .iter()
+                    .filter(|p| {
+                        missing_ancestors.iter().any(|anc| {
+                            p.rel_path == *anc
+                                || p.rel_path
+                                    .strip_prefix(anc.as_str())
+                                    .is_some_and(|rest| rest.starts_with('/'))
+                        })
+                    })
+                    .collect();
+                sorted_pins.sort_by_key(|p| p.rel_path.len());
+                let mut covered_prefixes: Vec<String> = Vec::new();
+                let mut renames: Vec<(String, String, String, bool)> = Vec::new();
+                for pin in sorted_pins {
+                    if covered_prefixes.iter().any(|pref| {
+                        pin.rel_path
+                            .strip_prefix(pref.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    }) {
+                        continue;
+                    }
+                    if pin.item_type == ItemType::Folder {
+                        covered_prefixes.push(pin.rel_path.clone());
+                    }
+                    if let Some(new_rel) = self.resolve_rel_path_from_box(pin).await? {
+                        if new_rel != pin.rel_path {
+                            renames.push((
+                                pin.box_id.clone(),
+                                pin.rel_path.clone(),
+                                new_rel,
+                                pin.item_type == ItemType::Folder,
+                            ));
+                        }
+                    }
+                }
+                if !renames.is_empty() {
+                    self.rebind_renamed_pins(&renames)?;
+                    rebound_any = true;
+                }
+            }
+
+            if !rebound_any || pass == 1 {
+                let needed: Vec<&str> = needed.iter().map(String::as_str).collect();
+                store.retain_folder_listings(self.root.id, &needed)?;
+                return Ok(());
+            }
         }
-        let needed: Vec<&str> = needed.iter().map(String::as_str).collect();
-        store.retain_folder_listings(self.root.id, &needed)?;
         Ok(())
     }
 

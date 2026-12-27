@@ -41,8 +41,8 @@ pub use validation::{child_online_only_roots, find_enclosing_disk_root_summary};
 pub use validation::{
     describe_recovery_issue, dir_has_non_ignored_entries, expand_tilde_ui_path,
     expand_tilde_ui_path_default, format_bytes, is_daemon_socket_down_error,
-    is_daemon_timeout_error, is_daemon_unreachable_error, relative_display_in_parent,
-    top_level_sync_roots, validate_hydration_cache_ui_path,
+    is_daemon_still_working_error, is_daemon_timeout_error, is_daemon_unreachable_error,
+    relative_display_in_parent, top_level_sync_roots, validate_hydration_cache_ui_path,
     validate_sync_path_no_root_overlap_for_mode, validate_sync_path_not_in_state_root,
 };
 

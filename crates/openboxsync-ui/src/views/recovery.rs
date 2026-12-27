@@ -145,14 +145,19 @@ fn render_safety_and_activity_body(ui: &mut egui::Ui, state: &mut UiAppState, br
             ui.add_space(density.row_gap());
         }
 
-        let issues = [&status.recovery_issues[..], &status.waiting_folders].concat();
-        if issues.is_empty() && active_cbs.is_empty() {
+        let has_issues = !status.recovery_issues.is_empty() || !status.waiting_folders.is_empty();
+        if !has_issues && active_cbs.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 status_pill(ui, palette, Tone::Success, "✔ Healthy");
                 ui.label("All drives, folders, and safety checks look good.");
             });
         } else {
-            for (idx, issue) in issues.iter().enumerate() {
+            for (idx, issue) in status
+                .recovery_issues
+                .iter()
+                .chain(status.waiting_folders.iter())
+                .enumerate()
+            {
                 if idx > 0 {
                     ui.add_space(density.row_gap());
                 }

@@ -1265,3 +1265,59 @@ build/
             );
         }
     }
+
+    #[test]
+    fn test_container_short_pid_core_dumps_and_literal_linux_backslashes() {
+        let global = GlobalIgnoreConfig {
+            enabled_presets: vec![IgnorePresetId::LogsAndTemp, IgnorePresetId::BuildOutputs],
+            custom_rules: vec![GlobalIgnoreRule {
+                id: 1,
+                pattern: "snap-*.mount".to_string(),
+                enabled: true,
+                created_at: String::new(),
+            }],
+        };
+        let filter = IgnoreFilter::from_global_and_exclusion_rules(&global, &[]);
+
+        // 1-3 digit container PID core dumps are ignored, while man pages & `core.0` stay synced.
+        for dump in ["core.1", "app/core.42", "worker/core.256", "core.1234"] {
+            assert!(filter.should_ignore_local(dump, false), "{dump} should be ignored");
+            let name = dump.rsplit('/').next().unwrap();
+            assert!(
+                filter.should_ignore_remote("1", "file", dump, name),
+                "{dump} should be ignored remotely too"
+            );
+        }
+        for kept in ["man/man5/core.5", "usr/share/man/man1/core.1", "core.0", "core.py"] {
+            assert!(!filter.should_ignore_local(kept, false), "{kept} must stay synced");
+            let name = kept.rsplit('/').next().unwrap();
+            assert!(
+                !filter.should_ignore_remote("1", "file", kept, name),
+                "{kept} must stay synced remotely"
+            );
+        }
+
+        // On Linux/Unix, literal backslashes inside filenames must NOT be split into phantom dirs.
+        #[cfg(unix)]
+        {
+            assert!(
+                !filter.should_ignore_local("build\\notes.txt", false),
+                "literal `build\\notes.txt` must not be treated as `build/notes.txt` under `build/`"
+            );
+            assert!(
+                !filter.should_ignore_direct_child("build\\notes.txt", "build\\notes.txt", false),
+                "direct-child check must preserve literal Linux backslashes too"
+            );
+            assert!(
+                filter.should_ignore_local(
+                    "systemd/system/snap-canonical\\x2dlivepatch-425.mount",
+                    false
+                ),
+                "basename glob `snap-*.mount` must match literal backslash systemd unit directly"
+            );
+            assert!(
+                filter.should_ignore_local("docs/Q1\\2025.tmp", false),
+                "literal backslash filename ending in `.tmp` must still match `*.tmp`"
+            );
+        }
+    }

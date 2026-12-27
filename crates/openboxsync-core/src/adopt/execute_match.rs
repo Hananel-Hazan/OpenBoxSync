@@ -150,6 +150,7 @@ impl AdoptionExecutor {
                             return Err(err.into());
                         }
                         state.has_files_left = true;
+                        state.report.deferred_to_first_sync += 1;
                         continue;
                     }
                     let mut r_snap = r.to_snapshot();

@@ -115,16 +115,50 @@ pub fn normalize_rel_path_slashes(raw: &str) -> String {
 }
 
 /// Normalizes an already `/`-delimited POSIX relative path while preserving literal backslash (`\`)
-/// characters inside Linux/Unix filenames (splitting strictly on `'/'`).
-pub fn normalize_posix_rel_path(raw: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
+/// characters inside Linux/Unix filenames (splitting strictly on `'/'`), returning `Cow::Borrowed`
+/// with zero allocation when `raw` is already normalized.
+pub fn normalize_posix_rel_path_cow(raw: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = raw.as_bytes();
+    let mut needs_alloc = false;
+    if !bytes.is_empty() {
+        if bytes[0] == b'/' || bytes[bytes.len() - 1] == b'/' {
+            needs_alloc = true;
+        } else {
+            let mut seg_start = 0usize;
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'/' {
+                    if i == seg_start || (i == seg_start + 1 && bytes[seg_start] == b'.') {
+                        needs_alloc = true;
+                        break;
+                    }
+                    seg_start = i + 1;
+                }
+            }
+            if !needs_alloc && bytes.len() == seg_start + 1 && bytes[seg_start] == b'.' {
+                needs_alloc = true;
+            }
+        }
+    }
+    if !needs_alloc {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
     for seg in raw.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
-        parts.push(seg);
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(seg);
     }
-    parts.join("/")
+    std::borrow::Cow::Owned(out)
+}
+
+/// Normalizes an already `/`-delimited POSIX relative path while preserving literal backslash (`\`)
+/// characters inside Linux/Unix filenames (splitting strictly on `'/'`).
+pub fn normalize_posix_rel_path(raw: &str) -> String {
+    normalize_posix_rel_path_cow(raw).into_owned()
 }
 
 /// Converts a `/`-normalized relative path into an OS-native path under `root`, applying
@@ -831,6 +865,7 @@ pub fn sync_tree(path: &Path) -> io::Result<()> {
                     if let Ok(meta) = fs::metadata(os_path) {
                         let mut perms = meta.permissions();
                         if perms.readonly() {
+                            #[allow(clippy::permissions_set_readonly_false)]
                             perms.set_readonly(false);
                             if fs::set_permissions(os_path, perms.clone()).is_ok() {
                                 let res = fs::OpenOptions::new()
@@ -1285,5 +1320,29 @@ mod tests {
         sync_if_recently_changed(&tmp.path().join("missing"));
         sync_if_recently_changed(tmp.path());
         assert_eq!(synced_dirs::count(tmp.path()), 1);
+    }
+
+    #[test]
+    fn test_sync_tree_succeeds_on_read_only_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sub = tmp.path().join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        let ro_file = sub.join("readonly.dat");
+        fs::write(&ro_file, b"immutable payload").unwrap();
+        let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_file, perms).unwrap();
+
+        sync_tree(tmp.path()).expect("sync_tree must succeed on read-only files");
+        assert!(
+            fs::metadata(&ro_file).unwrap().permissions().readonly(),
+            "read-only permission must remain preserved after sync_tree"
+        );
+
+        // Restore write permission so TempDir cleanup succeeds on all platforms (including Windows).
+        let mut restore = fs::metadata(&ro_file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        restore.set_readonly(false);
+        fs::set_permissions(&ro_file, restore).unwrap();
     }
 }

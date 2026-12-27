@@ -13,8 +13,8 @@ use crate::db::{
 };
 use crate::paths::AppPaths;
 use crate::platform::{
-    copy_tree, file_identity_for_path, rename_with_lock_retry, sync_tree, to_os_fs_path,
-    volume_uuid,
+    copy_tree, file_identity_for_path, remove_dir_all_with_lock_retry, rename_with_lock_retry,
+    sync_tree, to_os_fs_path, volume_uuid,
 };
 use crate::reconciler::clear_backup_scan_checkpoint;
 use crate::transfers::metadata_mtime_ns;
@@ -797,9 +797,9 @@ where
     }
 
     let cleanup_copied_new_dir = |dst: &Path, existed_empty: bool| {
-        let _ = fs::remove_dir_all(dst);
+        let _ = remove_dir_all_with_lock_retry(dst);
         if existed_empty {
-            let _ = fs::create_dir_all(dst);
+            let _ = fs::create_dir_all(to_os_fs_path(dst));
         }
     };
 
@@ -842,7 +842,7 @@ where
                             format!("destination path {} is not a directory", new_dir.display()),
                         )));
                     }
-                    if fs::read_dir(new_dir)?.next().is_some() {
+                    if fs::read_dir(to_os_fs_path(new_dir))?.next().is_some() {
                         return Err(StartupError::Io(io::Error::new(
                             io::ErrorKind::AlreadyExists,
                             format!(
@@ -853,14 +853,14 @@ where
                     }
                     new_dir_existed_empty = true;
                 } else if let Some(parent) = new_dir.parent() {
-                    fs::create_dir_all(parent)?;
+                    fs::create_dir_all(to_os_fs_path(parent))?;
                 }
 
                 #[cfg(windows)]
                 if new_dir_existed_empty {
                     // On Windows, `fs::rename` over an existing empty directory fails with
                     // `AlreadyExists` / `PermissionDenied`; remove it first and restore on error.
-                    fs::remove_dir(new_dir)?;
+                    fs::remove_dir(to_os_fs_path(new_dir))?;
                 }
 
                 match rename_fn(&old_dir, new_dir) {
@@ -974,7 +974,7 @@ where
     persist_root_volume_uuid(store, updated.id, updated.sync_mode, new_dir)?;
 
     if let Some(old_to_remove) = pending_old_dir_cleanup {
-        fs::remove_dir_all(&old_to_remove)?;
+        remove_dir_all_with_lock_retry(&old_to_remove)?;
     }
 
     // If a carved-out OnlineOnly root was moved outside its old enclosing disk root, drop the

@@ -124,7 +124,7 @@ pub fn write_detached_backup_marker(
 /// Best-effort cleanup of `<state_root>/backup-markers/<uuid>.json` when a root is removed.
 pub fn remove_detached_backup_marker(state_root: &Path, uuid: &str) {
     let path = detached_backup_marker_path(state_root, uuid);
-    let _ = fs::remove_file(path);
+    let _ = crate::platform::remove_file_with_lock_retry(&path);
 }
 
 /// Indicates whether a validated root identity marker came from an on-disk

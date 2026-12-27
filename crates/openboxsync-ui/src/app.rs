@@ -557,7 +557,7 @@ impl OpenBoxSyncUiApp {
             .state
             .daemon_status
             .as_ref()
-            .map(|s| s.recovery_issues.len())
+            .map(|s| s.recovery_issues.len() + s.waiting_folders.len())
             .unwrap_or(0)
             + circuit_breaker_count;
         let move_rejection_count = self
@@ -865,12 +865,19 @@ impl OpenBoxSyncUiApp {
             ui.add_space(6.0);
 
             if let Some(ref st) = self.state.daemon_status {
-                let (short_lbl, tone) =
+                let show_last_error = st.last_error.is_some() && st.active_transfers.is_empty();
+                let (short_lbl, tone) = if !st.waiting_folders.is_empty()
+                    && st.phase == DaemonPhase::Idle
+                    && st.active_transfers.is_empty()
+                {
+                    ("Folder waiting", Tone::Warning)
+                } else {
                     friendly_short_status(
                         st.phase,
                         st.active_transfers.len(),
-                        st.last_error.is_some(),
-                    );
+                        show_last_error,
+                    )
+                };
                 let (dot_color, _) = palette.tone_colors(tone);
                 ui.horizontal(|ui| {
                     status_dot(ui, dot_color);
@@ -1053,7 +1060,13 @@ impl OpenBoxSyncUiApp {
 
         let mut clear_banner = false;
         if let Some((is_err, ref msg)) = self.state.banner {
-            let tone = if is_err { Tone::Danger } else { Tone::Success };
+            let tone = if crate::state::is_daemon_still_working_error(msg) {
+                Tone::Info
+            } else if is_err {
+                Tone::Danger
+            } else {
+                Tone::Success
+            };
             let (fg, _) = palette.tone_colors(tone);
             callout_frame(palette, density, tone).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());

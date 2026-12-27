@@ -257,6 +257,7 @@ impl AdoptionExecutor {
             remote_deletes: 0,
             read_only_preserved: 0,
             uploads_rejected: 0,
+            deferred_to_first_sync: 0,
             subfolder_summaries: Vec::new(),
         };
 
@@ -1108,7 +1109,10 @@ impl AdoptionExecutor {
                 AdoptTransferResult::AdoptedIdenticalRace => {
                     state.report.adopted_matched += 1;
                 }
-                AdoptTransferResult::LeftForFirstSync => state.has_files_left = true,
+                AdoptTransferResult::LeftForFirstSync => {
+                    state.has_files_left = true;
+                    state.report.deferred_to_first_sync += 1;
+                }
             }
         }
         Ok(())

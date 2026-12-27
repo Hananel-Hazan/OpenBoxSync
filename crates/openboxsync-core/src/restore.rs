@@ -1284,8 +1284,9 @@ pub async fn execute_verified_restore_with_decoder(
                 continue;
             }
             let dir_path = rel_path_to_target(&opts.target_dir, rel_dir);
-            if tokio::fs::symlink_metadata(&dir_path).await.is_err() {
-                tokio::fs::create_dir_all(&dir_path).await?;
+            let os_dir = to_os_fs_path(&dir_path);
+            if tokio::fs::symlink_metadata(&os_dir).await.is_err() {
+                tokio::fs::create_dir_all(&os_dir).await?;
                 report.folders_created += 1;
             }
         }
@@ -1361,7 +1362,7 @@ pub async fn execute_verified_restore_with_decoder(
                 let mut existing_differs = false;
                 let mut existing_non_regular = false;
 
-                if let Ok(meta) = tokio::fs::symlink_metadata(&target_path).await {
+                if let Ok(meta) = tokio::fs::symlink_metadata(to_os_fs_path(&target_path)).await {
                     if meta.file_type().is_file() {
                         if meta.len() == spec.size {
                             let hash_ok = match &spec.source {

@@ -1,8 +1,8 @@
 use super::markers::{is_detected_env_or_cache_dir, FolderMarkers};
 use super::patterns::{
     build_literal_sep_glob, is_builtin_local_ignored_name, is_critical_internal_safety_name,
-    is_remote_virtual_item, normalize_rel_path, normalize_rel_path_cow, parse_pattern_rule,
-    rel_basename,
+    is_remote_virtual_item, normalize_local_rel_path_cow, normalize_rel_path,
+    normalize_rel_path_cow, parse_pattern_rule, rel_basename,
 };
 use super::{
     GlobalIgnoreConfig, IgnorePathEvaluation, IgnorePresetId, IgnoreRuleLayer, BOXIGNORE_FILENAME,
@@ -438,7 +438,7 @@ impl IgnoreFilter {
             return true;
         }
         if !self.excluded_rel_paths.is_empty() {
-            let norm = normalize_rel_path_cow(norm_rel);
+            let norm = normalize_local_rel_path_cow(norm_rel);
             if self.excluded_rel_paths.contains(norm.as_ref()) {
                 return true;
             }
@@ -458,6 +458,7 @@ impl IgnoreFilter {
         if norm_rel.is_empty() {
             return false;
         }
+        #[cfg(not(unix))]
         if norm_rel.as_bytes().contains(&b'\\') {
             return self.should_ignore_local(norm_rel, is_dir);
         }
@@ -488,7 +489,7 @@ impl IgnoreFilter {
         if !self.skip_detected_python_conda_envs || norm_rel.is_empty() {
             return false;
         }
-        let norm = normalize_rel_path_cow(norm_rel);
+        let norm = normalize_local_rel_path_cow(norm_rel);
         let name = if matches!(norm, Cow::Borrowed(_)) {
             child_name
         } else {
@@ -508,7 +509,7 @@ impl IgnoreFilter {
     /// nested `fuse.openboxsync` mountpoints and unconditional file/glob rules are skipped with
     /// zero FUSE re-entrancy and zero extra `lstat` syscalls.
     pub fn matches_builtin_or_db_exclusion_local(&self, rel_path: &str) -> bool {
-        let norm = normalize_rel_path_cow(rel_path);
+        let norm = normalize_local_rel_path_cow(rel_path);
         if norm.is_empty() {
             return false;
         }
@@ -534,7 +535,7 @@ impl IgnoreFilter {
     /// Returns true if a local path should never be synced (built-in temp/lock, presets, global
     /// rules, per-root SQLite rules, or `.boxignore`).
     pub fn should_ignore_local(&self, rel_path: &str, is_dir: bool) -> bool {
-        let norm = normalize_rel_path_cow(rel_path);
+        let norm = normalize_local_rel_path_cow(rel_path);
         if norm.is_empty() {
             return false;
         }
@@ -568,7 +569,7 @@ impl IgnoreFilter {
         if !self.skip_detected_python_conda_envs {
             return false;
         }
-        let norm = normalize_rel_path_cow(rel_path);
+        let norm = normalize_local_rel_path_cow(rel_path);
         if norm.is_empty() {
             return false;
         }
@@ -595,7 +596,7 @@ impl IgnoreFilter {
         if !self.skip_detected_python_conda_envs {
             return false;
         }
-        let norm = normalize_rel_path_cow(rel_path);
+        let norm = normalize_local_rel_path_cow(rel_path);
         if norm.is_empty() {
             return false;
         }
@@ -604,7 +605,9 @@ impl IgnoreFilter {
                 let anc = &norm[..idx];
                 let anc_name = rel_basename(anc);
                 if !self.is_explicitly_unignored_by_negation(anc, anc_name, true)
-                    && is_detected_env_or_cache_dir(&root_dir.join(anc))
+                    && is_detected_env_or_cache_dir(&crate::platform::rel_path_to_local_path(
+                        root_dir, anc,
+                    ))
                 {
                     return true;
                 }
@@ -613,7 +616,10 @@ impl IgnoreFilter {
         if is_dir {
             let name = rel_basename(&norm);
             if !self.is_explicitly_unignored_by_negation(&norm, name, true)
-                && is_detected_env_or_cache_dir(&root_dir.join(norm.as_ref()))
+                && is_detected_env_or_cache_dir(&crate::platform::rel_path_to_local_path(
+                    root_dir,
+                    norm.as_ref(),
+                ))
             {
                 return true;
             }
@@ -645,7 +651,7 @@ impl IgnoreFilter {
 
     /// Evaluates `rel_path` with full rule provenance for the UI/CLI Live Pattern Tester.
     pub fn evaluate_local_detailed(&self, rel_path: &str, is_dir: bool) -> IgnorePathEvaluation {
-        let norm = normalize_rel_path_cow(rel_path);
+        let norm = normalize_local_rel_path_cow(rel_path);
         if norm.is_empty() {
             return IgnorePathEvaluation {
                 ignored: false,

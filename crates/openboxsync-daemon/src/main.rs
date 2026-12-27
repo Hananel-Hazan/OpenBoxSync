@@ -725,7 +725,9 @@ async fn async_main(
         Some(Commands::AnalyzeRoot(args)) => {
             Box::pin(run_analyze_root_command(&paths, system_mode, args)).await
         }
-        Some(Commands::Update(args)) => Box::pin(run_update_command(&paths, args)).await,
+        Some(Commands::Update(args)) => {
+            Box::pin(run_update_command(&paths, system_mode, args)).await
+        }
         Some(Commands::Quit(args)) => {
             Box::pin(run_ipc_command(&paths, IpcRequest::Quit, args.json)).await
         }

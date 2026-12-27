@@ -14,11 +14,21 @@ use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Returns `true` when `err` indicates an IPC timeout (meaning the daemon socket IS alive,
-/// just busy running a heavy operation).
+/// Returns `true` when `err` indicates a read-only IPC timeout (`IpcError::Timeout`), meaning
+/// the daemon socket IS alive but did not answer before the read deadline.
 pub fn is_daemon_timeout_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
-    lower.contains("ipc request timed out") || lower.contains("timed out")
+    lower.contains("ipc request timed out")
+        || lower.contains("timed out")
+        || lower.contains("did not answer in time")
+}
+
+/// Returns `true` when `err` indicates an in-flight background mutation (`IpcError::StillWorking`),
+/// meaning the daemon accepted the request and is calmly finishing it in the background.
+pub fn is_daemon_still_working_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("is still working on this")
+        || lower.contains("still working on this in the background")
 }
 
 /// Returns `true` when `err` indicates that the local OpenBoxSync daemon IPC socket is
@@ -37,7 +47,9 @@ pub fn is_daemon_socket_down_error(err: &str) -> bool {
 /// unreachable, busy/timing out on a background poll, or still starting up (rather than an
 /// application-level daemon validation error).
 pub fn is_daemon_unreachable_error(err: &str) -> bool {
-    is_daemon_socket_down_error(err) || is_daemon_timeout_error(err)
+    is_daemon_socket_down_error(err)
+        || is_daemon_timeout_error(err)
+        || is_daemon_still_working_error(err)
 }
 
 /// Expands leading `"~"` or `"~/..."` (and `"~\\..."`) against the real OS user home directory

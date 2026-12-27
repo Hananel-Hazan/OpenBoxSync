@@ -278,6 +278,20 @@ pub fn normalize_rel_path_cow(rel: &str) -> Cow<'_, str> {
     crate::platform::normalize_rel_path_slashes_cow(rel)
 }
 
+/// Normalizes a local filesystem relative path while preserving literal backslash (`\`) characters
+/// inside Unix/Linux filenames (splitting strictly on `'/'`), and normalizing Windows `\`
+/// separators on Windows.
+pub(super) fn normalize_local_rel_path_cow(rel: &str) -> Cow<'_, str> {
+    #[cfg(unix)]
+    {
+        crate::platform::normalize_posix_rel_path_cow(rel)
+    }
+    #[cfg(not(unix))]
+    {
+        crate::platform::normalize_rel_path_slashes_cow(rel)
+    }
+}
+
 pub fn normalize_rel_path(rel: &str) -> String {
     crate::platform::normalize_rel_path_slashes(rel)
 }

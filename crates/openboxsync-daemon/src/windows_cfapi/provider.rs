@@ -17,12 +17,17 @@
 
 use super::ffi::{self, CfPlaceholderEntrySpec, CF_STATUS_SUCCESS};
 use crate::notifications::{NotificationSpec, NotificationUrgency, Notifier};
+use async_trait::async_trait;
 use openboxsync_core::box_api::{BoxApiClient, BoxApiError, BoxEntry, BoxEvent};
 use openboxsync_core::db::{ItemType, StateStore, SyncRoot};
-use openboxsync_core::hydration::{DirtyFlushOutcome, HydrationCacheManager, RemoteFileSpec};
+use openboxsync_core::hydration::{
+    DirtyFlushOutcome, HydrationCacheManager, RemoteFileSpec, UploadObserver,
+};
 use openboxsync_core::ignore::{IgnoreFilter, BOXIGNORE_FILENAME};
 use openboxsync_core::ipc::PathBadgeStatus;
-use openboxsync_core::platform::{strip_windows_extended_prefix_path, to_os_fs_path};
+use openboxsync_core::platform::{
+    remove_file_with_lock_retry, strip_windows_extended_prefix_path, to_os_fs_path,
+};
 use openboxsync_core::startup::{LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME};
 use openboxsync_core::transfers::{metadata_mtime_ns, parse_rfc3339_to_system_time};
 use openboxsync_core::virtual_fs::{
@@ -37,7 +42,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle as TokioHandle;
 use windows_sys::Win32::Foundation::{
@@ -119,6 +124,21 @@ fn is_internal_root_control_file(rel_path: &str) -> bool {
         || norm == BOXIGNORE_FILENAME
 }
 
+/// Clean placeholder rename/move performed while Box was unreachable; replayed by the
+/// background sweeper once connectivity returns.
+#[derive(Debug, Clone)]
+pub struct PendingOfflineMove {
+    pub kind: CfItemKind,
+    pub box_id: String,
+    pub target_rel: String,
+    pub target_parent_box_id: String,
+    pub move_parent: bool,
+    pub target_name: String,
+    pub etag: Option<String>,
+    pub size: u64,
+    pub sha1: Option<String>,
+}
+
 /// Active per-root Windows Cloud Files API (`CfApi`) provider owning shared [`VirtualFsCore`] state.
 pub struct CfApiSyncRootProvider {
     pub root: SyncRoot,
@@ -131,6 +151,7 @@ pub struct CfApiSyncRootProvider {
     pub ignore_filter: StdRwLock<Arc<IgnoreFilter>>,
     pub atomic_saves: AtomicSaveTracker,
     pub active_fetches: ActiveCfFetchRegistry,
+    pub pending_offline_moves: StdMutex<Vec<PendingOfflineMove>>,
     pub rt_handle: TokioHandle,
 }
 
@@ -168,8 +189,150 @@ impl CfApiSyncRootProvider {
             ignore_filter: StdRwLock::new(initial_ignore),
             atomic_saves: AtomicSaveTracker::default(),
             active_fetches: ActiveCfFetchRegistry::new(),
+            pending_offline_moves: StdMutex::new(Vec::new()),
             rt_handle,
         })
+    }
+
+    /// Replays clean placeholder renames/moves recorded while Box was unreachable.
+    pub async fn replay_pending_offline_moves(&self) {
+        let queued: Vec<PendingOfflineMove> = {
+            let mut guard = self
+                .pending_offline_moves
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        let mut retry_later = Vec::new();
+        for mv in queued {
+            let parent_arg = mv.move_parent.then_some(mv.target_parent_box_id.as_str());
+            let res = match mv.kind {
+                CfItemKind::File => {
+                    self.client
+                        .move_or_rename_file(
+                            &mv.box_id,
+                            parent_arg,
+                            Some(&mv.target_name),
+                            mv.etag.as_deref(),
+                        )
+                        .await
+                }
+                CfItemKind::Folder => {
+                    self.client
+                        .move_or_rename_folder(
+                            &mv.box_id,
+                            parent_arg,
+                            Some(&mv.target_name),
+                            mv.etag.as_deref(),
+                        )
+                        .await
+                }
+            };
+            match res {
+                Ok(updated) => {
+                    let mod_ns = box_entry_modified_ns(&updated);
+                    let sz = updated.size.unwrap_or(mv.size);
+                    let ident = CfFileIdentity {
+                        kind: mv.kind,
+                        box_id: updated.id.clone(),
+                        parent_box_id: mv.target_parent_box_id.clone(),
+                        rel_path: mv.target_rel.clone(),
+                        size: sz,
+                        etag: updated.etag.clone(),
+                        sha1: updated.sha1.clone().or(mv.sha1.clone()),
+                    };
+                    let encoded = ident.encode();
+                    let full = self.local_path_for_rel(&mv.target_rel);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = ffi::update_placeholder_metadata(&full, &encoded, sz, mod_ns, true);
+                    })
+                    .await;
+                    self.refresh_overlay();
+                }
+                Err(BoxApiError::NotFound(_) | BoxApiError::Forbidden { .. }) => {
+                    tracing::warn!(
+                        root_id = self.root.id,
+                        box_id = %mv.box_id,
+                        target = %mv.target_rel,
+                        "dropping permanently rejected Windows CfApi offline move"
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        root_id = self.root.id,
+                        box_id = %mv.box_id,
+                        target = %mv.target_rel,
+                        error = %err,
+                        "Windows CfApi offline move still waiting for Box"
+                    );
+                    retry_later.push(mv);
+                }
+            }
+        }
+        if !retry_later.is_empty() {
+            let mut guard = self
+                .pending_offline_moves
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            retry_later.extend(guard.drain(..));
+            *guard = retry_later;
+        }
+    }
+
+    async fn sync_uploaded_entry_to_placeholder(&self, rel_path: &str, entry: &BoxEntry) {
+        let norm = normalize_rel(rel_path);
+        if norm.is_empty() {
+            return;
+        }
+        let parent_box_id = entry
+            .parent
+            .as_ref()
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| self.root.box_folder_id.clone());
+        let mod_ns = box_entry_modified_ns(entry);
+        let sz = entry.size.unwrap_or(0);
+        let ident = CfFileIdentity {
+            kind: CfItemKind::File,
+            box_id: entry.id.clone(),
+            parent_box_id: parent_box_id.clone(),
+            rel_path: norm.clone(),
+            size: sz,
+            etag: entry.etag.clone(),
+            sha1: entry.sha1.clone(),
+        };
+        let encoded = ident.encode();
+        let full = self.local_path_for_rel(&norm);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = ffi::update_placeholder_metadata(&full, &encoded, sz, mod_ns, true);
+        })
+        .await;
+
+        let (parent_rel, leaf_name) = split_parent_and_name(&norm);
+        let mut meta = self.core.meta.lock().await;
+        let parent_ino = meta
+            .by_box_id
+            .get(&parent_box_id)
+            .copied()
+            .or_else(|| meta.by_rel_path.get(&normalize_rel(parent_rel)).copied())
+            .unwrap_or(VIRTUAL_ROOT_NODE_ID);
+        let content_modified_at = entry.effective_modified_at().map(str::to_string);
+        meta.upsert_node(
+            parent_ino,
+            leaf_name.to_string(),
+            norm,
+            NodeBacking::RemoteFile {
+                box_id: entry.id.clone(),
+                parent_box_id,
+                size: sz,
+                sha1: entry.sha1.clone(),
+                etag: entry.etag.clone(),
+                content_modified_at,
+                modified_ns: mod_ns,
+            },
+        );
     }
 
     pub fn callback_table() -> [CF_CALLBACK_REGISTRATION; 10] {
@@ -2473,6 +2636,11 @@ unsafe extern "system" fn cf_on_notify_rename_completion(
                                                     &target_rel,
                                                 )
                                                 .await;
+                                            let _ = provider.store.rebind_pinned_items_prefix(
+                                                provider.root.id,
+                                                &source_rel,
+                                                &target_rel,
+                                            );
                                             let mut meta = provider.core.meta.lock().await;
                                             let src_ino_opt = meta
                                                 .by_box_id
@@ -2518,7 +2686,7 @@ unsafe extern "system" fn cf_on_notify_rename_completion(
                                                 .flatten()
                                                 .is_some()
                                             {
-                                                let _ = provider
+                                                if let Ok((mut rebound, _)) = provider
                                                     .hydration
                                                     .rebind_dirty_staging_target(
                                                         provider.root.id,
@@ -2527,7 +2695,15 @@ unsafe extern "system" fn cf_on_notify_rename_completion(
                                                         &effective_parent_id,
                                                         None,
                                                     )
-                                                    .await;
+                                                    .await
+                                                {
+                                                    // Box already applied the rename/move; clear
+                                                    // `unsent_move` so flush does not re-send it.
+                                                    if updated.etag.is_some() {
+                                                        rebound.base_etag = updated.etag.clone();
+                                                    }
+                                                    let _ = provider.store.note_move_sent(&rebound);
+                                                }
                                             }
                                             let _ = provider.store.rebind_pinned_items_prefix(
                                                 provider.root.id,
@@ -2580,6 +2756,88 @@ unsafe extern "system" fn cf_on_notify_rename_completion(
                                         error = %err,
                                         "failed propagating Windows CfApi rename/move to Box"
                                     );
+                                    if !matches!(
+                                        err,
+                                        BoxApiError::NotFound(_) | BoxApiError::Forbidden { .. }
+                                    ) {
+                                        let mut new_ident = ident.clone();
+                                        new_ident.rel_path = target_rel.clone();
+                                        new_ident.parent_box_id = effective_parent_id.clone();
+                                        let encoded = new_ident.encode();
+                                        let full = provider.local_path_for_rel(&target_rel);
+                                        let sz = ident.size;
+                                        let mod_ns = current_unix_ns();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            let _ = ffi::update_placeholder_metadata(
+                                                &full, &encoded, sz, mod_ns, false,
+                                            );
+                                        })
+                                        .await;
+
+                                        let mut tracked_by_dirty_row = false;
+                                        match ident.kind {
+                                            CfItemKind::Folder => {
+                                                let _ = provider
+                                                    .hydration
+                                                    .rebind_dirty_staging_prefix(
+                                                        provider.root.id,
+                                                        &source_rel,
+                                                        &target_rel,
+                                                    )
+                                                    .await;
+                                            }
+                                            CfItemKind::File => {
+                                                if provider
+                                                    .store
+                                                    .get_dirty_staging_by_rel_path(
+                                                        provider.root.id,
+                                                        &source_rel,
+                                                    )
+                                                    .ok()
+                                                    .flatten()
+                                                    .is_some()
+                                                {
+                                                    // Leaving `unsent_move = 1` ensures dirty
+                                                    // flush sends the move to Box once online.
+                                                    tracked_by_dirty_row = provider
+                                                        .hydration
+                                                        .rebind_dirty_staging_target(
+                                                            provider.root.id,
+                                                            &source_rel,
+                                                            &target_rel,
+                                                            &effective_parent_id,
+                                                            None,
+                                                        )
+                                                        .await
+                                                        .is_ok();
+                                                }
+                                            }
+                                        }
+                                        let _ = provider.store.rebind_pinned_items_prefix(
+                                            provider.root.id,
+                                            &source_rel,
+                                            &target_rel,
+                                        );
+                                        if !tracked_by_dirty_row {
+                                            let mut guard = provider
+                                                .pending_offline_moves
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            guard.retain(|m| m.box_id != ident.box_id);
+                                            guard.push(PendingOfflineMove {
+                                                kind: ident.kind,
+                                                box_id: ident.box_id.clone(),
+                                                target_rel: target_rel.clone(),
+                                                target_parent_box_id: effective_parent_id.clone(),
+                                                move_parent: move_parent_arg.is_some(),
+                                                target_name: dst_name.to_string(),
+                                                etag: ident.etag.clone(),
+                                                size: ident.size,
+                                                sha1: ident.sha1.clone(),
+                                            });
+                                        }
+                                        provider.refresh_overlay();
+                                    }
                                 }
                             }
                         }
@@ -2635,6 +2893,55 @@ unsafe extern "system" fn cf_on_notify_file_close_completion(
             }
         });
     }));
+}
+
+#[async_trait]
+impl UploadObserver for CfApiSyncRootProvider {
+    async fn uploaded(&self, rel_path: &str, entry: &BoxEntry) {
+        self.sync_uploaded_entry_to_placeholder(rel_path, entry)
+            .await;
+    }
+
+    async fn upload_settled(&self, rel_path: &str, entry: &BoxEntry) {
+        self.refresh_overlay();
+        self.sync_uploaded_entry_to_placeholder(rel_path, entry)
+            .await;
+    }
+
+    async fn hide_withdrawn(&self, entry: &BoxEntry) -> bool {
+        let rel_opt = {
+            let mut meta = self.core.meta.lock().await;
+            let shown = meta.by_box_id.get(&entry.id).copied();
+            let node = shown.and_then(|ino| meta.get(ino).cloned());
+            if node.as_ref().is_some_and(|n| n.open_handles > 0) {
+                return false;
+            }
+            node.map(|n| {
+                meta.remove_inode_completely(n.ino);
+                n.rel_path
+            })
+        };
+        if let Some(rel) = rel_opt {
+            let full = self.local_path_for_rel(&rel);
+            let box_id = entry.id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(snap) = ffi::query_placeholder_snapshot(&full, &rel) {
+                    if snap.is_placeholder
+                        && snap.in_sync
+                        && snap.modified_data_size == 0
+                        && snap
+                            .identity
+                            .as_ref()
+                            .is_some_and(|ident| ident.box_id == box_id)
+                    {
+                        let _ = remove_file_with_lock_retry(&full);
+                    }
+                }
+            })
+            .await;
+        }
+        true
+    }
 }
 
 #[allow(dead_code)]

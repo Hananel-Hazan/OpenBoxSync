@@ -392,7 +392,59 @@ impl AdvisoryFileLock {
     }
 }
 
-/// Returns `true` if OS process `pid` currently exists and has not exited into a zombie state.
+/// Linux kernel `PF_EXITING` flag bit in `/proc/<pid>/stat` field 9 (`flags`).
+#[cfg(target_os = "linux")]
+const LINUX_PF_EXITING: u64 = 0x0000_0004;
+
+/// Bitmask for `SIGKILL` (signal 9 -> 0-indexed bit 8) in `/proc/<pid>/status` `SigPnd`/`ShdPnd`.
+#[cfg(target_os = "linux")]
+const LINUX_SIGKILL_MASK: u64 = 1u64 << 8;
+
+/// Returns `true` if Linux `/proc/<pid>/stat` (and optional `/proc/<pid>/status`) shows a dead
+/// process: zombie (`Z`), dead (`X`), or an uninterruptible-sleep (`D`) process that has already
+/// entered `do_exit()` (`PF_EXITING`) or has a fatal `SIGKILL` pending (for example, a killed
+/// daemon trapped in a kernel FUSE syscall waiting on its own dead `/dev/fuse` mount).
+#[cfg(target_os = "linux")]
+fn proc_stat_indicates_dead(stat_raw: &str, status_raw: Option<&str>) -> bool {
+    let Some((_, after_comm)) = stat_raw.rsplit_once(") ") else {
+        return false;
+    };
+    let mut fields = after_comm.split_ascii_whitespace();
+    let Some(state) = fields.next() else {
+        return false;
+    };
+    if state.starts_with('Z') || state.starts_with('X') {
+        return true;
+    }
+    if state.starts_with('D') {
+        // After `state`, fields are: ppid(1), pgrp(2), session(3), tty_nr(4), tpgid(5), flags(6).
+        if let Some(flags_str) = fields.nth(5) {
+            if let Ok(flags) = flags_str.parse::<u64>() {
+                if (flags & LINUX_PF_EXITING) != 0 {
+                    return true;
+                }
+            }
+        }
+        if let Some(status) = status_raw {
+            for line in status.lines() {
+                if let Some(hex_val) = line
+                    .strip_prefix("SigPnd:")
+                    .or_else(|| line.strip_prefix("ShdPnd:"))
+                {
+                    if let Ok(mask) = u64::from_str_radix(hex_val.trim(), 16) {
+                        if (mask & LINUX_SIGKILL_MASK) != 0 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if OS process `pid` currently exists and has not exited into a zombie or dying
+/// uninterruptible-sleep state.
 ///
 /// Works even when the target process runs under another local UID (such as the dedicated
 /// `openboxsync` system backup user), where `kill(pid, 0)` returns `EPERM`.
@@ -403,10 +455,16 @@ pub fn is_process_pid_alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
         if let Ok(stat_raw) = fs::read_to_string(format!("/proc/{pid}/stat")) {
-            if let Some((_, after_comm)) = stat_raw.rsplit_once(") ") {
-                if after_comm.starts_with('Z') || after_comm.starts_with('X') {
-                    return false;
-                }
+            let needs_status = stat_raw
+                .rsplit_once(") ")
+                .is_some_and(|(_, after)| after.starts_with('D'));
+            let status_raw = if needs_status {
+                fs::read_to_string(format!("/proc/{pid}/status")).ok()
+            } else {
+                None
+            };
+            if proc_stat_indicates_dead(&stat_raw, status_raw.as_deref()) {
+                return false;
             }
         }
     }
@@ -427,6 +485,13 @@ pub fn ask_process_to_end(pid: u32) {
     }
 }
 
+/// Computes available bytes from `statvfs` fields, falling back to `f_bsize` when `f_frsize == 0`
+/// (as seen on some FUSE/network filesystems) and using saturating multiplication.
+fn compute_statvfs_free_bytes(bavail: u64, frsize: u64, bsize: u64) -> u64 {
+    let block = if frsize > 0 { frsize } else { bsize };
+    bavail.saturating_mul(block)
+}
+
 /// Room for more files on the disk that holds `path`.
 pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
@@ -441,5 +506,60 @@ pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
     };
     // The width of these fields differs between systems.
     #[allow(clippy::unnecessary_cast)]
-    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+    Some(compute_statvfs_free_bytes(
+        stat.f_bavail as u64,
+        stat.f_frsize as u64,
+        stat.f_bsize as u64,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_statvfs_free_bytes_handles_zero_frsize_and_overflow() {
+        assert_eq!(compute_statvfs_free_bytes(100, 4096, 8192), 409_600);
+        // Some FUSE/virtual filesystems report `f_frsize == 0` and populate `f_bsize`.
+        assert_eq!(compute_statvfs_free_bytes(100, 0, 4096), 409_600);
+        // Huge values saturate instead of overflowing.
+        assert_eq!(compute_statvfs_free_bytes(u64::MAX, 4096, 4096), u64::MAX);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_proc_stat_indicates_dead_handles_d_state_fuse_kill() {
+        // Normal running / sleeping / normal disk-I/O 'D' processes are alive.
+        let running = "1234 (openboxsync) S 1 1234 1234 0 -1 4194304 0 0";
+        assert!(!proc_stat_indicates_dead(running, None));
+
+        let healthy_d = "1234 (openboxsync) D 1 1234 1234 0 -1 4194304 0 0";
+        let healthy_status = "State:\tD (disk sleep)\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n";
+        assert!(!proc_stat_indicates_dead(healthy_d, Some(healthy_status)));
+
+        // Zombie and dead states are dead.
+        assert!(proc_stat_indicates_dead(
+            "1234 (openboxsync) Z 1 1234 1234 0 -1 4194308 0 0",
+            None
+        ));
+        assert!(proc_stat_indicates_dead(
+            "1234 (openboxsync) X 1 1234 1234 0 -1 4194308 0 0",
+            None
+        ));
+
+        // 'D'-state process with `PF_EXITING` (bit 0x4) is dead (stuck exiting on dead FUSE mount).
+        let exiting_d = "1234 (openboxsync) D 1 1234 1234 0 -1 4194308 0 0";
+        assert!(proc_stat_indicates_dead(exiting_d, Some(healthy_status)));
+
+        // 'D'-state process with pending `SIGKILL` (bit 8 = 0x100) in `SigPnd` or `ShdPnd` is dead.
+        let sigkill_status = "State:\tD (disk sleep)\nSigPnd:\t0000000000000100\nShdPnd:\t0000000000000000\n";
+        assert!(proc_stat_indicates_dead(healthy_d, Some(sigkill_status)));
+
+        let shdkill_status = "State:\tD (disk sleep)\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000100\n";
+        assert!(proc_stat_indicates_dead(healthy_d, Some(shdkill_status)));
+
+        // Process name containing parentheses parses via `rsplit_once(") ")`.
+        let paren_comm = "1234 (box (fuse) ) D 1 1234 1234 0 -1 4194308 0 0";
+        assert!(proc_stat_indicates_dead(paren_comm, None));
+    }
 }

@@ -651,7 +651,11 @@ fn render_active_incidents_panel(ui: &mut egui::Ui, state: &mut UiAppState, brid
             ui.set_min_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&inc.title);
-                if inc.snoozed {
+                let is_acknowledged = inc.snoozed_until.as_deref()
+                    == Some(openboxsync_core::alerts::ALERT_SNOOZE_UNTIL_CHANGED);
+                if is_acknowledged {
+                    status_pill(ui, palette, Tone::Neutral, "Acknowledged");
+                } else if inc.snoozed {
                     status_pill(ui, palette, Tone::Neutral, "Snoozed");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -668,6 +672,15 @@ fn render_active_incidents_panel(ui: &mut egui::Ui, state: &mut UiAppState, brid
                         .clicked()
                     {
                         bridge.ack_alert_incident(inc.incident_key.clone(), 86_400);
+                    }
+                    if ui
+                        .add_enabled(!is_acknowledged, egui::Button::new("Acknowledge").small())
+                        .on_hover_text(
+                            "Acknowledge this issue until its details change (stops reminder emails while still listing it in weekly reports until resolved)",
+                        )
+                        .clicked()
+                    {
+                        bridge.acknowledge_alert_incident_until_changed(inc.incident_key.clone());
                     }
                 });
             });

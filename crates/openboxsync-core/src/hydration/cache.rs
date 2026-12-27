@@ -6,7 +6,9 @@ use crate::db::{
 #[cfg(unix)]
 use crate::paths::apply_file_permissions_with;
 use crate::paths::ensure_dir_0700_with_policy;
-use crate::platform::{rename_with_lock_retry, sync_dir};
+use crate::platform::{
+    remove_file_with_lock_retry, rename_with_lock_retry, sync_dir, to_os_fs_path,
+};
 use crate::transfers::{
     format_mtime_ns_rfc3339, metadata_mtime_ns, parse_rfc3339_to_system_time, FastSha1,
 };
@@ -1194,22 +1196,19 @@ pub(super) fn write_cache_file_atomic_with_sync(
         opts.write(true).create_new(true);
         #[cfg(unix)]
         opts.mode(0o600);
-        let mut f = opts.open(&tmp_path)?;
+        let os_tmp = to_os_fs_path(&tmp_path);
+        let mut f = opts.open(&os_tmp)?;
         f.write_all(bytes)?;
         if sync_data {
             f.sync_data()?;
         }
         drop(f);
         apply_staging_perms(&tmp_path, strict_perms)?;
-        if sync_data {
-            rename_with_lock_retry(&tmp_path, target_path)
-        } else {
-            fs::rename(&tmp_path, target_path)
-        }
+        rename_with_lock_retry(&tmp_path, target_path)
     })();
 
     if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = remove_file_with_lock_retry(&tmp_path);
     }
     res
 }
@@ -1222,24 +1221,26 @@ pub(super) fn move_file_with_fallback(
     if let Some(parent) = dst.parent() {
         ensure_dir_0700_with_policy(parent, strict_perms)?;
     }
-    match fs::rename(src, dst) {
+    match rename_with_lock_retry(src, dst) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-            let src_meta = fs::metadata(src)?;
+            let os_src = to_os_fs_path(src);
+            let src_meta = fs::metadata(&os_src)?;
             let expected_len = src_meta.len();
             let tmp_dst = dst.with_extension(format!("tmp.{}", Uuid::new_v4()));
+            let os_tmp_dst = to_os_fs_path(&tmp_dst);
             let copy_res = (|| -> io::Result<()> {
-                fs::copy(src, &tmp_dst)?;
+                fs::copy(&os_src, &os_tmp_dst)?;
                 // `fs::copy` preserves read-only permissions from `src`; ensure `tmp_dst` is
                 // writable so setting mtime / `sync_all` succeeds on read-only rescued edits.
-                if let Ok(mut perms) = fs::metadata(&tmp_dst).map(|m| m.permissions()) {
+                if let Ok(mut perms) = fs::metadata(&os_tmp_dst).map(|m| m.permissions()) {
                     if perms.readonly() {
                         #[allow(clippy::permissions_set_readonly_false)]
                         perms.set_readonly(false);
-                        let _ = fs::set_permissions(&tmp_dst, perms);
+                        let _ = fs::set_permissions(&os_tmp_dst, perms);
                     }
                 }
-                let f = OpenOptions::new().write(true).open(&tmp_dst)?;
+                let f = OpenOptions::new().write(true).open(&os_tmp_dst)?;
                 if let Ok(mtime) = src_meta.modified() {
                     let _ = f.set_modified(mtime);
                 }
@@ -1252,23 +1253,23 @@ pub(super) fn move_file_with_fallback(
                     )));
                 }
                 apply_staging_perms(&tmp_dst, strict_perms)?;
-                fs::rename(&tmp_dst, dst)?;
+                rename_with_lock_retry(&tmp_dst, dst)?;
                 Ok(())
             })();
             if copy_res.is_err() {
-                let _ = fs::remove_file(&tmp_dst);
+                let _ = remove_file_with_lock_retry(&tmp_dst);
                 return copy_res;
             }
-            if let Err(rm_err) = fs::remove_file(src) {
+            if let Err(rm_err) = remove_file_with_lock_retry(src) {
                 if rm_err.kind() == io::ErrorKind::PermissionDenied {
-                    if let Ok(mut perms) = fs::metadata(src).map(|m| m.permissions()) {
+                    if let Ok(mut perms) = fs::metadata(&os_src).map(|m| m.permissions()) {
                         if perms.readonly() {
                             #[allow(clippy::permissions_set_readonly_false)]
                             perms.set_readonly(false);
-                            let _ = fs::set_permissions(src, perms);
+                            let _ = fs::set_permissions(&os_src, perms);
                         }
                     }
-                    fs::remove_file(src)?;
+                    remove_file_with_lock_retry(src)?;
                 } else {
                     return Err(rm_err);
                 }

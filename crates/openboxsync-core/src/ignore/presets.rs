@@ -166,8 +166,9 @@ impl IgnorePresetId {
                 ".settings/",
                 "*.iml",
             ],
-            // Crash dumps are matched by a 4 to 7 digit process ID (`core.12345`), never by `core.*`,
-            // which would silently skip source files such as `core.py`, `core.c` or `core.js`.
+            // Crash dumps are matched by a 1 to 7 digit process ID (`core.42` inside containers
+            // through `core.4194304`), never by `core.*` (which would skip `core.py`/`core.c`),
+            // while explicitly keeping man-page section files such as `man/man5/core.5`.
             Self::LogsAndTemp => &[
                 "*.tmp",
                 "*.temp",
@@ -176,6 +177,11 @@ impl IgnorePresetId {
                 "*.log",
                 "*.part",
                 "*.crdownload",
+                "core.[1-9]",
+                "!man[1-9]/core.[1-9]",
+                "!**/man[1-9]/core.[1-9]",
+                "core.[1-9][0-9]",
+                "core.[1-9][0-9][0-9]",
                 "core.[0-9][0-9][0-9][0-9]",
                 "core.[0-9][0-9][0-9][0-9][0-9]",
                 "core.[0-9][0-9][0-9][0-9][0-9][0-9]",

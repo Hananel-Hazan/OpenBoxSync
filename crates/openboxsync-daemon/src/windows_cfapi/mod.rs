@@ -149,6 +149,11 @@ impl OnlineOnlyMountHandle {
             shared_global_ignore,
             rt_handle,
         );
+        provider.hydration.observe_uploads(
+            root_id,
+            Arc::downgrade(&provider)
+                as std::sync::Weak<dyn openboxsync_core::hydration::UploadObserver>,
+        );
 
         let mp_for_connect = mountpoint.clone();
         let provider_for_connect = Arc::clone(&provider);
@@ -215,9 +220,16 @@ impl OnlineOnlyMountHandle {
             ctx_addr,
         };
 
-        // Reconcile unclean-reboot placeholders first (never dehydrating dirty edits), then
-        // populate top-level `0 B` cloud placeholders.
+        // Reconcile unclean-reboot placeholders first (never dehydrating dirty edits), sweep any
+        // withdrawn uploads left behind by a prior crash, then populate top-level `0 B` placeholders.
         provider.reconcile_startup_placeholders().await;
+        if let Err(err) = provider.hydration.remove_withdrawn_uploads(root_id).await {
+            tracing::debug!(
+                root_id,
+                error = %err,
+                "initial Windows CfApi withdrawn-upload cleanup failed; sweeper will retry"
+            );
+        }
         provider.populate_root_placeholders().await;
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -231,6 +243,18 @@ impl OnlineOnlyMountHandle {
                 tokio::select! {
                     _ = crate::wait_for_shutdown(&mut shutdown_rx) => break,
                     _ = interval.tick() => {
+                        provider_sweep.replay_pending_offline_moves().await;
+                        if let Err(err) = provider_sweep
+                            .hydration
+                            .remove_withdrawn_uploads(provider_sweep.root.id)
+                            .await
+                        {
+                            tracing::debug!(
+                                root_id = provider_sweep.root.id,
+                                error = %err,
+                                "periodic Windows CfApi withdrawn-upload cleanup failed; will retry"
+                            );
+                        }
                         provider_sweep.dehydrate_idle_clean_placeholders().await;
                     }
                 }

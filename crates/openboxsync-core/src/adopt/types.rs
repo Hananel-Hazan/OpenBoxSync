@@ -926,5 +926,7 @@ pub struct AdoptionReport {
     pub remote_deletes: usize,
     pub read_only_preserved: usize,
     pub uploads_rejected: usize,
+    #[serde(default)]
+    pub deferred_to_first_sync: usize,
     pub subfolder_summaries: Vec<SubfolderDiskSummary>,
 }

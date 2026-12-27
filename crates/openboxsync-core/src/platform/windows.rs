@@ -49,11 +49,11 @@ use windows_sys::Win32::Storage::CloudFilters::{
     CF_SYNC_REGISTRATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetFileInformationByHandle,
-    GetLogicalDriveStringsW, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, LockFileEx,
-    UnlockFileEx, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING,
+    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW,
+    GetFileInformationByHandle, GetLogicalDriveStringsW, GetVolumeInformationW,
+    GetVolumePathNamesForVolumeNameW, LockFileEx, UnlockFileEx, BY_HANDLE_FILE_INFORMATION,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Registry::{
@@ -1245,7 +1245,47 @@ pub fn probe_cfapi_available() -> bool {
     })
 }
 
-/// Not asked on Windows: the caller finds out when writing.
-pub fn free_bytes(_path: &std::path::Path) -> Option<u64> {
-    None
+/// Available free bytes for the current user on the volume containing `path`, matching Unix
+/// `statvfs::f_bavail * f_frsize`. Accepts either a directory or a file path (walking up to the
+/// parent directory when needed).
+pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    fn query_dir(dir: &std::path::Path) -> Option<u64> {
+        let wide = to_wide_null(to_os_fs_path(dir));
+        let mut free_available: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_free: u64 = 0;
+        // SAFETY: `wide` is NUL-terminated UTF-16 and all three output pointers reference valid
+        // stack-allocated `u64`s (`ULARGE_INTEGER`-compatible 64-bit unsigned ints).
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_available,
+                &mut total_bytes,
+                &mut total_free,
+            )
+        };
+        if ok != 0 {
+            Some(free_available)
+        } else {
+            None
+        }
+    }
+
+    let mut candidate = if path.is_file() {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    loop {
+        if let Some(bytes) = query_dir(candidate) {
+            return Some(bytes);
+        }
+        let Some(parent) = candidate.parent() else {
+            return None;
+        };
+        if parent == candidate || parent.as_os_str().is_empty() {
+            return None;
+        }
+        candidate = parent;
+    }
 }

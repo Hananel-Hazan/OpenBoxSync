@@ -6,7 +6,7 @@ use crate::platform::{
     file_identity_for_path, remove_file_with_lock_retry, rename_with_lock_retry,
 };
 use crate::reconciler::{
-    compute_sha1_hex_sync, problem_of_one_transfer, record_upload_rejection,
+    compute_sha1_hex_sync, problem_of_one_path, problem_of_one_transfer, record_upload_rejection,
     remote_snapshot_from_entry, snapshot_single_local_with_inodes, tracked_from_box_entry,
     tracked_from_download, unique_conflict_rel_path, unique_readonly_copy_rel_path,
     unlink_local_path, LocalSnapshotEntry, ReconcilePolicy, RemoteSnapshotEntry,
@@ -83,15 +83,25 @@ pub(super) struct AdoptTransferContext<'a> {
     pub(super) trust_inodes: bool,
 }
 
+pub(super) fn should_defer_adopt_transfer_error(err: &AdoptionError) -> bool {
+    match err {
+        AdoptionError::Transfer(t) => {
+            t.is_single_local_file_problem() || problem_of_one_transfer(t).is_some()
+        }
+        AdoptionError::Io(io_err) => {
+            io_err.kind() == io::ErrorKind::NotFound || problem_of_one_path(io_err).is_some()
+        }
+        _ => false,
+    }
+}
+
 pub(super) async fn execute_adopt_transfer_job(
     ctx: &AdoptTransferContext<'_>,
     job: QueuedAdoptTransfer,
 ) -> Result<AdoptTransferResult, AdoptionError> {
     let rel_path = job.rel_path().to_string();
     match run_adopt_transfer_job(ctx, job).await {
-        Err(AdoptionError::Transfer(err))
-            if err.is_single_local_file_problem() || problem_of_one_transfer(&err).is_some() =>
-        {
+        Err(err) if should_defer_adopt_transfer_error(&err) => {
             tracing::warn!(
                 root_id = ctx.root_id,
                 rel_path,
@@ -501,6 +511,8 @@ async fn execute_modified_use_local(
     }
 }
 
+
+
 async fn execute_upload_new(
     ctx: &AdoptTransferContext<'_>,
     rel_path: String,
@@ -669,6 +681,8 @@ async fn execute_upload_new(
         Err(err) => Err(AdoptionError::Transfer(err)),
     }
 }
+
+
 
 async fn execute_download_cloud(
     ctx: &AdoptTransferContext<'_>,
@@ -866,5 +880,28 @@ async fn execute_keep_both_transfer(
             Ok(false)
         }
         Err(err) => Err(AdoptionError::Transfer(err)),
+    }
+}
+
+#[cfg(test)]
+mod defer_io_tests {
+    use super::*;
+
+    #[test]
+    fn test_should_defer_adopt_transfer_error_defers_single_file_io_and_rejects_fatal() {
+        assert!(should_defer_adopt_transfer_error(&AdoptionError::Io(
+            io::Error::new(io::ErrorKind::PermissionDenied, "locked file")
+        )));
+        assert!(should_defer_adopt_transfer_error(&AdoptionError::Io(
+            io::Error::new(io::ErrorKind::NotFound, "vanished mid-adoption")
+        )));
+        assert!(should_defer_adopt_transfer_error(&AdoptionError::Io(
+            io::Error::new(io::ErrorKind::AlreadyExists, "sibling clash")
+        )));
+        // Global/fatal I/O errors must NOT be swallowed silently per file.
+        assert!(!should_defer_adopt_transfer_error(&AdoptionError::Io(
+            io::Error::new(io::ErrorKind::OutOfMemory, "oom")
+        )));
+        assert!(!should_defer_adopt_transfer_error(&AdoptionError::Cancelled));
     }
 }

@@ -941,7 +941,7 @@ where
         format!("ATTENTION ({active_unsnoozed} active issue(s))")
     } else if !report.open_issues.is_empty() {
         format!(
-            "Healthy ({} acknowledged issue(s))",
+            "OPEN ISSUES ({} acknowledged)",
             report.open_issues.len()
         )
     } else {
@@ -1117,6 +1117,8 @@ where
         ("#fee2e2", "#991b1b", "Action Needed")
     } else if active_unsnoozed > 0 {
         ("#fef3c7", "#92400e", "Attention Needed")
+    } else if !report.open_issues.is_empty() {
+        ("#fef3c7", "#92400e", "Acknowledged Issues")
     } else {
         ("#dcfce7", "#166534", "Healthy")
     };
@@ -2069,5 +2071,58 @@ mod tests {
             "Disabled root must show '-' instead of In progress: {disabled_line}"
         );
         assert!(html.contains(">Queued<"));
+    }
+
+    #[test]
+    fn test_weekly_report_never_says_healthy_while_acknowledged_open_issues_remain() {
+        let est = FixedOffset::west_opt(5 * 3600).unwrap();
+        let report = BackupStatusReport {
+            host_name: "LabServer".to_string(),
+            version: "0.7.10".to_string(),
+            generated_at: "2026-04-06T12:00:00Z".to_string(),
+            period_start_at: Some("2026-03-30T12:00:00Z".to_string()),
+            period_end_at: "2026-04-06T12:00:00Z".to_string(),
+            scheduled: true,
+            system_mode: true,
+            schedule: WeeklyReportSchedule::default(),
+            next_scheduled_at: None,
+            rows: Vec::new(),
+            totals: BackupReportTotals {
+                backed_up_bytes: 1024,
+                delta_bytes: Some(0),
+                backed_up_files: 10,
+                delta_files: Some(0),
+                backed_up_pct_tenths: Some(1000),
+                status_label: "100%".to_string(),
+                last_completed_at: Some("2026-04-06T11:00:00Z".to_string()),
+                last_activity_at: Some("2026-04-06T11:00:00Z".to_string()),
+                total_roots: 1,
+                online_only_roots: 0,
+                skipped_count: 2,
+                pending_conflicts: 0,
+            },
+            open_issues: vec![ReportOpenIssueSummary {
+                key: "skipped_paths:root:1".to_string(),
+                severity: "warning".to_string(),
+                title: "Skipped files".to_string(),
+                summary: "2 unreadable files".to_string(),
+                open_for: "3d".to_string(),
+                snoozed: true,
+            }],
+            paused_roots_count: 0,
+        };
+
+        let plain = render_report_plain_text(&report, &est);
+        let html = render_report_html(&report, &est);
+        assert!(
+            !plain.contains("Healthy"),
+            "plain weekly report headline must never say Healthy when acknowledged open issues remain:\n{plain}"
+        );
+        assert!(plain.contains("OPEN ISSUES (1 acknowledged)"));
+        assert!(
+            !html.contains(">Healthy<"),
+            "HTML weekly report badge must never say Healthy when acknowledged open issues remain"
+        );
+        assert!(html.contains(">Acknowledged Issues<"));
     }
 }

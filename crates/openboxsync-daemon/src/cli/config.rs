@@ -14,12 +14,14 @@ use openboxsync_core::pacing::{
     MIN_LOW_BATTERY_THRESHOLD_PCT,
 };
 use openboxsync_core::paths::AppPaths;
+use openboxsync_core::service::SYSTEM_SERVICE_UNIT_NAME;
 use openboxsync_core::transfers::format_human_bytes;
 use openboxsync_core::updater::{
     check_for_updates_for_kind, download_verify_and_swap_binary,
-    load_cached_update_status_for_target, resolve_self_update_target,
+    load_cached_update_status_for_target, resolve_self_update_target, rollback_from_prev_binary,
     set_auto_update_check_enabled, set_skipped_update_version,
-    sweep_stale_appimage_update_artifacts, UpdateInstallKind, UpdateStatusDto, UpdaterConfig,
+    sweep_stale_appimage_update_artifacts, ReleaseInfo, SwappedUpdateOutcome, UpdateInstallKind,
+    UpdateStatusDto, UpdaterConfig,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -779,6 +781,7 @@ fn print_update_status(dto: &UpdateStatusDto) {
 
 async fn apply_update_preferences(
     paths: &AppPaths,
+    system_mode: bool,
     sock: &Path,
     daemon_running: bool,
     args: &UpdateCommandArgs,
@@ -811,8 +814,8 @@ async fn apply_update_preferences(
             IpcResponse::Ok(other) => bail!("unexpected payload: {other:?}"),
         }
     } else {
-        paths.ensure_dirs()?;
-        let store = StateStore::open_in_app_paths(paths)?;
+        paths.ensure_dirs_for_mode(system_mode)?;
+        let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
         if let Some(en) = auto_opt {
             set_auto_update_check_enabled(&store, en)?;
         }
@@ -837,6 +840,7 @@ async fn apply_update_preferences(
 
 async fn fetch_update_status(
     paths: &AppPaths,
+    system_mode: bool,
     sock: &Path,
     daemon_running: bool,
     appimage_path: Option<&Path>,
@@ -863,8 +867,8 @@ async fn fetch_update_status(
             IpcResponse::Ok(other) => bail!("unexpected payload: {other:?}"),
         }
     } else {
-        paths.ensure_dirs()?;
-        let store = StateStore::open_in_app_paths(paths)?;
+        paths.ensure_dirs_for_mode(system_mode)?;
+        let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
         let cfg = UpdaterConfig::default();
         let resolved_kind = resolve_self_update_target(appimage_path, true)
             .map(|(_, k)| k)
@@ -879,6 +883,229 @@ async fn fetch_update_status(
         )
         .await?)
     }
+}
+
+/// Ensures a swapped system binary is readable and executable by the unprivileged `openboxsync`
+/// systemd service user (`0755` on Unix).
+fn ensure_system_binary_executable_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Verifies whether the current process can atomically swap a system-owned binary in place.
+fn ensure_can_swap_system_binary(target: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 {
+            let parent = target.parent().unwrap_or_else(|| Path::new("/"));
+            let probe = parent.join(format!(".openboxsync-write-probe.{}", std::process::id()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe)
+            {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&probe);
+                }
+                Err(_) => {
+                    bail!(
+                        "Updating the system-wide OpenBoxSync binary at '{}' requires root privileges. \
+                         Re-run with: sudo openboxsync --system update --yes",
+                        target.display()
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_systemd_system_service_active() -> bool {
+    std::process::Command::new("systemctl")
+        .args(["is-active", "--quiet", SYSTEM_SERVICE_UNIT_NAME])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_systemd_system_service_active() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn restart_systemd_system_service() -> Result<()> {
+    let out = std::process::Command::new("systemctl")
+        .args(["restart", SYSTEM_SERVICE_UNIT_NAME])
+        .output()
+        .with_context(|| format!("failed to invoke `systemctl restart {SYSTEM_SERVICE_UNIT_NAME}`"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "`systemctl restart {SYSTEM_SERVICE_UNIT_NAME}` failed ({}): {}",
+            out.status,
+            stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn restart_systemd_system_service() -> Result<()> {
+    Ok(())
+}
+
+/// Performs a privileged system-service binary swap (`0755` permissions), optionally restarts
+/// `openboxsync-system.service`, and rolls back automatically from `.prev` if service restart fails.
+fn finalize_system_binary_swap_with<FRestart>(
+    outcome: &SwappedUpdateOutcome,
+    should_restart_service: bool,
+    mut restart_service: FRestart,
+) -> Result<bool>
+where
+    FRestart: FnMut() -> Result<()>,
+{
+    ensure_system_binary_executable_permissions(&outcome.appimage_path).with_context(|| {
+        format!(
+            "failed setting executable permissions on upgraded system binary '{}'",
+            outcome.appimage_path.display()
+        )
+    })?;
+
+    if should_restart_service {
+        if let Err(restart_err) = restart_service() {
+            let rollback_res = rollback_from_prev_binary(&outcome.appimage_path).and_then(|restored| {
+                if restored {
+                    ensure_system_binary_executable_permissions(&outcome.appimage_path)?;
+                }
+                Ok(restored)
+            });
+            match rollback_res {
+                Ok(true) => {
+                    let _ = restart_service();
+                    bail!(
+                        "Failed restarting {SYSTEM_SERVICE_UNIT_NAME} after upgrading to v{}: \
+                         {restart_err}. Automatically rolled back '{}' to v{}.",
+                        outcome.new_version,
+                        outcome.appimage_path.display(),
+                        outcome.old_version
+                    );
+                }
+                Ok(false) => {
+                    bail!(
+                        "Failed restarting {SYSTEM_SERVICE_UNIT_NAME} after upgrading to v{}: \
+                         {restart_err}; no previous backup binary was available to roll back.",
+                        outcome.new_version
+                    );
+                }
+                Err(rb_err) => {
+                    bail!(
+                        "Failed restarting {SYSTEM_SERVICE_UNIT_NAME} after upgrading to v{}: \
+                         {restart_err}; automatic rollback also failed: {rb_err}",
+                        outcome.new_version
+                    );
+                }
+            }
+        }
+    }
+
+    sweep_stale_appimage_update_artifacts(&outcome.appimage_path);
+    Ok(should_restart_service)
+}
+
+async fn apply_system_service_update(
+    sock: &Path,
+    daemon_running: bool,
+    release: &ReleaseInfo,
+    target_binary: &Path,
+    target_install_kind: UpdateInstallKind,
+    as_json: bool,
+) -> Result<()> {
+    ensure_can_swap_system_binary(target_binary)?;
+    let old_pid = if daemon_running {
+        match IpcClient::send(sock, &IpcRequest::Status).await {
+            Ok(IpcResponse::Ok(IpcPayload::Status(st))) => Some(st.pid),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let cfg = UpdaterConfig::default();
+    let outcome = download_verify_and_swap_binary(
+        &cfg,
+        release,
+        openboxsync_core::APP_VERSION,
+        target_binary,
+        target_install_kind,
+    )
+    .await?;
+
+    let should_restart = is_systemd_system_service_active() || daemon_running;
+    let restarted =
+        finalize_system_binary_swap_with(&outcome, should_restart, restart_systemd_system_service)?;
+
+    if restarted && daemon_running {
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Ok(IpcResponse::Ok(IpcPayload::Status(st))) = IpcClient::send_with_timeout(
+                sock,
+                &IpcRequest::Status,
+                Duration::from_millis(500),
+            )
+            .await
+            {
+                if old_pid.is_none_or(|prev| st.pid != prev) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "old_version": outcome.old_version,
+                "new_version": outcome.new_version,
+                "binary_path": outcome.appimage_path.display().to_string(),
+                "sha256_hex": outcome.sha256_hex,
+                "system_service": SYSTEM_SERVICE_UNIT_NAME,
+                "restarted_service": restarted,
+            }))?
+        );
+    } else if restarted {
+        println!(
+            "Verified SHA-256 ({}) and upgraded OpenBoxSync v{} -> v{} at '{}'; restarted {}.",
+            &outcome.sha256_hex[..12],
+            outcome.old_version,
+            outcome.new_version,
+            outcome.appimage_path.display(),
+            SYSTEM_SERVICE_UNIT_NAME
+        );
+    } else {
+        println!(
+            "Verified SHA-256 ({}) and upgraded OpenBoxSync v{} -> v{} at '{}'.",
+            &outcome.sha256_hex[..12],
+            outcome.old_version,
+            outcome.new_version,
+            outcome.appimage_path.display()
+        );
+    }
+    Ok(())
 }
 
 async fn apply_update_online(sock: &Path, target_appimage: &Path, as_json: bool) -> Result<()> {
@@ -941,7 +1168,11 @@ async fn apply_update_online(sock: &Path, target_appimage: &Path, as_json: bool)
     }
 }
 
-pub async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Result<()> {
+pub async fn run_update_command(
+    paths: &AppPaths,
+    system_mode: bool,
+    args: UpdateCommandArgs,
+) -> Result<()> {
     use std::io::{IsTerminal, Write};
 
     let sock = paths.socket_path();
@@ -952,14 +1183,20 @@ pub async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Re
         || args.clear_skip_version;
 
     if pref_only {
-        apply_update_preferences(paths, &sock, daemon_running, &args).await?;
+        apply_update_preferences(paths, system_mode, &sock, daemon_running, &args).await?;
         if !args.check {
             return Ok(());
         }
     }
 
-    let status_dto =
-        fetch_update_status(paths, &sock, daemon_running, args.appimage_path.as_deref()).await?;
+    let status_dto = fetch_update_status(
+        paths,
+        system_mode,
+        &sock,
+        daemon_running,
+        args.appimage_path.as_deref(),
+    )
+    .await?;
 
     if args.check {
         if args.json {
@@ -1029,7 +1266,17 @@ pub async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Re
         }
     }
 
-    if daemon_running {
+    if system_mode {
+        apply_system_service_update(
+            &sock,
+            daemon_running,
+            release,
+            &target_appimage,
+            target_install_kind,
+            args.json,
+        )
+        .await
+    } else if daemon_running {
         apply_update_online(&sock, &target_appimage, args.json).await
     } else {
         let cfg = UpdaterConfig::default();
@@ -1065,5 +1312,78 @@ pub async fn run_update_command(paths: &AppPaths, args: UpdateCommandArgs) -> Re
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod system_update_tests {
+    use super::*;
+    use openboxsync_core::updater::SwappedUpdateOutcome;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_finalize_system_binary_swap_sets_0755_restarts_and_cleans_prev() {
+        let dir = tempdir().unwrap();
+        let bin = dir.path().join("openboxsync");
+        let prev = openboxsync_core::updater::sibling_prev_appimage_path(&bin);
+        std::fs::write(&bin, b"new-binary").unwrap();
+        std::fs::write(&prev, b"old-binary").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let outcome = SwappedUpdateOutcome {
+            old_version: "0.7.9".to_string(),
+            new_version: "0.7.10".to_string(),
+            appimage_path: bin.clone(),
+            sha256_hex: "0123456789abcdef0123456789abcdef".to_string(),
+            bytes_written: 10,
+            prev_backup_path: Some(prev.clone()),
+        };
+        let mut restarts = 0usize;
+        let restarted = finalize_system_binary_swap_with(&outcome, true, || {
+            restarts += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(restarted);
+        assert_eq!(restarts, 1);
+        assert!(!prev.exists(), ".prev backup should be swept after clean restart");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+    }
+
+    #[test]
+    fn test_finalize_system_binary_swap_rolls_back_on_restart_failure() {
+        let dir = tempdir().unwrap();
+        let bin = dir.path().join("openboxsync");
+        let prev = openboxsync_core::updater::sibling_prev_appimage_path(&bin);
+        std::fs::write(&bin, b"broken-new-binary").unwrap();
+        std::fs::write(&prev, b"working-old-binary").unwrap();
+        let outcome = SwappedUpdateOutcome {
+            old_version: "0.7.9".to_string(),
+            new_version: "0.7.10".to_string(),
+            appimage_path: bin.clone(),
+            sha256_hex: "0123456789abcdef0123456789abcdef".to_string(),
+            bytes_written: 10,
+            prev_backup_path: Some(prev.clone()),
+        };
+        let mut attempts = 0usize;
+        let err = finalize_system_binary_swap_with(&outcome, true, || {
+            attempts += 1;
+            if attempts == 1 {
+                bail!("simulated systemd start failure");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("rolled back"));
+        assert_eq!(attempts, 2, "must restart recovered previous binary after rollback");
+        assert_eq!(std::fs::read(&bin).unwrap(), b"working-old-binary");
     }
 }

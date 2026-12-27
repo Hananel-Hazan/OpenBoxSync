@@ -2,7 +2,7 @@
 
 use super::validation::{
     find_enclosing_disk_root_summary_with_lazy_mounts, is_daemon_socket_down_error,
-    is_daemon_timeout_error,
+    is_daemon_still_working_error, is_daemon_timeout_error,
 };
 use crate::ipc_bridge::StatusActionSpec;
 use openboxsync_core::ipc::{
@@ -346,6 +346,14 @@ pub fn friendly_action_error(code: Option<&str>, raw_error: &str, show_technical
                 .unwrap_or(raw_error);
             if is_daemon_socket_down_error(raw_error) {
                 let msg = "Background sync service is restarting or stopped — wait a moment and try again.";
+                return if show_technical {
+                    format!("{msg} ({raw_error})")
+                } else {
+                    msg.to_string()
+                };
+            }
+            if is_daemon_still_working_error(raw_error) {
+                let msg = "OpenBoxSync is still working on this in the background — it will finish automatically.";
                 return if show_technical {
                     format!("{msg} ({raw_error})")
                 } else {

@@ -70,6 +70,9 @@ pub struct VirtualFsCore {
     pub config: OnlineOnlyMountConfig,
     pub overlay: OnlineOverlayIndex,
     pub meta: Mutex<MetadataTable>,
+    /// Shares the pin registry of [`Self::meta`] so operations can pin nodes against eviction
+    /// without holding `meta`'s async lock across I/O.
+    pub pins: NodePins,
     pub progress: HydrationProgressTracker,
 }
 
@@ -83,12 +86,14 @@ impl VirtualFsCore {
         let folder_id = root_box_folder_id.into();
         let overlay = OnlineOverlayIndex::load_from_store(store, sync_root_id);
         let meta = MetadataTable::new(&folder_id, config.max_metadata_entries);
+        let pins = meta.pins.clone();
         Self {
             sync_root_id,
             root_box_folder_id: folder_id,
             config,
             overlay,
             meta: Mutex::new(meta),
+            pins,
             progress: HydrationProgressTracker::new(),
         }
     }
@@ -232,6 +237,11 @@ mod tests {
                     parent_box_id: "0".to_string(),
                 },
             );
+            // `VirtualFsCore::pins` must share the exact same pin registry as `meta.pins`.
+            let _pin_guard = core.pins.pin_node(ino);
+            assert!(meta.pins.lock().protects(ino, VIRTUAL_ROOT_NODE_ID));
+            drop(_pin_guard);
+            assert!(!meta.pins.lock().protects(ino, VIRTUAL_ROOT_NODE_ID));
             meta.get_mut(ino).unwrap().open_handles = 1;
             meta.mark_inode_unlinked_while_open(ino);
             assert!(meta.has_pending_unlinked_rel("draft.txt"));
