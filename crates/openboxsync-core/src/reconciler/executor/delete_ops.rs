@@ -1,6 +1,7 @@
 use super::context::{
     remote_snapshot_from_entry, tracked_from_box_entry, tracked_from_download,
-    ProtectedDeleteRules, ReconcileExecCtx,
+    ProtectedDeleteRules, ReconcileExecCtx, UPLOAD_HEARTBEAT_LOG_INTERVAL,
+    UPLOAD_HEARTBEAT_LOG_ITEMS,
 };
 use super::error_policy::{is_folder_not_empty_error, record_upload_rejection};
 use super::folder_ops::{path_depth, resolve_parent_box_id};
@@ -8,6 +9,11 @@ use crate::reconciler::planner::{
     is_equal_or_under_any_prefix, normalize_local_rel_path, parent_rel_of,
 };
 use crate::reconciler::*;
+use futures_util::stream::{self, StreamExt};
+
+/// Bounded wave size for concurrent Box remote deletes (balances concurrency, SQLite batch commits,
+/// progress visibility, and responsive pause/cancel/yield boundaries).
+pub(in crate::reconciler) const REMOTE_DELETE_WAVE_SIZE: usize = 64;
 
 /// Directly unlinks a file or folder from Linux disk (NEVER moves to `$HOME/.local/share/Trash`),
 /// strictly refusing to cross into any active virtual FUSE mountpoint (`fuse`, `fuse.*`, `fusectl`)
@@ -183,8 +189,20 @@ impl SyncEngine {
                     }
                 }
                 ExclusionRuleType::Glob => {
-                    if !ex.pattern.trim().is_empty() {
-                        rules.has_glob_exclusions = true;
+                    let trimmed = ex.pattern.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with('!') {
+                        if let Some(prefix) =
+                            crate::ignore::extract_concrete_pattern_prefix(trimmed)
+                        {
+                            let norm = normalize_local_rel_path(&prefix);
+                            if !norm.is_empty() {
+                                rules.glob_prefixes.push(norm);
+                            } else {
+                                rules.has_unanchored_glob_exclusions = true;
+                            }
+                        } else {
+                            rules.has_unanchored_glob_exclusions = true;
+                        }
                     }
                 }
             }
@@ -194,6 +212,50 @@ impl SyncEngine {
         Ok(rules)
     }
 
+    pub(in crate::reconciler) fn effective_remote_delete_concurrency(&self) -> usize {
+        let cap = self.executor.config().fast_lane_workers.clamp(1, 8);
+        self.client.effective_crawl_concurrency(cap)
+    }
+
+    pub(in crate::reconciler) async fn delete_remote_item_cancellable(
+        &self,
+        root: &SyncRoot,
+        has_split_backups: bool,
+        box_id: &str,
+        item_type: ItemType,
+        etag: Option<&str>,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<Result<(), BoxApiError>, ReconcileError> {
+        let fut = async {
+            match item_type {
+                ItemType::File => {
+                    if root.sync_mode == SyncMode::BackupUploadOnly && has_split_backups {
+                        if let Some(split_rec) = self.store.get_split_backup_by_folder_id(box_id)? {
+                            return Ok(self
+                                .client
+                                .delete_folder(&split_rec.split_folder_box_id, true, None)
+                                .await);
+                        }
+                    }
+                    Ok(self.client.delete_file(box_id, etag).await)
+                }
+                // Ordinary folder deletes ALWAYS use `recursive = false` so excluded, deselected, or
+                // remote-only Box children can never be recursively trashed. (Verified recursive folder
+                // trashing is strictly isolated to the exclusion-checked fast paths.)
+                ItemType::Folder => Ok(self.client.delete_folder(box_id, false, etag).await),
+            }
+        };
+        if let Some(sig) = cancel {
+            tokio::select! {
+                biased;
+                _ = sig.cancelled() => Err(ReconcileError::Cancelled),
+                res = fut => res,
+            }
+        } else {
+            fut.await
+        }
+    }
+
     pub(in crate::reconciler) async fn delete_remote_item_or_split_backup(
         &self,
         root: &SyncRoot,
@@ -201,28 +263,13 @@ impl SyncEngine {
         item_type: ItemType,
         etag: Option<&str>,
     ) -> Result<Result<(), BoxApiError>, ReconcileError> {
-        match item_type {
-            ItemType::File => {
-                if root.sync_mode == SyncMode::BackupUploadOnly
-                    && self
-                        .store
-                        .has_split_backups_for_root(root.id)
-                        .unwrap_or(false)
-                {
-                    if let Some(split_rec) = self.store.get_split_backup_by_folder_id(box_id)? {
-                        return Ok(self
-                            .client
-                            .delete_folder(&split_rec.split_folder_box_id, true, None)
-                            .await);
-                    }
-                }
-                Ok(self.client.delete_file(box_id, etag).await)
-            }
-            // Ordinary folder deletes ALWAYS use `recursive = false` so excluded, deselected, or
-            // remote-only Box children can never be recursively trashed. (Verified recursive folder
-            // trashing is strictly isolated to the exclusion-checked fast path.)
-            ItemType::Folder => Ok(self.client.delete_folder(box_id, false, etag).await),
-        }
+        let has_split_backups = root.sync_mode == SyncMode::BackupUploadOnly
+            && self
+                .store
+                .has_split_backups_for_root(root.id)
+                .unwrap_or(false);
+        self.delete_remote_item_cancellable(root, has_split_backups, box_id, item_type, etag, None)
+            .await
     }
 
     fn lookup_deleted_mapped_parent(
@@ -762,16 +809,27 @@ impl SyncEngine {
         self.try_recursive_folder_deletes_fast_path(ctx, &mut delete_remotes, non_delete_rel_paths)
             .await?;
 
-        delete_remotes.sort_by(|a, b| match (a, b) {
-            (
-                SyncAction::DeleteRemote { rel_path: pa, .. },
-                SyncAction::DeleteRemote { rel_path: pb, .. },
-            ) => path_depth(pb).cmp(&path_depth(pa)).then_with(|| pb.cmp(pa)),
-            _ => std::cmp::Ordering::Equal,
-        });
-        let total_remote_deletes = delete_remotes.len();
-        for (idx, action) in delete_remotes.into_iter().enumerate() {
-            check_cancelled(ctx.cancel)?;
+        if delete_remotes.is_empty() {
+            return Ok(());
+        }
+
+        struct RemoteDeleteEntry {
+            box_id: String,
+            rel_path: String,
+            item_type: ItemType,
+            etag: Option<String>,
+            deleted_mapped_parent: Option<(String, String)>,
+        }
+
+        let has_split_backups = ctx.root.sync_mode == SyncMode::BackupUploadOnly
+            && self
+                .store
+                .has_split_backups_for_root(ctx.root.id)
+                .unwrap_or(false);
+
+        let mut file_entries: Vec<RemoteDeleteEntry> = Vec::new();
+        let mut folders_by_depth: BTreeMap<usize, Vec<RemoteDeleteEntry>> = BTreeMap::new();
+        for action in delete_remotes {
             if let SyncAction::DeleteRemote {
                 box_id,
                 rel_path,
@@ -779,122 +837,244 @@ impl SyncEngine {
                 etag,
             } = action
             {
-                emit_progress(
-                    ctx.progress,
-                    format!(
-                        "Deleting on Box ({}/{total_remote_deletes}): {rel_path}",
-                        idx + 1
-                    ),
-                    Some(idx + 1),
-                    Some(total_remote_deletes),
-                );
-                if item_type == ItemType::Folder
-                    && ctx
-                        .protected_delete_rules
-                        .encloses_or_matches(&rel_path, &box_id)
-                {
-                    self.store.delete_tracked_item(&box_id)?;
-                    tracing::info!(
-                        root = %ctx.root.name,
-                        rel_path = %rel_path,
-                        box_id = %box_id,
-                        "preserved Box folder matching or enclosing excluded/Online-Only items; untracked locally"
-                    );
-                    let _ = self.store.log_activity(&NewActivityEntry {
-                        level: ActivityLevel::Info,
-                        category: "delete".to_string(),
-                        sync_root_id: Some(ctx.root.id),
-                        box_id: Some(box_id),
-                        rel_path: Some(rel_path.clone()),
-                        message: format!(
-                            "Preserved Box folder '{rel_path}' because it matches or encloses excluded/Online-Only items"
-                        ),
-                        details_json: None,
-                    });
-                    ctx.actions_executed += 1;
-                    continue;
-                }
                 let deleted_mapped_parent =
                     self.lookup_deleted_mapped_parent(ctx.root, &box_id, &rel_path)?;
-                let res = self
-                    .delete_remote_item_or_split_backup(
-                        ctx.root,
-                        &box_id,
-                        item_type,
-                        etag.as_deref(),
-                    )
-                    .await?;
-                match res {
-                    Ok(()) | Err(BoxApiError::NotFound(_)) => {
-                        if item_type == ItemType::Folder {
-                            ctx.deleted_folder_box_ids.insert(box_id.clone());
-                            ctx.dirty_namemap_parents
-                                .remove_deleted_folder(&self.store, &box_id);
-                        }
-                        if let Some((pid, prel)) = deleted_mapped_parent {
-                            ctx.dirty_namemap_parents.mark(&self.store, pid, prel);
-                        }
-                        self.store.delete_tracked_item(&box_id)?;
-                        ctx.remote_delete_count += 1;
-                        ctx.actions_executed += 1;
+                let entry = RemoteDeleteEntry {
+                    box_id,
+                    rel_path,
+                    item_type,
+                    etag,
+                    deleted_mapped_parent,
+                };
+                match item_type {
+                    ItemType::File => file_entries.push(entry),
+                    ItemType::Folder => {
+                        let depth = path_depth(&entry.rel_path);
+                        folders_by_depth.entry(depth).or_default().push(entry);
                     }
-                    Err(ref err)
-                        if item_type == ItemType::Folder && is_folder_not_empty_error(err) =>
+                }
+            }
+        }
+        file_entries.sort_by(|a, b| {
+            path_depth(&b.rel_path)
+                .cmp(&path_depth(&a.rel_path))
+                .then_with(|| b.rel_path.cmp(&a.rel_path))
+        });
+        for level in folders_by_depth.values_mut() {
+            level.sort_by(|a, b| b.rel_path.cmp(&a.rel_path));
+        }
+
+        // Build ordered waves: all files first (mutually independent), then folders strictly
+        // deepest-first level by level so sibling folders at the same depth run concurrently while
+        // children are always removed before parents.
+        let total_remote_deletes =
+            file_entries.len() + folders_by_depth.values().map(Vec::len).sum::<usize>();
+        let mut ordered_levels: Vec<Vec<RemoteDeleteEntry>> = Vec::new();
+        if !file_entries.is_empty() {
+            ordered_levels.push(file_entries);
+        }
+        for (_, level) in folders_by_depth.into_iter().rev() {
+            if !level.is_empty() {
+                ordered_levels.push(level);
+            }
+        }
+
+        let mut processed_total = 0usize;
+        let mut last_hb_at = std::time::Instant::now();
+        let mut hb_deletes_at_last = ctx.remote_delete_count;
+
+        for mut level_entries in ordered_levels {
+            while !level_entries.is_empty() {
+                check_cancelled(ctx.cancel)?;
+                if !self.executor.wait_if_paused_cancellable(ctx.cancel).await {
+                    return Err(ReconcileError::Cancelled);
+                }
+                if ctx.yield_probe.is_some_and(BackupYieldProbe::should_yield) {
+                    if let Some(p) = ctx.yield_probe {
+                        p.mark_yielded();
+                    }
+                    tracing::info!(
+                        root = %ctx.root.name,
+                        processed = processed_total,
+                        total = total_remote_deletes,
+                        "yielding backup time-slice mid-remote-delete batch so queued sibling roots can sync"
+                    );
+                    return Ok(());
+                }
+
+                let wave_len = level_entries.len().min(REMOTE_DELETE_WAVE_SIZE);
+                let wave: Vec<RemoteDeleteEntry> = level_entries.drain(..wave_len).collect();
+                let mut api_wave: Vec<RemoteDeleteEntry> = Vec::with_capacity(wave.len());
+                let mut protected_untrack_ids: Vec<String> = Vec::new();
+                let mut last_wave_rel: Option<String> = None;
+
+                for entry in wave {
+                    last_wave_rel = Some(entry.rel_path.clone());
+                    if entry.item_type == ItemType::Folder
+                        && ctx
+                            .protected_delete_rules
+                            .encloses_or_matches(&entry.rel_path, &entry.box_id)
                     {
-                        self.store.delete_tracked_item(&box_id)?;
+                        protected_untrack_ids.push(entry.box_id.clone());
                         tracing::info!(
                             root = %ctx.root.name,
-                            rel_path = %rel_path,
-                            box_id = %box_id,
-                            "Box folder still contains excluded or remote-only items (400 folder_not_empty); untracked locally and preserved on Box"
+                            rel_path = %entry.rel_path,
+                            box_id = %entry.box_id,
+                            "preserved Box folder matching or enclosing excluded/Online-Only items; untracked locally"
                         );
                         let _ = self.store.log_activity(&NewActivityEntry {
                             level: ActivityLevel::Info,
                             category: "delete".to_string(),
                             sync_root_id: Some(ctx.root.id),
-                            box_id: Some(box_id),
-                            rel_path: Some(rel_path.clone()),
-                            message: format!(
-                                "Preserved Box folder '{rel_path}' because it still contains excluded or remote-only items"
-                            ),
+                            box_id: Some(entry.box_id),
+                            rel_path: Some(entry.rel_path),
+                            message: "Preserved Box folder because it matches or encloses excluded/Online-Only items".to_string(),
                             details_json: None,
                         });
                         ctx.actions_executed += 1;
+                        processed_total += 1;
+                    } else {
+                        api_wave.push(entry);
                     }
-                    Err(BoxApiError::Forbidden { message, .. }) => {
-                        if ctx.root.sync_mode == SyncMode::BackupUploadOnly {
-                            self.store.delete_tracked_item(&box_id)?;
-                            let _ = self.store.log_activity(&NewActivityEntry {
-                                level: ActivityLevel::Warn,
-                                category: "upload_rejected".to_string(),
-                                sync_root_id: Some(ctx.root.id),
-                                box_id: Some(box_id),
-                                rel_path: Some(rel_path.clone()),
-                                message: format!(
-                                    "Cannot delete '{rel_path}' in read-only Box folder (HTTP 403: {message}); local backup directory left untouched"
-                                ),
-                                details_json: None,
-                            });
-                            ctx.uploads_rejected += 1;
-                            continue;
+                }
+                if !protected_untrack_ids.is_empty() {
+                    self.store
+                        .bulk_delete_tracked_items(&protected_untrack_ids)?;
+                }
+
+                if !api_wave.is_empty() {
+                    let concurrency = self.effective_remote_delete_concurrency();
+                    let root_ref = ctx.root;
+                    let cancel_ref = ctx.cancel;
+                    let outcomes: Vec<_> =
+                        stream::iter(api_wave.into_iter().map(|entry| async move {
+                            let res = self
+                                .delete_remote_item_cancellable(
+                                    root_ref,
+                                    has_split_backups,
+                                    &entry.box_id,
+                                    entry.item_type,
+                                    entry.etag.as_deref(),
+                                    cancel_ref,
+                                )
+                                .await;
+                            (entry, res)
+                        }))
+                        .buffer_unordered(concurrency)
+                        .collect()
+                        .await;
+
+                    let mut wave_untrack_ids: Vec<String> = Vec::new();
+                    let mut readonly_restores: Vec<(RemoteDeleteEntry, String)> = Vec::new();
+                    let mut first_err: Option<ReconcileError> = None;
+
+                    for (entry, call_res) in outcomes {
+                        match call_res {
+                            Err(err) => {
+                                if first_err.is_none() || matches!(err, ReconcileError::Cancelled) {
+                                    first_err = Some(err);
+                                }
+                            }
+                            Ok(Ok(())) | Ok(Err(BoxApiError::NotFound(_))) => {
+                                if entry.item_type == ItemType::Folder {
+                                    ctx.deleted_folder_box_ids.insert(entry.box_id.clone());
+                                    ctx.dirty_namemap_parents
+                                        .remove_deleted_folder(&self.store, &entry.box_id);
+                                }
+                                if let Some((pid, prel)) = entry.deleted_mapped_parent {
+                                    ctx.dirty_namemap_parents.mark(&self.store, pid, prel);
+                                }
+                                wave_untrack_ids.push(entry.box_id);
+                                ctx.remote_delete_count += 1;
+                                ctx.actions_executed += 1;
+                                processed_total += 1;
+                            }
+                            Ok(Err(ref err))
+                                if entry.item_type == ItemType::Folder
+                                    && is_folder_not_empty_error(err) =>
+                            {
+                                wave_untrack_ids.push(entry.box_id.clone());
+                                tracing::info!(
+                                    root = %ctx.root.name,
+                                    rel_path = %entry.rel_path,
+                                    box_id = %entry.box_id,
+                                    "Box folder still contains excluded or remote-only items (400 folder_not_empty); untracked locally and preserved on Box"
+                                );
+                                let _ = self.store.log_activity(&NewActivityEntry {
+                                    level: ActivityLevel::Info,
+                                    category: "delete".to_string(),
+                                    sync_root_id: Some(ctx.root.id),
+                                    box_id: Some(entry.box_id),
+                                    rel_path: Some(entry.rel_path.clone()),
+                                    message: format!(
+                                        "Preserved Box folder '{}' because it still contains excluded or remote-only items",
+                                        entry.rel_path
+                                    ),
+                                    details_json: None,
+                                });
+                                ctx.actions_executed += 1;
+                                processed_total += 1;
+                            }
+                            Ok(Err(BoxApiError::Forbidden { message, .. })) => {
+                                if ctx.root.sync_mode == SyncMode::BackupUploadOnly {
+                                    wave_untrack_ids.push(entry.box_id.clone());
+                                    let _ = self.store.log_activity(&NewActivityEntry {
+                                        level: ActivityLevel::Warn,
+                                        category: "upload_rejected".to_string(),
+                                        sync_root_id: Some(ctx.root.id),
+                                        box_id: Some(entry.box_id),
+                                        rel_path: Some(entry.rel_path.clone()),
+                                        message: format!(
+                                            "Cannot delete '{}' in read-only Box folder (HTTP 403: {message}); local backup directory left untouched",
+                                            entry.rel_path
+                                        ),
+                                        details_json: None,
+                                    });
+                                    ctx.uploads_rejected += 1;
+                                    processed_total += 1;
+                                } else {
+                                    readonly_restores.push((entry, message));
+                                    processed_total += 1;
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                if first_err.is_none() {
+                                    first_err = Some(ReconcileError::Api(e));
+                                }
+                            }
                         }
+                    }
+
+                    // Always commit completed deletes to SQLite before propagating any error so
+                    // already-deleted Box items are never retried on resume.
+                    if !wave_untrack_ids.is_empty() {
+                        self.store.bulk_delete_tracked_items(&wave_untrack_ids)?;
+                    }
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
+                    for (entry, message) in readonly_restores {
+                        check_cancelled(ctx.cancel)?;
                         self.notify_local_write_path(
                             ctx.root.id,
-                            &rel_path,
+                            &entry.rel_path,
                             Duration::from_secs(60),
                         );
-                        match item_type {
+                        match entry.item_type {
                             ItemType::File => {
                                 self.restore_read_only_deleted_file_403(
-                                    ctx, box_id, rel_path, &message,
+                                    ctx,
+                                    entry.box_id,
+                                    entry.rel_path,
+                                    &message,
                                 )
                                 .await?;
                             }
                             ItemType::Folder => {
                                 self.restore_read_only_deleted_folder_403(
                                     ctx,
-                                    box_id,
-                                    rel_path,
+                                    entry.box_id,
+                                    entry.rel_path,
                                     &message,
                                     shared_folder_map,
                                 )
@@ -902,7 +1082,34 @@ impl SyncEngine {
                             }
                         }
                     }
-                    Err(e) => return Err(ReconcileError::Api(e)),
+                }
+
+                if let Some(ref sample_rel) = last_wave_rel {
+                    emit_progress(
+                        ctx.progress,
+                        format!(
+                            "Deleting on Box ({processed_total}/{total_remote_deletes}): {sample_rel}"
+                        ),
+                        Some(processed_total),
+                        Some(total_remote_deletes),
+                    );
+                }
+                let deletes_since_hb = ctx.remote_delete_count.saturating_sub(hb_deletes_at_last);
+                let hb_elapsed = last_hb_at.elapsed();
+                if deletes_since_hb > 0
+                    && (deletes_since_hb >= UPLOAD_HEARTBEAT_LOG_ITEMS
+                        || hb_elapsed >= UPLOAD_HEARTBEAT_LOG_INTERVAL)
+                {
+                    let rate = deletes_since_hb as f64 / hb_elapsed.as_secs_f64().max(0.001);
+                    tracing::info!(
+                        root = %ctx.root.name,
+                        deleted = processed_total,
+                        total = total_remote_deletes,
+                        items_per_sec = format_args!("{rate:.2}"),
+                        "remote delete progress heartbeat"
+                    );
+                    last_hb_at = std::time::Instant::now();
+                    hb_deletes_at_last = ctx.remote_delete_count;
                 }
             }
         }

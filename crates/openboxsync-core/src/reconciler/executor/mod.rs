@@ -33,6 +33,7 @@ pub(in crate::reconciler) use self::context::{
     UPLOAD_HEARTBEAT_LOG_INTERVAL, UPLOAD_HEARTBEAT_LOG_ITEMS,
 };
 pub use self::delete_ops::unlink_local_path;
+pub(in crate::reconciler) use self::delete_ops::REMOTE_DELETE_WAVE_SIZE;
 pub(crate) use self::deselect_ops::verify_root_marker;
 #[cfg(test)]
 use self::error_policy::is_equal_or_under_any_prefix_ci;

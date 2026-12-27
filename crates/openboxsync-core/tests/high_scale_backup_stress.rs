@@ -113,7 +113,9 @@ struct StressMockBoxState {
     upload_calls: usize,
     folder_items_list_calls: usize,
     deleted_file_ids: Vec<String>,
+    direct_file_delete_calls: Vec<String>,
     deleted_folder_ids: Vec<String>,
+    recursive_deleted_folder_ids: Vec<String>,
     sessions_aborted: usize,
     part_429_remaining: HashMap<u64, usize>,
     part_503_remaining: HashMap<u64, usize>,
@@ -145,7 +147,9 @@ impl StressMockBoxState {
             upload_calls: 0,
             folder_items_list_calls: 0,
             deleted_file_ids: Vec::new(),
+            direct_file_delete_calls: Vec::new(),
             deleted_folder_ids: Vec::new(),
+            recursive_deleted_folder_ids: Vec::new(),
             sessions_aborted: 0,
             part_429_remaining: HashMap::new(),
             part_503_remaining: HashMap::new(),
@@ -392,6 +396,27 @@ impl Respond for StressMockBoxResponder {
             if !st.folders.contains_key(&fid) {
                 return ResponseTemplate::new(404).set_body_json(json!({"code": "not_found"}));
             }
+            let recursive = req
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "recursive" && v == "true");
+            if !recursive {
+                let has_children = st
+                    .folders
+                    .values()
+                    .any(|f| f.parent_id.as_deref() == Some(fid.as_str()))
+                    || st.files.values().any(|f| f.parent_id == fid);
+                if has_children {
+                    return ResponseTemplate::new(400).set_body_json(json!({
+                        "type": "error",
+                        "status": 400,
+                        "code": "folder_not_empty",
+                        "message": "Folder is not empty"
+                    }));
+                }
+            } else {
+                st.recursive_deleted_folder_ids.push(fid.clone());
+            }
             st.remove_folder_recursive(&fid);
             return ResponseTemplate::new(204);
         }
@@ -486,7 +511,8 @@ impl Respond for StressMockBoxResponder {
         if method == "DELETE" && path.starts_with("/2.0/files/") {
             let fid = path.trim_start_matches("/2.0/files/").to_string();
             if st.files.remove(&fid).is_some() {
-                st.deleted_file_ids.push(fid);
+                st.deleted_file_ids.push(fid.clone());
+                st.direct_file_delete_calls.push(fid);
                 return ResponseTemplate::new(204);
             }
             return ResponseTemplate::new(404).set_body_json(json!({"code": "not_found"}));
@@ -3424,4 +3450,420 @@ async fn test_streaming_backup_cumulative_folder_summaries_delete_activity_and_u
         st.deleted_folder_ids.len() + st.deleted_file_ids.len()
     };
     assert_eq!(deletes_before_unmount, deletes_after_unmount);
+}
+
+#[tokio::test]
+async fn test_missing_backup_folder_anchored_glob_disjoint_recursive_and_verified_leaf_fast_path() {
+    use openboxsync_core::db::ExclusionRuleType;
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    let root_dir = tmp.path().join("server_backup");
+    fs::create_dir_all(&root_dir).unwrap();
+    let root = initialize_sync_root(
+        &store,
+        &MountTable::default(),
+        "0",
+        "server_backup",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+    store
+        .set_root_backup_delete_policy(root.id, BackupDeletePolicy::MirrorUnlimited)
+        .unwrap();
+
+    // Anchored glob on an unrelated path (`other_project/runs/`) must NOT block single-call
+    // recursive deletion of `user_a/disjoint_big`.
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::Glob, "/other_project/runs/")
+        .unwrap();
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(StressMockBoxState::new(server.uri(), 64 * 1024)));
+    Mock::given(any())
+        .respond_with(StressMockBoxResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(
+        &server.uri(),
+        Arc::clone(&store),
+        ReconcilePolicy::default(),
+        256 * 1024,
+    )
+    .with_backup_subtree_checkpoint_threshold(4)
+    .with_backup_streaming_window_size(4);
+
+    // Seed `user_a/disjoint_big` (> window_size=4) + `user_a/keep.txt` so `user_a` stays split.
+    fs::create_dir_all(root_dir.join("user_a/disjoint_big")).unwrap();
+    for i in 0..8usize {
+        fs::write(
+            root_dir.join(format!("user_a/disjoint_big/f_{i:02}.dat")),
+            format!("disjoint-{i}"),
+        )
+        .unwrap();
+    }
+    fs::write(root_dir.join("user_a/keep.txt"), b"stay").unwrap();
+
+    let rep_seed = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_seed,
+        SyncRunReport::Completed { uploads: 9, .. }
+    ));
+    let disjoint_box_id = store
+        .get_tracked_item_by_rel_path(root.id, "user_a/disjoint_big")
+        .unwrap()
+        .unwrap()
+        .box_id;
+
+    // Delete `user_a/disjoint_big` locally: must use 1 single recursive folder delete (0 per-file
+    // deletes!) because `/other_project/runs/` cannot match inside `user_a/disjoint_big`.
+    fs::remove_dir_all(root_dir.join("user_a/disjoint_big")).unwrap();
+    let rep_disjoint = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(rep_disjoint, SyncRunReport::Completed { .. }));
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.direct_file_delete_calls.len(),
+            0,
+            "disjoint anchored glob must allow single recursive folder delete with 0 per-file HTTP DELETE calls"
+        );
+        assert!(
+            st.recursive_deleted_folder_ids.contains(&disjoint_box_id),
+            "expected recursive=true delete on disjoint_big"
+        );
+        assert!(!st.folders.contains_key(&disjoint_box_id));
+    }
+    assert!(store
+        .list_tracked_items_by_prefix(root.id, "user_a/disjoint_big")
+        .unwrap()
+        .is_empty());
+
+    // Part 2: Add an unanchored glob (`*.secret`) so top-level recursive delete is blocked, then
+    // delete a multi-leaf subtree containing 2 clean leaf folders + 1 mixed leaf folder that holds
+    // an untracked remote-only `keep.secret` file on Box.
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::Glob, "*.secret")
+        .unwrap();
+    for leaf in ["clean_leaf_a", "clean_leaf_b", "mixed_leaf_c"] {
+        let leaf_dir = root_dir.join("user_a/mixed_tree").join(leaf);
+        fs::create_dir_all(&leaf_dir).unwrap();
+        for i in 0..6usize {
+            fs::write(
+                leaf_dir.join(format!("item_{i:02}.txt")),
+                format!("{leaf}-{i}"),
+            )
+            .unwrap();
+        }
+    }
+    let rep_seed2 = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_seed2,
+        SyncRunReport::Completed { uploads: 18, .. }
+    ));
+
+    let clean_a_id = store
+        .get_tracked_item_by_rel_path(root.id, "user_a/mixed_tree/clean_leaf_a")
+        .unwrap()
+        .unwrap()
+        .box_id;
+    let clean_b_id = store
+        .get_tracked_item_by_rel_path(root.id, "user_a/mixed_tree/clean_leaf_b")
+        .unwrap()
+        .unwrap()
+        .box_id;
+    let mixed_c_id = store
+        .get_tracked_item_by_rel_path(root.id, "user_a/mixed_tree/mixed_leaf_c")
+        .unwrap()
+        .unwrap()
+        .box_id;
+    let mixed_tree_id = store
+        .get_tracked_item_by_rel_path(root.id, "user_a/mixed_tree")
+        .unwrap()
+        .unwrap()
+        .box_id;
+
+    // Inject an untracked remote-only `keep.secret` directly into `mixed_leaf_c` on mock Box.
+    let remote_secret_id = {
+        let mut st = state.lock().unwrap();
+        let id = st.alloc_id("file");
+        let bytes = Arc::new(b"keep-me-on-box".to_vec());
+        st.files.insert(
+            id.clone(),
+            MockFile {
+                id: id.clone(),
+                name: "keep.secret".to_string(),
+                parent_id: mixed_c_id.clone(),
+                sha1: sha1_hex(&bytes),
+                bytes,
+                etag: 1,
+                content_modified_at: "2026-12-26T00:00:00Z".to_string(),
+            },
+        );
+        st.deleted_file_ids.clear();
+        st.direct_file_delete_calls.clear();
+        st.recursive_deleted_folder_ids.clear();
+        id
+    };
+
+    fs::remove_dir_all(root_dir.join("user_a/mixed_tree")).unwrap();
+    let rep_mixed = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(rep_mixed, SyncRunReport::Completed { .. }));
+
+    {
+        let st = state.lock().unwrap();
+        // Both clean leaves must have been verified & recursively deleted in 1 call each (0
+        // individual file HTTP DELETE calls for their 12 files!).
+        assert!(st.recursive_deleted_folder_ids.contains(&clean_a_id));
+        assert!(st.recursive_deleted_folder_ids.contains(&clean_b_id));
+        assert!(
+            !st.recursive_deleted_folder_ids.contains(&mixed_c_id),
+            "mixed_leaf_c holds an untracked Box file and must NEVER be recursively deleted"
+        );
+        assert!(
+            !st.recursive_deleted_folder_ids.contains(&mixed_tree_id),
+            "mixed_tree must NEVER be recursively deleted under unanchored glob"
+        );
+        // Only the 6 tracked files inside `mixed_leaf_c` should have had individual file DELETEs.
+        assert_eq!(
+            st.direct_file_delete_calls.len(),
+            6,
+            "only mixed_leaf_c's 6 tracked files should be individually deleted, got {:?}",
+            st.direct_file_delete_calls
+        );
+        // `keep.secret`, `mixed_leaf_c`, and `mixed_tree` must ALL remain alive on Box!
+        assert!(st.files.contains_key(&remote_secret_id));
+        assert!(st.folders.contains_key(&mixed_c_id));
+        assert!(st.folders.contains_key(&mixed_tree_id));
+        assert!(!st.folders.contains_key(&clean_a_id));
+        assert!(!st.folders.contains_key(&clean_b_id));
+    }
+    assert!(
+        store
+            .list_tracked_items_by_prefix(root.id, "user_a/mixed_tree")
+            .unwrap()
+            .is_empty(),
+        "all locally deleted items under mixed_tree must be cleanly untracked"
+    );
+}
+
+#[tokio::test]
+async fn test_protected_missing_backup_folder_yields_cooperatively_emits_progress_and_resumes_cleanly(
+) {
+    use openboxsync_core::db::ExclusionRuleType;
+    use openboxsync_core::reconciler::BackupYieldProbe;
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    let root_dir = tmp.path().join("students_home");
+    fs::create_dir_all(&root_dir).unwrap();
+    let root = initialize_sync_root(
+        &store,
+        &MountTable::default(),
+        "0",
+        "home",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+    store
+        .set_root_backup_delete_policy(root.id, BackupDeletePolicy::MirrorUnlimited)
+        .unwrap();
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::Glob, "*.secret")
+        .unwrap();
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(StressMockBoxState::new(server.uri(), 64 * 1024)));
+    Mock::given(any())
+        .respond_with(StressMockBoxResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let engine = make_engine(
+        &server.uri(),
+        Arc::clone(&store),
+        ReconcilePolicy::default(),
+        256 * 1024,
+    )
+    .with_backup_subtree_checkpoint_threshold(8)
+    .with_backup_streaming_window_size(8);
+
+    // Create a large split-streamed user folder `alice` containing `project_deleted` (90 files,
+    // spanning 2 concurrent delete waves of 64 + 26) and a sibling folder `zeta_keep` after it.
+    let project_dir = root_dir.join("alice/project_deleted");
+    let keep_dir = root_dir.join("alice/zeta_keep");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(&keep_dir).unwrap();
+    for i in 0..90usize {
+        fs::write(
+            project_dir.join(format!("bundle_{i:03}.dat")),
+            format!("d-{i}"),
+        )
+        .unwrap();
+    }
+    fs::write(keep_dir.join("notes.txt"), b"keep-notes").unwrap();
+
+    let rep_seed = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_seed,
+        SyncRunReport::Completed { uploads: 91, .. }
+    ));
+
+    let project_box_id = store
+        .get_tracked_item_by_rel_path(root.id, "alice/project_deleted")
+        .unwrap()
+        .unwrap()
+        .box_id;
+
+    // Add an untracked remote-only `keep.secret` inside `project_deleted` so leaf verification
+    // falls back to multi-wave per-item deletion (90 files across wave 1 = 64, wave 2 = 26).
+    let remote_secret_id = {
+        let mut st = state.lock().unwrap();
+        let id = st.alloc_id("file");
+        let bytes = Arc::new(b"untracked-remote-secret".to_vec());
+        st.files.insert(
+            id.clone(),
+            MockFile {
+                id: id.clone(),
+                name: "keep.secret".to_string(),
+                parent_id: project_box_id.clone(),
+                sha1: sha1_hex(&bytes),
+                bytes,
+                etag: 1,
+                content_modified_at: "2026-12-26T00:00:00Z".to_string(),
+            },
+        );
+        st.deleted_file_ids.clear();
+        id
+    };
+
+    // Delete `alice/project_deleted` locally and add a new file in `alice/zeta_keep` to prove
+    // pass 1 yields before advancing past `alice`.
+    fs::remove_dir_all(&project_dir).unwrap();
+    fs::write(keep_dir.join("after_yield.txt"), b"uploaded-after-resume").unwrap();
+
+    // Yield as soon as wave 1 commits any tracked deletes under `alice/project_deleted`.
+    let store_probe = Arc::clone(&store);
+    let root_id = root.id;
+    let yield_probe = BackupYieldProbe::new(move || {
+        store_probe
+            .count_tracked_items_under_prefix_capped(root_id, "alice/project_deleted", 100)
+            .unwrap_or(100)
+            < 91
+    });
+
+    let saw_delete_progress = Arc::new(AtomicBool::new(false));
+    let saw_delete_progress_c = Arc::clone(&saw_delete_progress);
+    let progress_cb: openboxsync_core::reconciler::SyncProgressCallback = Arc::new(move |upd| {
+        if upd.detail.starts_with("Deleting on Box (")
+            && upd.completed.is_some_and(|c| c > 0)
+            && upd.total.is_some_and(|t| t >= 91)
+        {
+            saw_delete_progress_c.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let rep_pass1 = engine
+        .reconcile_local_full_disk_diff_with_yield_hooks(
+            &root,
+            Some(&yield_probe),
+            None,
+            Some(&progress_cb),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(rep_pass1, SyncRunReport::Completed { .. }));
+    assert!(
+        yield_probe.did_yield(),
+        "large protected missing-folder delete must yield cooperatively between waves"
+    );
+    assert!(
+        saw_delete_progress.load(Ordering::SeqCst),
+        "protected missing-folder delete must emit live Deleting on Box progress updates"
+    );
+    let remaining_after_pass1 = store
+        .list_tracked_items_by_prefix(root.id, "alice/project_deleted")
+        .unwrap();
+    assert!(
+        remaining_after_pass1.len() > 1 && remaining_after_pass1.len() < 91,
+        "expected partial progress persisted in SQLite after mid-delete yield, got {} remaining",
+        remaining_after_pass1.len()
+    );
+    assert!(
+        store
+            .get_tracked_item_by_rel_path(root.id, "alice/project_deleted")
+            .unwrap()
+            .is_some(),
+        "parent folder row must remain tracked until all its children finish deleting"
+    );
+    assert!(
+        store
+            .get_tracked_item_by_rel_path(root.id, "alice/zeta_keep/after_yield.txt")
+            .unwrap()
+            .is_none(),
+        "yielding mid-delete must NOT skip ahead to later sibling folders"
+    );
+
+    // Pass 2 resumes cleanly without duplicating wave-1 deletes, preserves `keep.secret` via
+    // `400 folder_not_empty`, untracks `project_deleted`, and uploads `after_yield.txt`!
+    let rep_pass2 = engine
+        .reconcile_local_full_disk_diff_with_hooks(&root, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep_pass2,
+        SyncRunReport::Completed { uploads: 1, .. }
+    ));
+    assert!(
+        store
+            .list_tracked_items_by_prefix(root.id, "alice/project_deleted")
+            .unwrap()
+            .is_empty(),
+        "resume must finish untracking all remaining deleted items"
+    );
+    assert!(store
+        .get_tracked_item_by_rel_path(root.id, "alice/zeta_keep/after_yield.txt")
+        .unwrap()
+        .is_some());
+    {
+        let st = state.lock().unwrap();
+        let unique_deleted: HashSet<&String> = st.deleted_file_ids.iter().collect();
+        assert_eq!(
+            st.deleted_file_ids.len(),
+            90,
+            "expected exactly 90 total file deletes across yield+resume (0 duplicates)"
+        );
+        assert_eq!(unique_deleted.len(), 90);
+        assert!(
+            st.files.contains_key(&remote_secret_id),
+            "untracked remote-only file must remain preserved on Box"
+        );
+        assert!(
+            st.folders.contains_key(&project_box_id),
+            "non-empty folder must remain preserved on Box after 400 folder_not_empty"
+        );
+    }
 }

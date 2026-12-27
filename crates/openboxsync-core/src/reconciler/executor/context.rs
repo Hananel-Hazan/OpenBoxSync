@@ -1,7 +1,5 @@
 use super::namemap_ops::{DirtyNameMapTracker, SiblingNameCache};
-use crate::reconciler::planner::{
-    is_equal_or_under_any_prefix, remote_changed, remote_snapshot_from_tracked,
-};
+use crate::reconciler::planner::{remote_changed, remote_snapshot_from_tracked};
 use crate::reconciler::*;
 use crate::safe_namemap::IncompatibleNamePolicy;
 use crate::split_backup::OversizedFilePolicy;
@@ -265,7 +263,24 @@ pub(in crate::reconciler) enum TransferOutcomeKind {
 pub(in crate::reconciler) struct ProtectedDeleteRules {
     pub(in crate::reconciler) rel_prefixes: Vec<String>,
     pub(in crate::reconciler) box_item_ids: HashSet<String>,
-    pub(in crate::reconciler) has_glob_exclusions: bool,
+    /// Literal root-relative path prefixes extracted from anchored non-negated
+    /// `ExclusionRuleType::Glob` rules (e.g. `/git_repo/LRLM/runs/` -> `git_repo/LRLM/runs`).
+    /// Only folders overlapping one of these prefixes need per-item protection; disjoint
+    /// folders can safely use a single recursive folder delete.
+    pub(in crate::reconciler) glob_prefixes: Vec<String>,
+    /// True when at least one non-negated `ExclusionRuleType::Glob` rule is unanchored or
+    /// starts with a wildcard (e.g. `*.tmp`, `**/cache/`) and could match inside any folder.
+    pub(in crate::reconciler) has_unanchored_glob_exclusions: bool,
+}
+
+fn rel_paths_overlap(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'/' {
+        return true;
+    }
+    b.len() > a.len() && b.starts_with(a) && b.as_bytes()[a.len()] == b'/'
 }
 
 impl ProtectedDeleteRules {
@@ -279,13 +294,9 @@ impl ProtectedDeleteRules {
         if self.box_item_ids.contains(folder_box_id) {
             return true;
         }
-        if is_equal_or_under_any_prefix(folder_rel, &self.rel_prefixes) {
-            return true;
-        }
-        let prefix_slash = format!("{folder_rel}/");
         self.rel_prefixes
             .iter()
-            .any(|p| p.starts_with(&prefix_slash))
+            .any(|p| rel_paths_overlap(folder_rel, p))
     }
 
     /// Returns `true` when a single recursive `DELETE /2.0/folders/{id}?recursive=true` is unsafe
@@ -298,7 +309,11 @@ impl ProtectedDeleteRules {
     ) -> bool {
         self.encloses_or_matches(folder_rel, folder_box_id)
             || !self.box_item_ids.is_empty()
-            || self.has_glob_exclusions
+            || self.has_unanchored_glob_exclusions
+            || self
+                .glob_prefixes
+                .iter()
+                .any(|p| rel_paths_overlap(folder_rel, p))
     }
 }
 

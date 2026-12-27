@@ -97,6 +97,15 @@ impl SyncEngine {
             if let Some(breaker) = ctx.stream_state.totals.add_completed(rep) {
                 return Ok(Some(breaker));
             }
+            if ctx
+                .pass
+                .yield_probe
+                .is_some_and(BackupYieldProbe::did_yield)
+            {
+                return Ok(Some(
+                    std::mem::take(&mut ctx.stream_state.totals).into_report(),
+                ));
+            }
             ctx.planned_ckpt.active_unit_dir_cursor = Some(dir_rel);
             ctx.planned_ckpt.active_unit_cursor_children_pending = false;
             ctx.planned_ckpt.active_flat_dir = None;
@@ -625,6 +634,15 @@ impl SyncEngine {
                     };
                     if let Some(breaker) = ctx.stream_state.totals.add_completed(rep) {
                         return Ok(SplitDirStep::EarlyReturn(breaker));
+                    }
+                    if ctx
+                        .pass
+                        .yield_probe
+                        .is_some_and(BackupYieldProbe::did_yield)
+                    {
+                        return Ok(SplitDirStep::EarlyReturn(
+                            std::mem::take(&mut ctx.stream_state.totals).into_report(),
+                        ));
                     }
                 }
             }

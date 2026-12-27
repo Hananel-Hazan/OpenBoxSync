@@ -353,6 +353,10 @@ impl SyncEngine {
                 if let Some(breaker) = totals.add_completed(rep) {
                     return Ok(breaker);
                 }
+                if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                    trim_allocator_heap_with_store(Some(&self.store));
+                    return Ok(totals.into_report());
+                }
             }
 
             // 1. Root-level regular files unit (streamed in rolling windows of `backup_streaming_window_size`
@@ -478,6 +482,9 @@ impl SyncEngine {
                     }
 
                     if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                        if unsaved_unchanged_units > 0 {
+                            let _ = self.save_backup_checkpoint(Some(&ckpt_key), &checkpoint);
+                        }
                         trim_allocator_heap_with_store(Some(&self.store));
                         return Ok(totals.into_report());
                     }

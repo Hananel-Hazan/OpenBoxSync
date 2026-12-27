@@ -1,6 +1,7 @@
 mod checkpoint;
 mod context;
 mod dispatch;
+mod missing_folder_delete;
 mod pipeline;
 mod slice_ops;
 mod streaming;

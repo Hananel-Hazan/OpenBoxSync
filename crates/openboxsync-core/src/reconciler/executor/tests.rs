@@ -1553,3 +1553,59 @@ async fn test_local_deletion_reaches_the_disk_before_its_record_is_dropped() {
     assert_eq!(synced(), 1);
     assert!(store.get_tracked_item_by_box_id("a").unwrap().is_none());
 }
+
+#[test]
+fn test_protected_delete_rules_distinguishes_disjoint_anchored_globs_from_overlapping_and_unanchored(
+) {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    let sync_dir = tmp.path().join("BackupRoot");
+    fs::create_dir_all(&sync_dir).unwrap();
+    let root = crate::startup::initialize_sync_root(
+        &store,
+        &MountTable::from_mount_points(["/"]),
+        "0",
+        "BackupRoot",
+        SyncMode::BackupUploadOnly,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+
+    // Anchored path glob on `git_repo/project_a/runs/` and a negation rule `!keep.log` must NOT
+    // block recursive deletion of unrelated folders like `alice/project_alpha`.
+    store
+        .add_exclusion_rule(
+            root.id,
+            ExclusionRuleType::Glob,
+            "/git_repo/project_a/runs/",
+        )
+        .unwrap();
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::Glob, "!keep.log")
+        .unwrap();
+
+    let engine = make_engine("http://127.0.0.1:9".to_string(), Arc::clone(&store));
+    let rules = engine
+        .collect_protected_delete_rules(&root, &sync_dir)
+        .unwrap();
+    assert!(!rules.has_unanchored_glob_exclusions);
+    assert!(!rules.blocks_recursive_delete_for("alice/project_alpha", "fld-1"));
+    assert!(!rules.blocks_recursive_delete_for("git_repo/project_b", "fld-2"));
+    assert!(!rules.blocks_recursive_delete_for("git_repo/project_a/runs_extra", "fld-3"));
+    // Ancestor, exact match, and descendant of the anchored glob prefix MUST remain protected.
+    assert!(rules.blocks_recursive_delete_for("git_repo", "fld-4"));
+    assert!(rules.blocks_recursive_delete_for("git_repo/project_a", "fld-5"));
+    assert!(rules.blocks_recursive_delete_for("git_repo/project_a/runs", "fld-6"));
+    assert!(rules.blocks_recursive_delete_for("git_repo/project_a/runs/sub", "fld-7"));
+
+    // Adding an unanchored glob (`*.secret`) must protect every folder conservatively.
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::Glob, "*.secret")
+        .unwrap();
+    let rules_unanchored = engine
+        .collect_protected_delete_rules(&root, &sync_dir)
+        .unwrap();
+    assert!(rules_unanchored.has_unanchored_glob_exclusions);
+    assert!(rules_unanchored.blocks_recursive_delete_for("alice/project_alpha", "fld-1"));
+}
