@@ -5,7 +5,7 @@
 //! Defender/Search anti-hydration-storm checks, unclean-reboot placeholder reconciliation, and
 //! cooperative `CF_CALLBACK_TYPE_CANCEL_FETCH_DATA` cancellation are verified everywhere.
 
-use super::meta_cache::{normalize_rel, split_parent_and_name};
+use super::meta_cache::normalize_rel;
 use super::policy::is_windows_background_scanner_process;
 use crate::hydration::RemoteFileSpec;
 use serde::{Deserialize, Serialize};
@@ -284,10 +284,10 @@ pub struct PreservedCloudIdentity {
 /// (`write ~WRL0001.tmp` -> `rename report.docx -> ~WRL0002.tmp` -> `rename ~WRL0001.tmp -> report.docx`
 /// -> `delete ~WRL0002.tmp`) and Notepad++ 2-step saves (`write notes.txt.tmp` -> `rename notes.txt.tmp -> notes.txt`)
 /// preserve `box_file_id`, `base_etag`, and `base_sha1` for an in-place Box version upload.
+///
+/// Backed by the cross-platform [`super::deferred_delete::DeferredDeleteQueue`].
 pub struct AtomicSaveTracker {
-    ttl: Duration,
-    /// Lowercased normalized `rel_path` -> preserved cloud identity.
-    by_target_lower: Mutex<HashMap<String, PreservedCloudIdentity>>,
+    queue: super::deferred_delete::DeferredDeleteQueue,
 }
 
 impl Default for AtomicSaveTracker {
@@ -299,18 +299,8 @@ impl Default for AtomicSaveTracker {
 impl AtomicSaveTracker {
     pub fn new(ttl: Duration) -> Self {
         Self {
-            ttl,
-            by_target_lower: Mutex::new(HashMap::new()),
+            queue: super::deferred_delete::DeferredDeleteQueue::for_cfapi(ttl),
         }
-    }
-
-    fn key(rel_path: &str) -> String {
-        normalize_rel(rel_path).to_ascii_lowercase()
-    }
-
-    fn prune_locked(map: &mut HashMap<String, PreservedCloudIdentity>, ttl: Duration) {
-        let now = Instant::now();
-        map.retain(|_, v| now.duration_since(v.recorded_at) <= ttl);
     }
 
     /// Records the cloud identity of `source_rel` when an editor moves or deletes it as part of an
@@ -323,24 +313,12 @@ impl AtomicSaveTracker {
         base_etag: Option<String>,
         base_sha1: Option<String>,
     ) {
-        let k = Self::key(source_rel);
-        if k.is_empty() {
-            return;
-        }
-        let mut guard = self
-            .by_target_lower
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Self::prune_locked(&mut guard, self.ttl);
-        guard.insert(
-            k,
-            PreservedCloudIdentity {
-                box_file_id: box_file_id.into(),
-                parent_box_id: parent_box_id.into(),
-                base_etag,
-                base_sha1,
-                recorded_at: Instant::now(),
-            },
+        self.queue.record_displaced_target(
+            source_rel,
+            box_file_id,
+            parent_box_id,
+            base_etag,
+            base_sha1,
         );
     }
 
@@ -350,12 +328,8 @@ impl AtomicSaveTracker {
         source_rel: &str,
         target_rel: &str,
     ) -> Option<PreservedCloudIdentity> {
-        let norm_src = normalize_rel(source_rel);
-        let (_, src_name) = split_parent_and_name(&norm_src);
-        if !is_windows_atomic_temp_filename(src_name) {
-            return None;
-        }
-        self.take_preserved_identity_for_target(target_rel)
+        self.queue
+            .take_preserved_identity_for_swap(source_rel, target_rel)
     }
 
     /// Consumes a preserved cloud identity for `target_rel` (used after a delete-then-recreate or
@@ -364,24 +338,12 @@ impl AtomicSaveTracker {
         &self,
         target_rel: &str,
     ) -> Option<PreservedCloudIdentity> {
-        let k = Self::key(target_rel);
-        let mut guard = self
-            .by_target_lower
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Self::prune_locked(&mut guard, self.ttl);
-        guard.remove(&k)
+        self.queue.take_preserved_identity_for_target(target_rel)
     }
 
     /// Peeks whether `target_rel` currently has a preserved identity pending atomic replacement.
     pub fn has_pending_swap(&self, target_rel: &str) -> bool {
-        let k = Self::key(target_rel);
-        let mut guard = self
-            .by_target_lower
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Self::prune_locked(&mut guard, self.ttl);
-        guard.contains_key(&k)
+        self.queue.has_pending(target_rel)
     }
 }
 

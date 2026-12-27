@@ -7,6 +7,10 @@
 //!   Box Developer Console's PBES2-encrypted PKCS#8 `config.json` files.
 
 use crate::auth::oauth2::{sanitize_oauth_input, DEFAULT_TOKEN_URL};
+use crate::auth::token_cache::{
+    is_token_expiring_within, load_json_secret, load_json_secret_tolerating_corrupt,
+    save_json_secret_atomic, TokenCacheState,
+};
 use crate::auth::{
     expired_refresh_cooldown, parse_token_answer, post_token_form_with_retry,
     proactive_refresh_cooldown, AuthError, AuthProvider, BoxCloudEndpoints, BoxCloudPreset,
@@ -35,11 +39,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-#[derive(Default)]
-struct ServerTokenState {
-    token: Option<StoredServerToken>,
-    refresh_cooldown_until: Option<tokio::time::Instant>,
-}
+type ServerTokenState = TokenCacheState<StoredServerToken>;
 
 const SERVER_TOKEN_REFRESH_MARGIN_SECS: i64 = 120;
 
@@ -111,22 +111,15 @@ impl fmt::Debug for StoredServerToken {
 
 impl StoredServerToken {
     pub fn is_expiring_within(&self, margin_secs: i64) -> bool {
-        let expires_at = self.obtained_at.saturating_add(self.expires_in);
-        Utc::now().timestamp() >= expires_at.saturating_sub(margin_secs)
+        is_token_expiring_within(self.obtained_at, self.expires_in, margin_secs)
     }
 
     pub fn load(path: &Path) -> Result<Option<Self>, AuthError> {
-        match read_secret_file(path) {
-            Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(AuthError::Io(e)),
-        }
+        load_json_secret(path)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), AuthError> {
-        let bytes = serde_json::to_vec_pretty(self)?;
-        write_secret_file_atomic(path, &bytes)?;
-        Ok(())
+        save_json_secret_atomic(path, self)
     }
 }
 
@@ -297,18 +290,7 @@ pub struct CcgAuthProvider {
 fn load_server_token_tolerating_corrupt(
     path: &Path,
 ) -> Result<Option<StoredServerToken>, AuthError> {
-    match StoredServerToken::load(path) {
-        Ok(tok) => Ok(tok),
-        Err(AuthError::Json(err)) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %err,
-                "ignoring corrupt or truncated cached server token file; minting fresh token"
-            );
-            Ok(None)
-        }
-        Err(err) => Err(err),
-    }
+    load_json_secret_tolerating_corrupt(path, "cached server")
 }
 
 impl CcgAuthProvider {

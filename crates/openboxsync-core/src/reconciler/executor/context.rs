@@ -1,4 +1,4 @@
-use super::namemap_ops::DirtyNameMapTracker;
+use super::namemap_ops::{DirtyNameMapTracker, SiblingNameCache};
 use crate::reconciler::planner::{
     is_equal_or_under_any_prefix, remote_changed, remote_snapshot_from_tracked,
 };
@@ -34,11 +34,178 @@ pub(in crate::reconciler) const UPLOAD_LAST_SYNC_REFRESH_INTERVAL: Duration =
 pub(in crate::reconciler) const UPLOAD_HEARTBEAT_LOG_INTERVAL: Duration = Duration::from_secs(300);
 pub(in crate::reconciler) const UPLOAD_HEARTBEAT_LOG_ITEMS: usize = 2_000;
 
-pub(super) struct UploadDbFlushBatch {
-    pub(super) items: Vec<TrackedItem>,
-    pub(super) activities: Vec<NewActivityEntry>,
-    pub(super) clear_rejected: Vec<String>,
-    pub(super) last_sync_at_utc: Option<String>,
+pub(in crate::reconciler) struct UploadDbFlushBatch {
+    pub(in crate::reconciler) items: Vec<TrackedItem>,
+    pub(in crate::reconciler) activities: Vec<NewActivityEntry>,
+    pub(in crate::reconciler) clear_rejected: Vec<String>,
+    pub(in crate::reconciler) last_sync_at_utc: Option<String>,
+}
+
+/// Shared outcome counters and batched SQLite flush accumulator used by both `transfer_ops.rs`
+/// and `backup_chunked/pipeline.rs` so upload/download/conflict/rejection accounting lives in one
+/// place instead of two diverging match blocks.
+#[derive(Default)]
+pub(in crate::reconciler) struct TransferOutcomeAggregator {
+    pub(in crate::reconciler) totals: SyncRunTotals,
+    pub(in crate::reconciler) changes_set_aside: usize,
+    pub(in crate::reconciler) pending_items: Vec<TrackedItem>,
+    pub(in crate::reconciler) pending_activities: Vec<NewActivityEntry>,
+    pub(in crate::reconciler) pending_clear_rejected: Vec<String>,
+    pub(in crate::reconciler) saw_rejected: bool,
+    pub(in crate::reconciler) saw_skipped_transient_local: bool,
+    pub(in crate::reconciler) saw_split_yield: bool,
+}
+
+pub(in crate::reconciler) struct OutcomeRecordFlags {
+    pub(in crate::reconciler) uploaded: bool,
+    pub(in crate::reconciler) buffered_db_row: bool,
+    pub(in crate::reconciler) observed_action: bool,
+    pub(in crate::reconciler) yielded_split: bool,
+}
+
+impl TransferOutcomeAggregator {
+    pub(in crate::reconciler) fn record(
+        &mut self,
+        store: &StateStore,
+        dirty_namemap: &mut DirtyNameMapTracker,
+        kind: TransferOutcomeKind,
+    ) -> OutcomeRecordFlags {
+        let mut flags = OutcomeRecordFlags {
+            uploaded: false,
+            buffered_db_row: false,
+            observed_action: false,
+            yielded_split: false,
+        };
+        match kind {
+            TransferOutcomeKind::Uploaded {
+                namemap_dirty_parent,
+            } => {
+                self.totals.uploads += 1;
+                self.totals.actions_executed += 1;
+                flags.uploaded = true;
+                flags.observed_action = true;
+                if let Some((pid, prel)) = namemap_dirty_parent {
+                    dirty_namemap.mark(store, pid, prel);
+                }
+            }
+            TransferOutcomeKind::UploadedBatched {
+                tracked,
+                activity,
+                clear_rejected_rel,
+                namemap_dirty_parent,
+            } => {
+                self.totals.uploads += 1;
+                self.totals.actions_executed += 1;
+                flags.uploaded = true;
+                flags.buffered_db_row = true;
+                flags.observed_action = true;
+                if let Some((pid, prel)) = namemap_dirty_parent {
+                    dirty_namemap.mark(store, pid, prel);
+                }
+                self.pending_items.push(*tracked);
+                self.pending_activities.push(*activity);
+                if let Some(rej_rel) = clear_rejected_rel {
+                    self.pending_clear_rejected.push(rej_rel);
+                }
+            }
+            TransferOutcomeKind::Downloaded => {
+                self.totals.downloads += 1;
+                self.totals.actions_executed += 1;
+                flags.observed_action = true;
+            }
+            TransferOutcomeKind::DownloadedBatched { tracked, activity } => {
+                self.totals.downloads += 1;
+                self.totals.actions_executed += 1;
+                flags.buffered_db_row = true;
+                flags.observed_action = true;
+                self.pending_items.push(*tracked);
+                self.pending_activities.push(*activity);
+            }
+            TransferOutcomeKind::SmallConflictResolved { uploaded_copy } => {
+                self.totals.small_conflicts_resolved += 1;
+                self.totals.downloads += 1;
+                if uploaded_copy {
+                    self.totals.uploads += 1;
+                } else {
+                    self.totals.uploads_rejected += 1;
+                    self.saw_rejected = true;
+                }
+                self.totals.actions_executed += 1;
+                flags.observed_action = true;
+            }
+            TransferOutcomeKind::LargeConflictFlagged => {
+                self.totals.large_conflicts_flagged += 1;
+                self.totals.actions_executed += 1;
+                flags.observed_action = true;
+            }
+            TransferOutcomeKind::ReadOnlyPreserved => {
+                self.totals.read_only_preserved += 1;
+                self.totals.downloads += 1;
+                self.totals.actions_executed += 1;
+                flags.observed_action = true;
+            }
+            TransferOutcomeKind::UploadRejected => {
+                self.totals.uploads_rejected += 1;
+                self.saw_rejected = true;
+            }
+            TransferOutcomeKind::AdoptedExisting {
+                namemap_dirty_parent,
+            } => {
+                self.totals.actions_executed += 1;
+                flags.observed_action = true;
+                if let Some((pid, prel)) = namemap_dirty_parent {
+                    dirty_namemap.mark(store, pid, prel);
+                }
+            }
+            TransferOutcomeKind::SkippedTransientLocal => {
+                self.saw_skipped_transient_local = true;
+            }
+            TransferOutcomeKind::SetAside => {
+                self.changes_set_aside += 1;
+            }
+            TransferOutcomeKind::YieldedSplitBackup => {
+                self.saw_split_yield = true;
+                flags.yielded_split = true;
+            }
+        }
+        flags
+    }
+
+    #[inline]
+    pub(in crate::reconciler) fn has_pending_db_rows(&self) -> bool {
+        !self.pending_items.is_empty()
+            || !self.pending_activities.is_empty()
+            || !self.pending_clear_rejected.is_empty()
+    }
+
+    #[inline]
+    pub(in crate::reconciler) fn should_flush_db(
+        &self,
+        immediate: bool,
+        last_flush: std::time::Instant,
+    ) -> bool {
+        immediate
+            || self.pending_items.len() >= UPLOAD_DB_BATCH_MAX_ITEMS
+            || last_flush.elapsed() >= UPLOAD_DB_BATCH_FLUSH_INTERVAL
+    }
+
+    pub(in crate::reconciler) fn take_flush_batch(
+        &mut self,
+        last_sync_at_utc: Option<String>,
+    ) -> UploadDbFlushBatch {
+        UploadDbFlushBatch {
+            items: std::mem::take(&mut self.pending_items),
+            activities: std::mem::take(&mut self.pending_activities),
+            clear_rejected: std::mem::take(&mut self.pending_clear_rejected),
+            last_sync_at_utc,
+        }
+    }
+
+    pub(in crate::reconciler) fn restore_flush_batch(&mut self, returned: UploadDbFlushBatch) {
+        self.pending_items = returned.items;
+        self.pending_activities = returned.activities;
+        self.pending_clear_rejected = returned.clear_rejected;
+    }
 }
 
 /// Self-contained heavy-lane (`>= 20 MiB`) upload descriptor deferred from a streaming backup slice
@@ -173,6 +340,7 @@ pub(super) struct ReconcileExecCtx<'a> {
     pub(super) reverted_403_folder_prefixes: Vec<(String, String)>,
     pub(super) recovered_403_box_ids: HashSet<String>,
     pub(super) dirty_namemap_parents: DirtyNameMapTracker,
+    pub(super) sibling_name_cache: SiblingNameCache,
     pub(super) deleted_folder_box_ids: HashSet<String>,
     pub(super) protected_delete_rules: ProtectedDeleteRules,
     /// Files that follow a new name on Box and also have new content there.

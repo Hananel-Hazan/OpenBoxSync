@@ -1,5 +1,5 @@
 use super::boot::resolve_ui_binary_path;
-use super::{compute_active_phase, load_exclusions_by_root};
+use super::load_exclusions_by_root;
 use crate::daemon::ipc_handlers::ADOPTION_PREVIEW_CACHE_TTL;
 use crate::daemon::*;
 
@@ -952,12 +952,7 @@ impl DaemonController {
 
         loop {
             let first = tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                    continue;
-                }
+                _ = shutdown_rx.wait_for(|v| *v) => break,
                 maybe_mt = mount_rx.recv() => match maybe_mt {
                     Some(mt) => mt,
                     None => break,
@@ -972,11 +967,7 @@ impl DaemonController {
                 tokio::pin!(settle);
                 loop {
                     tokio::select! {
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
-                                return;
-                            }
-                        }
+                        _ = shutdown_rx.wait_for(|v| *v) => return,
                         _ = &mut settle => break,
                         maybe_next = mount_rx.recv() => match maybe_next {
                             Some(mt) => latest = mt,
@@ -998,10 +989,10 @@ impl DaemonController {
     }
 
     /// Looks at the drives of all folders again after one came or went.
+    /// Caller MUST already hold `sync_lock` (`sync_lock` -> `folder_check`).
     async fn check_drives_again(
         &self,
         current_mt: MountTable,
-        everything_waited: bool,
         shutdown_rx: &mut watch::Receiver<bool>,
     ) {
         let _one_at_a_time = self.folder_check.lock().await;
@@ -1015,11 +1006,7 @@ impl DaemonController {
         let found = [&val.issues[..], &val.waiting_folders].concat();
         if !found.is_empty() && !is_waiting_for_drive_only(&found) && self.use_live_mount_table {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        return;
-                    }
-                }
+                _ = shutdown_rx.wait_for(|v| *v) => return,
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
             mounts = self.current_mount_table();
@@ -1028,175 +1015,10 @@ impl DaemonController {
             }
         }
 
-        let waiting = val.waiting_folders;
-        if val.issues.is_empty() && !everything_waited {
-            self.go_on_without_waiting_folders(waiting, &mounts).await;
-        } else if val.issues.is_empty() {
-            let still_waiting = tell_about_waiting(&waiting).text;
-            let all_connected = waiting.is_empty();
-            self.hold_folders(waiting, &mounts).await;
-            let (active_cbs, _) = self
-                .sweep_and_partition_circuit_breakers("drive reconnect")
-                .await;
-            let active_ids: Vec<i64> = active_cbs
-                .iter()
-                .map(|(cb, _, _)| cb.sync_root_id)
-                .collect();
-            let global_cb_pause = crate::daemon::alerts::should_globally_pause_for_circuit_breakers(
-                &self.store,
-                &active_ids,
-            );
-            let (next_phase, user_paused) = {
-                let mut st = self.state.lock().await;
-                let user_paused = st.user_paused;
-                st.recovery_issues.clear();
-                if global_cb_pause {
-                    if let Some((cb, _, eff_limit)) = active_cbs.first() {
-                        st.paused = true;
-                        st.phase = DaemonPhase::Error;
-                        st.last_error = Some(format!(
-                            "Mass deletion circuit breaker tripped ({} deletes > limit {})",
-                            cb.detected_file_deletes, eff_limit
-                        ));
-                    }
-                } else {
-                    st.last_error = None;
-                    st.paused = user_paused;
-                    st.phase = if user_paused {
-                        DaemonPhase::Paused
-                    } else {
-                        compute_active_phase(&st.auth_health, true, false)
-                    };
-                }
-                (st.phase, user_paused)
-            };
-            if !global_cb_pause && !user_paused {
-                self.executor.resume();
-                self.ops.wake();
-            }
-            self.sync_watcher_from_store_async().await;
-            let _ = self.sync_online_only_mounts().await;
-            let _ = self.evaluate_and_apply_pacing().await;
-            self.refresh_tray().await;
-            tracing::info!(
-                phase = ?next_phase,
-                healthy_roots = val.healthy_roots.len(),
-                "the synced folders are there again"
-            );
-            self.notifier
-                .notify(
-                    "OpenBoxSync — Folders Connected",
-                    if global_cb_pause {
-                        "The synced folders are there again, but syncing remains paused for pending mass-deletion review."
-                    } else if !active_cbs.is_empty() {
-                        "The synced folders are there again; healthy folders resumed while affected folder(s) remain paused for mass-deletion review."
-                    } else if user_paused {
-                        "The synced folders are there again. Syncing remains paused at your request."
-                    } else if all_connected {
-                        "The synced folders are there again. Syncing has resumed automatically."
-                    } else {
-                        &still_waiting
-                    },
-                    NotificationUrgency::Normal,
-                )
-                .await;
-        } else if is_waiting_for_drive_only(&val.issues) && !everything_waited {
-            self.wait_for_drives(val.issues, &mounts).await;
-        } else {
-            let is_drive_only = is_waiting_for_drive_only(&val.issues);
-            let issue_count = val.issues.len();
-            if !everything_waited {
-                self.executor.pause();
-                self.mount_manager.unmount_all_temporary().await;
-                self.hold_folders(Vec::new(), &mounts).await;
-            }
-            let phase = if is_drive_only {
-                DaemonPhase::WaitingForDrive
-            } else {
-                DaemonPhase::PausedNeedsRecovery
-            };
-            let (is_news, is_worse) = {
-                let mut st = self.state.lock().await;
-                let is_news = st.recovery_issues != val.issues;
-                let is_worse = st.phase != phase && !is_drive_only;
-                st.recovery_issues = val.issues;
-                st.paused = true;
-                st.phase = phase;
-                (is_news, is_worse)
-            };
-            if !everything_waited {
-                self.sync_watcher_from_store_async().await;
-            }
-            if is_news || is_worse {
-                self.refresh_tray().await;
-            }
-            if !is_worse {
-                return;
-            }
-            tracing::warn!(
-                issue_count,
-                "safety verification of the folders failed; escalated to PausedNeedsRecovery"
-            );
-            self.notifier
-                .notify(
-                    "OpenBoxSync Paused — Recovery Needed",
-                    &format!(
-                        "{issue_count} safety check(s) failed, for example because a folder is missing or is not the one that was synced. Syncing is paused to protect Box data, and goes on by itself when they are in order again."
-                    ),
-                    NotificationUrgency::Critical,
-                )
-                .await;
-        }
-    }
-
-    /// Only these folders wait. What is paused for another reason stays paused.
-    pub(in crate::daemon) async fn go_on_without_waiting_folders(
-        &self,
-        waiting: Vec<RecoveryIssue>,
-        mounts: &MountTable,
-    ) {
-        let before = self.waiting_folder_ids();
-        if !self.hold_folders(waiting, mounts).await {
-            return;
-        }
-        let now = self.waiting_folder_ids();
-        let mut back = Vec::new();
-        for root_id in before.difference(&now) {
-            if let Ok(Some(root)) = self.store.get_sync_root(*root_id) {
-                back.extend(root.enabled.then_some(root.name));
-            }
-        }
-        if !back.is_empty() {
-            // Files that were only out of sight with their drive may count as deleted.
-            self.reconcile_circuit_breaker_state().await;
-        }
-        self.sync_watcher_from_store_async().await;
-        let _ = self.sync_online_only_mounts().await;
-        self.queue_owed_comparisons().await;
-        self.ops.wake();
-        self.reconcile_alert_incidents().await;
-        self.refresh_tray().await;
-        tracing::info!(
-            waiting = now.len(),
-            "a synced folder or its drive came or went"
-        );
-        if before == now || now.difference(&before).next().is_some() {
-            self.notify_about_waiting_folders().await;
-        } else if !back.is_empty() {
-            let user_paused = self.state.lock().await.user_paused;
-            let names = back.join(", ");
-            self.notifier
-                .notify(
-                    "OpenBoxSync — Folder Connected",
-                    &if user_paused {
-                        format!("{names}: there again. Syncing stays paused at your request.")
-                    } else {
-                        format!("{names}: there again, and synced as before.")
-                    },
-                    NotificationUrgency::Normal,
-                )
-                .await;
-        }
+        let _ = self
+            .folder_health()
+            .apply_validation_result(val.into(), &mounts, ValidationTrigger::MonitorOrRecheck)
+            .await;
     }
 
     pub(in crate::daemon) async fn notify_about_waiting_folders(&self) {
@@ -1208,35 +1030,6 @@ impl DaemonController {
         };
         self.notifier
             .notify(notice.title, &notice.text, urgency)
-            .await;
-    }
-
-    /// No folder is left that could be synced.
-    async fn wait_for_drives(&self, issues: Vec<RecoveryIssue>, mounts: &MountTable) {
-        let missing = name_missing_drives(&issues);
-        self.executor.pause();
-        self.mount_manager.unmount_all_temporary().await;
-        self.hold_folders(Vec::new(), mounts).await;
-        {
-            let mut st = self.state.lock().await;
-            st.recovery_issues = issues;
-            st.paused = true;
-            st.phase = DaemonPhase::WaitingForDrive;
-        }
-        self.sync_watcher_from_store_async().await;
-        self.refresh_tray().await;
-        tracing::info!(
-            drives = %missing,
-            "sync drive unmounted; paused cleanly until drive reconnects"
-        );
-        self.notifier
-            .notify(
-                "OpenBoxSync — Drive Disconnected",
-                &format!(
-                    "Drive {missing} was unmounted. Syncing is paused and will resume automatically when mounted."
-                ),
-                NotificationUrgency::Low,
-            )
             .await;
     }
 
@@ -1344,7 +1137,7 @@ impl DaemonController {
             DaemonPhase::WaitingForDrive | DaemonPhase::PausedNeedsRecovery
                 if folders_only || phase == DaemonPhase::WaitingForDrive =>
             {
-                self.check_drives_again(current_mt, true, shutdown_rx).await;
+                self.check_drives_again(current_mt, shutdown_rx).await;
             }
             DaemonPhase::Idle
             | DaemonPhase::Syncing
@@ -1361,8 +1154,7 @@ impl DaemonController {
                         return;
                     }
                 }
-                self.check_drives_again(current_mt, false, shutdown_rx)
-                    .await;
+                self.check_drives_again(current_mt, shutdown_rx).await;
             }
             DaemonPhase::Starting
             | DaemonPhase::NeedsFirstRunSetup

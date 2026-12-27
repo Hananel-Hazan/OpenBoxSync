@@ -155,11 +155,7 @@ fn evaluate_initial_phase_and_circuit_breakers(
         StartupMode::NeedsFirstRunSetup => (DaemonPhase::NeedsFirstRunSetup, false, Vec::new()),
         StartupMode::PausedNeedsRecovery(issues) => {
             executor.pause();
-            let phase = if is_waiting_for_drive_only(&issues) {
-                DaemonPhase::WaitingForDrive
-            } else {
-                DaemonPhase::PausedNeedsRecovery
-            };
+            let phase = FolderHealthController::phase_for_issues(&issues);
             (phase, true, issues)
         }
         StartupMode::Ready => match auth_health {
@@ -724,12 +720,10 @@ async fn start_with_records(
         }
     }
 
-    if !report.waiting_folders.is_empty() {
-        tracing::warn!(waiting = ?report.waiting_folders, "some folders wait; the others are synced");
-        controller
-            .hold_folders(report.waiting_folders, &config.startup_env.mount_table)
-            .await;
-    }
+    controller
+        .folder_health()
+        .apply_boot_waiting_folders(report.waiting_folders, &config.startup_env.mount_table)
+        .await;
 
     if !*shutdown_rx.borrow()
         && !matches!(

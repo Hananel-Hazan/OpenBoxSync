@@ -74,7 +74,7 @@ impl DaemonController {
             let coalesce_delay = remote_event_untouched_coalesce_delay(untouched_cycles);
             if !coalesce_delay.is_zero() {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => break,
+                    _ = shutdown_rx.wait_for(|v| *v) => break,
                     _ = tokio::time::sleep(coalesce_delay) => {}
                 }
                 if *shutdown_rx.borrow() {
@@ -85,7 +85,7 @@ impl DaemonController {
             }
 
             let long_poll_res = tokio::select! {
-                _ = shutdown_rx.changed() => break,
+                _ = shutdown_rx.wait_for(|v| *v) => break,
                 res = async {
                     let server = engine.client.get_long_poll_server().await?;
                     let poll_timeout = Duration::from_secs(
@@ -127,7 +127,7 @@ impl DaemonController {
                 Err(err) => {
                     tracing::debug!(error = %err, "Box long-poll unavailable; falling back to periodic poll");
                     tokio::select! {
-                        _ = shutdown_rx.changed() => break,
+                        _ = shutdown_rx.wait_for(|v| *v) => break,
                         _ = tokio::time::sleep(backoff.min(poll_fallback)) => {}
                     }
                     backoff = (backoff * 2).min(poll_fallback);

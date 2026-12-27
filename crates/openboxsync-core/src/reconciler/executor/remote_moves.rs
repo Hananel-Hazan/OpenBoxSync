@@ -3,19 +3,20 @@ use super::context::{
     tracked_from_download, ParentBoxResolution, ReconcileExecCtx,
 };
 use super::error_policy::{
-    is_equal_or_under_any_prefix_ci, record_upload_rejection, split_backup_error_to_reconcile_error,
+    is_box_invalid_name_error, is_equal_or_under_any_prefix_ci, record_upload_rejection,
+    split_backup_error_to_reconcile_error,
 };
 use super::folder_ops::resolve_parent_box_id;
 use super::local_moves::{remap_folder_id_map_prefix, rename_with_lock_retry_async};
 use super::namemap_ops::{
-    collect_parent_sibling_box_names_lower, reserved_namemap_conflict_message,
-    resolve_backup_target_remote_name, BackupRemoteNameLookup,
+    encode_reactive_safe_name_cached, reserved_namemap_conflict_message,
+    resolve_backup_target_remote_name_async, BackupRemoteNameLookup,
 };
 use super::transfer_ops::has_local_sibling_ci_async;
 use crate::db::{TransferDirection, UnconfirmedMove};
 use crate::reconciler::planner::{is_equal_or_under_any_prefix, parent_rel_of};
 use crate::reconciler::*;
-use crate::safe_namemap::{encode_safe_box_name, is_reserved_namemap_filename};
+use crate::safe_namemap::is_reserved_namemap_filename;
 use crate::split_backup::{split_folder_name_for, update_split_backup_manifest_after_rename};
 
 struct SplitMoveParams<'a> {
@@ -231,7 +232,8 @@ impl SyncEngine {
 
         let target_parent_rel = parent_rel_of(&to_rel_path);
         let target_remote_name = if let Some(ref target_parent_id) = new_parent_opt {
-            match resolve_backup_target_remote_name(
+            match resolve_backup_target_remote_name_async(
+                &mut ctx.sibling_name_cache,
                 &self.store,
                 BackupRemoteNameLookup {
                     root_id,
@@ -246,7 +248,9 @@ impl SyncEngine {
                     existing_remote_encoding: None,
                     name_policy: ctx.name_policy,
                 },
-            ) {
+            )
+            .await
+            {
                 Ok(rn) => rn,
                 Err(invalid_reason) => {
                     let (sz, mt) = local_snap
@@ -416,12 +420,8 @@ impl SyncEngine {
                 ctx.recovered_403_box_ids.insert(box_id);
                 ctx.uploads_rejected += 1;
             }
-            Err(BoxApiError::Api {
-                status: 400,
-                code: Some(ref code),
-                ref message,
-                ..
-            }) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
+            Err(ref api_err) if is_box_invalid_name_error(api_err).is_some() => {
+                let (code, message) = is_box_invalid_name_error(api_err).expect("checked is_some");
                 let (sz, mt) = local_snap
                     .map(|s| (s.size, s.mtime_ns))
                     .unwrap_or((split_rec.total_size, 0));
@@ -493,6 +493,12 @@ impl SyncEngine {
             local_snap,
             existing_tracked_before_move,
         } = params;
+        ctx.sibling_name_cache.invalidate_parent(&old_parent_box_id);
+        ctx.sibling_name_cache.record_allocated_box_name(
+            &new_parent_id,
+            Some(&box_id),
+            target_remote_name.as_deref().unwrap_or(&new_name),
+        );
         if old_remote_name.is_some() {
             ctx.dirty_namemap_parents
                 .mark(&self.store, old_parent_box_id, old_parent_rel);
@@ -1086,7 +1092,8 @@ impl SyncEngine {
         };
         let target_remote_name = if ctx.root.sync_mode == SyncMode::BackupUploadOnly {
             if let Some(ref target_parent_id) = new_parent_opt {
-                match resolve_backup_target_remote_name(
+                match resolve_backup_target_remote_name_async(
+                    &mut ctx.sibling_name_cache,
                     &self.store,
                     BackupRemoteNameLookup {
                         root_id: ctx.root.id,
@@ -1101,7 +1108,9 @@ impl SyncEngine {
                         existing_remote_encoding: existing_wrapped_encoding.as_deref(),
                         name_policy: ctx.name_policy,
                     },
-                ) {
+                )
+                .await
+                {
                     Ok(rn) => rn,
                     Err(invalid_reason) => {
                         let warn_msg = format!(
@@ -1284,27 +1293,25 @@ impl SyncEngine {
                     },
                 )?;
             }
-            Err(BoxApiError::Api {
-                status: 400,
-                code: Some(ref code),
-                ref message,
-                ..
-            }) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
+            Err(ref api_err) if is_box_invalid_name_error(api_err).is_some() => {
+                let (code, message) = is_box_invalid_name_error(api_err).expect("checked is_some");
                 if ctx.root.sync_mode == SyncMode::BackupUploadOnly
                     && ctx.name_policy.is_safe_map()
                     && target_remote_name.is_none()
                 {
                     if let Some(new_parent_id) = new_parent_opt.as_deref() {
-                        let siblings = collect_parent_sibling_box_names_lower(
+                        let safe_target = encode_reactive_safe_name_cached(
+                            &mut ctx.sibling_name_cache,
                             &self.store,
                             ctx.root.id,
                             ctx.root_dir,
                             new_parent_id,
                             target_parent_rel,
-                            Some(&new_name),
+                            &new_name,
+                            item_type,
                             Some(&box_id),
-                        );
-                        let safe_target = encode_safe_box_name(&new_name, item_type, &siblings);
+                        )
+                        .await;
                         let retry_res = match item_type {
                             ItemType::File => {
                                 self.client
@@ -1353,16 +1360,12 @@ impl SyncEngine {
                                 )?;
                                 return Ok(());
                             }
-                            Err(BoxApiError::Api {
-                                status: 400,
-                                code: Some(ref retry_code),
-                                ref message,
-                                ..
-                            }) if matches!(
-                                retry_code.as_str(),
-                                "item_name_too_long" | "item_name_invalid"
-                            ) =>
+                            Err(ref retry_api_err)
+                                if is_box_invalid_name_error(retry_api_err).is_some() =>
                             {
+                                let (retry_code, message) =
+                                    is_box_invalid_name_error(retry_api_err)
+                                        .expect("checked is_some");
                                 let warn_msg = format!(
                                     "Cannot move/rename '{from_rel_path}' -> '{to_rel_path}': Box rejected even the safe-mapped target name (HTTP 400 {retry_code}: {message})."
                                 );

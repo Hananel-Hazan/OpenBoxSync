@@ -1,10 +1,11 @@
 use super::context::{tracked_from_box_entry, TransferActionContext, TransferOutcomeKind};
 use super::error_policy::{
-    format_forbidden_upload_reason, log_skipped_transient_upload_error, record_upload_rejection,
-    split_backup_error_to_reconcile_error,
+    record_upload_rejection, split_backup_error_to_reconcile_error, UploadPolicy,
 };
 use super::transfer_ops::snapshot_from_upload_outcome;
-use super::transfer_upload::{handle_upload_retry_error, UploadRetryInfo};
+use super::transfer_upload::{
+    handle_classified_upload_failure, handle_upload_retry_error, UploadRetryInfo,
+};
 use crate::reconciler::planner::parent_rel_of;
 use crate::reconciler::*;
 use crate::split_backup::{
@@ -158,35 +159,6 @@ pub(super) async fn run_split_backup_upload_action(
             )?;
             Ok(TransferOutcomeKind::UploadRejected)
         }
-        Err(
-            SplitBackupError::Api(BoxApiError::FileSizeLimitExceeded {
-                status, message, ..
-            })
-            | SplitBackupError::Transfer(TransferError::Api(BoxApiError::FileSizeLimitExceeded {
-                status,
-                message,
-                ..
-            })),
-        ) => {
-            let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
-                .unwrap_or_else(|_| local.clone());
-            let warn_msg = format!(
-                "Cannot split-upload '{rel_path}' ({} bytes): exceeds Box single-file upload limit even after splitting (HTTP {status}: {message}). Local file kept untouched.",
-                snap.size
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::FileSizeLimitExceeded,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
         Err(SplitBackupError::InvalidPartSize(message)) => {
             let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
                 .unwrap_or_else(|_| local.clone());
@@ -207,104 +179,38 @@ pub(super) async fn run_split_backup_upload_action(
             )?;
             Ok(TransferOutcomeKind::UploadRejected)
         }
-        Err(
-            SplitBackupError::Api(BoxApiError::StorageQuotaExceeded {
-                status, message, ..
-            })
-            | SplitBackupError::Transfer(TransferError::Api(BoxApiError::StorageQuotaExceeded {
-                status,
-                message,
-                ..
-            })),
-        ) => {
-            let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
-                .unwrap_or_else(|_| local.clone());
-            let warn_msg = format!(
-                "Cannot split-upload '{rel_path}': Box account storage quota is full (HTTP {status}: {message}). Local file kept untouched."
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
+        Err(SplitBackupError::Cancelled) => Err(ReconcileError::Cancelled),
+        Err(SplitBackupError::Api(api_err)) => {
+            let policy = UploadPolicy::split_backup();
+            handle_classified_upload_failure(
+                ctx,
+                &policy,
+                parent_id,
                 rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::StorageQuotaExceeded,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
+                local,
+                local_path,
+                mtime_rfc,
+                SplitReplaceTarget::None,
+                local.remote_name.is_some(),
+                TransferError::Api(api_err),
+            )
+            .await
         }
-        Err(
-            SplitBackupError::Api(BoxApiError::Forbidden { code, message, .. })
-            | SplitBackupError::Transfer(TransferError::Api(BoxApiError::Forbidden {
-                code,
-                message,
-                ..
-            })),
-        ) => {
-            let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
-                .unwrap_or_else(|_| local.clone());
-            let detail = format_forbidden_upload_reason(
-                code.as_deref(),
-                &message,
-                "Box folder is read-only",
-            );
-            let warn_msg =
-                format!("Cannot split-upload '{rel_path}': {detail}. Local file kept untouched.");
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
+        Err(SplitBackupError::Transfer(transfer_err)) => {
+            let policy = UploadPolicy::split_backup();
+            handle_classified_upload_failure(
+                ctx,
+                &policy,
+                parent_id,
                 rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::Forbidden,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        Err(
-            SplitBackupError::Api(BoxApiError::Api {
-                status: 400,
-                code: Some(ref code),
-                ref message,
-                ..
-            })
-            | SplitBackupError::Transfer(TransferError::Api(BoxApiError::Api {
-                status: 400,
-                code: Some(ref code),
-                ref message,
-                ..
-            })),
-        ) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
-            let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
-                .unwrap_or_else(|_| local.clone());
-            let warn_msg = format!(
-                "Cannot split-upload '{rel_path}': Box rejected the folder or file name (HTTP 400 {code}: {message}). Rename the local file to sync."
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::NameConflict,
-                "name_conflict",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        Err(
-            SplitBackupError::Cancelled
-            | SplitBackupError::Api(BoxApiError::Cancelled)
-            | SplitBackupError::Transfer(TransferError::Api(BoxApiError::Cancelled)),
-        ) => Err(ReconcileError::Cancelled),
-        Err(SplitBackupError::Transfer(ref t)) if t.is_skippable_local_source_error() => {
-            log_skipped_transient_upload_error(ctx.store, ctx.root_id, rel_path, t);
-            Ok(TransferOutcomeKind::SkippedTransientLocal)
+                local,
+                local_path,
+                mtime_rfc,
+                SplitReplaceTarget::None,
+                local.remote_name.is_some(),
+                transfer_err,
+            )
+            .await
         }
         Err(ref err) if err.is_skippable_local_source_error() => {
             let msg =
@@ -621,100 +527,27 @@ pub(super) async fn execute_upload_version_for_existing_split(
                 )?;
                 Ok(TransferOutcomeKind::UploadRejected)
             }
-            Err(TransferError::Api(BoxApiError::Forbidden { code, message, .. })) => {
-                let snap = snapshot_single_local_with_inodes(
-                    params.local_path,
-                    &params.rel_path,
-                    ctx.trust_inodes,
-                )
-                .unwrap_or(params.local);
-                let detail = format_forbidden_upload_reason(
-                    code.as_deref(),
-                    &message,
-                    "Box folder is read-only",
-                );
-                let warn_msg = format!(
-                    "Cannot upload shrunk replacement for '{}': {detail}. Previous split backup and local file kept untouched.",
-                    params.rel_path
-                );
-                record_upload_rejection(
-                    ctx.store,
-                    ctx.root_id,
-                    &params.rel_path,
-                    ItemType::File,
-                    snap.size,
-                    snap.mtime_ns,
-                    UploadRejectionReason::Forbidden,
-                    "upload_rejected",
-                    &warn_msg,
-                )?;
-                Ok(TransferOutcomeKind::UploadRejected)
-            }
-            Err(TransferError::Api(BoxApiError::StorageQuotaExceeded {
-                status, message, ..
-            })) => {
-                let snap = snapshot_single_local_with_inodes(
-                    params.local_path,
-                    &params.rel_path,
-                    ctx.trust_inodes,
-                )
-                .unwrap_or(params.local);
-                let warn_msg = format!(
-                    "Cannot upload shrunk replacement for '{}': Box account storage quota is full (HTTP {status}: {message}). Previous split backup and local file kept untouched.",
-                    params.rel_path
-                );
-                record_upload_rejection(
-                    ctx.store,
-                    ctx.root_id,
-                    &params.rel_path,
-                    ItemType::File,
-                    snap.size,
-                    snap.mtime_ns,
-                    UploadRejectionReason::StorageQuotaExceeded,
-                    "upload_rejected",
-                    &warn_msg,
-                )?;
-                Ok(TransferOutcomeKind::UploadRejected)
-            }
             Err(TransferError::Api(BoxApiError::Conflict {
                 conflicts, message, ..
             })) => {
                 handle_shrunk_split_replacement_conflict_409(ctx, params, conflicts, message).await
             }
-            Err(TransferError::Api(BoxApiError::Api {
-                status: 400,
-                code: Some(ref code),
-                ref message,
-                ..
-            })) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
-                let snap = snapshot_single_local_with_inodes(
+            Err(err) => {
+                let policy = UploadPolicy::shrunk_split_replacement();
+                handle_classified_upload_failure(
+                    ctx,
+                    &policy,
+                    &params.parent_id,
+                    &params.rel_path,
+                    &params.local,
                     params.local_path,
-                    &params.rel_path,
-                    ctx.trust_inodes,
+                    params.mtime_rfc,
+                    SplitReplaceTarget::None,
+                    params.box_name_override.is_some(),
+                    err,
                 )
-                .unwrap_or(params.local);
-                let warn_msg = format!(
-                    "Cannot upload shrunk replacement for '{}': Box rejected the file name (HTTP 400 {code}: {message}).",
-                    params.rel_path
-                );
-                record_upload_rejection(
-                    ctx.store,
-                    ctx.root_id,
-                    &params.rel_path,
-                    ItemType::File,
-                    snap.size,
-                    snap.mtime_ns,
-                    UploadRejectionReason::NameConflict,
-                    "name_conflict",
-                    &warn_msg,
-                )?;
-                Ok(TransferOutcomeKind::UploadRejected)
+                .await
             }
-            Err(ref err) if err.is_skippable_local_source_error() => {
-                log_skipped_transient_upload_error(ctx.store, ctx.root_id, &params.rel_path, err);
-                Ok(TransferOutcomeKind::SkippedTransientLocal)
-            }
-            Err(err) => Err(ReconcileError::Transfer(err)),
         };
     }
 

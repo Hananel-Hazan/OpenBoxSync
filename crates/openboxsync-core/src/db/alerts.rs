@@ -1,5 +1,5 @@
 use super::tracked::rel_path_prefix_bounds;
-use super::unconfirmed_transfers::confirm_transfers_conn;
+use super::crash_journal::confirm_transfers_conn;
 use super::TableHint;
 use super::{format_utc, ActivityLevel, DbError, ItemType, StateStore, UploadRejectionReason};
 use crate::alerts::{

@@ -39,6 +39,311 @@ pub(in crate::reconciler) fn is_folder_not_empty_error(err: &BoxApiError) -> boo
     )
 }
 
+/// Returns `(code, message)` when Box rejected an item name with HTTP 400 `item_name_invalid` or
+/// `item_name_too_long`.
+pub(super) fn is_box_invalid_name_error(err: &BoxApiError) -> Option<(&str, &str)> {
+    match err {
+        BoxApiError::Api {
+            status: 400,
+            code: Some(code),
+            message,
+            ..
+        } if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
+            Some((code.as_str(), message.as_str()))
+        }
+        _ => None,
+    }
+}
+
+/// Declarative per-call upload failure policy unifying all normal, retry, WAF-wrapped,
+/// reactive-SafeMap, and split-backup upload error paths.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct UploadPolicy {
+    pub(super) allow_waf_wrap: bool,
+    pub(super) allow_split: bool,
+    pub(super) allow_reactive_safe_map: bool,
+    pub(super) reject_409_name_conflict: bool,
+    pub(super) invalid_name_reason: UploadRejectionReason,
+    pub(super) invalid_name_category: &'static str,
+    pub(super) action_context: &'static str,
+    pub(super) readonly_label: &'static str,
+    pub(super) untouched_suffix: &'static str,
+    pub(super) post_wrap_waf_forbidden: bool,
+    pub(super) invalid_name_hint: &'static str,
+    pub(super) size_override_label: Option<u64>,
+}
+
+impl UploadPolicy {
+    pub(super) fn new_file() -> Self {
+        Self {
+            allow_waf_wrap: true,
+            allow_split: true,
+            allow_reactive_safe_map: true,
+            reject_409_name_conflict: false,
+            invalid_name_reason: UploadRejectionReason::InvalidName,
+            invalid_name_category: "invalid_name",
+            action_context: "upload",
+            readonly_label: "Box folder is read-only",
+            untouched_suffix: "Local file kept untouched.",
+            post_wrap_waf_forbidden: false,
+            invalid_name_hint: "Rename the local file to sync.",
+            size_override_label: None,
+        }
+    }
+
+    pub(super) fn file_version() -> Self {
+        Self {
+            allow_waf_wrap: true,
+            allow_split: true,
+            allow_reactive_safe_map: false,
+            reject_409_name_conflict: false,
+            invalid_name_reason: UploadRejectionReason::InvalidName,
+            invalid_name_category: "invalid_name",
+            action_context: "upload new version of",
+            readonly_label: "Box file is read-only",
+            untouched_suffix: "Local edits kept untouched.",
+            post_wrap_waf_forbidden: false,
+            invalid_name_hint: "Local edits kept untouched.",
+            size_override_label: None,
+        }
+    }
+
+    pub(super) fn retry_upload(action_context: &'static str) -> Self {
+        Self {
+            allow_waf_wrap: true,
+            allow_split: true,
+            allow_reactive_safe_map: true,
+            reject_409_name_conflict: true,
+            invalid_name_reason: UploadRejectionReason::InvalidName,
+            invalid_name_category: "invalid_name",
+            action_context,
+            readonly_label: "Box folder/file is read-only",
+            untouched_suffix: "Local file kept untouched.",
+            post_wrap_waf_forbidden: false,
+            invalid_name_hint: "Local file kept untouched.",
+            size_override_label: None,
+        }
+    }
+
+    pub(super) fn waf_wrapped(compressed_size: u64) -> Self {
+        Self {
+            allow_waf_wrap: false,
+            allow_split: false,
+            allow_reactive_safe_map: false,
+            reject_409_name_conflict: true,
+            invalid_name_reason: UploadRejectionReason::InvalidName,
+            invalid_name_category: "invalid_name",
+            action_context: "upload gzip-wrapped",
+            readonly_label: "Box folder is read-only",
+            untouched_suffix: "Local file kept untouched.",
+            post_wrap_waf_forbidden: true,
+            invalid_name_hint: "Local file kept untouched.",
+            size_override_label: Some(compressed_size),
+        }
+    }
+
+    pub(super) fn reactive_safe_map() -> Self {
+        Self {
+            allow_waf_wrap: true,
+            allow_split: false,
+            allow_reactive_safe_map: false,
+            reject_409_name_conflict: false,
+            invalid_name_reason: UploadRejectionReason::InvalidName,
+            invalid_name_category: "invalid_name",
+            action_context: "upload",
+            readonly_label: "Box folder is read-only",
+            untouched_suffix: "Local file kept untouched.",
+            post_wrap_waf_forbidden: false,
+            invalid_name_hint: "Local file kept untouched.",
+            size_override_label: None,
+        }
+    }
+
+    pub(super) fn shrunk_split_replacement() -> Self {
+        Self {
+            allow_waf_wrap: false,
+            allow_split: false,
+            allow_reactive_safe_map: false,
+            reject_409_name_conflict: false,
+            invalid_name_reason: UploadRejectionReason::NameConflict,
+            invalid_name_category: "name_conflict",
+            action_context: "upload shrunk replacement for",
+            readonly_label: "Box folder is read-only",
+            untouched_suffix: "Previous split backup and local file kept untouched.",
+            post_wrap_waf_forbidden: false,
+            invalid_name_hint: "",
+            size_override_label: None,
+        }
+    }
+
+    pub(super) fn split_backup() -> Self {
+        Self {
+            allow_waf_wrap: false,
+            allow_split: false,
+            allow_reactive_safe_map: false,
+            reject_409_name_conflict: false,
+            invalid_name_reason: UploadRejectionReason::NameConflict,
+            invalid_name_category: "name_conflict",
+            action_context: "split-upload",
+            readonly_label: "Box folder is read-only",
+            untouched_suffix: "Local file kept untouched.",
+            post_wrap_waf_forbidden: false,
+            invalid_name_hint: "Rename the local file to sync.",
+            size_override_label: None,
+        }
+    }
+}
+
+pub(super) enum UploadFailureDecision {
+    RetryWithWafWrap,
+    RetryWithSplit { reactive_cap: u64 },
+    RetryWithReactiveSafeMap,
+    Rejected {
+        reason: UploadRejectionReason,
+        category: &'static str,
+        message: String,
+    },
+    SkippedTransientLocal(TransferError),
+    Cancelled,
+    Propagate(ReconcileError),
+}
+
+/// Single authoritative classifier mapping any Box/local `TransferError` under an [`UploadPolicy`]
+/// into either a fallback upload strategy (WAF gzip wrap, split backup, reactive SafeMap),
+/// a recorded user-facing upload rejection, a skippable local error, cancellation, or propagation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn classify_upload_failure(
+    sync_mode: SyncMode,
+    name_policy: crate::safe_namemap::IncompatibleNamePolicy,
+    oversized_policy: crate::split_backup::OversizedFilePolicy,
+    cached_max_upload_size: Option<u64>,
+    policy: &UploadPolicy,
+    rel_path: &str,
+    local_size: u64,
+    has_remote_name: bool,
+    err: TransferError,
+) -> UploadFailureDecision {
+    let is_backup = sync_mode == SyncMode::BackupUploadOnly;
+    let action = policy.action_context;
+    let untouched = policy.untouched_suffix;
+    match err {
+        TransferError::Api(BoxApiError::Cancelled) => UploadFailureDecision::Cancelled,
+        TransferError::Api(BoxApiError::Forbidden { code, message, .. }) => {
+            let is_waf = super::transfer_waf::is_box_waf_forbidden_error(code.as_deref(), &message);
+            if policy.allow_waf_wrap && is_backup && name_policy.is_safe_map() && is_waf {
+                return UploadFailureDecision::RetryWithWafWrap;
+            }
+            let detail = if policy.post_wrap_waf_forbidden && is_waf {
+                crate::box_api::BOX_EDGE_WAF_BLOCKED_AFTER_WRAP_MESSAGE.to_string()
+            } else {
+                format_forbidden_upload_reason(code.as_deref(), &message, policy.readonly_label)
+            };
+            UploadFailureDecision::Rejected {
+                reason: UploadRejectionReason::Forbidden,
+                category: "upload_rejected",
+                message: format!("Cannot {action} '{rel_path}': {detail}. {untouched}"),
+            }
+        }
+        TransferError::Api(BoxApiError::FileSizeLimitExceeded {
+            status, message, ..
+        }) => {
+            if policy.allow_split && is_backup && oversized_policy.is_split() {
+                let reactive_cap = cached_max_upload_size
+                    .unwrap_or(local_size)
+                    .min(local_size.saturating_sub(1).max(1));
+                return UploadFailureDecision::RetryWithSplit { reactive_cap };
+            }
+            let shown_size = policy.size_override_label.unwrap_or(local_size);
+            let size_qual = if policy.size_override_label.is_some() {
+                " bytes compressed"
+            } else {
+                " bytes"
+            };
+            UploadFailureDecision::Rejected {
+                reason: UploadRejectionReason::FileSizeLimitExceeded,
+                category: "upload_rejected",
+                message: format!(
+                    "Cannot {action} '{rel_path}' ({shown_size}{size_qual}): exceeds Box account file size limit (HTTP {status}: {message}). {untouched}"
+                ),
+            }
+        }
+        TransferError::Api(BoxApiError::StorageQuotaExceeded {
+            status, message, ..
+        }) => UploadFailureDecision::Rejected {
+            reason: UploadRejectionReason::StorageQuotaExceeded,
+            category: "upload_rejected",
+            message: format!(
+                "Cannot {action} '{rel_path}': Box account storage quota is full (HTTP {status}: {message}). {untouched}"
+            ),
+        },
+        TransferError::Api(ref api_err) if is_box_invalid_name_error(api_err).is_some() => {
+            let (code, message) = is_box_invalid_name_error(api_err).expect("checked is_some");
+            if policy.allow_reactive_safe_map
+                && is_backup
+                && name_policy.is_safe_map()
+                && !has_remote_name
+            {
+                return UploadFailureDecision::RetryWithReactiveSafeMap;
+            }
+            let suffix = if policy.invalid_name_hint.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", policy.invalid_name_hint)
+            };
+            UploadFailureDecision::Rejected {
+                reason: policy.invalid_name_reason,
+                category: policy.invalid_name_category,
+                message: format!(
+                    "Cannot {action} '{rel_path}': Box rejected the file name (HTTP 400 {code}: {message}).{suffix}"
+                ),
+            }
+        }
+        TransferError::Api(ref api_err @ BoxApiError::Conflict { ref message, .. })
+            if policy.reject_409_name_conflict && api_err.is_item_name_in_use() =>
+        {
+            UploadFailureDecision::Rejected {
+                reason: UploadRejectionReason::NameConflict,
+                category: "name_conflict",
+                message: format!(
+                    "Cannot {action} '{rel_path}': name conflicts with an existing Box item (HTTP 409: {message}). {untouched}"
+                ),
+            }
+        }
+        err if err.is_skippable_local_source_error() => {
+            UploadFailureDecision::SkippedTransientLocal(err)
+        }
+        other => UploadFailureDecision::Propagate(ReconcileError::Transfer(other)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_classified_rejection(
+    store: &StateStore,
+    root_id: i64,
+    rel_path: &str,
+    local_path: &Path,
+    local: &LocalSnapshotEntry,
+    trust_inodes: bool,
+    reason: UploadRejectionReason,
+    category: &str,
+    message: &str,
+) -> Result<super::context::TransferOutcomeKind, ReconcileError> {
+    let snap = snapshot_single_local_with_inodes(local_path, rel_path, trust_inodes)
+        .unwrap_or_else(|_| local.clone());
+    record_upload_rejection(
+        store,
+        root_id,
+        rel_path,
+        ItemType::File,
+        snap.size,
+        snap.mtime_ns,
+        reason,
+        category,
+        message,
+    )?;
+    Ok(super::context::TransferOutcomeKind::UploadRejected)
+}
+
 pub(super) fn format_forbidden_upload_reason(
     code: Option<&str>,
     message: &str,

@@ -3,7 +3,8 @@ use super::context::{
     TransferActionContext, TransferOutcomeKind,
 };
 use super::error_policy::{
-    format_forbidden_upload_reason, log_skipped_transient_upload_error, record_upload_rejection,
+    classify_upload_failure, format_forbidden_upload_reason, log_skipped_transient_upload_error,
+    record_classified_rejection, record_upload_rejection, UploadFailureDecision, UploadPolicy,
 };
 use super::folder_ops::resolve_transfer_parent_or_skip_vanished;
 use super::namemap_ops::reserved_namemap_conflict_message;
@@ -30,7 +31,7 @@ pub(super) struct UploadRetryInfo<'a> {
     pub(super) local_path: &'a Path,
     pub(super) mtime_rfc: Option<&'a str>,
     pub(super) split_replace: SplitReplaceTarget<'a>,
-    pub(super) action_context: &'a str,
+    pub(super) action_context: &'static str,
 }
 
 struct UploadNewConflictParams<'a> {
@@ -43,6 +44,135 @@ struct UploadNewConflictParams<'a> {
     message: String,
     conflicts: Vec<crate::box_api::BoxConflictItem>,
     request_id: Option<String>,
+}
+
+fn commit_immediate_upload_outcome(
+    ctx: &TransferActionContext<'_>,
+    up: UploadOutcome,
+    local: &LocalSnapshotEntry,
+    rel_path: &str,
+    parent_id: &str,
+) -> Result<TransferOutcomeKind, ReconcileError> {
+    let uploaded_snap = snapshot_from_upload_outcome(&up, local, ctx.trust_inodes);
+    let tracked = tracked_from_box_entry(
+        ctx.root_id,
+        &up.entry,
+        rel_path,
+        Some(&uploaded_snap),
+        Some(up.file_sha1_hex),
+        Some(parent_id),
+    );
+    let namemap_dirty_parent = tracked
+        .remote_name
+        .is_some()
+        .then(|| (parent_id.to_string(), parent_rel_of(rel_path).to_string()));
+    ctx.store.commit_upload_outcome(&UploadOutcomeCommit {
+        tracked: &tracked,
+        wrapped_backup: None,
+        delete_old_box_id: None,
+        clear_rejected_rel_path: Some(rel_path),
+        pending_namemap_parent: namemap_dirty_parent
+            .as_ref()
+            .map(|(pid, prel)| (pid.as_str(), prel.as_str())),
+        activity: None,
+    })?;
+    Ok(TransferOutcomeKind::Uploaded {
+        namemap_dirty_parent,
+    })
+}
+
+/// Shared execution path for every classified upload error across new, version, retry, WAF,
+/// reactive-SafeMap, and shrunk-split upload attempts.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_classified_upload_failure(
+    ctx: &TransferActionContext<'_>,
+    policy: &UploadPolicy,
+    parent_id: &str,
+    rel_path: &str,
+    local: &LocalSnapshotEntry,
+    local_path: &Path,
+    mtime_rfc: Option<&str>,
+    split_replace: SplitReplaceTarget<'_>,
+    has_remote_name: bool,
+    err: TransferError,
+) -> Result<TransferOutcomeKind, ReconcileError> {
+    let decision = classify_upload_failure(
+        ctx.root_sync_mode,
+        ctx.name_policy,
+        ctx.oversized_policy,
+        ctx.client.cached_max_upload_size_bytes(),
+        policy,
+        rel_path,
+        local.size,
+        has_remote_name,
+        err,
+    );
+    match decision {
+        UploadFailureDecision::RetryWithWafWrap => {
+            let replace_target = match split_replace {
+                SplitReplaceTarget::OldNormalFile {
+                    old_box_id,
+                    old_etag,
+                } => WafReplaceTarget::OldNormal {
+                    old_box_id,
+                    old_etag,
+                },
+                _ => WafReplaceTarget::New,
+            };
+            Box::pin(run_waf_gzip_backup_upload_action(
+                ctx,
+                WafUploadParams {
+                    parent_id,
+                    local,
+                    local_path,
+                    mtime_rfc,
+                    replace_target,
+                },
+            ))
+            .await
+        }
+        UploadFailureDecision::RetryWithSplit { reactive_cap } => {
+            Box::pin(run_split_backup_upload_action(
+                ctx,
+                SplitUploadParams {
+                    parent_id,
+                    local,
+                    local_path,
+                    mtime_rfc,
+                    effective_max_upload_size: Some(reactive_cap),
+                    replace_target: split_replace,
+                },
+            ))
+            .await
+        }
+        UploadFailureDecision::RetryWithReactiveSafeMap => {
+            Box::pin(retry_reactive_invalid_name_new_file(
+                ctx, parent_id, local, local_path, mtime_rfc,
+            ))
+            .await
+        }
+        UploadFailureDecision::Rejected {
+            reason,
+            category,
+            message,
+        } => record_classified_rejection(
+            ctx.store,
+            ctx.root_id,
+            rel_path,
+            local_path,
+            local,
+            ctx.trust_inodes,
+            reason,
+            category,
+            &message,
+        ),
+        UploadFailureDecision::SkippedTransientLocal(err) => {
+            log_skipped_transient_upload_error(ctx.store, ctx.root_id, rel_path, &err);
+            Ok(TransferOutcomeKind::SkippedTransientLocal)
+        }
+        UploadFailureDecision::Cancelled => Err(ReconcileError::Cancelled),
+        UploadFailureDecision::Propagate(err) => Err(err),
+    }
 }
 
 pub(super) async fn handle_upload_retry_error(
@@ -59,179 +189,20 @@ pub(super) async fn handle_upload_retry_error(
         split_replace,
         action_context,
     } = info;
-    match err {
-        TransferError::Api(BoxApiError::Forbidden { code, message, .. }) => {
-            if ctx.root_sync_mode == SyncMode::BackupUploadOnly
-                && ctx.name_policy.is_safe_map()
-                && is_box_waf_forbidden_error(code.as_deref(), &message)
-            {
-                let replace_target = match split_replace {
-                    SplitReplaceTarget::OldNormalFile {
-                        old_box_id,
-                        old_etag,
-                    } => WafReplaceTarget::OldNormal {
-                        old_box_id,
-                        old_etag,
-                    },
-                    _ => WafReplaceTarget::New,
-                };
-                return Box::pin(run_waf_gzip_backup_upload_action(
-                    ctx,
-                    WafUploadParams {
-                        parent_id,
-                        local: &local,
-                        local_path,
-                        mtime_rfc,
-                        replace_target,
-                    },
-                ))
-                .await;
-            }
-            let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
-                .unwrap_or(local);
-            let detail = format_forbidden_upload_reason(
-                code.as_deref(),
-                &message,
-                "Box folder/file is read-only",
-            );
-            let warn_msg = format!(
-                "Cannot {action_context} '{rel_path}': {detail}. Local file kept untouched."
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::Forbidden,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        TransferError::Api(BoxApiError::FileSizeLimitExceeded {
-            status, message, ..
-        }) => {
-            if ctx.root_sync_mode == SyncMode::BackupUploadOnly && ctx.oversized_policy.is_split() {
-                let reactive_cap = ctx
-                    .client
-                    .cached_max_upload_size_bytes()
-                    .unwrap_or(local.size)
-                    .min(local.size.saturating_sub(1).max(1));
-                return Box::pin(run_split_backup_upload_action(
-                    ctx,
-                    SplitUploadParams {
-                        parent_id,
-                        local: &local,
-                        local_path,
-                        mtime_rfc,
-                        effective_max_upload_size: Some(reactive_cap),
-                        replace_target: split_replace,
-                    },
-                ))
-                .await;
-            }
-            let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
-                .unwrap_or(local);
-            let warn_msg = format!(
-                "Cannot {action_context} '{rel_path}' ({} bytes): exceeds Box account file size limit (HTTP {status}: {message}). Local file kept untouched.",
-                snap.size
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::FileSizeLimitExceeded,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        TransferError::Api(BoxApiError::StorageQuotaExceeded {
-            status, message, ..
-        }) => {
-            let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
-                .unwrap_or(local);
-            let warn_msg = format!(
-                "Cannot {action_context} '{rel_path}': Box account storage quota is full (HTTP {status}: {message}). Local file kept untouched."
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::StorageQuotaExceeded,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        TransferError::Api(BoxApiError::Api {
-            status: 400,
-            code: Some(ref code),
-            ref message,
-            ..
-        }) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
-            if ctx.root_sync_mode == SyncMode::BackupUploadOnly
-                && ctx.name_policy.is_safe_map()
-                && local.remote_name.is_none()
-            {
-                return Box::pin(retry_reactive_invalid_name_new_file(
-                    ctx, parent_id, &local, local_path, mtime_rfc,
-                ))
-                .await;
-            }
-            let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
-                .unwrap_or(local);
-            let warn_msg = format!(
-                "Cannot {action_context} '{rel_path}': Box rejected the file name (HTTP 400 {code}: {message}). Local file kept untouched."
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::InvalidName,
-                "invalid_name",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        TransferError::Api(ref api_err @ BoxApiError::Conflict { ref message, .. })
-            if api_err.is_item_name_in_use() =>
-        {
-            let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
-                .unwrap_or(local);
-            let warn_msg = format!(
-                "Cannot {action_context} '{rel_path}': name conflicts with an existing Box item (HTTP 409: {message}). Local file kept untouched."
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::NameConflict,
-                "name_conflict",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        ref err if err.is_skippable_local_source_error() => {
-            log_skipped_transient_upload_error(ctx.store, ctx.root_id, rel_path, err);
-            Ok(TransferOutcomeKind::SkippedTransientLocal)
-        }
-        other => Err(ReconcileError::Transfer(other)),
-    }
+    let policy = UploadPolicy::retry_upload(action_context);
+    handle_classified_upload_failure(
+        ctx,
+        &policy,
+        parent_id,
+        rel_path,
+        &local,
+        local_path,
+        mtime_rfc,
+        split_replace,
+        local.remote_name.is_some(),
+        err,
+    )
+    .await
 }
 
 async fn handle_upload_new_file_conflict_409(
@@ -361,33 +332,7 @@ async fn handle_upload_new_file_conflict_409(
                 .await;
                 return match retry_res {
                     Ok((up, _)) => {
-                        let uploaded_snap =
-                            snapshot_from_upload_outcome(&up, &local, ctx.trust_inodes);
-                        let tracked = tracked_from_box_entry(
-                            ctx.root_id,
-                            &up.entry,
-                            &rel_path,
-                            Some(&uploaded_snap),
-                            Some(up.file_sha1_hex),
-                            Some(&parent_id),
-                        );
-                        let namemap_dirty_parent = tracked
-                            .remote_name
-                            .is_some()
-                            .then(|| (parent_id.clone(), parent_rel_of(&rel_path).to_string()));
-                        ctx.store.commit_upload_outcome(&UploadOutcomeCommit {
-                            tracked: &tracked,
-                            wrapped_backup: None,
-                            delete_old_box_id: None,
-                            clear_rejected_rel_path: Some(&rel_path),
-                            pending_namemap_parent: namemap_dirty_parent
-                                .as_ref()
-                                .map(|(pid, prel)| (pid.as_str(), prel.as_str())),
-                            activity: None,
-                        })?;
-                        Ok(TransferOutcomeKind::Uploaded {
-                            namemap_dirty_parent,
-                        })
+                        commit_immediate_upload_outcome(ctx, up, &local, &rel_path, &parent_id)
                     }
                     Err(err) => {
                         handle_upload_retry_error(
@@ -611,107 +556,6 @@ pub(super) async fn execute_upload_new_file(
                 namemap_dirty_parent,
             })
         }
-        Err(TransferError::Api(BoxApiError::Forbidden { code, message, .. })) => {
-            if ctx.root_sync_mode == SyncMode::BackupUploadOnly
-                && ctx.name_policy.is_safe_map()
-                && is_box_waf_forbidden_error(code.as_deref(), &message)
-            {
-                return Box::pin(run_waf_gzip_backup_upload_action(
-                    ctx,
-                    WafUploadParams {
-                        parent_id: &parent_id,
-                        local: &local,
-                        local_path: &local_path,
-                        mtime_rfc: mtime_rfc.as_deref(),
-                        replace_target: WafReplaceTarget::New,
-                    },
-                ))
-                .await;
-            }
-            let snap = snapshot_single_local_with_inodes(&local_path, &rel_path, ctx.trust_inodes)
-                .unwrap_or(local);
-            let detail = format_forbidden_upload_reason(
-                code.as_deref(),
-                &message,
-                "Box folder is read-only",
-            );
-            let warn_msg =
-                format!("Cannot upload '{rel_path}': {detail}. Local file kept untouched.");
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                &rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::Forbidden,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        Err(TransferError::Api(BoxApiError::FileSizeLimitExceeded {
-            status, message, ..
-        })) => {
-            if ctx.root_sync_mode == SyncMode::BackupUploadOnly && ctx.oversized_policy.is_split() {
-                let reactive_cap = ctx
-                    .client
-                    .cached_max_upload_size_bytes()
-                    .unwrap_or(local.size)
-                    .min(local.size.saturating_sub(1).max(1));
-                return Box::pin(run_split_backup_upload_action(
-                    ctx,
-                    SplitUploadParams {
-                        parent_id: &parent_id,
-                        local: &local,
-                        local_path: &local_path,
-                        mtime_rfc: mtime_rfc.as_deref(),
-                        effective_max_upload_size: Some(reactive_cap),
-                        replace_target: SplitReplaceTarget::None,
-                    },
-                ))
-                .await;
-            }
-            let snap = snapshot_single_local_with_inodes(&local_path, &rel_path, ctx.trust_inodes)
-                .unwrap_or(local);
-            let warn_msg = format!(
-                "Cannot upload '{rel_path}' ({} bytes): exceeds Box account file size limit (HTTP {status}: {message}). Local file kept untouched.",
-                snap.size
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                &rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::FileSizeLimitExceeded,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        Err(TransferError::Api(BoxApiError::StorageQuotaExceeded {
-            status, message, ..
-        })) => {
-            let snap = snapshot_single_local_with_inodes(&local_path, &rel_path, ctx.trust_inodes)
-                .unwrap_or(local);
-            let warn_msg = format!(
-                "Cannot upload '{rel_path}': Box account storage quota is full (HTTP {status}: {message}). Local file kept untouched."
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                &rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::StorageQuotaExceeded,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
         Err(TransferError::Api(BoxApiError::Conflict {
             code,
             message,
@@ -734,48 +578,22 @@ pub(super) async fn execute_upload_new_file(
             )
             .await
         }
-        Err(TransferError::Api(BoxApiError::Api {
-            status: 400,
-            code: Some(ref code),
-            ref message,
-            ..
-        })) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
-            if ctx.root_sync_mode == SyncMode::BackupUploadOnly
-                && ctx.name_policy.is_safe_map()
-                && box_name_override.is_none()
-            {
-                return Box::pin(retry_reactive_invalid_name_new_file(
-                    ctx,
-                    &parent_id,
-                    &local,
-                    &local_path,
-                    mtime_rfc.as_deref(),
-                ))
-                .await;
-            }
-            let snap = snapshot_single_local_with_inodes(&local_path, &rel_path, ctx.trust_inodes)
-                .unwrap_or(local);
-            let warn_msg = format!(
-                "Cannot upload '{rel_path}': Box rejected the file name (HTTP 400 {code}: {message}). Rename the local file to sync."
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
+        Err(err) => {
+            let policy = UploadPolicy::new_file();
+            handle_classified_upload_failure(
+                ctx,
+                &policy,
+                &parent_id,
                 &rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::InvalidName,
-                "invalid_name",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
+                &local,
+                &local_path,
+                mtime_rfc.as_deref(),
+                SplitReplaceTarget::None,
+                box_name_override.is_some(),
+                err,
+            )
+            .await
         }
-        Err(ref err) if err.is_skippable_local_source_error() => {
-            log_skipped_transient_upload_error(ctx.store, ctx.root_id, &rel_path, err);
-            Ok(TransferOutcomeKind::SkippedTransientLocal)
-        }
-        Err(err) => Err(ReconcileError::Transfer(err)),
     }
 }
 
@@ -830,34 +648,7 @@ async fn handle_upload_version_not_found_404(
     )
     .await;
     match fresh_res {
-        Ok((up, _)) => {
-            let uploaded_snap = snapshot_from_upload_outcome(&up, &local, ctx.trust_inodes);
-            let tracked = tracked_from_box_entry(
-                ctx.root_id,
-                &up.entry,
-                &rel_path,
-                Some(&uploaded_snap),
-                Some(up.file_sha1_hex),
-                Some(&parent_id),
-            );
-            let namemap_dirty_parent = tracked
-                .remote_name
-                .is_some()
-                .then(|| (parent_id.clone(), parent_rel_of(&rel_path).to_string()));
-            ctx.store.commit_upload_outcome(&UploadOutcomeCommit {
-                tracked: &tracked,
-                wrapped_backup: None,
-                delete_old_box_id: None,
-                clear_rejected_rel_path: Some(&rel_path),
-                pending_namemap_parent: namemap_dirty_parent
-                    .as_ref()
-                    .map(|(pid, prel)| (pid.as_str(), prel.as_str())),
-                activity: None,
-            })?;
-            Ok(TransferOutcomeKind::Uploaded {
-                namemap_dirty_parent,
-            })
-        }
+        Ok((up, _)) => commit_immediate_upload_outcome(ctx, up, &local, &rel_path, &parent_id),
         Err(err) => {
             handle_upload_retry_error(
                 ctx,
@@ -1057,34 +848,7 @@ async fn handle_upload_version_precondition_412(
         )
         .await;
         return match retry_res {
-            Ok((up, _)) => {
-                let uploaded_snap = snapshot_from_upload_outcome(&up, &local, ctx.trust_inodes);
-                let tracked = tracked_from_box_entry(
-                    ctx.root_id,
-                    &up.entry,
-                    &rel_path,
-                    Some(&uploaded_snap),
-                    Some(up.file_sha1_hex),
-                    Some(&parent_id),
-                );
-                let namemap_dirty_parent = tracked
-                    .remote_name
-                    .is_some()
-                    .then(|| (parent_id.clone(), parent_rel_of(&rel_path).to_string()));
-                ctx.store.commit_upload_outcome(&UploadOutcomeCommit {
-                    tracked: &tracked,
-                    wrapped_backup: None,
-                    delete_old_box_id: None,
-                    clear_rejected_rel_path: Some(&rel_path),
-                    pending_namemap_parent: namemap_dirty_parent
-                        .as_ref()
-                        .map(|(pid, prel)| (pid.as_str(), prel.as_str())),
-                    activity: None,
-                })?;
-                Ok(TransferOutcomeKind::Uploaded {
-                    namemap_dirty_parent,
-                })
-            }
+            Ok((up, _)) => commit_immediate_upload_outcome(ctx, up, &local, &rel_path, &parent_id),
             Err(err) => {
                 handle_upload_retry_error(
                     ctx,
@@ -1361,95 +1125,6 @@ pub(super) async fn execute_upload_file_version(
             )
             .await
         }
-        Err(TransferError::Api(BoxApiError::FileSizeLimitExceeded {
-            status, message, ..
-        })) => {
-            if ctx.root_sync_mode == SyncMode::BackupUploadOnly && ctx.oversized_policy.is_split() {
-                let reactive_cap = ctx
-                    .client
-                    .cached_max_upload_size_bytes()
-                    .unwrap_or(local.size)
-                    .min(local.size.saturating_sub(1).max(1));
-                return Box::pin(run_split_backup_upload_action(
-                    ctx,
-                    SplitUploadParams {
-                        parent_id: &parent_id,
-                        local: &local,
-                        local_path: &local_path,
-                        mtime_rfc: mtime_rfc.as_deref(),
-                        effective_max_upload_size: Some(reactive_cap),
-                        replace_target: SplitReplaceTarget::OldNormalFile {
-                            old_box_id: &box_id,
-                            old_etag: etag.as_deref(),
-                        },
-                    },
-                ))
-                .await;
-            }
-            let snap = snapshot_single_local_with_inodes(&local_path, &rel_path, ctx.trust_inodes)
-                .unwrap_or(local);
-            let warn_msg = format!(
-                "Cannot upload new version of '{rel_path}' ({} bytes): exceeds Box account file size limit (HTTP {status}: {message}). Local edits kept untouched.",
-                snap.size
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                &rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::FileSizeLimitExceeded,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        Err(TransferError::Api(BoxApiError::StorageQuotaExceeded {
-            status, message, ..
-        })) => {
-            let snap = snapshot_single_local_with_inodes(&local_path, &rel_path, ctx.trust_inodes)
-                .unwrap_or(local);
-            let warn_msg = format!(
-                "Cannot upload new version of '{rel_path}': Box account storage quota is full (HTTP {status}: {message}). Local edits kept untouched."
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                &rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::StorageQuotaExceeded,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        Err(TransferError::Api(BoxApiError::Api {
-            status: 400,
-            code: Some(ref code),
-            ref message,
-            ..
-        })) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
-            let snap = snapshot_single_local_with_inodes(&local_path, &rel_path, ctx.trust_inodes)
-                .unwrap_or(local);
-            let warn_msg = format!(
-                "Cannot upload new version of '{rel_path}': Box rejected the file name (HTTP 400 {code}: {message}). Local edits kept untouched."
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                &rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::InvalidName,
-                "invalid_name",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
         Err(TransferError::Api(BoxApiError::PreconditionFailed { .. })) => {
             let override_owned = box_name_override.map(str::to_string);
             handle_upload_version_precondition_412(
@@ -1467,10 +1142,24 @@ pub(super) async fn execute_upload_file_version(
             )
             .await
         }
-        Err(ref err) if err.is_skippable_local_source_error() => {
-            log_skipped_transient_upload_error(ctx.store, ctx.root_id, &rel_path, err);
-            Ok(TransferOutcomeKind::SkippedTransientLocal)
+        Err(err) => {
+            let policy = UploadPolicy::file_version();
+            handle_classified_upload_failure(
+                ctx,
+                &policy,
+                &parent_id,
+                &rel_path,
+                &local,
+                &local_path,
+                mtime_rfc.as_deref(),
+                SplitReplaceTarget::OldNormalFile {
+                    old_box_id: &box_id,
+                    old_etag: etag.as_deref(),
+                },
+                box_name_override.is_some(),
+                err,
+            )
+            .await
         }
-        Err(err) => Err(ReconcileError::Transfer(err)),
     }
 }

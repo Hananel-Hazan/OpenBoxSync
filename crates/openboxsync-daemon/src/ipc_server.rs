@@ -155,11 +155,7 @@ where
         let mut last_accept_warn: Option<Instant> = None;
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
+                _ = crate::wait_for_shutdown(&mut shutdown_rx) => break,
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok(stream) => {

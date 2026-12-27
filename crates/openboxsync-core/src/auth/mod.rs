@@ -3,6 +3,7 @@ pub mod oauth2;
 pub mod probe;
 pub mod server_auth;
 pub mod sign_in;
+pub mod token_cache;
 
 use crate::auth::oauth2::{
     sanitize_oauth_input, OAuth2ClientConfig, DEFAULT_AUTHORIZE_URL, DEFAULT_REDIRECT_URI,

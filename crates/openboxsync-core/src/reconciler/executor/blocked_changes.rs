@@ -4,7 +4,7 @@
 
 use super::context::ReconcileExecCtx;
 use crate::box_api::BoxMiniRef;
-use crate::db::blocked_changes::BlockedChange;
+use crate::db::retry_issues::BlockedChange;
 use crate::reconciler::planner::{is_equal_or_under_any_prefix, parent_rel_of};
 use crate::reconciler::*;
 

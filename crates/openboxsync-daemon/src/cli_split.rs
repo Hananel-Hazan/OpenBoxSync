@@ -171,44 +171,78 @@ fn resolve_root_by_id_path_or_name(
     bail!("sync root '{trimmed}' not found");
 }
 
-fn apply_offline_oversized_policy(
-    store: &StateStore,
-    root: &SyncRoot,
-    policy: OversizedFilePolicy,
-) -> Result<usize> {
-    store.set_root_oversized_file_policy(root.id, policy)?;
-    if policy.is_split() {
-        let cleared = store.delete_rejected_uploads_by_reason(
-            root.id,
-            UploadRejectionReason::FileSizeLimitExceeded,
-        )?;
-        if !cleared.is_empty() {
-            invalidate_backup_checkpoint_for_prefixes(store, root.id, &cleared);
-            let _ = openboxsync_daemon::ops::enqueue_local_watch_sync_in_store(
-                store,
-                root.id,
-                cleared.clone(),
-                Vec::new(),
-                Vec::new(),
-                false,
-                false,
-                Some(&root.name),
-            );
-        }
-        return Ok(cleared.len());
+fn enqueue_offline_cleared_rejections(store: &StateStore, root: &SyncRoot, cleared: &[String]) {
+    if cleared.is_empty() {
+        return;
     }
-    Ok(0)
+    invalidate_backup_checkpoint_for_prefixes(store, root.id, cleared);
+    let _ = openboxsync_daemon::ops::enqueue_local_watch_sync_in_store(
+        store,
+        root.id,
+        cleared.to_vec(),
+        Vec::new(),
+        Vec::new(),
+        false,
+        false,
+        Some(&root.name),
+    );
 }
 
-pub async fn run_set_oversized_policy(
+struct BackupPolicySpec<'a, FReq, FOffline> {
+    subcommand_name: &'static str,
+    policy_description: &'static str,
+    meta_json_key: &'static str,
+    cleared_json_key: &'static str,
+    cleared_skip_label: &'static str,
+    meta_value: String,
+    short_label: String,
+    root_arg: &'a str,
+    json: bool,
+    build_ipc_request: FReq,
+    apply_offline: FOffline,
+}
+
+async fn run_set_backup_root_policy<FReq, FOffline>(
     paths: &AppPaths,
     system_mode: bool,
-    args: SetOversizedPolicyArgs,
-) -> Result<()> {
-    let policy = parse_oversized_policy_args(&args.policy, args.part_size.as_deref())?;
+    spec: BackupPolicySpec<'_, FReq, FOffline>,
+) -> Result<()>
+where
+    FReq: Fn(i64) -> IpcRequest,
+    FOffline: Fn(&StateStore, &SyncRoot) -> Result<usize>,
+{
     let sock = paths.socket_path();
+    let format_offline_json = |root: &SyncRoot, cleared: usize| {
+        let mut obj = serde_json::Map::new();
+        obj.insert("root_id".to_string(), serde_json::json!(root.id));
+        obj.insert("name".to_string(), serde_json::json!(root.name));
+        obj.insert(
+            spec.meta_json_key.to_string(),
+            serde_json::json!(spec.meta_value),
+        );
+        obj.insert("label".to_string(), serde_json::json!(spec.short_label));
+        obj.insert(
+            spec.cleared_json_key.to_string(),
+            serde_json::json!(cleared),
+        );
+        serde_json::Value::Object(obj)
+    };
+    let print_offline_text = |root: &SyncRoot, cleared: usize| {
+        let cleared_note = if cleared > 0 {
+            format!(
+                " (cleared {cleared} previous {} skip(s) for re-upload on next scan)",
+                spec.cleared_skip_label
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "Updated backup root #{} '{}' -> {} {}{cleared_note}",
+            root.id, root.name, spec.policy_description, spec.short_label
+        );
+    };
 
-    if args.root.trim().eq_ignore_ascii_case("all") {
+    if spec.root_arg.trim().eq_ignore_ascii_case("all") {
         if is_socket_alive(&sock).await {
             let backup_roots: Vec<RootStatusSummary> =
                 match IpcClient::send(&sock, &IpcRequest::Status).await? {
@@ -227,24 +261,20 @@ pub async fn run_set_oversized_policy(
             }
             let mut json_rows = Vec::with_capacity(backup_roots.len());
             for root in backup_roots {
-                let resp = IpcClient::send(
-                    &sock,
-                    &IpcRequest::SetOversizedFilePolicy {
-                        root_id: root.id,
-                        policy,
-                    },
-                )
-                .await?;
+                let resp = IpcClient::send(&sock, &(spec.build_ipc_request)(root.id)).await?;
                 match resp {
                     IpcResponse::Ok(IpcPayload::Ack { message, .. }) => {
-                        if args.json {
-                            json_rows.push(serde_json::json!({
-                                "root_id": root.id,
-                                "name": root.name,
-                                "oversized_file_policy": policy.as_meta_string(),
-                                "label": policy.short_label(),
-                                "message": message,
-                            }));
+                        if spec.json {
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("root_id".to_string(), serde_json::json!(root.id));
+                            obj.insert("name".to_string(), serde_json::json!(root.name));
+                            obj.insert(
+                                spec.meta_json_key.to_string(),
+                                serde_json::json!(spec.meta_value),
+                            );
+                            obj.insert("label".to_string(), serde_json::json!(spec.short_label));
+                            obj.insert("message".to_string(), serde_json::json!(message));
+                            json_rows.push(serde_json::Value::Object(obj));
                         } else {
                             println!("{message}");
                         }
@@ -259,7 +289,7 @@ pub async fn run_set_oversized_policy(
                     other => bail!("unexpected IPC response: {other:?}"),
                 }
             }
-            if args.json {
+            if spec.json {
                 println!("{}", serde_json::to_string_pretty(&json_rows)?);
             }
             return Ok(());
@@ -276,63 +306,37 @@ pub async fn run_set_oversized_policy(
         }
         let mut results = Vec::with_capacity(backup_roots.len());
         for root in &backup_roots {
-            let cleared = apply_offline_oversized_policy(&store, root, policy)?;
+            let cleared = (spec.apply_offline)(&store, root)?;
             results.push((root, cleared));
         }
-        if args.json {
+        if spec.json {
             let rows: Vec<_> = results
                 .iter()
-                .map(|(root, cleared)| {
-                    serde_json::json!({
-                        "root_id": root.id,
-                        "name": root.name,
-                        "oversized_file_policy": policy.as_meta_string(),
-                        "label": policy.short_label(),
-                        "cleared_file_size_rejections": cleared,
-                    })
-                })
+                .map(|(root, cleared)| format_offline_json(root, *cleared))
                 .collect();
             println!("{}", serde_json::to_string_pretty(&rows)?);
         } else {
             for (root, cleared) in results {
-                let cleared_note = if cleared > 0 {
-                    format!(
-                        " (cleared {cleared} previous file-size-limit skip(s) for re-upload on next scan)"
-                    )
-                } else {
-                    String::new()
-                };
-                println!(
-                    "Updated backup root #{} '{}' -> oversized-file policy {}{cleared_note}",
-                    root.id,
-                    root.name,
-                    policy.short_label()
-                );
+                print_offline_text(root, cleared);
             }
         }
         return Ok(());
     }
 
-    let root = resolve_root_by_id_path_or_name(paths, system_mode, &args.root)?;
+    let root = resolve_root_by_id_path_or_name(paths, system_mode, spec.root_arg)?;
     if root.sync_mode != SyncMode::BackupUploadOnly {
         bail!(
-            "Root #{} '{}' is in {} mode; `roots set-oversized-policy` applies strictly to `backup-upload-only` roots.",
+            "Root #{} '{}' is in {} mode; `{}` applies strictly to `backup-upload-only` roots.",
             root.id,
             root.name,
-            root.sync_mode.as_str()
+            root.sync_mode.as_str(),
+            spec.subcommand_name
         );
     }
 
     if is_socket_alive(&sock).await {
-        let resp = IpcClient::send(
-            &sock,
-            &IpcRequest::SetOversizedFilePolicy {
-                root_id: root.id,
-                policy,
-            },
-        )
-        .await?;
-        if args.json {
+        let resp = IpcClient::send(&sock, &(spec.build_ipc_request)(root.id)).await?;
+        if spec.json {
             println!("{}", serde_json::to_string_pretty(&resp)?);
             if matches!(resp, IpcResponse::Error { .. }) {
                 bail!("daemon returned an error");
@@ -355,34 +359,61 @@ pub async fn run_set_oversized_policy(
     }
 
     let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
-    let cleared = apply_offline_oversized_policy(&store, &root, policy)?;
-    if args.json {
+    let cleared = (spec.apply_offline)(&store, &root)?;
+    if spec.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "root_id": root.id,
-                "name": root.name,
-                "oversized_file_policy": policy.as_meta_string(),
-                "label": policy.short_label(),
-                "cleared_file_size_rejections": cleared,
-            }))?
+            serde_json::to_string_pretty(&format_offline_json(&root, cleared))?
         );
     } else {
-        let cleared_note = if cleared > 0 {
-            format!(
-                " (cleared {cleared} previous file-size-limit skip(s) for re-upload on next scan)"
-            )
-        } else {
-            String::new()
-        };
-        println!(
-            "Updated backup root #{} '{}' -> oversized-file policy {}{cleared_note}",
-            root.id,
-            root.name,
-            policy.short_label()
-        );
+        print_offline_text(&root, cleared);
     }
     Ok(())
+}
+
+fn apply_offline_oversized_policy(
+    store: &StateStore,
+    root: &SyncRoot,
+    policy: OversizedFilePolicy,
+) -> Result<usize> {
+    store.set_root_oversized_file_policy(root.id, policy)?;
+    if policy.is_split() {
+        let cleared = store.delete_rejected_uploads_by_reason(
+            root.id,
+            UploadRejectionReason::FileSizeLimitExceeded,
+        )?;
+        enqueue_offline_cleared_rejections(store, root, &cleared);
+        return Ok(cleared.len());
+    }
+    Ok(0)
+}
+
+pub async fn run_set_oversized_policy(
+    paths: &AppPaths,
+    system_mode: bool,
+    args: SetOversizedPolicyArgs,
+) -> Result<()> {
+    let policy = parse_oversized_policy_args(&args.policy, args.part_size.as_deref())?;
+    run_set_backup_root_policy(
+        paths,
+        system_mode,
+        BackupPolicySpec {
+            subcommand_name: "roots set-oversized-policy",
+            policy_description: "oversized-file policy",
+            meta_json_key: "oversized_file_policy",
+            cleared_json_key: "cleared_file_size_rejections",
+            cleared_skip_label: "file-size-limit",
+            meta_value: policy.as_meta_string(),
+            short_label: policy.short_label(),
+            root_arg: &args.root,
+            json: args.json,
+            build_ipc_request: |root_id| IpcRequest::SetOversizedFilePolicy { root_id, policy },
+            apply_offline: |store: &StateStore, root: &SyncRoot| {
+                apply_offline_oversized_policy(store, root, policy)
+            },
+        },
+    )
+    .await
 }
 
 fn apply_offline_name_policy(
@@ -399,19 +430,7 @@ fn apply_offline_name_policy(
         let cleared_waf = store.delete_retryable_waf_rejected_uploads_for_root(root.id)?;
         cleared.extend(cleared_case);
         cleared.extend(cleared_waf);
-        if !cleared.is_empty() {
-            invalidate_backup_checkpoint_for_prefixes(store, root.id, &cleared);
-            let _ = openboxsync_daemon::ops::enqueue_local_watch_sync_in_store(
-                store,
-                root.id,
-                cleared.clone(),
-                Vec::new(),
-                Vec::new(),
-                false,
-                false,
-                Some(&root.name),
-            );
-        }
+        enqueue_offline_cleared_rejections(store, root, &cleared);
         return Ok(cleared.len());
     }
     Ok(0)
@@ -423,183 +442,26 @@ pub async fn run_set_name_policy(
     args: SetNamePolicyArgs,
 ) -> Result<()> {
     let policy = parse_name_policy_arg(&args.policy)?;
-    let sock = paths.socket_path();
-
-    if args.root.trim().eq_ignore_ascii_case("all") {
-        if is_socket_alive(&sock).await {
-            let backup_roots: Vec<RootStatusSummary> =
-                match IpcClient::send(&sock, &IpcRequest::Status).await? {
-                    IpcResponse::Ok(IpcPayload::Status(st)) => st
-                        .roots
-                        .into_iter()
-                        .filter(|r| r.sync_mode == SyncMode::BackupUploadOnly)
-                        .collect(),
-                    IpcResponse::Error { code, message } => {
-                        bail!("IPC error [{code}]: {message}");
-                    }
-                    other => bail!("unexpected status response: {other:?}"),
-                };
-            if backup_roots.is_empty() {
-                bail!("No `backup-upload-only` roots are configured.");
-            }
-            let mut json_rows = Vec::with_capacity(backup_roots.len());
-            for root in backup_roots {
-                let resp = IpcClient::send(
-                    &sock,
-                    &IpcRequest::SetIncompatibleNamePolicy {
-                        root_id: root.id,
-                        policy,
-                    },
-                )
-                .await?;
-                match resp {
-                    IpcResponse::Ok(IpcPayload::Ack { message, .. }) => {
-                        if args.json {
-                            json_rows.push(serde_json::json!({
-                                "root_id": root.id,
-                                "name": root.name,
-                                "incompatible_name_policy": policy.as_meta_string(),
-                                "label": policy.short_label(),
-                                "message": message,
-                            }));
-                        } else {
-                            println!("{message}");
-                        }
-                    }
-                    IpcResponse::Error { code, message } => {
-                        bail!(
-                            "Failed updating root #{} '{}': [{code}] {message}",
-                            root.id,
-                            root.name
-                        );
-                    }
-                    other => bail!("unexpected IPC response: {other:?}"),
-                }
-            }
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&json_rows)?);
-            }
-            return Ok(());
-        }
-
-        let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
-        let backup_roots: Vec<SyncRoot> = store
-            .list_sync_roots()?
-            .into_iter()
-            .filter(|r| r.sync_mode == SyncMode::BackupUploadOnly)
-            .collect();
-        if backup_roots.is_empty() {
-            bail!("No `backup-upload-only` roots are configured.");
-        }
-        let mut results = Vec::with_capacity(backup_roots.len());
-        for root in &backup_roots {
-            let cleared = apply_offline_name_policy(&store, root, policy)?;
-            results.push((root, cleared));
-        }
-        if args.json {
-            let rows: Vec<_> = results
-                .iter()
-                .map(|(root, cleared)| {
-                    serde_json::json!({
-                        "root_id": root.id,
-                        "name": root.name,
-                        "incompatible_name_policy": policy.as_meta_string(),
-                        "label": policy.short_label(),
-                        "cleared_name_rejections": cleared,
-                    })
-                })
-                .collect();
-            println!("{}", serde_json::to_string_pretty(&rows)?);
-        } else {
-            for (root, cleared) in results {
-                let cleared_note = if cleared > 0 {
-                    format!(
-                        " (cleared {cleared} previous filename/case-collision/security-filter skip(s) for re-upload on next scan)"
-                    )
-                } else {
-                    String::new()
-                };
-                println!(
-                    "Updated backup root #{} '{}' -> Box-incompatible filename policy {}{cleared_note}",
-                    root.id,
-                    root.name,
-                    policy.short_label()
-                );
-            }
-        }
-        return Ok(());
-    }
-
-    let root = resolve_root_by_id_path_or_name(paths, system_mode, &args.root)?;
-    if root.sync_mode != SyncMode::BackupUploadOnly {
-        bail!(
-            "Root #{} '{}' is in {} mode; `roots set-name-policy` applies strictly to `backup-upload-only` roots.",
-            root.id,
-            root.name,
-            root.sync_mode.as_str()
-        );
-    }
-
-    if is_socket_alive(&sock).await {
-        let resp = IpcClient::send(
-            &sock,
-            &IpcRequest::SetIncompatibleNamePolicy {
-                root_id: root.id,
-                policy,
+    run_set_backup_root_policy(
+        paths,
+        system_mode,
+        BackupPolicySpec {
+            subcommand_name: "roots set-name-policy",
+            policy_description: "Box-incompatible filename policy",
+            meta_json_key: "incompatible_name_policy",
+            cleared_json_key: "cleared_name_rejections",
+            cleared_skip_label: "filename/case-collision/security-filter",
+            meta_value: policy.as_meta_string().to_string(),
+            short_label: policy.short_label().to_string(),
+            root_arg: &args.root,
+            json: args.json,
+            build_ipc_request: |root_id| IpcRequest::SetIncompatibleNamePolicy { root_id, policy },
+            apply_offline: |store: &StateStore, root: &SyncRoot| {
+                apply_offline_name_policy(store, root, policy)
             },
-        )
-        .await?;
-        if args.json {
-            println!("{}", serde_json::to_string_pretty(&resp)?);
-            if matches!(resp, IpcResponse::Error { .. }) {
-                bail!("daemon returned an error");
-            }
-            return Ok(());
-        }
-        return match resp {
-            IpcResponse::Ok(IpcPayload::Ack { message, .. }) => {
-                println!("{message}");
-                Ok(())
-            }
-            IpcResponse::Error { code, message } => {
-                bail!("daemon error [{code}]: {message}");
-            }
-            other => {
-                println!("{}", serde_json::to_string_pretty(&other)?);
-                Ok(())
-            }
-        };
-    }
-
-    let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
-    let cleared = apply_offline_name_policy(&store, &root, policy)?;
-    if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "root_id": root.id,
-                "name": root.name,
-                "incompatible_name_policy": policy.as_meta_string(),
-                "label": policy.short_label(),
-                "cleared_name_rejections": cleared,
-            }))?
-        );
-    } else {
-        let cleared_note = if cleared > 0 {
-            format!(
-                " (cleared {cleared} previous filename/case-collision skip(s) for re-upload on next scan)"
-            )
-        } else {
-            String::new()
-        };
-        println!(
-            "Updated backup root #{} '{}' -> Box-incompatible filename policy {}{cleared_note}",
-            root.id,
-            root.name,
-            policy.short_label()
-        );
-    }
-    Ok(())
+        },
+    )
+    .await
 }
 
 fn parse_box_folder_source(raw: &str) -> Option<&str> {

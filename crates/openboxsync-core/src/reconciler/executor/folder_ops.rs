@@ -2,18 +2,20 @@ use super::blocked_changes::problem_of_one_item;
 use super::context::{
     tracked_from_box_entry, tracked_from_remote_and_path, ParentBoxResolution, ReconcileExecCtx,
 };
-use super::error_policy::{is_equal_or_under_any_prefix_ci, record_upload_rejection};
+use super::error_policy::{
+    is_box_invalid_name_error, is_equal_or_under_any_prefix_ci, record_upload_rejection,
+};
 use super::gone_folders::SendingInto;
 use super::namemap_ops::{
-    collect_parent_sibling_box_names_lower, reserved_namemap_conflict_message,
-    resolve_backup_target_remote_name, BackupRemoteNameLookup,
+    encode_reactive_safe_name_cached, reserved_namemap_conflict_message,
+    resolve_backup_target_remote_name_async, BackupRemoteNameLookup,
 };
 use crate::reconciler::planner::{
     is_equal_or_under_any_prefix, is_strict_descendant_of, normalize_local_rel_path, parent_rel_of,
 };
 use crate::reconciler::scanner::check_windows_incompatible_remote_path;
 use crate::reconciler::*;
-use crate::safe_namemap::{encode_safe_box_name, is_reserved_namemap_filename};
+use crate::safe_namemap::is_reserved_namemap_filename;
 
 pub(crate) fn resolve_parent_box_id(
     rel_path: &str,
@@ -328,7 +330,8 @@ impl SyncEngine {
         let mut anc_remote_name = if ctx.root.sync_mode == SyncMode::BackupUploadOnly
             && (ctx.name_policy.is_safe_map() || validate_box_item_name(segment).is_err())
         {
-            match resolve_backup_target_remote_name(
+            match resolve_backup_target_remote_name_async(
+                &mut ctx.sibling_name_cache,
                 &self.store,
                 BackupRemoteNameLookup {
                     root_id,
@@ -343,7 +346,9 @@ impl SyncEngine {
                     existing_remote_encoding: None,
                     name_policy: ctx.name_policy,
                 },
-            ) {
+            )
+            .await
+            {
                 Ok(rn) => rn,
                 Err(invalid_reason) => {
                     let warn_msg = format!(
@@ -461,26 +466,26 @@ impl SyncEngine {
                     reason: UploadRejectionReason::NameConflict,
                 });
             }
-            Err(ReconcileError::Api(BoxApiError::Api {
-                status: 400,
-                code: Some(ref code),
-                ref message,
-                ..
-            })) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
+            Err(ReconcileError::Api(ref api_err))
+                if is_box_invalid_name_error(api_err).is_some() =>
+            {
+                let (code, message) = is_box_invalid_name_error(api_err).expect("checked is_some");
                 if ctx.root.sync_mode == SyncMode::BackupUploadOnly
                     && ctx.name_policy.is_safe_map()
                     && anc_remote_name.is_none()
                 {
-                    let siblings = collect_parent_sibling_box_names_lower(
+                    let safe_seg = encode_reactive_safe_name_cached(
+                        &mut ctx.sibling_name_cache,
                         &self.store,
                         root_id,
                         ctx.root_dir,
                         current_parent,
                         anc_parent_rel,
-                        Some(segment),
+                        segment,
+                        ItemType::Folder,
                         None,
-                    );
-                    let safe_seg = encode_safe_box_name(segment, ItemType::Folder, &siblings);
+                    )
+                    .await;
                     match await_cancellable_api(
                         ctx.cancel,
                         create_or_adopt_remote_folder(&self.client, current_parent, &safe_seg),
@@ -491,16 +496,11 @@ impl SyncEngine {
                             anc_remote_name = Some(safe_seg);
                             entry
                         }
-                        Err(ReconcileError::Api(BoxApiError::Api {
-                            status: 400,
-                            code: Some(ref retry_code),
-                            ref message,
-                            ..
-                        })) if matches!(
-                            retry_code.as_str(),
-                            "item_name_too_long" | "item_name_invalid"
-                        ) =>
+                        Err(ReconcileError::Api(ref retry_api_err))
+                            if is_box_invalid_name_error(retry_api_err).is_some() =>
                         {
+                            let (retry_code, message) =
+                                is_box_invalid_name_error(retry_api_err).expect("checked is_some");
                             let warn_msg = format!(
                                 "Cannot create folder '{accum}': Box rejected even the safe-mapped folder name (HTTP 400 {retry_code}: {message}). Rename the local folder to sync."
                             );
@@ -1093,28 +1093,26 @@ impl SyncEngine {
                         warn_msg,
                     )?;
                 }
-                Err(BoxApiError::Api {
-                    status: 400,
-                    code: Some(ref code),
-                    ref message,
-                    ..
-                }) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
+                Err(ref api_err) if is_box_invalid_name_error(api_err).is_some() => {
+                    let (code, message) =
+                        is_box_invalid_name_error(api_err).expect("checked is_some");
                     if ctx.root.sync_mode == SyncMode::BackupUploadOnly
                         && ctx.name_policy.is_safe_map()
                         && local.remote_name.is_none()
                     {
                         let p_rel = parent_rel_of(&rel_path);
-                        let siblings = collect_parent_sibling_box_names_lower(
+                        let safe_name = encode_reactive_safe_name_cached(
+                            &mut ctx.sibling_name_cache,
                             &self.store,
                             ctx.root.id,
                             ctx.root_dir,
                             &parent_id,
                             p_rel,
-                            Some(&local.name),
+                            &local.name,
+                            ItemType::Folder,
                             None,
-                        );
-                        let safe_name =
-                            encode_safe_box_name(&local.name, ItemType::Folder, &siblings);
+                        )
+                        .await;
                         match await_cancellable_api(
                             ctx.cancel,
                             create_or_adopt_remote_folder(&self.client, &parent_id, &safe_name),
@@ -1157,16 +1155,12 @@ impl SyncEngine {
                                 }
                                 return Err(ReconcileError::Cancelled);
                             }
-                            Err(ReconcileError::Api(BoxApiError::Api {
-                                status: 400,
-                                code: Some(ref retry_code),
-                                ref message,
-                                ..
-                            })) if matches!(
-                                retry_code.as_str(),
-                                "item_name_too_long" | "item_name_invalid"
-                            ) =>
+                            Err(ReconcileError::Api(ref retry_api_err))
+                                if is_box_invalid_name_error(retry_api_err).is_some() =>
                             {
+                                let (retry_code, message) =
+                                    is_box_invalid_name_error(retry_api_err)
+                                        .expect("checked is_some");
                                 let warn_msg = format!(
                                     "Cannot create folder '{rel_path}': Box rejected even the safe-mapped folder name (HTTP 400 {retry_code}: {message}). Rename the local folder to sync."
                                 );

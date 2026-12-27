@@ -1,11 +1,10 @@
 use super::context::{tracked_from_box_entry, TransferActionContext, TransferOutcomeKind};
-use super::error_policy::{log_skipped_transient_upload_error, record_upload_rejection};
-use super::namemap_ops::collect_parent_sibling_box_names_lower;
+use super::error_policy::{log_skipped_transient_upload_error, UploadPolicy};
+use super::namemap_ops::SiblingNameSet;
 use super::transfer_ops::snapshot_from_upload_outcome;
-use crate::box_api::{
-    is_waf_upload_rejection_message, BOX_EDGE_WAF_BLOCKED_AFTER_WRAP_MESSAGE,
-    BOX_EDGE_WAF_BLOCKED_CODE,
-};
+use super::transfer_split::SplitReplaceTarget;
+use super::transfer_upload::handle_classified_upload_failure;
+use crate::box_api::{is_waf_upload_rejection_message, BOX_EDGE_WAF_BLOCKED_CODE};
 use crate::db::{ActivityLevel, NewActivityEntry, UploadOutcomeCommit, UpsertWrappedBackup};
 use crate::reconciler::planner::parent_rel_of;
 use crate::reconciler::*;
@@ -720,29 +719,31 @@ pub(super) async fn run_waf_gzip_backup_upload_action(
                 old_box_id,
                 old_etag,
             } => {
-                let siblings = collect_parent_sibling_box_names_lower(
-                    ctx.store,
+                let siblings = SiblingNameSet::load_async(
+                    Arc::clone(ctx.store),
                     ctx.root_id,
-                    ctx.root_dir,
-                    parent_id,
-                    parent_rel,
-                    Some(&local.name),
-                    Some(old_box_id),
-                );
-                let name = encode_safe_waf_gzip_box_name(&local.name, &siblings);
+                    ctx.root_dir.to_path_buf(),
+                    parent_id.to_string(),
+                    parent_rel.to_string(),
+                    Some(local.name.clone()),
+                    Some(old_box_id.to_string()),
+                )
+                .await;
+                let name = encode_safe_waf_gzip_box_name(&local.name, siblings.as_set());
                 (name, None, None, Some((old_box_id, old_etag)))
             }
             WafReplaceTarget::New => {
-                let siblings = collect_parent_sibling_box_names_lower(
-                    ctx.store,
+                let siblings = SiblingNameSet::load_async(
+                    Arc::clone(ctx.store),
                     ctx.root_id,
-                    ctx.root_dir,
-                    parent_id,
-                    parent_rel,
-                    Some(&local.name),
+                    ctx.root_dir.to_path_buf(),
+                    parent_id.to_string(),
+                    parent_rel.to_string(),
+                    Some(local.name.clone()),
                     None,
-                );
-                let name = encode_safe_waf_gzip_box_name(&local.name, &siblings);
+                )
+                .await;
+                let name = encode_safe_waf_gzip_box_name(&local.name, siblings.as_set());
                 (name, None, None, None)
             }
         };
@@ -938,99 +939,22 @@ pub(super) async fn run_waf_gzip_backup_upload_action(
                 namemap_dirty_parent: Some((parent_id.to_string(), parent_rel.to_string())),
             })
         }
-        Err(TransferError::Api(BoxApiError::Forbidden { code, message, .. })) => {
-            let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
-                .unwrap_or_else(|_| local.clone());
-            let detail = if is_box_waf_forbidden_error(code.as_deref(), &message) {
-                BOX_EDGE_WAF_BLOCKED_AFTER_WRAP_MESSAGE.to_string()
-            } else {
-                format!("Box folder is read-only ({message})")
-            };
-            let warn_msg =
-                format!("Cannot upload '{rel_path}': {detail}. Local file kept untouched.");
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
+        Err(err) => {
+            let policy = UploadPolicy::waf_wrapped(prepared.compressed_size);
+            handle_classified_upload_failure(
+                ctx,
+                &policy,
+                parent_id,
                 rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::Forbidden,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
+                local,
+                local_path,
+                mtime_rfc,
+                SplitReplaceTarget::None,
+                true,
+                err,
+            )
+            .await
         }
-        Err(TransferError::Api(BoxApiError::FileSizeLimitExceeded {
-            status, message, ..
-        })) => {
-            let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
-                .unwrap_or_else(|_| local.clone());
-            let warn_msg = format!(
-                "Cannot upload gzip-wrapped '{rel_path}' ({} bytes compressed): exceeds Box file size limit (HTTP {status}: {message}). Local file kept untouched.",
-                prepared.compressed_size
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::FileSizeLimitExceeded,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        Err(TransferError::Api(BoxApiError::StorageQuotaExceeded {
-            status, message, ..
-        })) => {
-            let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
-                .unwrap_or_else(|_| local.clone());
-            let warn_msg = format!(
-                "Cannot upload '{rel_path}': Box account storage quota is full (HTTP {status}: {message}). Local file kept untouched."
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::StorageQuotaExceeded,
-                "upload_rejected",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        Err(TransferError::Api(ref api_err @ BoxApiError::Conflict { ref message, .. }))
-            if api_err.is_item_name_in_use() =>
-        {
-            let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
-                .unwrap_or_else(|_| local.clone());
-            let warn_msg = format!(
-                "Cannot upload gzip-wrapped '{rel_path}' as '{wrapped_box_name}': name conflicts with an existing Box item (HTTP 409: {message}). Local file kept untouched."
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::NameConflict,
-                "name_conflict",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        Err(TransferError::Api(BoxApiError::Cancelled)) => Err(ReconcileError::Cancelled),
-        Err(ref err) if err.is_skippable_local_source_error() => {
-            log_skipped_transient_upload_error(ctx.store, ctx.root_id, rel_path, err);
-            Ok(TransferOutcomeKind::SkippedTransientLocal)
-        }
-        Err(err) => Err(ReconcileError::Transfer(err)),
     }
 }
 
@@ -1048,16 +972,17 @@ pub(super) async fn retry_reactive_invalid_name_new_file(
 ) -> Result<TransferOutcomeKind, ReconcileError> {
     let rel_path = &local.rel_path;
     let parent_rel = parent_rel_of(rel_path);
-    let siblings = collect_parent_sibling_box_names_lower(
-        ctx.store,
+    let siblings = SiblingNameSet::load_async(
+        Arc::clone(ctx.store),
         ctx.root_id,
-        ctx.root_dir,
-        parent_id,
-        parent_rel,
-        Some(&local.name),
+        ctx.root_dir.to_path_buf(),
+        parent_id.to_string(),
+        parent_rel.to_string(),
+        Some(local.name.clone()),
         None,
-    );
-    let safe_box_name = encode_safe_box_name(&local.name, ItemType::File, &siblings);
+    )
+    .await;
+    let safe_box_name = encode_safe_box_name(&local.name, ItemType::File, siblings.as_set());
     let req = UploadRequest {
         sync_root_id: ctx.root_id,
         parent_folder_id: parent_id,
@@ -1101,51 +1026,22 @@ pub(super) async fn retry_reactive_invalid_name_new_file(
                 namemap_dirty_parent: Some((parent_id.to_string(), parent_rel.to_string())),
             })
         }
-        Err(TransferError::Api(BoxApiError::Forbidden { code, message, .. }))
-            if is_box_waf_forbidden_error(code.as_deref(), &message) =>
-        {
-            Box::pin(run_waf_gzip_backup_upload_action(
+        Err(err) => {
+            let policy = UploadPolicy::reactive_safe_map();
+            handle_classified_upload_failure(
                 ctx,
-                WafUploadParams {
-                    parent_id,
-                    local,
-                    local_path,
-                    mtime_rfc,
-                    replace_target: WafReplaceTarget::New,
-                },
-            ))
+                &policy,
+                parent_id,
+                rel_path,
+                local,
+                local_path,
+                mtime_rfc,
+                SplitReplaceTarget::None,
+                true,
+                err,
+            )
             .await
         }
-        Err(TransferError::Api(BoxApiError::Api {
-            status: 400,
-            code: Some(ref code),
-            ref message,
-            ..
-        })) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
-            let snap = snapshot_single_local_with_inodes(local_path, rel_path, ctx.trust_inodes)
-                .unwrap_or_else(|_| local.clone());
-            let warn_msg = format!(
-                "Cannot upload '{rel_path}': Box rejected even the safe-mapped file name (HTTP 400 {code}: {message}). Local file kept untouched."
-            );
-            record_upload_rejection(
-                ctx.store,
-                ctx.root_id,
-                rel_path,
-                ItemType::File,
-                snap.size,
-                snap.mtime_ns,
-                UploadRejectionReason::InvalidName,
-                "invalid_name",
-                &warn_msg,
-            )?;
-            Ok(TransferOutcomeKind::UploadRejected)
-        }
-        Err(TransferError::Api(BoxApiError::Cancelled)) => Err(ReconcileError::Cancelled),
-        Err(ref err) if err.is_skippable_local_source_error() => {
-            log_skipped_transient_upload_error(ctx.store, ctx.root_id, rel_path, err);
-            Ok(TransferOutcomeKind::SkippedTransientLocal)
-        }
-        Err(err) => Err(ReconcileError::Transfer(err)),
     }
 }
 

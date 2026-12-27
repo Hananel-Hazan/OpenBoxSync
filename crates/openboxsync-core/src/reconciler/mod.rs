@@ -39,7 +39,7 @@ pub(crate) use self::unfinished_transfers::MAY_STILL_ARRIVE;
 
 use crate::box_api::{BoxApiClient, BoxApiError, BoxEntry, BoxEvent};
 use crate::db::disks_below::{is_same_or_below, missing_disks_at};
-use crate::db::skipped_paths::SkipProblem;
+use crate::db::retry_issues::SkipProblem;
 use crate::db::{
     format_utc, ActivityLevel, BackupDeletePolicy, DbError, DeselectReport, ExclusionRuleType,
     FolderSubtreeRelocation, ItemType, NewActivityEntry, NewRejectedUpload, RejectedUpload,
@@ -159,6 +159,22 @@ pub(super) struct SyncRunTotals {
 }
 
 impl SyncRunTotals {
+    pub(super) fn merge_from(&mut self, other: SyncRunTotals) {
+        self.actions_executed += other.actions_executed;
+        self.uploads += other.uploads;
+        self.downloads += other.downloads;
+        self.remote_moves += other.remote_moves;
+        self.local_moves += other.local_moves;
+        self.remote_deletes += other.remote_deletes;
+        self.local_deletes += other.local_deletes;
+        self.small_conflicts_resolved += other.small_conflicts_resolved;
+        self.large_conflicts_flagged += other.large_conflicts_flagged;
+        self.read_only_preserved += other.read_only_preserved;
+        self.read_only_restored += other.read_only_restored;
+        self.uploads_rejected += other.uploads_rejected;
+        self.case_collisions_skipped += other.case_collisions_skipped;
+    }
+
     pub(super) fn add_completed(&mut self, report: SyncRunReport) -> Option<SyncRunReport> {
         match report {
             SyncRunReport::CircuitBreakerTripped { .. } => Some(report),

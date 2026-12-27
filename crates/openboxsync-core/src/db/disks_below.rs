@@ -5,7 +5,6 @@
 use super::tracked::rel_path_prefix_bounds;
 use super::{format_utc, DbError, StateStore, SyncMode, TableHint};
 use crate::platform::{rel_path_to_local_path, to_os_fs_path};
-use crate::startup::{effective_sync_root_path, MountTable};
 use chrono::Utc;
 use rusqlite::params;
 use std::collections::BTreeSet;
@@ -28,15 +27,58 @@ pub fn missing_disks_at<'a>(
 }
 
 /// Returns `true` when `path` is backed by a Linux `autofs` mount according to `/proc/self/mountinfo`
-/// (checked purely via mountinfo without issuing any `stat` that would trigger an automount).
+/// (checked purely via mountinfo without issuing any `stat` that would trigger an automount, and
+/// without coupling `db` to `startup`).
 #[cfg(target_os = "linux")]
 fn is_autofs_mount(path: &Path) -> bool {
-    let Ok(table) = MountTable::from_proc_mountinfo() else {
+    let Ok(raw) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return false;
     };
-    table
-        .fstype_for(path)
-        .is_some_and(|fs| fs.eq_ignore_ascii_case("autofs"))
+    let mut best_len = 0usize;
+    let mut best_is_autofs = false;
+    for line in raw.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut left_parts = left.split(' ');
+        let Some(mp_raw) = left_parts.nth(4) else {
+            continue;
+        };
+        let Some(fstype) = right.split(' ').next() else {
+            continue;
+        };
+        let mp = unescape_mount_path(mp_raw);
+        let mp_path = Path::new(&mp);
+        if path == mp_path || path.starts_with(mp_path) {
+            let len = mp.len();
+            if len >= best_len {
+                best_len = len;
+                best_is_autofs = fstype.eq_ignore_ascii_case("autofs");
+            }
+        }
+    }
+    best_is_autofs
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_mount_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let oct = &bytes[i + 1..i + 4];
+            if oct.iter().all(|b| (b'0'..=b'7').contains(b)) {
+                let val = ((oct[0] - b'0') << 6) | ((oct[1] - b'0') << 3) | (oct[2] - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -45,13 +87,17 @@ fn is_autofs_mount(_path: &Path) -> bool {
 }
 
 impl StateStore {
-    /// Call this at the start and after every change of the mounts.
-    pub fn note_mounted_disks(&self, mounts: &MountTable) -> Result<(), DbError> {
+    /// Updates `disks_below_roots` for every non-`OnlineOnly` sync root using the supplied mount
+    /// resolver (`root_dir -> relative paths of mounted child filesystems`).
+    pub(crate) fn sync_mounted_disks_with(
+        &self,
+        mut disks_below_for_root: impl FnMut(&Path) -> BTreeSet<String>,
+    ) -> Result<(), DbError> {
         for root in self.list_sync_roots()? {
             if root.sync_mode == SyncMode::OnlineOnly {
                 continue;
             }
-            let mounted = mounts.disks_below(effective_sync_root_path(&root));
+            let mounted = disks_below_for_root(root.effective_local_path());
             let known = self.disks_below(root.id)?;
             let newly_mounted: Vec<&String> = mounted
                 .iter()
@@ -179,7 +225,7 @@ impl StateStore {
         let Some((_, lower, upper)) = rel_path_prefix_bounds(folder) else {
             return Ok(false);
         };
-        let root_dir = effective_sync_root_path(&root).to_path_buf();
+        let root_dir = root.effective_local_path().to_path_buf();
         let folder_disk_path = rel_path_to_local_path(&root_dir, folder);
         if is_autofs_mount(&folder_disk_path) {
             return Ok(false);
@@ -248,8 +294,9 @@ impl StateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::skipped_paths::SkipProblem;
+    use crate::db::retry_issues::SkipProblem;
     use crate::db::{ItemType, NewSyncRoot, SyncMode, SyncState, TrackedItem};
+    use crate::startup::MountTable;
     use tempfile::TempDir;
 
     #[test]

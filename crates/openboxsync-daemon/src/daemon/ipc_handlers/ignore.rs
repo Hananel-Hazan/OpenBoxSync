@@ -426,6 +426,22 @@ fn apply_ignore_mutation_effects_to_roots(
     })
 }
 
+/// Evidence of whether `DaemonController::sync_lock` is held during [`DaemonController::update_ignore_rules`].
+/// When `NotHeld` (e.g. a long sync prevented acquiring `sync_lock` within `RUNNING_SYNC_WAIT`),
+/// all `tracked_items` untracking and relaxing rescans are forced into the deferred
+/// `ApplyIgnoreRuleEffects` op so they execute strictly under `sync_lock`.
+pub(in crate::daemon) enum IgnoreSyncLock<'a> {
+    Held(#[allow(dead_code)] tokio::sync::MutexGuard<'a, ()>),
+    AlreadyHeldByCaller,
+    NotHeld,
+}
+
+impl IgnoreSyncLock<'_> {
+    fn is_held(&self) -> bool {
+        !matches!(self, Self::NotHeld)
+    }
+}
+
 impl DaemonController {
     pub(super) async fn ipc_get_ignore_rules(&self) -> IpcResponse {
         match self.get_ignore_rules().await {
@@ -444,8 +460,17 @@ impl DaemonController {
             OP_PRIORITY_INTERACTIVE,
             PreemptReason::HigherPriority,
         );
-        let sync_guard = tokio::time::timeout(RUNNING_SYNC_WAIT, self.sync_lock.lock()).await;
-        match self.update_ignore_rules(mutation, sync_guard.ok()).await {
+        let sync_lock = match tokio::time::timeout(RUNNING_SYNC_WAIT, self.sync_lock.lock()).await {
+            Ok(guard) => IgnoreSyncLock::Held(guard),
+            Err(_) => {
+                tracing::info!(
+                    "active sync did not yield within {:?}; deferring ignore-rule tracked cleanup under sync_lock",
+                    RUNNING_SYNC_WAIT
+                );
+                IgnoreSyncLock::NotHeld
+            }
+        };
+        match self.update_ignore_rules(mutation, sync_lock).await {
             Ok(dto) => IpcResponse::Ok(IpcPayload::IgnoreRulesUpdated(Box::new(dto))),
             Err(err) => ipc_err(err),
         }
@@ -546,13 +571,14 @@ impl DaemonController {
         })
     }
 
-    /// `sync_guard` keeps other syncs away while the rules and the database change.
+    /// `sync_lock` guarantees whether other syncs are excluded while tracked items change.
     pub(in crate::daemon) async fn update_ignore_rules(
         &self,
         mutation: IgnoreRuleMutation,
-        sync_guard: Option<tokio::sync::MutexGuard<'_, ()>>,
+        sync_lock: IgnoreSyncLock<'_>,
     ) -> Result<IgnoreRulesUpdateResultDto, (&'static str, String)> {
         let _ignore_guard = self.ignore_mutation_lock.lock().await;
+        let sync_lock_held = sync_lock.is_held();
         let store = Arc::clone(&self.store);
         let watcher = Arc::clone(&self.watcher);
 
@@ -582,7 +608,8 @@ impl DaemonController {
                     })
                     .map(|r| store.count_tracked_items_for_root(r.id).unwrap_or(0).max(0) as usize)
                     .sum();
-                let defer_heavy_untrack = total_affected_tracked > INLINE_IGNORE_UNTRACK_ITEM_LIMIT;
+                let defer_heavy_untrack =
+                    !sync_lock_held || total_affected_tracked > INLINE_IGNORE_UNTRACK_ITEM_LIMIT;
 
                 // Snapshot pre-mutation filters for affected mounted disk roots so relaxing rules can
                 // pinpoint newly un-ignored local paths without crawling unrelated subtrees.
@@ -647,7 +674,7 @@ impl DaemonController {
         .map_err(|e| ("internal_error", e.to_string()))??;
 
         // The syncs queued below need it.
-        drop(sync_guard);
+        drop(sync_lock);
 
         self.mount_manager
             .invalidate_for_ignore_change(work.target_root_id)

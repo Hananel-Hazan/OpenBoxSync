@@ -11,6 +11,7 @@
 //! - [`progress`]: Quiet, trailer-seek-safe hydration progress & per-file cancellation tracker.
 
 pub mod cfapi_protocol;
+pub mod deferred_delete;
 pub mod meta_cache;
 pub mod node_pins;
 pub mod overlay_index;
@@ -26,6 +27,9 @@ pub use self::cfapi_protocol::{
     DEFAULT_ATOMIC_SAVE_TTL,
 };
 
+pub use self::deferred_delete::{
+    DeferredDeleteQueue, DisplacedCloudFile, DisplacedRemoteState, DEFAULT_FUSE_REPLACE_TTL,
+};
 pub use self::meta_cache::{
     current_unix_ns, eval_dir_rollup_in_meta, is_rel_at_or_under, is_rel_strictly_under, join_rel,
     normalize_rel, split_ns, split_parent_and_name, CachedDirListing, InodeRecord, MetadataTable,

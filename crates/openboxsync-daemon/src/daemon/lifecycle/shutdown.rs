@@ -258,11 +258,7 @@ impl DaemonHandle {
 
     pub async fn wait(mut self) {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
-        while !*shutdown_rx.borrow() {
-            if shutdown_rx.changed().await.is_err() {
-                break;
-            }
-        }
+        let _ = shutdown_rx.wait_for(|v| *v).await;
         self.controller.shutdown_cancel.cancel();
         self.controller.ops.cancel_active_for_shutdown();
         self.controller.executor.resume();

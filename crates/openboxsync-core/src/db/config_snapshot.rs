@@ -1,5 +1,4 @@
 use super::schema::normalize_db_path;
-use super::tracked::rel_path_prefix_bounds;
 use super::TableHint;
 use super::{
     format_utc, ActivityLevel, BackupDeletePolicy, DbError, ExclusionRuleType, NewActivityEntry,
@@ -887,110 +886,16 @@ impl StateStore {
                                 if existing_mode == SyncMode::BackupUploadOnly
                                     && root.sync_mode != SyncMode::BackupUploadOnly
                                 {
-                                    let _ = tx.execute(
-                                        "DELETE FROM meta WHERE key IN (?1, ?2, ?3);",
-                                        params![
-                                            format!("oversized_file_policy:{existing_id}"),
-                                            format!("incompatible_name_policy:{existing_id}"),
-                                            format!("pending_namemap_parents:{existing_id}"),
-                                        ],
+                                    let cleanup = self.cleanup_backup_mode_exit_tx(
+                                        &tx,
+                                        existing_id,
+                                        &now,
+                                        Some(&mut preserved_safety_box_item_ids),
                                     )?;
-                                    if self.may_have(TableHint::SplitBackups) {
-                                        let split_folder_ids: Vec<String> = {
-                                            let mut stmt = tx.prepare_cached(
-                                                "SELECT split_folder_box_id FROM split_backups WHERE sync_root_id = ?1;",
-                                            )?;
-                                            let rows = stmt.query_map([existing_id], |r| {
-                                                r.get::<_, String>(0)
-                                            })?;
-                                            rows.collect::<Result<Vec<_>, _>>()?
-                                        };
-                                        if !split_folder_ids.is_empty() {
-                                            let mut del_tracked = tx.prepare_cached(
-                                                "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
-                                            )?;
-                                            let mut ins_excl = tx.prepare_cached(
-                                                "INSERT OR IGNORE INTO exclusion_rules (sync_root_id, rule_type, pattern, created_at)
-                                                 VALUES (?1, 'box_item_id', ?2, ?3);",
-                                            )?;
-                                            for folder_id in &split_folder_ids {
-                                                let _ = del_tracked
-                                                    .execute(params![folder_id, existing_id])?;
-                                                let _ = ins_excl.execute(params![
-                                                    existing_id,
-                                                    folder_id,
-                                                    now
-                                                ])?;
-                                                preserved_safety_box_item_ids
-                                                    .push(folder_id.clone());
-                                            }
-                                            let removed = tx.execute(
-                                                "DELETE FROM split_backups WHERE sync_root_id = ?1;",
-                                                [existing_id],
-                                            )?;
-                                            let _ = tx.execute(
-                                                "DELETE FROM transfer_sessions
-                                                 WHERE sync_root_id = ?1 AND instr(rel_path, '#split:') > 0;",
-                                                [existing_id],
-                                            )?;
-                                            if removed > 0 {
-                                                refresh_split_hint = true;
-                                            }
-                                        }
+                                    if cleanup.removed_splits > 0 {
+                                        refresh_split_hint = true;
                                     }
-                                    if self.may_have(TableHint::MappedNames) {
-                                        let mapped_items: Vec<(String, String, String)> = {
-                                            let mut stmt = tx.prepare_cached(
-                                                "SELECT box_id, item_type, rel_path
-                                                 FROM tracked_items
-                                                 WHERE sync_root_id = ?1 AND remote_name IS NOT NULL;",
-                                            )?;
-                                            let rows = stmt.query_map([existing_id], |r| {
-                                                Ok((
-                                                    r.get::<_, String>(0)?,
-                                                    r.get::<_, String>(1)?,
-                                                    r.get::<_, String>(2)?,
-                                                ))
-                                            })?;
-                                            rows.collect::<Result<Vec<_>, _>>()?
-                                        };
-                                        if !mapped_items.is_empty() {
-                                            let mut del_exact = tx.prepare_cached(
-                                                "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
-                                            )?;
-                                            let mut del_desc = tx.prepare_cached(
-                                                "DELETE FROM tracked_items
-                                                 WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                                            )?;
-                                            let mut ins_excl = tx.prepare_cached(
-                                                "INSERT OR IGNORE INTO exclusion_rules (sync_root_id, rule_type, pattern, created_at)
-                                                 VALUES (?1, 'box_item_id', ?2, ?3);",
-                                            )?;
-                                            for (item_box_id, item_type_s, rel_path) in
-                                                &mapped_items
-                                            {
-                                                let _ = ins_excl.execute(params![
-                                                    existing_id,
-                                                    item_box_id,
-                                                    now
-                                                ])?;
-                                                preserved_safety_box_item_ids
-                                                    .push(item_box_id.clone());
-                                                let _ = del_exact
-                                                    .execute(params![item_box_id, existing_id])?;
-                                                if item_type_s == "folder" {
-                                                    if let Some((_, lower, upper)) =
-                                                        rel_path_prefix_bounds(rel_path)
-                                                    {
-                                                        let _ = del_desc.execute(params![
-                                                            existing_id,
-                                                            lower,
-                                                            upper
-                                                        ])?;
-                                                    }
-                                                }
-                                            }
-                                        }
+                                    if cleanup.checked_mapped {
                                         refresh_mapped_hint = true;
                                     }
                                 }

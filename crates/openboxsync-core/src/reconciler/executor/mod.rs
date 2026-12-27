@@ -28,9 +28,9 @@ pub(crate) use self::context::{
 };
 pub(in crate::reconciler) use self::context::{
     DeferredHeavySliceSink, DeferredHeavyUploadTask, ExecutePlanRequest, FolderMapScope,
-    ProtectedDeleteRules, RejectedScope, TransferActionContext, TransferOutcomeKind,
-    UPLOAD_DB_BATCH_FLUSH_INTERVAL, UPLOAD_DB_BATCH_MAX_ITEMS, UPLOAD_HEARTBEAT_LOG_INTERVAL,
-    UPLOAD_HEARTBEAT_LOG_ITEMS,
+    ProtectedDeleteRules, RejectedScope, TransferActionContext, TransferOutcomeAggregator,
+    TransferOutcomeKind, UPLOAD_DB_BATCH_FLUSH_INTERVAL, UPLOAD_DB_BATCH_MAX_ITEMS,
+    UPLOAD_HEARTBEAT_LOG_INTERVAL, UPLOAD_HEARTBEAT_LOG_ITEMS,
 };
 pub use self::delete_ops::unlink_local_path;
 pub(crate) use self::deselect_ops::verify_root_marker;
@@ -42,7 +42,7 @@ pub(in crate::reconciler) use self::error_policy::{
 };
 pub(crate) use self::folder_ops::{ensure_remote_parents_exist, path_depth, resolve_parent_box_id};
 pub(in crate::reconciler) use self::namemap_ops::{
-    flush_dirty_namemap_parents_with_handles, DirtyNameMapTracker,
+    flush_dirty_namemap_parents_with_handles, DirtyNameMapTracker, SiblingNameCache,
 };
 pub(in crate::reconciler) use self::transfer_ops::execute_single_transfer_action;
 
@@ -358,6 +358,7 @@ impl SyncEngine {
             reverted_403_folder_prefixes: Vec::new(),
             recovered_403_box_ids: HashSet::new(),
             dirty_namemap_parents: DirtyNameMapTracker::new(root.id),
+            sibling_name_cache: SiblingNameCache::default(),
             deleted_folder_box_ids: HashSet::new(),
             protected_delete_rules,
             downloads_after_moves: Vec::new(),

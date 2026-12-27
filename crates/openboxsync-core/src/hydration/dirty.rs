@@ -758,6 +758,137 @@ impl HydrationCacheManager {
         let _ = tokio::fs::remove_file(scratch_path).await;
     }
 
+    /// Materializes a clean remote file directly into `<cache_dir>/scratch/` in a single copy
+    /// (reusing pinned files or cached blocks before falling back to a verified Box download),
+    /// with zero `.stg` temp files and zero SQLite `dirty_staging_files` writes.
+    pub async fn copy_remote_to_scratch(
+        &self,
+        spec: &RemoteFileSpec,
+    ) -> Result<(PathBuf, u64), HydrationError> {
+        let norm_rel = normalize_rel(&spec.rel_path);
+        let _mig_guard = self.migration_lock.read().await;
+        let settings = self.settings.read().await.clone();
+        let strict_perms = is_path_inside(&settings.cache_dir, self.app_paths.root());
+        let cache_dir_io = settings.cache_dir.clone();
+        tokio::task::spawn_blocking(move || ensure_cache_subdirs(&cache_dir_io, strict_perms))
+            .await
+            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+
+        let scr_dir = scratch_subdir(&settings.cache_dir);
+        let scr_path = scr_dir.join(format!("{}_{}.scr", spec.sync_root_id, Uuid::new_v4()));
+        let mut scr_guard = TempFileCleanupGuard::new(scr_path.clone());
+        let mut materialized = false;
+
+        if spec.size == 0 {
+            let scr_dir_io = scr_dir.clone();
+            let scr_path_io = scr_path.clone();
+            tokio::task::spawn_blocking(move || {
+                write_cache_file_atomic_with_sync(&scr_dir_io, &scr_path_io, &[], strict_perms, false)
+            })
+            .await
+            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+            materialized = true;
+        } else {
+            let root_id = spec.sync_root_id;
+            let box_id = spec.box_file_id.clone();
+            let pinned_candidate = self
+                .run_store(move |s| s.get_pinned_item_by_box_id(root_id, &box_id))
+                .await?;
+            if let Some(pin) = pinned_candidate {
+                if pin.hydrated && pin.expected_etag == spec.etag {
+                    if let Some(ref p_str) = pin.pinned_path {
+                        let p_path = PathBuf::from(p_str);
+                        let scr_dir_io = scr_dir.clone();
+                        let scr_path_io = scr_path.clone();
+                        materialized = tokio::task::spawn_blocking(move || -> io::Result<bool> {
+                            if p_path.is_file() {
+                                copy_file_atomic(&scr_dir_io, &p_path, &scr_path_io, strict_perms)?;
+                                Ok(true)
+                            } else {
+                                Ok(false)
+                            }
+                        })
+                        .await
+                        .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+                    }
+                }
+            }
+            if !materialized
+                && self
+                    .try_materialize_from_cached_blocks(spec, &scr_dir, &scr_path, strict_perms)
+                    .await?
+            {
+                materialized = true;
+            }
+        }
+
+        if !materialized {
+            download_remote_to_local_verified(
+                &self.client,
+                &VerifiedRemoteDownloadRequest {
+                    box_file_id: &spec.box_file_id,
+                    rel_path: &norm_rel,
+                    expected_size: spec.size,
+                    expected_sha1: spec.sha1.as_deref(),
+                    expected_etag: spec.etag.as_deref(),
+                    content_modified_at: spec.content_modified_at.as_deref(),
+                    dir: &scr_dir,
+                    target_path: &scr_path,
+                    strict_perms,
+                },
+            )
+            .await?;
+        }
+
+        let scr_meta_path = scr_path.clone();
+        let len = tokio::task::spawn_blocking(move || fs::metadata(&scr_meta_path).map(|m| m.len()))
+            .await
+            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+        let _ = scr_guard.take();
+        Ok((scr_path, len))
+    }
+
+    /// Streams an already-opened local disk file directly into `<cache_dir>/scratch/` in one
+    /// off-Tokio pass (preserving `mtime` and `sync_all`), ready for direct adoption via
+    /// [`Self::adopt_scratch_into_dirty_staging`].
+    pub async fn copy_open_file_to_scratch(
+        &self,
+        sync_root_id: i64,
+        source: Arc<fs::File>,
+        mtime: std::time::SystemTime,
+    ) -> Result<(PathBuf, u64), HydrationError> {
+        let _mig_guard = self.migration_lock.read().await;
+        let settings = self.settings.read().await.clone();
+        let strict_perms = is_path_inside(&settings.cache_dir, self.app_paths.root());
+        let cache_dir = settings.cache_dir;
+        tokio::task::spawn_blocking(move || -> io::Result<(PathBuf, u64)> {
+            ensure_cache_subdirs(&cache_dir, strict_perms)?;
+            let scr_dir = scratch_subdir(&cache_dir);
+            let scr_path = scr_dir.join(format!("{sync_root_id}_{}.scr", Uuid::new_v4()));
+            let mut scr_guard = TempFileCleanupGuard::new(scr_path.clone());
+            let mut dst = {
+                let mut opts = OpenOptions::new();
+                opts.create_new(true).write(true);
+                #[cfg(unix)]
+                if strict_perms {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                opts.open(&scr_path)?
+            };
+            let mut src_reader = source.as_ref();
+            src_reader.seek(SeekFrom::Start(0))?;
+            let copied = io::copy(&mut src_reader, &mut dst)?;
+            let _ = dst.set_modified(mtime);
+            dst.sync_all()?;
+            let _ = scr_guard.take();
+            Ok((scr_path, copied))
+        })
+        .await
+        .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))?
+        .map_err(HydrationError::Io)
+    }
+
     /// Promotes a local-only editor scratch file (`scratch_path`) into `<cache_dir>/staging/` and
     /// locks it in SQLite (`PendingUpload`) at `dst_rel_path`. When `target_spec` is `Some`, binds
     /// the staged file to the existing `target_spec.box_file_id` (and `etag`/`sha1`) so editor

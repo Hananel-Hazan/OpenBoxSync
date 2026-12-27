@@ -13,3 +13,10 @@ pub mod notifications;
 pub mod ops;
 pub mod tray;
 pub mod watcher;
+
+/// Waits until the daemon shutdown watch channel turns `true` (or its sender drops), dropping the
+/// non-`Send` `watch::Ref` immediately so this future is safe to poll inside `tokio::select!`
+/// arms of `tokio::spawn` tasks.
+pub(crate) async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|v| *v).await;
+}

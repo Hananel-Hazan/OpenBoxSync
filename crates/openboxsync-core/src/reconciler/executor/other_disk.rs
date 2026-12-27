@@ -3,7 +3,7 @@
 //! once the copy is safely on the disk.
 
 use crate::platform::to_os_fs_path;
-use crate::startup::{copy_tree, sync_tree};
+use crate::platform::{copy_tree, sync_tree};
 use crate::transfers::boxpart_path_for;
 use std::fs;
 use std::io;

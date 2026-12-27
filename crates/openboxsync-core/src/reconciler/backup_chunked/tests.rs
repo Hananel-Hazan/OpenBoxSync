@@ -295,7 +295,7 @@ async fn test_backup_heavy_pipeline_db_flush_failure_never_advances_or_saves_che
         .expect_err("DB flush failure must return Err from drain_all");
     assert!(matches!(drain_err, ReconcileError::Db(_)));
     assert!(
-        !pipeline.inline_state_mut().pending_upload_items.is_empty(),
+        !pipeline.inline_state_mut().agg.pending_items.is_empty(),
         "pending_upload_items must NOT be cleared after a failed SQLite flush"
     );
     assert_eq!(

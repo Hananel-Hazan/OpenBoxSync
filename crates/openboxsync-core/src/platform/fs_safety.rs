@@ -785,6 +785,132 @@ pub fn detect_portable_exe_home_dir(exe_path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Copies a file, symlink, or directory tree recursively to `dst`, preserving file modification
+/// times. Call [`sync_tree`] on `dst` before removing the source originals.
+pub fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    let os_src = to_os_fs_path(src);
+    let os_dst = to_os_fs_path(dst);
+    let meta = fs::symlink_metadata(&os_src)?;
+    if meta.file_type().is_symlink() {
+        return copy_symlink(&os_src, &meta, &os_dst);
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(&os_dst)?;
+        for entry in fs::read_dir(&os_src)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else if meta.is_file() {
+        fs::copy(&os_src, &os_dst)?;
+        if let Ok(mtime) = meta.modified() {
+            let _ = open_for_attributes(&os_dst).and_then(|f| f.set_modified(mtime));
+        }
+    }
+    Ok(())
+}
+
+/// Opens a file with write access when permitted, falling back to read-only access for metadata or
+/// sync operations where the OS allows it.
+fn open_for_attributes(path: &Path) -> io::Result<fs::File> {
+    let writable = fs::OpenOptions::new().write(true).open(path);
+    writable.or_else(|_| fs::File::open(path))
+}
+
+/// Returns once every file and directory entry inside `path` has been flushed to disk.
+///
+/// Uses scoped file + directory `fsync` rather than Linux `syncfs()`, which would stall the
+/// entire host filesystem flushing unrelated dirty pages. On Windows, temporarily clears the
+/// read-only attribute if `FlushFileBuffers` requires write access and restores it afterwards.
+pub fn sync_tree(path: &Path) -> io::Result<()> {
+    fn sync_file_durable(os_path: &Path) -> io::Result<()> {
+        match fs::OpenOptions::new().write(true).open(os_path) {
+            Ok(f) => f.sync_all(),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                #[cfg(windows)]
+                {
+                    if let Ok(meta) = fs::metadata(os_path) {
+                        let mut perms = meta.permissions();
+                        if perms.readonly() {
+                            perms.set_readonly(false);
+                            if fs::set_permissions(os_path, perms.clone()).is_ok() {
+                                let res = fs::OpenOptions::new()
+                                    .write(true)
+                                    .open(os_path)
+                                    .and_then(|f| f.sync_all());
+                                perms.set_readonly(true);
+                                let _ = fs::set_permissions(os_path, perms);
+                                return res;
+                            }
+                        }
+                    }
+                    // Fall back to read-only open if ACLs still deny write access; ignore
+                    // `PermissionDenied` from `FlushFileBuffers` on unmodifiable read-only files.
+                    match fs::File::open(os_path).and_then(|f| f.sync_all()) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = err;
+                    fs::File::open(os_path)?.sync_all()
+                }
+            }
+            Err(_) => fs::File::open(os_path)?.sync_all(),
+        }
+    }
+
+    fn sync_tree_inner(path: &Path) -> io::Result<()> {
+        let os_path = to_os_fs_path(path);
+        let meta = fs::symlink_metadata(&os_path)?;
+        if meta.is_dir() {
+            for entry in fs::read_dir(&os_path)? {
+                sync_tree_inner(&entry?.path())?;
+            }
+            sync_dir(&os_path);
+        } else if meta.is_file() {
+            sync_file_durable(&os_path)?;
+        }
+        Ok(())
+    }
+    sync_tree_inner(path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            sync_dir(&to_os_fs_path(parent));
+        }
+    }
+    Ok(())
+}
+
+fn copy_symlink(src: &Path, meta: &fs::Metadata, dst: &Path) -> io::Result<()> {
+    let target = fs::read_link(src)?;
+    #[cfg(unix)]
+    {
+        let _ = meta;
+        std::os::unix::fs::symlink(&target, dst)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        let is_dir_link =
+            meta.file_type().is_symlink_dir() || fs::metadata(src).is_ok_and(|m| m.is_dir());
+        if is_dir_link {
+            std::os::windows::fs::symlink_dir(&target, dst)
+        } else {
+            std::os::windows::fs::symlink_file(&target, dst)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (meta, &target, dst);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("cannot copy the link {}", src.display()),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

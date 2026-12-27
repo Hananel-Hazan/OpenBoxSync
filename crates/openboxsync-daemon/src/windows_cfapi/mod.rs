@@ -229,11 +229,7 @@ impl OnlineOnlyMountHandle {
             let _ = interval.tick().await;
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
+                    _ = crate::wait_for_shutdown(&mut shutdown_rx) => break,
                     _ = interval.tick() => {
                         provider_sweep.dehydrate_idle_clean_placeholders().await;
                     }

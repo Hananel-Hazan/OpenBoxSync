@@ -1,4 +1,4 @@
-use super::skipped_paths::SkipProblem;
+use super::retry_issues::SkipProblem;
 use super::*;
 use crate::ignore::IgnorePresetId;
 use tempfile::TempDir;

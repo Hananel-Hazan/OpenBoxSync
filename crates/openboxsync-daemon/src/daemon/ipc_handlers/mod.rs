@@ -10,6 +10,7 @@ mod sync_ops;
 use super::*;
 
 pub(super) use self::adopt::ADOPTION_PREVIEW_CACHE_TTL;
+pub(super) use self::ignore::IgnoreSyncLock;
 pub(super) use self::online_only::validate_folder_basename;
 pub(super) use self::roots::{DeselectIpcOutcome, SubtreeRootOutcome};
 

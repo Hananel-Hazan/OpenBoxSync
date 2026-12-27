@@ -5,7 +5,6 @@ mod file_read;
 mod lookup_read;
 #[cfg(test)]
 mod offline_tests;
-mod replaced_files;
 mod uncovered_saves;
 mod write_io;
 mod write_rename;
@@ -36,7 +35,8 @@ use openboxsync_core::hydration::{HydrationCacheManager, RemoteFileSpec, Writabl
 use openboxsync_core::ignore::IgnoreFilter;
 use openboxsync_core::transfers::metadata_mtime_ns;
 use openboxsync_core::virtual_fs::{
-    HydrationProgressTracker, MetadataTable, NodePinGuard, NodePins, OnlineOverlayIndex,
+    DeferredDeleteQueue, HydrationProgressTracker, MetadataTable, NodePinGuard, NodePins,
+    OnlineOverlayIndex,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -242,7 +242,7 @@ pub(crate) struct OnlineOnlyFs {
     pub(crate) pins: NodePins,
     /// By the Box id of the folder.
     pub(crate) listings_in_flight: StdMutex<HashMap<String, ListingInFlight>>,
-    pub(crate) just_gone: replaced_files::JustGone,
+    pub(crate) deferred_deletes: DeferredDeleteQueue,
     pub(crate) next_fh: AtomicU64,
     pub(crate) file_handles: Mutex<HashMap<u64, OpenFileHandle>>,
     pub(crate) dir_handles: Mutex<HashMap<u64, OpenDirHandle>>,
@@ -298,7 +298,7 @@ impl OnlineOnlyFs {
             pins: meta.pins.clone(),
             meta: Mutex::new(meta),
             listings_in_flight: StdMutex::new(HashMap::new()),
-            just_gone: Default::default(),
+            deferred_deletes: DeferredDeleteQueue::for_fuse(),
             next_fh: AtomicU64::new(1),
             file_handles: Mutex::new(HashMap::new()),
             dir_handles: Mutex::new(HashMap::new()),

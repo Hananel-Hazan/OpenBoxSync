@@ -600,101 +600,37 @@ impl DaemonController {
                 .await
                 .map_err(|e| ("validation_failed", e.to_string()))?;
 
-        // Empty unless the others can go on.
-        let still_waiting = tell_about_waiting(&report.waiting_folders).text;
-        let all_connected = report.waiting_folders.is_empty();
-        self.hold_folders(report.waiting_folders, &fresh_env.mount_table)
-            .await;
-
         let msg = match report.mode {
             StartupMode::Ready => {
-                let (active_cbs, _) = self
-                    .sweep_and_partition_circuit_breakers("recovery check")
-                    .await;
-                let active_ids: Vec<i64> = active_cbs
-                    .iter()
-                    .map(|(cb, _, _)| cb.sync_root_id)
-                    .collect();
-                let global_cb_pause =
-                    crate::daemon::alerts::should_globally_pause_for_circuit_breakers(
-                        &self.store,
-                        &active_ids,
-                    );
-                let user_paused = {
-                    let mut st = self.state.lock().await;
-                    st.recovery_issues.clear();
-                    st.auth_health = report.auth_health.clone();
-                    if global_cb_pause {
-                        if let Some((cb, _, eff_limit)) = active_cbs.first() {
-                            st.paused = true;
-                            st.phase = DaemonPhase::Error;
-                            st.last_error = Some(format!(
-                                "Mass deletion circuit breaker tripped ({} deletes > limit {})",
-                                cb.detected_file_deletes, eff_limit
-                            ));
-                        }
-                    } else {
-                        st.paused = st.user_paused;
-                        st.last_error = None;
-                        st.phase = compute_active_phase(&report.auth_health, true, st.paused);
-                    }
-                    st.user_paused
-                };
-                if !global_cb_pause && !user_paused {
-                    self.executor.resume();
-                } else {
-                    self.executor.pause();
-                }
-                self.sync_watcher_from_store_async().await;
-                let _ = self.sync_online_only_mounts().await;
-                self.reconcile_alert_incidents().await;
-                if !global_cb_pause {
-                    self.queue_owed_comparisons().await;
-                    self.ops.wake();
-                    if user_paused {
-                        "All recovery checks passed; syncing stays paused until you resume it"
-                            .to_string()
-                    } else if !all_connected {
-                        still_waiting
-                    } else if active_cbs.is_empty() {
-                        "All recovery checks passed; syncing resumed".to_string()
-                    } else {
-                        format!(
-                            "Drive checks passed; healthy folders resumed while {} folder(s) remain paused for mass-deletion review",
-                            active_cbs.len()
-                        )
-                    }
-                } else {
-                    "Drive checks passed, but syncing remains paused for pending mass-deletion review".to_string()
-                }
+                self.folder_health()
+                    .apply_validation_result(
+                        FolderValidationOutcome {
+                            issues: Vec::new(),
+                            waiting_folders: report.waiting_folders,
+                            healthy_root_count: report.healthy_roots.len(),
+                            auth_health: Some(report.auth_health),
+                        },
+                        &fresh_env.mount_table,
+                        ValidationTrigger::RecoveryAction,
+                    )
+                    .await
             }
             StartupMode::PausedNeedsRecovery(issues) => {
-                let waiting_only = is_waiting_for_drive_only(&issues);
-                let waiting_mounts = format_waiting_mount_points(&issues);
-                let count = issues.len();
-                {
-                    let mut st = self.state.lock().await;
-                    st.recovery_issues = issues;
-                    st.paused = true;
-                    st.phase = if waiting_only {
-                        DaemonPhase::WaitingForDrive
-                    } else {
-                        DaemonPhase::PausedNeedsRecovery
-                    };
-                }
-                self.mount_manager.unmount_all_temporary().await;
-                if waiting_only {
-                    let label = if waiting_mounts.is_empty() {
-                        "sync drive".to_string()
-                    } else {
-                        waiting_mounts.join(", ")
-                    };
-                    format!("Still waiting for {label} to be mounted; syncing will resume automatically once connected")
-                } else {
-                    format!("Recovery action applied; {count} issue(s) still require attention")
-                }
+                self.folder_health()
+                    .apply_validation_result(
+                        FolderValidationOutcome {
+                            issues,
+                            waiting_folders: Vec::new(),
+                            healthy_root_count: report.healthy_roots.len(),
+                            auth_health: Some(report.auth_health),
+                        },
+                        &fresh_env.mount_table,
+                        ValidationTrigger::RecoveryAction,
+                    )
+                    .await
             }
             StartupMode::NeedsFirstRunSetup => {
+                self.hold_folders(Vec::new(), &fresh_env.mount_table).await;
                 {
                     let mut st = self.state.lock().await;
                     st.recovery_issues.clear();
@@ -702,11 +638,11 @@ impl DaemonController {
                     st.user_paused = false;
                     st.phase = DaemonPhase::NeedsFirstRunSetup;
                 }
+                self.refresh_tray().await;
                 "First-run setup is required".to_string()
             }
         };
 
-        self.refresh_tray().await;
         Ok(msg)
     }
 

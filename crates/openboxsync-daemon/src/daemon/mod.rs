@@ -26,7 +26,9 @@ use crate::ops::{
 use crate::tray::{spawn_tray, TrayCommand, TrayHandle, TraySnapshot};
 use crate::watcher::{ActiveFolderWatcher, WatchTrigger, DEFAULT_SETTLE_DEBOUNCE};
 use chrono::{Local, Utc};
-use held_folders::{name_missing_drives, tell_about_waiting};
+use held_folders::{
+    tell_about_waiting, FolderHealthController, FolderValidationOutcome, ValidationTrigger,
+};
 use openboxsync_core::adopt::{
     rename_case_two_step, AdoptionError, AdoptionExecuteRequest, AdoptionExecutor, AdoptionJobKind,
     AdoptionJobPhase, AdoptionJobProgress, AdoptionPlan, AdoptionPreview, AdoptionReport,

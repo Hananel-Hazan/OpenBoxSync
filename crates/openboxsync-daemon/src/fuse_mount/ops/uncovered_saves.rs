@@ -9,9 +9,6 @@
 //! process that waits for its own mount cannot be killed: the kernel holds the waiting thread until
 //! the request is answered, and nobody is left to answer it.
 
-use super::super::protocol::{
-    FuseSetattrIn, FATTR_FH, FATTR_MTIME, FUSE_MAX_WRITE_BYTES, RENAME_NOREPLACE,
-};
 use super::super::VIRTUAL_NOINDEX_FILENAME;
 use super::OnlineOnlyFs;
 use chrono::{DateTime, Utc};
@@ -23,10 +20,10 @@ use openboxsync_core::virtual_fs::{join_rel, NodeBacking};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(3600);
@@ -193,6 +190,10 @@ impl Rescue {
     }
 
     /// Returns the name the file was saved under, or `None` when the folder already has it.
+    ///
+    /// Copies the covered file directly into `<cache_dir>/scratch/` in one off-Tokio pass and
+    /// adopts it into SQLite dirty staging via [`HydrationCacheManager`] instead of bouncing
+    /// chunk-by-chunk through synthetic FUSE `create`/`write`/`setattr`/`release`/`rename` calls.
     async fn rescue_file(&self, item: &CoveredItem) -> io::Result<Option<String>> {
         let path = item.path.clone();
         let source = blocking(move || {
@@ -209,33 +210,58 @@ impl Rescue {
 
         let (parent_rel, name) = split_rel(&item.rel);
         let (parent_ino, _pin) = self.fs.resolve_ino_for_rel_path(parent_rel).await.os()?;
-        // An ignored name, so nothing reaches Box before the copy is complete.
-        let partial = format!(".goutputstream-openboxsync-{}", item.meta.ino());
-        let created = self
-            .fs
-            .op_create(parent_ino, &partial, libc::O_TRUNC as u32)
-            .await
-            .os()?;
-        let _partial_pin = self.fs.pins.pin_node(created.entry.nodeid);
-        let copied = self.copy(&source, created.open.fh, created.entry.nodeid, item);
-        let copied = copied.await;
-        let released = self.fs.op_release(created.open.fh).await.os();
-        self.forget_node(created.entry.nodeid).await;
-
-        let saved = match copied.and(released) {
-            Ok(()) => self.place(parent_ino, &partial, name, item).await,
-            Err(err) => Err(err),
-        };
-        let saved_as = match saved {
-            Ok(Some(saved_as)) => Some(saved_as),
-            not_saved => {
-                let _ = self.fs.op_unlink(parent_ino, &partial).await;
-                not_saved?
+        self.fs.ensure_folder_loaded(parent_ino).await.os()?;
+        let parent_box_id = {
+            let meta = self.fs.meta.lock().await;
+            match meta.get(parent_ino).map(|n| &n.backing) {
+                Some(NodeBacking::RemoteFolder { box_id, .. }) => box_id.clone(),
+                _ => return Err(io::Error::from_raw_os_error(libc::ENOENT)),
             }
         };
+
+        let mtime = item.meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let (scr_path, copied_len) = self
+            .fs
+            .hydration
+            .copy_open_file_to_scratch(self.fs.root.id, Arc::clone(&source), mtime)
+            .await
+            .map_err(io::Error::other)?;
+        let verify_path = item.path.clone();
+        let now = match blocking(move || fs::symlink_metadata(verify_path)).await {
+            Ok(m) => m,
+            Err(err) => {
+                self.fs.hydration.remove_scratch_file(&scr_path).await;
+                return Err(err);
+            }
+        };
+        if copied_len != item.meta.len() || !same_version(&item.meta, &now) {
+            self.fs.hydration.remove_scratch_file(&scr_path).await;
+            return Err(busy("the file changed while it was copied"));
+        }
+
+        let saved_as = match self
+            .adopt_into_folder(parent_ino, &parent_box_id, &scr_path, name, item)
+            .await
+        {
+            Ok(saved_as) => saved_as,
+            Err(err) => {
+                self.fs.hydration.remove_scratch_file(&scr_path).await;
+                return Err(err);
+            }
+        };
+        if saved_as.is_none() {
+            self.fs.hydration.remove_scratch_file(&scr_path).await;
+        }
+
         self.remove_covered_file(item, parent_ino, saved_as.as_deref())
             .await?;
-        Ok(saved_as.map(|saved_as| join_rel(parent_rel, &saved_as)))
+        if let Some(ref saved_name) = saved_as {
+            let rescued_rel = join_rel(parent_rel, saved_name);
+            self.fs
+                .schedule_coalesced_new_file_flush(rescued_rel.clone());
+            return Ok(Some(rescued_rel));
+        }
+        Ok(None)
     }
 
     /// Removes the covered file, which is now saved as `saved_as`. An application that opened the
@@ -267,53 +293,13 @@ impl Rescue {
         ))
     }
 
-    async fn copy(
-        &self,
-        source: &Arc<File>,
-        fh: u64,
-        ino: u64,
-        item: &CoveredItem,
-    ) -> io::Result<()> {
-        let mut offset = 0u64;
-        loop {
-            let source = Arc::clone(source);
-            let chunk = blocking(move || {
-                let mut chunk = vec![0u8; FUSE_MAX_WRITE_BYTES as usize];
-                let n = source.read_at(&mut chunk, offset)?;
-                chunk.truncate(n);
-                Ok(chunk)
-            })
-            .await?;
-            if chunk.is_empty() {
-                break;
-            }
-            self.fs.op_write(fh, offset, &chunk).await.os()?;
-            offset += chunk.len() as u64;
-        }
-        let modified = FuseSetattrIn {
-            valid: FATTR_MTIME | FATTR_FH,
-            fh,
-            mtime: item.meta.mtime().max(0) as u64,
-            mtimensec: item.meta.mtime_nsec() as u32,
-            ..FuseSetattrIn::default()
-        };
-        self.fs.op_setattr(ino, &modified).await.os()?;
-        self.fs.op_flush(fh).await.os()?;
-
-        let path = item.path.clone();
-        let now = blocking(move || fs::symlink_metadata(path)).await?;
-        if offset != item.meta.len() || !same_version(&item.meta, &now) {
-            return Err(busy("the file changed while it was copied"));
-        }
-        Ok(())
-    }
-
-    /// Gives the finished copy its name. When the folder has another file of that name, the copy
-    /// becomes a conflicted copy next to it.
-    async fn place(
+    /// Adopts the staged scratch copy into `parent_ino` under `name`, or under the first unused
+    /// conflict candidate if another file already holds that name with different content.
+    async fn adopt_into_folder(
         &self,
         parent_ino: u64,
-        partial: &str,
+        parent_box_id: &str,
+        scr_path: &Path,
         name: &str,
         item: &CoveredItem,
     ) -> io::Result<Option<String>> {
@@ -325,29 +311,43 @@ impl Rescue {
         ));
         let parent_rel = split_rel(&item.rel).0;
         for candidate in names {
-            let renamed = self
-                .fs
-                .op_rename(
-                    parent_ino,
-                    partial,
-                    parent_ino,
-                    &candidate,
-                    RENAME_NOREPLACE,
-                )
-                .await;
-            match renamed {
-                Ok(()) => {
-                    self.show_to_kernel(parent_ino, &candidate);
-                    return Ok(Some(candidate));
+            let candidate_rel = join_rel(parent_rel, &candidate);
+            let exists = {
+                let meta = self.fs.meta.lock().await;
+                meta.by_rel_path.contains_key(&candidate_rel)
+                    || self.fs.overlay.get_dirty_by_rel(&candidate_rel).is_some()
+            };
+            if exists {
+                if self.has_content_of(&candidate_rel, item).await? {
+                    return Ok(None);
                 }
-                Err(libc::EEXIST) => {
-                    let existing = join_rel(parent_rel, &candidate);
-                    if self.has_content_of(&existing, item).await? {
-                        return Ok(None);
-                    }
-                }
-                Err(errno) => return Err(io::Error::from_raw_os_error(errno)),
+                continue;
             }
+            self.fs
+                .hydration
+                .adopt_scratch_into_dirty_staging(
+                    self.fs.root.id,
+                    parent_box_id,
+                    &candidate_rel,
+                    scr_path,
+                    None,
+                )
+                .await
+                .map_err(io::Error::other)?;
+            self.fs.refresh_overlay_at_async(&candidate_rel).await;
+            {
+                let mut meta = self.fs.meta.lock().await;
+                meta.upsert_node(
+                    parent_ino,
+                    candidate.clone(),
+                    candidate_rel,
+                    NodeBacking::LocalDirtyOnlyFile {
+                        parent_box_id: parent_box_id.to_string(),
+                    },
+                );
+            }
+            self.show_to_kernel(parent_ino, &candidate);
+            return Ok(Some(candidate));
         }
         Err(io::ErrorKind::AlreadyExists.into())
     }

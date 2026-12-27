@@ -286,23 +286,23 @@ impl DaemonController {
         }
 
         let mut retried_items = 0usize;
-        let mut roots_queued = 0usize;
+        let mut online_roots_queued = 0usize;
         let mut need_online_flush = online_dirty_reset > 0;
+        let mut disk_retries: Vec<(i64, Vec<String>)> = Vec::new();
 
-        for (rid, rname, mode, rel_paths) in plan {
+        for (rid, _rname, mode, rel_paths) in plan {
             retried_items += rel_paths.len();
             if mode == SyncMode::OnlineOnly {
                 need_online_flush = true;
-                roots_queued += 1;
-            } else if self
-                .ops
-                .enqueue_local_watch_sync(rid, rel_paths, false, false, Some(&rname))
-                .is_ok()
-            {
-                self.hold_pending_rejection_retry(rid);
-                roots_queued += 1;
+                online_roots_queued += 1;
+            } else {
+                disk_retries.push((rid, rel_paths));
             }
         }
+        let disk_roots_queued = self
+            .schedule_cleared_rejection_retries(disk_retries, "manual_retry", true)
+            .await;
+        let roots_queued = online_roots_queued + disk_roots_queued;
         if need_online_flush {
             let _ = self.ops.enqueue_flush_online_dirty();
         }

@@ -1,6 +1,6 @@
 use super::alerts::NewActivityEntry;
+use super::crash_journal::confirm_transfers_conn;
 use super::schema::reclaim_space_conn;
-use super::unconfirmed_transfers::confirm_transfers_conn;
 use super::wrapped_backups::UpsertWrappedBackup;
 use super::TableHint;
 use super::{
@@ -114,6 +114,34 @@ pub struct TrackedItemCheck {
     pub size: i64,
     pub local_mtime_ns: Option<i64>,
     pub sync_state: SyncState,
+}
+
+pub(super) enum TrackedCleanup<'a> {
+    AllInScope,
+    OnlyBoxIds(&'a [String]),
+}
+
+pub(super) struct RootScopedCleanupOptions<'a> {
+    pub(super) tracked: TrackedCleanup<'a>,
+    pub(super) include_hydration: bool,
+    pub(super) include_crash_journal: bool,
+    pub(super) include_retry_issues: bool,
+}
+
+#[derive(Default)]
+pub(super) struct RootScopedDeleteCounts {
+    pub(super) tracked: usize,
+    pub(super) sessions: usize,
+    pub(super) rejected: usize,
+    pub(super) splits: usize,
+    pub(super) pinned: usize,
+    pub(super) dirty: usize,
+    pub(super) unconfirmed_transfers: usize,
+    pub(super) unconfirmed_moves: usize,
+    pub(super) withdrawn_uploads: usize,
+    pub(super) kept_folders: usize,
+    pub(super) blocked_changes: usize,
+    pub(super) skipped_paths: usize,
 }
 
 impl StateStore {
@@ -1529,93 +1557,33 @@ impl StateStore {
         sync_root_id: i64,
         rel_path_prefix: &str,
     ) -> Result<usize, DbError> {
-        let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) else {
+        if rel_path_prefix_bounds(rel_path_prefix).is_none() {
             return Ok(0);
-        };
+        }
         let mut conn = self.lock_conn();
-        let (removed, split_removed, rejected_removed, sessions_removed) = {
+        let counts = {
             let tx = conn.transaction()?;
-            let exact = tx.execute(
-                "DELETE FROM tracked_items WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                params![sync_root_id, trimmed],
+            let counts = self.delete_root_scoped_state(
+                &tx,
+                sync_root_id,
+                Some(rel_path_prefix),
+                RootScopedCleanupOptions {
+                    tracked: TrackedCleanup::AllInScope,
+                    include_hydration: false,
+                    include_crash_journal: false,
+                    include_retry_issues: false,
+                },
             )?;
-            let desc = tx.execute(
-                "DELETE FROM tracked_items WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                params![sync_root_id, lower, upper],
-            )?;
-            let mut rejected_removed = 0usize;
-            if self.may_have(TableHint::RejectedUploads) {
-                rejected_removed += tx.execute(
-                    "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                    params![sync_root_id, trimmed],
-                )?;
-                rejected_removed += tx.execute(
-                    "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                    params![sync_root_id, lower, upper],
-                )?;
-            }
-            let mut sessions_removed = 0usize;
-            if self.may_have(TableHint::TransferSessions) {
-                sessions_removed += tx.execute(
-                    "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                    params![sync_root_id, trimmed],
-                )?;
-                sessions_removed += tx.execute(
-                    "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                    params![sync_root_id, lower, upper],
-                )?;
-            }
-            let mut split_removed = 0usize;
-            if self.may_have(TableHint::SplitBackups) {
-                if self.may_have(TableHint::TransferSessions) {
-                    let split_sess_lo = format!("{trimmed}#split:");
-                    let split_sess_hi = format!("{trimmed}#split;");
-                    sessions_removed += tx.execute(
-                        "DELETE FROM transfer_sessions
-                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                        params![sync_root_id, split_sess_lo, split_sess_hi],
-                    )?;
-                }
-                split_removed += tx.execute(
-                    "DELETE FROM split_backups WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                    params![sync_root_id, trimmed],
-                )?;
-                split_removed += tx.execute(
-                    "DELETE FROM split_backups WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                    params![sync_root_id, lower, upper],
-                )?;
-            }
             tx.commit()?;
-            (
-                exact + desc,
-                split_removed,
-                rejected_removed,
-                sessions_removed,
-            )
+            counts
         };
-        if split_removed > 0 {
-            self.refresh_split_backups_hint_under_writer_lock(&conn);
-        }
-        if rejected_removed > 0 {
-            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
-        }
-        if sessions_removed > 0 {
-            self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
-        }
-        if removed > 0 {
-            if self.may_have(TableHint::MappedNames) {
-                self.refresh_mapped_names_hint_under_writer_lock(&conn);
-            }
-            if self.may_have(TableHint::WrappedBackups) {
-                self.refresh_wrapped_backups_hint_under_writer_lock(&conn);
-            }
-        }
-        if removed >= 1_000 {
+        self.refresh_hints_after_root_cleanup(&conn, &counts, false);
+        if counts.tracked >= 1_000 {
             let mut stmt = conn.prepare("PRAGMA incremental_vacuum;")?;
             let mut rows = stmt.query([])?;
             while rows.next()?.is_some() {}
         }
-        Ok(removed)
+        Ok(counts.tracked)
     }
 
     /// Streams tracked files under `prefixes` (or the whole root when `prefixes` is empty or
@@ -2547,6 +2515,191 @@ impl StateStore {
 
     // --- deselect & incremental vacuum ---
 
+    /// Centralized transactional cleanup of all root- or prefix-scoped state tables used across
+    /// `delete_tracked_items_by_prefix`, `deselect_sync_root`, `deselect_subtree`, and
+    /// `clear_tracked_and_sessions_for_root` / `forget_items_and_sync_anew`.
+    pub(super) fn delete_root_scoped_state(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        sync_root_id: i64,
+        prefix_opt: Option<&str>,
+        opts: RootScopedCleanupOptions<'_>,
+    ) -> Result<RootScopedDeleteCounts, DbError> {
+        let mut counts = RootScopedDeleteCounts::default();
+        let bounds = prefix_opt.and_then(rel_path_prefix_bounds);
+
+        let delete_rel_table = |table: &str| -> Result<usize, DbError> {
+            match bounds {
+                Some((trimmed, ref lower, ref upper)) => {
+                    let mut n = tx.execute(
+                        &format!("DELETE FROM {table} WHERE sync_root_id = ?1 AND rel_path = ?2;"),
+                        params![sync_root_id, trimmed],
+                    )?;
+                    n += tx.execute(
+                        &format!(
+                            "DELETE FROM {table}
+                             WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;"
+                        ),
+                        params![sync_root_id, lower, upper],
+                    )?;
+                    Ok(n)
+                }
+                None => Ok(tx.execute(
+                    &format!("DELETE FROM {table} WHERE sync_root_id = ?1;"),
+                    [sync_root_id],
+                )?),
+            }
+        };
+
+        counts.tracked = match opts.tracked {
+            TrackedCleanup::AllInScope => delete_rel_table("tracked_items")?,
+            TrackedCleanup::OnlyBoxIds(box_ids) => {
+                let mut stmt = tx.prepare_cached(
+                    "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
+                )?;
+                let mut deleted = 0usize;
+                for box_id in box_ids {
+                    deleted += stmt.execute(params![box_id, sync_root_id])?;
+                }
+                deleted
+            }
+        };
+
+        if self.may_have(TableHint::TransferSessions) {
+            counts.sessions = delete_rel_table("transfer_sessions")?;
+        }
+        if self.may_have(TableHint::RejectedUploads) {
+            counts.rejected = delete_rel_table("rejected_uploads")?;
+        }
+        if self.may_have(TableHint::SplitBackups) {
+            if let Some((trimmed, _, _)) = bounds {
+                if self.may_have(TableHint::TransferSessions) {
+                    let split_sess_lo = format!("{trimmed}#split:");
+                    let split_sess_hi = format!("{trimmed}#split;");
+                    counts.sessions += tx.execute(
+                        "DELETE FROM transfer_sessions
+                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                        params![sync_root_id, split_sess_lo, split_sess_hi],
+                    )?;
+                }
+            }
+            counts.splits = delete_rel_table("split_backups")?;
+        }
+
+        if opts.include_hydration {
+            if self.may_have(TableHint::PinnedItems) {
+                counts.pinned = delete_rel_table("pinned_items")?;
+            }
+            if self.may_have(TableHint::AnyDirtyStaging) {
+                counts.dirty = delete_rel_table("dirty_staging_files")?;
+            }
+        }
+
+        if opts.include_crash_journal {
+            if self.may_have(TableHint::UnconfirmedTransfers) {
+                counts.unconfirmed_transfers = delete_rel_table("unconfirmed_transfers")?;
+            }
+            if self.may_have(TableHint::KeptFolders) {
+                counts.kept_folders = delete_rel_table("kept_folders")?;
+            }
+            if bounds.is_none() {
+                if self.may_have(TableHint::UnconfirmedMoves) {
+                    counts.unconfirmed_moves = tx.execute(
+                        "DELETE FROM unconfirmed_moves WHERE sync_root_id = ?1;",
+                        [sync_root_id],
+                    )?;
+                }
+                if self.may_have(TableHint::WithdrawnUploads) {
+                    counts.withdrawn_uploads = tx.execute(
+                        "DELETE FROM withdrawn_uploads WHERE sync_root_id = ?1;",
+                        [sync_root_id],
+                    )?;
+                }
+            }
+        }
+
+        if opts.include_retry_issues {
+            if self.may_have(TableHint::BlockedChanges) {
+                counts.blocked_changes = delete_rel_table("blocked_changes")?;
+            }
+            if self.may_have(TableHint::SkippedPaths) {
+                counts.skipped_paths = delete_rel_table("skipped_paths")?;
+            }
+        }
+
+        Ok(counts)
+    }
+
+    fn refresh_hints_after_root_cleanup(
+        &self,
+        conn: &Connection,
+        counts: &RootScopedDeleteCounts,
+        refresh_all_root_hints: bool,
+    ) {
+        if refresh_all_root_hints {
+            for h in [
+                TableHint::SplitBackups,
+                TableHint::MappedNames,
+                TableHint::WrappedBackups,
+                TableHint::RejectedUploads,
+                TableHint::TransferSessions,
+                TableHint::PinnedItems,
+                TableHint::PendingOperations,
+                TableHint::UnconfirmedTransfers,
+                TableHint::UnconfirmedMoves,
+                TableHint::WithdrawnUploads,
+                TableHint::KeptFolders,
+                TableHint::BlockedChanges,
+                TableHint::SkippedPaths,
+                TableHint::DisksBelowRoots,
+                TableHint::FolderListings,
+            ] {
+                if self.may_have(h) {
+                    self.refresh_hint_under_writer_lock(conn, h);
+                }
+            }
+            if self.may_have(TableHint::AnyDirtyStaging) {
+                self.refresh_dirty_staging_hints_under_writer_lock(conn);
+            }
+            return;
+        }
+        if counts.splits > 0 {
+            self.refresh_split_backups_hint_under_writer_lock(conn);
+        }
+        if counts.rejected > 0 {
+            self.refresh_rejected_uploads_hint_under_writer_lock(conn);
+        }
+        if counts.sessions > 0 {
+            self.refresh_transfer_sessions_hint_under_writer_lock(conn);
+        }
+        if counts.pinned > 0 {
+            self.refresh_pinned_items_hint_under_writer_lock(conn);
+        }
+        if counts.dirty > 0 {
+            self.refresh_dirty_staging_hints_under_writer_lock(conn);
+        }
+        if counts.tracked > 0 {
+            if self.may_have(TableHint::MappedNames) {
+                self.refresh_mapped_names_hint_under_writer_lock(conn);
+            }
+            if self.may_have(TableHint::WrappedBackups) {
+                self.refresh_wrapped_backups_hint_under_writer_lock(conn);
+            }
+        }
+        for (changed, hint) in [
+            (counts.unconfirmed_transfers, TableHint::UnconfirmedTransfers),
+            (counts.unconfirmed_moves, TableHint::UnconfirmedMoves),
+            (counts.withdrawn_uploads, TableHint::WithdrawnUploads),
+            (counts.kept_folders, TableHint::KeptFolders),
+            (counts.blocked_changes, TableHint::BlockedChanges),
+            (counts.skipped_paths, TableHint::SkippedPaths),
+        ] {
+            if changed > 0 {
+                self.refresh_hint_under_writer_lock(conn, hint);
+            }
+        }
+    }
+
     /// Removes an entire sync root (and cascades its `tracked_items`, `exclusion_rules`,
     /// `transfer_sessions`) then executes `PRAGMA incremental_vacuum` + `wal_checkpoint(TRUNCATE)`.
     pub fn deselect_sync_root(&self, sync_root_id: i64) -> Result<DeselectReport, DbError> {
@@ -2603,30 +2756,7 @@ impl StateStore {
             tx.commit()?;
             (items, sessions)
         };
-        for h in [
-            TableHint::SplitBackups,
-            TableHint::MappedNames,
-            TableHint::WrappedBackups,
-            TableHint::RejectedUploads,
-            TableHint::TransferSessions,
-            TableHint::PinnedItems,
-            TableHint::PendingOperations,
-            TableHint::UnconfirmedTransfers,
-            TableHint::UnconfirmedMoves,
-            TableHint::WithdrawnUploads,
-            TableHint::KeptFolders,
-            TableHint::BlockedChanges,
-            TableHint::SkippedPaths,
-            TableHint::DisksBelowRoots,
-            TableHint::FolderListings,
-        ] {
-            if self.may_have(h) {
-                self.refresh_hint_under_writer_lock(&conn, h);
-            }
-        }
-        if self.may_have(TableHint::AnyDirtyStaging) {
-            self.refresh_dirty_staging_hints_under_writer_lock(&conn);
-        }
+        self.refresh_hints_after_root_cleanup(&conn, &RootScopedDeleteCounts::default(), true);
 
         let freed_pages_before_vacuum: i64 =
             conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
@@ -2649,174 +2779,37 @@ impl StateStore {
         rel_path_prefix: &str,
     ) -> Result<DeselectReport, DbError> {
         let mut conn = self.lock_conn();
-        let (deleted_items, deleted_sessions, del_rej, del_pin, del_dirty) = {
+        let prefix_opt = rel_path_prefix_bounds(rel_path_prefix).map(|_| rel_path_prefix);
+        let counts = {
             let tx = conn.transaction()?;
-            if let Some((trimmed, lower, upper)) = rel_path_prefix_bounds(rel_path_prefix) {
-                let mut del_items = tx.execute(
-                    "DELETE FROM tracked_items WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                    params![sync_root_id, trimmed],
-                )?;
-                del_items += tx.execute(
-                    "DELETE FROM tracked_items
-                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                    params![sync_root_id, lower, upper],
-                )?;
-
-                let mut del_sessions = 0usize;
-                if self.may_have(TableHint::TransferSessions) {
-                    del_sessions += tx.execute(
-                        "DELETE FROM transfer_sessions WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                        params![sync_root_id, trimmed],
-                    )?;
-                    del_sessions += tx.execute(
-                        "DELETE FROM transfer_sessions
-                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                        params![sync_root_id, lower, upper],
-                    )?;
-                }
-
-                let mut del_rej = 0usize;
-                if self.may_have(TableHint::RejectedUploads) {
-                    del_rej += tx.execute(
-                        "DELETE FROM rejected_uploads WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                        params![sync_root_id, trimmed],
-                    )?;
-                    del_rej += tx.execute(
-                        "DELETE FROM rejected_uploads
-                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                        params![sync_root_id, lower, upper],
-                    )?;
-                }
-
-                let mut del_pin = 0usize;
-                if self.may_have(TableHint::PinnedItems) {
-                    del_pin += tx.execute(
-                        "DELETE FROM pinned_items WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                        params![sync_root_id, trimmed],
-                    )?;
-                    del_pin += tx.execute(
-                        "DELETE FROM pinned_items
-                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                        params![sync_root_id, lower, upper],
-                    )?;
-                }
-
-                let mut del_dirty = 0usize;
-                if self.may_have(TableHint::AnyDirtyStaging) {
-                    del_dirty += tx.execute(
-                        "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                        params![sync_root_id, trimmed],
-                    )?;
-                    del_dirty += tx.execute(
-                        "DELETE FROM dirty_staging_files
-                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                        params![sync_root_id, lower, upper],
-                    )?;
-                }
-                if self.may_have(TableHint::SplitBackups) {
-                    if self.may_have(TableHint::TransferSessions) {
-                        let split_sess_lo = format!("{trimmed}#split:");
-                        let split_sess_hi = format!("{trimmed}#split;");
-                        del_sessions += tx.execute(
-                            "DELETE FROM transfer_sessions
-                             WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                            params![sync_root_id, split_sess_lo, split_sess_hi],
-                        )?;
-                    }
-                    tx.execute(
-                        "DELETE FROM split_backups WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                        params![sync_root_id, trimmed],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM split_backups
-                         WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                        params![sync_root_id, lower, upper],
-                    )?;
-                }
-
-                tx.commit()?;
-                (del_items, del_sessions, del_rej, del_pin, del_dirty)
-            } else {
-                let del_items = tx.execute(
-                    "DELETE FROM tracked_items WHERE sync_root_id = ?1;",
-                    [sync_root_id],
-                )?;
-                let del_sessions = if self.may_have(TableHint::TransferSessions) {
-                    tx.execute(
-                        "DELETE FROM transfer_sessions WHERE sync_root_id = ?1;",
-                        [sync_root_id],
-                    )?
-                } else {
-                    0
-                };
-                let del_rej = if self.may_have(TableHint::RejectedUploads) {
-                    tx.execute(
-                        "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
-                        [sync_root_id],
-                    )?
-                } else {
-                    0
-                };
-                let del_pin = if self.may_have(TableHint::PinnedItems) {
-                    tx.execute(
-                        "DELETE FROM pinned_items WHERE sync_root_id = ?1;",
-                        [sync_root_id],
-                    )?
-                } else {
-                    0
-                };
-                let del_dirty = if self.may_have(TableHint::AnyDirtyStaging) {
-                    tx.execute(
-                        "DELETE FROM dirty_staging_files WHERE sync_root_id = ?1;",
-                        [sync_root_id],
-                    )?
-                } else {
-                    0
-                };
-                if self.may_have(TableHint::SplitBackups) {
-                    tx.execute(
-                        "DELETE FROM split_backups WHERE sync_root_id = ?1;",
-                        [sync_root_id],
-                    )?;
-                }
-                tx.commit()?;
-                (del_items, del_sessions, del_rej, del_pin, del_dirty)
-            }
+            let counts = self.delete_root_scoped_state(
+                &tx,
+                sync_root_id,
+                prefix_opt,
+                RootScopedCleanupOptions {
+                    tracked: TrackedCleanup::AllInScope,
+                    include_hydration: true,
+                    include_crash_journal: true,
+                    include_retry_issues: true,
+                },
+            )?;
+            tx.commit()?;
+            counts
         };
-        if self.may_have(TableHint::SplitBackups) {
-            self.refresh_split_backups_hint_under_writer_lock(&conn);
-        }
-        if self.may_have(TableHint::MappedNames) {
-            self.refresh_mapped_names_hint_under_writer_lock(&conn);
-        }
-        if self.may_have(TableHint::WrappedBackups) {
-            self.refresh_wrapped_backups_hint_under_writer_lock(&conn);
-        }
-        if del_rej > 0 {
-            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
-        }
-        if deleted_sessions > 0 {
-            self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
-        }
-        if del_pin > 0 {
-            self.refresh_pinned_items_hint_under_writer_lock(&conn);
-        }
-        if del_dirty > 0 {
-            self.refresh_dirty_staging_hints_under_writer_lock(&conn);
-        }
+        self.refresh_hints_after_root_cleanup(&conn, &counts, false);
 
         let freed_pages_before_vacuum: i64 =
             conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
         let reclaimed_pages =
-            if deleted_items > 0 || deleted_sessions > 0 || freed_pages_before_vacuum > 0 {
+            if counts.tracked > 0 || counts.sessions > 0 || freed_pages_before_vacuum > 0 {
                 reclaim_space_conn(&conn)?
             } else {
                 0
             };
 
         Ok(DeselectReport {
-            deleted_items,
-            deleted_sessions,
+            deleted_items: counts.tracked,
+            deleted_sessions: counts.sessions,
             freed_pages_before_vacuum,
             reclaimed_pages,
         })
@@ -2849,63 +2842,28 @@ impl StateStore {
         sync_root_id: i64,
         only_forget: Option<&[String]>,
     ) -> Result<DeselectReport, DbError> {
-        let (deleted_items, deleted_sessions, del_rej) = {
+        let counts = {
             let mut conn = self.lock_conn_durable()?;
             let tx = conn.transaction()?;
-            let deleted_items = if let Some(box_ids) = only_forget {
-                let mut stmt = tx.prepare_cached(
-                    "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
-                )?;
-                let mut deleted = 0;
-                for box_id in box_ids {
-                    deleted += stmt.execute(params![box_id, sync_root_id])?;
-                }
-                deleted
-            } else {
-                tx.execute(
-                    "DELETE FROM tracked_items WHERE sync_root_id = ?1;",
-                    [sync_root_id],
-                )?
+            let tracked = match only_forget {
+                Some(box_ids) => TrackedCleanup::OnlyBoxIds(box_ids),
+                None => TrackedCleanup::AllInScope,
             };
-            let deleted_sessions = if self.may_have(TableHint::TransferSessions) {
-                tx.execute(
-                    "DELETE FROM transfer_sessions WHERE sync_root_id = ?1;",
-                    [sync_root_id],
-                )?
-            } else {
-                0
-            };
-            let del_rej = if self.may_have(TableHint::RejectedUploads) {
-                tx.execute(
-                    "DELETE FROM rejected_uploads WHERE sync_root_id = ?1;",
-                    [sync_root_id],
-                )?
-            } else {
-                0
-            };
-            if self.may_have(TableHint::SplitBackups) {
-                tx.execute(
-                    "DELETE FROM split_backups WHERE sync_root_id = ?1;",
-                    [sync_root_id],
-                )?;
-            }
+            let counts = self.delete_root_scoped_state(
+                &tx,
+                sync_root_id,
+                None,
+                RootScopedCleanupOptions {
+                    tracked,
+                    include_hydration: false,
+                    include_crash_journal: true,
+                    include_retry_issues: false,
+                },
+            )?;
             tx.execute(
                 "DELETE FROM meta WHERE key = ?1;",
                 [format!("pending_namemap_parents:{sync_root_id}")],
             )?;
-            for (hint, table) in [
-                (TableHint::UnconfirmedTransfers, "unconfirmed_transfers"),
-                (TableHint::UnconfirmedMoves, "unconfirmed_moves"),
-                (TableHint::WithdrawnUploads, "withdrawn_uploads"),
-                (TableHint::KeptFolders, "kept_folders"),
-            ] {
-                if self.may_have(hint) {
-                    tx.execute(
-                        &format!("DELETE FROM {table} WHERE sync_root_id = ?1;"),
-                        [sync_root_id],
-                    )?;
-                }
-            }
             tx.execute(
                 "UPDATE sync_roots SET last_full_scan_at = NULL WHERE id = ?1;",
                 [sync_root_id],
@@ -2913,36 +2871,18 @@ impl StateStore {
             tx.commit()?;
             // Drop `DurableConn` (`PRAGMA synchronous = FULL`) BEFORE refreshing hints and running
             // `reclaim_space_conn` (`incremental_vacuum` + `wal_checkpoint(TRUNCATE)`).
-            (deleted_items, deleted_sessions, del_rej)
+            counts
         };
         let conn = self.lock_conn();
-        for h in [
-            TableHint::SplitBackups,
-            TableHint::MappedNames,
-            TableHint::WrappedBackups,
-            TableHint::UnconfirmedTransfers,
-            TableHint::UnconfirmedMoves,
-            TableHint::WithdrawnUploads,
-            TableHint::KeptFolders,
-        ] {
-            if self.may_have(h) {
-                self.refresh_hint_under_writer_lock(&conn, h);
-            }
-        }
-        if deleted_sessions > 0 {
-            self.refresh_transfer_sessions_hint_under_writer_lock(&conn);
-        }
-        if del_rej > 0 {
-            self.refresh_rejected_uploads_hint_under_writer_lock(&conn);
-        }
+        self.refresh_hints_after_root_cleanup(&conn, &counts, false);
 
         let freed_pages_before_vacuum: i64 =
             conn.query_row("PRAGMA freelist_count;", [], |r| r.get(0))?;
         let reclaimed_pages = reclaim_space_conn(&conn)?;
 
         Ok(DeselectReport {
-            deleted_items,
-            deleted_sessions,
+            deleted_items: counts.tracked,
+            deleted_sessions: counts.sessions,
             freed_pages_before_vacuum,
             reclaimed_pages,
         })

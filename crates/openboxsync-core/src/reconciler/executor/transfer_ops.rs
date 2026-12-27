@@ -1,8 +1,8 @@
 use super::blocked_changes::{blocked_remote_item, problem_of_one_item, set_change_aside};
 use super::context::{
     DeferredHeavySliceSink, DeferredHeavyUploadTask, FolderMapScope, ParentBoxResolution,
-    ReconcileExecCtx, TransferActionContext, TransferOutcomeKind, UploadDbFlushBatch,
-    UPLOAD_DB_BATCH_FLUSH_INTERVAL, UPLOAD_DB_BATCH_MAX_ITEMS, UPLOAD_HEARTBEAT_LOG_INTERVAL,
+    ReconcileExecCtx, TransferActionContext, TransferOutcomeAggregator, TransferOutcomeKind,
+    UploadDbFlushBatch, UPLOAD_DB_BATCH_MAX_ITEMS, UPLOAD_HEARTBEAT_LOG_INTERVAL,
     UPLOAD_HEARTBEAT_LOG_ITEMS, UPLOAD_LAST_SYNC_REFRESH_INTERVAL,
 };
 use super::error_policy::{is_equal_or_under_any_prefix_ci, record_upload_rejection};
@@ -580,16 +580,12 @@ impl SyncEngine {
         });
 
         let mut saw_external_cancel = false;
-        let mut saw_split_yield = false;
-        let mut saw_skipped_transient_local = false;
         let mut first_fatal_err: Option<ReconcileError> = None;
         let mut consecutive_outage_errors = 0usize;
         let mut streamed_results = 0usize;
-        let mut pending_upload_items: Vec<TrackedItem> =
-            Vec::with_capacity(UPLOAD_DB_BATCH_MAX_ITEMS);
-        let mut pending_upload_activities: Vec<NewActivityEntry> =
-            Vec::with_capacity(UPLOAD_DB_BATCH_MAX_ITEMS);
-        let mut pending_clear_rejected: Vec<String> = Vec::new();
+        let mut agg = TransferOutcomeAggregator::default();
+        agg.pending_items.reserve(UPLOAD_DB_BATCH_MAX_ITEMS);
+        agg.pending_activities.reserve(UPLOAD_DB_BATCH_MAX_ITEMS);
         let batch_started_at = std::time::Instant::now();
         let mut last_upload_flush = batch_started_at;
         let mut last_sync_meta_refresh: Option<std::time::Instant> = None;
@@ -742,212 +738,77 @@ impl SyncEngine {
                         }
                         Ok(kind) => {
                             consecutive_outage_errors = 0;
-                            match kind {
-                                TransferOutcomeKind::Uploaded {
-                                    namemap_dirty_parent,
-                                } => {
-                                    ctx.uploads += 1;
-                                    ctx.actions_executed += 1;
-                                    if let Some((pid, prel)) = namemap_dirty_parent {
-                                        ctx.dirty_namemap_parents.mark(&self.store, pid, prel);
-                                    }
+                            let flags =
+                                agg.record(&self.store, &mut ctx.dirty_namemap_parents, kind);
+                            if flags.yielded_split {
+                                if let Some(p) = yield_probe {
+                                    p.mark_yielded();
                                 }
-                                TransferOutcomeKind::UploadedBatched {
-                                    tracked,
-                                    activity,
-                                    clear_rejected_rel,
-                                    namemap_dirty_parent,
-                                } => {
-                                    ctx.uploads += 1;
-                                    ctx.actions_executed += 1;
-                                    if let Some((pid, prel)) = namemap_dirty_parent {
-                                        ctx.dirty_namemap_parents.mark(&self.store, pid, prel);
-                                    }
-                                    pending_upload_items.push(*tracked);
-                                    pending_upload_activities.push(*activity);
-                                    if let Some(rej_rel) = clear_rejected_rel {
-                                        pending_clear_rejected.push(rej_rel);
-                                    }
-                                    if immediate_flush_mode
-                                        || pending_upload_items.len() >= UPLOAD_DB_BATCH_MAX_ITEMS
-                                        || last_upload_flush.elapsed()
-                                            >= UPLOAD_DB_BATCH_FLUSH_INTERVAL
-                                    {
-                                        let should_refresh_last_sync =
-                                            last_sync_meta_refresh.is_none_or(|t| {
-                                                t.elapsed() >= UPLOAD_LAST_SYNC_REFRESH_INTERVAL
-                                            });
-                                        let refresh_ts = should_refresh_last_sync.then(|| {
-                                            Utc::now()
-                                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                                        });
-                                        let flush_batch = UploadDbFlushBatch {
-                                            items: std::mem::take(&mut pending_upload_items),
-                                            activities: std::mem::take(
-                                                &mut pending_upload_activities,
-                                            ),
-                                            clear_rejected: std::mem::take(
-                                                &mut pending_clear_rejected,
-                                            ),
-                                            last_sync_at_utc: refresh_ts,
-                                        };
-                                        match db_flush_tx.try_send(flush_batch) {
-                                            Ok(()) => {
-                                                let now_flush = std::time::Instant::now();
-                                                last_upload_flush = now_flush;
-                                                if should_refresh_last_sync {
-                                                    last_sync_meta_refresh = Some(now_flush);
-                                                }
-                                            }
-                                            Err(tokio::sync::mpsc::error::TrySendError::Full(
-                                                returned,
-                                            )) => {
-                                                // Background SQLite writer is still busy; retain
-                                                // and coalesce into the next flush instead of
-                                                // blocking HTTP upload workers.
-                                                pending_upload_items = returned.items;
-                                                pending_upload_activities = returned.activities;
-                                                pending_clear_rejected = returned.clear_rejected;
-                                            }
-                                            Err(tokio::sync::mpsc::error::TrySendError::Closed(
-                                                returned,
-                                            )) => {
-                                                pending_upload_items = returned.items;
-                                                pending_upload_activities = returned.activities;
-                                                pending_clear_rejected = returned.clear_rejected;
-                                                batch_cancel.cancel();
-                                                schedule_cancel.cancel();
-                                            }
+                                schedule_cancel.cancel();
+                            }
+                            if flags.buffered_db_row
+                                && agg.should_flush_db(immediate_flush_mode, last_upload_flush)
+                            {
+                                let should_refresh_last_sync =
+                                    last_sync_meta_refresh.is_none_or(|t| {
+                                        t.elapsed() >= UPLOAD_LAST_SYNC_REFRESH_INTERVAL
+                                    });
+                                let refresh_ts = should_refresh_last_sync.then(|| {
+                                    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                                });
+                                let flush_batch = agg.take_flush_batch(refresh_ts);
+                                match db_flush_tx.try_send(flush_batch) {
+                                    Ok(()) => {
+                                        let now_flush = std::time::Instant::now();
+                                        last_upload_flush = now_flush;
+                                        if should_refresh_last_sync {
+                                            last_sync_meta_refresh = Some(now_flush);
                                         }
                                     }
-                                    let uploads_since_hb =
-                                        ctx.uploads.saturating_sub(uploads_at_last_heartbeat);
-                                    if uploads_since_hb >= UPLOAD_HEARTBEAT_LOG_ITEMS
-                                        || (uploads_since_hb > 0
-                                            && last_heartbeat_log.elapsed()
-                                                >= UPLOAD_HEARTBEAT_LOG_INTERVAL)
-                                    {
-                                        let elapsed_secs =
-                                            last_heartbeat_log.elapsed().as_secs_f64().max(0.001);
-                                        let rate = uploads_since_hb as f64 / elapsed_secs;
-                                        let now_upload_bytes =
-                                            self.client.telemetry_snapshot().upload_bytes_total;
-                                        let bytes_since_hb = now_upload_bytes
-                                            .saturating_sub(upload_bytes_at_last_heartbeat);
-                                        let mib_rate = (bytes_since_hb as f64 / (1024.0 * 1024.0))
-                                            / elapsed_secs;
-                                        tracing::info!(
-                                            root = %root_name,
-                                            batch_uploads = ctx.uploads,
-                                            batch_total = total_transfers,
-                                            files_per_sec = format_args!("{rate:.2}"),
-                                            mib_per_sec = format_args!("{mib_rate:.2}"),
-                                            "sync upload progress heartbeat"
-                                        );
-                                        last_heartbeat_log = std::time::Instant::now();
-                                        uploads_at_last_heartbeat = ctx.uploads;
-                                        upload_bytes_at_last_heartbeat = now_upload_bytes;
+                                    Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                                        // Background SQLite writer is still busy; retain and
+                                        // coalesce into the next flush instead of blocking HTTP
+                                        // upload workers.
+                                        agg.restore_flush_batch(returned);
+                                    }
+                                    Err(tokio::sync::mpsc::error::TrySendError::Closed(
+                                        returned,
+                                    )) => {
+                                        agg.restore_flush_batch(returned);
+                                        batch_cancel.cancel();
+                                        schedule_cancel.cancel();
                                     }
                                 }
-                                TransferOutcomeKind::Downloaded => {
-                                    ctx.downloads += 1;
-                                    ctx.actions_executed += 1;
-                                }
-                                TransferOutcomeKind::DownloadedBatched { tracked, activity } => {
-                                    ctx.downloads += 1;
-                                    ctx.actions_executed += 1;
-                                    pending_upload_items.push(*tracked);
-                                    pending_upload_activities.push(*activity);
-                                    if immediate_flush_mode
-                                        || pending_upload_items.len() >= UPLOAD_DB_BATCH_MAX_ITEMS
-                                        || last_upload_flush.elapsed()
-                                            >= UPLOAD_DB_BATCH_FLUSH_INTERVAL
-                                    {
-                                        let should_refresh_last_sync =
-                                            last_sync_meta_refresh.is_none_or(|t| {
-                                                t.elapsed() >= UPLOAD_LAST_SYNC_REFRESH_INTERVAL
-                                            });
-                                        let refresh_ts = should_refresh_last_sync.then(|| {
-                                            Utc::now()
-                                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                                        });
-                                        let flush_batch = UploadDbFlushBatch {
-                                            items: std::mem::take(&mut pending_upload_items),
-                                            activities: std::mem::take(
-                                                &mut pending_upload_activities,
-                                            ),
-                                            clear_rejected: std::mem::take(
-                                                &mut pending_clear_rejected,
-                                            ),
-                                            last_sync_at_utc: refresh_ts,
-                                        };
-                                        match db_flush_tx.try_send(flush_batch) {
-                                            Ok(()) => {
-                                                let now_flush = std::time::Instant::now();
-                                                last_upload_flush = now_flush;
-                                                if should_refresh_last_sync {
-                                                    last_sync_meta_refresh = Some(now_flush);
-                                                }
-                                            }
-                                            Err(tokio::sync::mpsc::error::TrySendError::Full(
-                                                returned,
-                                            )) => {
-                                                pending_upload_items = returned.items;
-                                                pending_upload_activities = returned.activities;
-                                                pending_clear_rejected = returned.clear_rejected;
-                                            }
-                                            Err(tokio::sync::mpsc::error::TrySendError::Closed(
-                                                returned,
-                                            )) => {
-                                                pending_upload_items = returned.items;
-                                                pending_upload_activities = returned.activities;
-                                                pending_clear_rejected = returned.clear_rejected;
-                                                batch_cancel.cancel();
-                                                schedule_cancel.cancel();
-                                            }
-                                        }
-                                    }
-                                }
-                                TransferOutcomeKind::SmallConflictResolved { uploaded_copy } => {
-                                    ctx.small_conflicts_resolved += 1;
-                                    ctx.downloads += 1;
-                                    if uploaded_copy {
-                                        ctx.uploads += 1;
-                                    } else {
-                                        ctx.uploads_rejected += 1;
-                                    }
-                                    ctx.actions_executed += 1;
-                                }
-                                TransferOutcomeKind::LargeConflictFlagged => {
-                                    ctx.large_conflicts_flagged += 1;
-                                    ctx.actions_executed += 1;
-                                }
-                                TransferOutcomeKind::ReadOnlyPreserved => {
-                                    ctx.read_only_preserved += 1;
-                                    ctx.downloads += 1;
-                                    ctx.actions_executed += 1;
-                                }
-                                TransferOutcomeKind::UploadRejected => {
-                                    ctx.uploads_rejected += 1;
-                                }
-                                TransferOutcomeKind::AdoptedExisting {
-                                    namemap_dirty_parent,
-                                } => {
-                                    ctx.actions_executed += 1;
-                                    if let Some((pid, prel)) = namemap_dirty_parent {
-                                        ctx.dirty_namemap_parents.mark(&self.store, pid, prel);
-                                    }
-                                }
-                                TransferOutcomeKind::SkippedTransientLocal => {
-                                    saw_skipped_transient_local = true;
-                                }
-                                TransferOutcomeKind::SetAside => ctx.changes_set_aside += 1,
-                                TransferOutcomeKind::YieldedSplitBackup => {
-                                    saw_split_yield = true;
-                                    if let Some(p) = yield_probe {
-                                        p.mark_yielded();
-                                    }
-                                    schedule_cancel.cancel();
+                            }
+                            if flags.uploaded {
+                                let total_uploads = ctx.uploads + agg.totals.uploads;
+                                let uploads_since_hb =
+                                    total_uploads.saturating_sub(uploads_at_last_heartbeat);
+                                if uploads_since_hb >= UPLOAD_HEARTBEAT_LOG_ITEMS
+                                    || (uploads_since_hb > 0
+                                        && last_heartbeat_log.elapsed()
+                                            >= UPLOAD_HEARTBEAT_LOG_INTERVAL)
+                                {
+                                    let elapsed_secs =
+                                        last_heartbeat_log.elapsed().as_secs_f64().max(0.001);
+                                    let rate = uploads_since_hb as f64 / elapsed_secs;
+                                    let now_upload_bytes =
+                                        self.client.telemetry_snapshot().upload_bytes_total;
+                                    let bytes_since_hb = now_upload_bytes
+                                        .saturating_sub(upload_bytes_at_last_heartbeat);
+                                    let mib_rate =
+                                        (bytes_since_hb as f64 / (1024.0 * 1024.0)) / elapsed_secs;
+                                    tracing::info!(
+                                        root = %root_name,
+                                        batch_uploads = total_uploads,
+                                        batch_total = total_transfers,
+                                        files_per_sec = format_args!("{rate:.2}"),
+                                        mib_per_sec = format_args!("{mib_rate:.2}"),
+                                        "sync upload progress heartbeat"
+                                    );
+                                    last_heartbeat_log = std::time::Instant::now();
+                                    uploads_at_last_heartbeat = total_uploads;
+                                    upload_bytes_at_last_heartbeat = now_upload_bytes;
                                 }
                             }
                         }
@@ -957,21 +818,22 @@ impl SyncEngine {
             .await;
         drop(_cancel_forwarder);
 
+        ctx.uploads += agg.totals.uploads;
+        ctx.downloads += agg.totals.downloads;
+        ctx.actions_executed += agg.totals.actions_executed;
+        ctx.small_conflicts_resolved += agg.totals.small_conflicts_resolved;
+        ctx.large_conflicts_flagged += agg.totals.large_conflicts_flagged;
+        ctx.read_only_preserved += agg.totals.read_only_preserved;
+        ctx.uploads_rejected += agg.totals.uploads_rejected;
+        ctx.changes_set_aside += agg.changes_set_aside;
+
         // Unconditionally flush any remaining buffered completed uploads to SQLite even when
         // cancelled or aborted so every finished Box upload is durably tracked immediately.
-        if !pending_upload_items.is_empty()
-            || !pending_upload_activities.is_empty()
-            || !pending_clear_rejected.is_empty()
-        {
+        if agg.has_pending_db_rows() {
             let refresh_ts = (ctx.uploads > 0
                 && last_sync_meta_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)))
             .then(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-            let final_batch = UploadDbFlushBatch {
-                items: std::mem::take(&mut pending_upload_items),
-                activities: std::mem::take(&mut pending_upload_activities),
-                clear_rejected: std::mem::take(&mut pending_clear_rejected),
-                last_sync_at_utc: refresh_ts,
-            };
+            let final_batch = agg.take_flush_batch(refresh_ts);
             let _ = db_flush_tx.send(final_batch).await;
         }
         drop(db_flush_tx);
@@ -989,7 +851,7 @@ impl SyncEngine {
                 }
             }
         }
-        if saw_skipped_transient_local {
+        if agg.saw_skipped_transient_local {
             let _ = self.store.refresh_skipped_paths_alerts(root_id, Utc::now());
         }
         if saw_external_cancel || ext_cancel.is_some_and(CancelSignal::is_cancelled) {
@@ -1002,6 +864,6 @@ impl SyncEngine {
                 .persist_all_best_effort(&self.store);
             return Err(err);
         }
-        Ok((saw_split_yield, shared_folder_map))
+        Ok((agg.saw_split_yield, shared_folder_map))
     }
 }

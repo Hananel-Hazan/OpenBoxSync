@@ -22,7 +22,7 @@ use super::cache::{
     append_collision_index, move_file_with_fallback, normalize_rel, pinned_subdir, rel_leaf_name,
     sanitize_id,
 };
-use super::types::{DirtyFlushOutcome, HydrationError};
+use super::types::{ActiveUploadPathGuard, DirtyFlushOutcome, HydrationError};
 use super::HydrationCacheManager;
 
 /// Immutable snapshot of a dirty staging file taken immediately before upload starts.
@@ -33,6 +33,285 @@ struct DirtyUploadSnapshot {
     disk_mtime_ns: i64,
     mtime_rfc: Option<String>,
     start_seq: u64,
+}
+
+enum PostFinalizeIo {
+    None,
+    MoveToPin {
+        sync_root_id: i64,
+        box_file_id: String,
+        stg_path: PathBuf,
+        pin_path: PathBuf,
+        strict_perms: bool,
+        size: u64,
+        sha1: String,
+        etag: Option<String>,
+    },
+    UnlinkIfUnreferenced(String),
+}
+
+/// Unified transactional lifecycle for uploading a closed dirty staging file (`OnlineOnly` on
+/// both Linux FUSE and Windows CfApi):
+/// 1. `begin`: snapshots row + disk metadata + mutation sequence under lock and marks `Uploading`.
+/// 2. `send_move_and_upload`: propagates any `unsent_move`, retries 404 retargets, frees colliding
+///    names on Box, and reconciles unrecorded own uploads.
+/// 3. `commit` / `fail`: settles SQLite + pins + observer notifications atomically, or triggers
+///    shared withdrawn-upload cleanup / read-only copy / rejection / transient rollback.
+struct DirtyUploadTxn<'a> {
+    mgr: &'a HydrationCacheManager,
+    sync_root_id: i64,
+    norm_rel: String,
+    snapshot: DirtyUploadSnapshot,
+    _upload_guard: ActiveUploadPathGuard<'a>,
+}
+
+impl<'a> DirtyUploadTxn<'a> {
+    async fn begin(
+        mgr: &'a HydrationCacheManager,
+        sync_root_id: i64,
+        rel_path: &str,
+    ) -> Result<Option<Self>, HydrationError> {
+        let norm_rel = normalize_rel(rel_path);
+        let _mig_guard = mgr.migration_lock.read().await;
+        let key_lock = mgr.staging_key_lock(sync_root_id, &norm_rel);
+        let _key_guard = key_lock.lock().await;
+        let _stg_guard = mgr.write_staging_lock.lock().await;
+        if mgr.writer_count(sync_root_id, &norm_rel) > 0 {
+            return Ok(None);
+        }
+
+        let rel_lookup = norm_rel.clone();
+        let Some(dirty) = mgr
+            .run_store(move |s| s.get_dirty_staging_by_rel_path(sync_root_id, &rel_lookup))
+            .await?
+        else {
+            return Err(HydrationError::Db(DbError::NotFound(format!(
+                "dirty_staging_file root={sync_root_id} rel_path={norm_rel}"
+            ))));
+        };
+
+        let stg_path = PathBuf::from(&dirty.staging_path);
+        if dirty.dirty_state == DirtyStagingState::Uploading
+            || mgr.is_upload_active_for(
+                &stg_path,
+                dirty.sync_root_id,
+                &norm_rel,
+                dirty.box_file_id.as_deref(),
+            )
+        {
+            return Ok(None);
+        }
+
+        let stg_path_meta = stg_path.clone();
+        let fallback_mtime_ns = dirty.local_mtime_ns;
+        let (disk_size, disk_mtime_ns) =
+            tokio::task::spawn_blocking(move || -> io::Result<(u64, i64)> {
+                let meta = fs::metadata(&stg_path_meta)?;
+                Ok((
+                    meta.len(),
+                    metadata_mtime_ns(&meta).unwrap_or(fallback_mtime_ns),
+                ))
+            })
+            .await
+            .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
+        let mtime_rfc = format_mtime_ns_rfc3339(disk_mtime_ns);
+        let start_seq = mgr.dirty_seq(sync_root_id, &norm_rel);
+
+        let dirty_id = dirty.id;
+        mgr.run_store(move |s| {
+            s.update_dirty_staging_state(dirty_id, DirtyStagingState::Uploading, None, None)
+        })
+        .await?;
+        let upload_guard = mgr.begin_staging_upload(
+            stg_path.clone(),
+            dirty.sync_root_id,
+            norm_rel.clone(),
+            dirty.box_file_id.clone(),
+        );
+        Ok(Some(Self {
+            mgr,
+            sync_root_id,
+            norm_rel,
+            snapshot: DirtyUploadSnapshot {
+                dirty,
+                stg_path,
+                disk_size,
+                disk_mtime_ns,
+                mtime_rfc,
+                start_seq,
+            },
+            _upload_guard: upload_guard,
+        }))
+    }
+
+    async fn send_move_and_upload(&mut self) -> Result<UploadOutcome, TransferError> {
+        let mut upload_res = self.mgr.send_edit(&mut self.snapshot).await;
+        if let Err(TransferError::Api(BoxApiError::NotFound(_))) = upload_res {
+            upload_res = match self.mgr.find_new_place_for_edit(&mut self.snapshot).await {
+                Ok(()) => self.mgr.send_edit(&mut self.snapshot).await,
+                Err(err) => Err(err),
+            };
+        }
+        if self.mgr.free_name_on_box(&self.snapshot.dirty, &upload_res).await {
+            upload_res = self.mgr.send_edit(&mut self.snapshot).await;
+        }
+        if let Some(own) = self
+            .mgr
+            .own_content_refusing_upload(&self.snapshot, &upload_res)
+            .await
+        {
+            upload_res = match self.mgr.already_uploaded(&self.snapshot, &own).await {
+                Some(done) => Ok(done),
+                None => {
+                    self.mgr
+                        .upload_dirty_snapshot(&self.snapshot, Some(&own.id), own.etag.as_deref())
+                        .await
+                }
+            };
+        }
+        upload_res
+    }
+
+    async fn execute(mut self) -> Result<DirtyFlushOutcome, HydrationError> {
+        match self.send_move_and_upload().await {
+            Ok(up) => {
+                let entry = up.entry.clone();
+                let observer = self.mgr.upload_observer(self.sync_root_id);
+                let parent_box_id = self.snapshot.dirty.parent_box_id.clone();
+                let outcome = DirtyFlushOutcome::Uploaded {
+                    entry: up.entry.clone(),
+                    used_chunked: up.used_chunked,
+                    parts_reused: up.parts_reused,
+                    parts_uploaded: up.parts_uploaded,
+                };
+                let finalized = self
+                    .mgr
+                    .finalize_uploaded_dirty_row(
+                        self.snapshot,
+                        &self.norm_rel,
+                        up,
+                        observer.as_deref(),
+                    )
+                    .await;
+                match finalized {
+                    Ok((false, _)) => {
+                        self.mgr
+                            .withdraw_finished_upload(
+                                self.sync_root_id,
+                                &self.norm_rel,
+                                &parent_box_id,
+                                &entry,
+                            )
+                            .await;
+                        Ok(outcome)
+                    }
+                    Ok((true, final_rel_path)) => {
+                        if let Some(observer) = &observer {
+                            observer.upload_settled(&final_rel_path, &entry).await;
+                        }
+                        Ok(outcome)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(TransferError::Api(BoxApiError::Forbidden { message, .. })) => {
+                self.mgr
+                    .handle_forbidden_dirty_upload(self.snapshot, &message)
+                    .await
+            }
+            Err(TransferError::Api(BoxApiError::FileSizeLimitExceeded {
+                status, message, ..
+            })) => {
+                let warn_msg = format!(
+                    "Cannot upload '{}': exceeds Box account file size limit (HTTP {status}: {message}). Local staged edits remain locked against eviction.",
+                    self.snapshot.dirty.rel_path
+                );
+                self.mgr
+                    .record_dirty_rejection_checked(
+                        &self.snapshot,
+                        UploadRejectionReason::FileSizeLimitExceeded,
+                        &warn_msg,
+                    )
+                    .await?;
+                Ok(DirtyFlushOutcome::Rejected {
+                    reason: UploadRejectionReason::FileSizeLimitExceeded,
+                    message: warn_msg,
+                })
+            }
+            Err(TransferError::Api(BoxApiError::StorageQuotaExceeded {
+                status, message, ..
+            })) => {
+                let warn_msg = format!(
+                    "Cannot upload '{}': Box storage quota is full (HTTP {status}: {message}). Local staged edits remain locked against eviction.",
+                    self.snapshot.dirty.rel_path
+                );
+                self.mgr
+                    .record_dirty_rejection_checked(
+                        &self.snapshot,
+                        UploadRejectionReason::StorageQuotaExceeded,
+                        &warn_msg,
+                    )
+                    .await?;
+                Ok(DirtyFlushOutcome::Rejected {
+                    reason: UploadRejectionReason::StorageQuotaExceeded,
+                    message: warn_msg,
+                })
+            }
+            Err(TransferError::Api(ref api_err @ BoxApiError::Conflict { ref message, .. }))
+                if api_err.is_item_name_in_use() =>
+            {
+                let warn_msg = format!(
+                    "Cannot upload '{}': name conflict on Box (HTTP 409: {message}). Local staged edits remain locked against eviction.",
+                    self.snapshot.dirty.rel_path
+                );
+                self.mgr
+                    .record_dirty_rejection_checked(
+                        &self.snapshot,
+                        UploadRejectionReason::NameConflict,
+                        &warn_msg,
+                    )
+                    .await?;
+                Ok(DirtyFlushOutcome::Rejected {
+                    reason: UploadRejectionReason::NameConflict,
+                    message: warn_msg,
+                })
+            }
+            Err(TransferError::Api(BoxApiError::Api {
+                status: 400,
+                code: Some(ref code),
+                ref message,
+                ..
+            })) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
+                let warn_msg = format!(
+                    "Cannot upload '{}': Box rejected the file name (HTTP 400 {code}: {message}). Local staged edits remain locked against eviction until renamed.",
+                    self.snapshot.dirty.rel_path
+                );
+                self.mgr
+                    .record_dirty_rejection_checked(
+                        &self.snapshot,
+                        UploadRejectionReason::NameConflict,
+                        &warn_msg,
+                    )
+                    .await?;
+                Ok(DirtyFlushOutcome::Rejected {
+                    reason: UploadRejectionReason::NameConflict,
+                    message: warn_msg,
+                })
+            }
+            Err(TransferError::Api(BoxApiError::PreconditionFailed { message, .. })) => {
+                self.mgr
+                    .handle_precondition_conflict_dirty_upload(self.snapshot, &message)
+                    .await
+            }
+            Err(err) => {
+                let err_str = err.to_string();
+                self.mgr
+                    .finalize_transient_dirty_error(&self.snapshot.dirty, &self.norm_rel, &err_str)
+                    .await;
+                Err(HydrationError::Transfer(err))
+            }
+        }
+    }
 }
 
 /// The Box id of the file that already has the name.
@@ -56,227 +335,10 @@ impl HydrationCacheManager {
         sync_root_id: i64,
         rel_path: &str,
     ) -> Result<DirtyFlushOutcome, HydrationError> {
-        let norm_rel = normalize_rel(rel_path);
-
-        // Snapshot staging row, metadata, and mutation generation atomically under the same
-        // `migration_lock -> staging_key_lock -> write_staging_lock` lock order used by all
-        // staging writers so in-place truncates on the same file never race snapshot start.
-        let (mut snapshot, _upload_guard) = {
-            let _mig_guard = self.migration_lock.read().await;
-            let key_lock = self.staging_key_lock(sync_root_id, &norm_rel);
-            let _key_guard = key_lock.lock().await;
-            let _stg_guard = self.write_staging_lock.lock().await;
-            if self.writer_count(sync_root_id, &norm_rel) > 0 {
-                return Ok(DirtyFlushOutcome::SkippedOpenHandle);
-            }
-
-            let rel_lookup = norm_rel.clone();
-            let Some(dirty) = self
-                .run_store(move |s| s.get_dirty_staging_by_rel_path(sync_root_id, &rel_lookup))
-                .await?
-            else {
-                return Err(HydrationError::Db(DbError::NotFound(format!(
-                    "dirty_staging_file root={sync_root_id} rel_path={norm_rel}"
-                ))));
-            };
-
-            let stg_path = PathBuf::from(&dirty.staging_path);
-            if dirty.dirty_state == DirtyStagingState::Uploading
-                || self.is_upload_active_for(
-                    &stg_path,
-                    dirty.sync_root_id,
-                    &norm_rel,
-                    dirty.box_file_id.as_deref(),
-                )
-            {
-                return Ok(DirtyFlushOutcome::SkippedOpenHandle);
-            }
-
-            let stg_path_meta = stg_path.clone();
-            let fallback_mtime_ns = dirty.local_mtime_ns;
-            let (disk_size, disk_mtime_ns) =
-                tokio::task::spawn_blocking(move || -> io::Result<(u64, i64)> {
-                    let meta = fs::metadata(&stg_path_meta)?;
-                    Ok((
-                        meta.len(),
-                        metadata_mtime_ns(&meta).unwrap_or(fallback_mtime_ns),
-                    ))
-                })
-                .await
-                .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
-            let mtime_rfc = format_mtime_ns_rfc3339(disk_mtime_ns);
-            let start_seq = self.dirty_seq(sync_root_id, &norm_rel);
-
-            let dirty_id = dirty.id;
-            self.run_store(move |s| {
-                s.update_dirty_staging_state(dirty_id, DirtyStagingState::Uploading, None, None)
-            })
-            .await?;
-            let upload_guard = self.begin_staging_upload(
-                stg_path.clone(),
-                dirty.sync_root_id,
-                norm_rel.clone(),
-                dirty.box_file_id.clone(),
-            );
-            (
-                DirtyUploadSnapshot {
-                    dirty,
-                    stg_path,
-                    disk_size,
-                    disk_mtime_ns,
-                    mtime_rfc,
-                    start_seq,
-                },
-                upload_guard,
-            )
+        let Some(txn) = DirtyUploadTxn::begin(self, sync_root_id, rel_path).await? else {
+            return Ok(DirtyFlushOutcome::SkippedOpenHandle);
         };
-
-        let mut upload_res = self.send_edit(&mut snapshot).await;
-        if let Err(TransferError::Api(BoxApiError::NotFound(_))) = upload_res {
-            upload_res = match self.find_new_place_for_edit(&mut snapshot).await {
-                Ok(()) => self.send_edit(&mut snapshot).await,
-                Err(err) => Err(err),
-            };
-        }
-        if self.free_name_on_box(&snapshot.dirty, &upload_res).await {
-            upload_res = self.send_edit(&mut snapshot).await;
-        }
-        if let Some(own) = self
-            .own_content_refusing_upload(&snapshot, &upload_res)
-            .await
-        {
-            upload_res = match self.already_uploaded(&snapshot, &own).await {
-                Some(done) => Ok(done),
-                None => {
-                    self.upload_dirty_snapshot(&snapshot, Some(&own.id), own.etag.as_deref())
-                        .await
-                }
-            };
-        }
-
-        match upload_res {
-            Ok(up) => {
-                let entry = up.entry.clone();
-                let observer = self.upload_observer(sync_root_id);
-                let parent_box_id = snapshot.dirty.parent_box_id.clone();
-                let outcome = DirtyFlushOutcome::Uploaded {
-                    entry: up.entry.clone(),
-                    used_chunked: up.used_chunked,
-                    parts_reused: up.parts_reused,
-                    parts_uploaded: up.parts_uploaded,
-                };
-                let finalized = self
-                    .finalize_uploaded_dirty_row(snapshot, &norm_rel, up, observer.as_deref())
-                    .await;
-                match finalized {
-                    Ok((false, _)) => {
-                        self.withdraw_finished_upload(
-                            sync_root_id,
-                            &norm_rel,
-                            &parent_box_id,
-                            &entry,
-                        )
-                        .await;
-                        Ok(outcome)
-                    }
-                    Ok((true, final_rel_path)) => {
-                        if let Some(observer) = &observer {
-                            observer.upload_settled(&final_rel_path, &entry).await;
-                        }
-                        Ok(outcome)
-                    }
-                    Err(err) => Err(err),
-                }
-            }
-            Err(TransferError::Api(BoxApiError::Forbidden { message, .. })) => {
-                self.handle_forbidden_dirty_upload(snapshot, &message).await
-            }
-            Err(TransferError::Api(BoxApiError::FileSizeLimitExceeded {
-                status, message, ..
-            })) => {
-                let warn_msg = format!(
-                    "Cannot upload '{}': exceeds Box account file size limit (HTTP {status}: {message}). Local staged edits remain locked against eviction.",
-                    snapshot.dirty.rel_path
-                );
-                self.record_dirty_rejection_checked(
-                    &snapshot,
-                    UploadRejectionReason::FileSizeLimitExceeded,
-                    &warn_msg,
-                )
-                .await?;
-                Ok(DirtyFlushOutcome::Rejected {
-                    reason: UploadRejectionReason::FileSizeLimitExceeded,
-                    message: warn_msg,
-                })
-            }
-            Err(TransferError::Api(BoxApiError::StorageQuotaExceeded {
-                status, message, ..
-            })) => {
-                let warn_msg = format!(
-                    "Cannot upload '{}': Box storage quota is full (HTTP {status}: {message}). Local staged edits remain locked against eviction.",
-                    snapshot.dirty.rel_path
-                );
-                self.record_dirty_rejection_checked(
-                    &snapshot,
-                    UploadRejectionReason::StorageQuotaExceeded,
-                    &warn_msg,
-                )
-                .await?;
-                Ok(DirtyFlushOutcome::Rejected {
-                    reason: UploadRejectionReason::StorageQuotaExceeded,
-                    message: warn_msg,
-                })
-            }
-            Err(TransferError::Api(ref api_err @ BoxApiError::Conflict { ref message, .. }))
-                if api_err.is_item_name_in_use() =>
-            {
-                let warn_msg = format!(
-                    "Cannot upload '{}': name conflict on Box (HTTP 409: {message}). Local staged edits remain locked against eviction.",
-                    snapshot.dirty.rel_path
-                );
-                self.record_dirty_rejection_checked(
-                    &snapshot,
-                    UploadRejectionReason::NameConflict,
-                    &warn_msg,
-                )
-                .await?;
-                Ok(DirtyFlushOutcome::Rejected {
-                    reason: UploadRejectionReason::NameConflict,
-                    message: warn_msg,
-                })
-            }
-            Err(TransferError::Api(BoxApiError::Api {
-                status: 400,
-                code: Some(ref code),
-                ref message,
-                ..
-            })) if matches!(code.as_str(), "item_name_too_long" | "item_name_invalid") => {
-                let warn_msg = format!(
-                    "Cannot upload '{}': Box rejected the file name (HTTP 400 {code}: {message}). Local staged edits remain locked against eviction until renamed.",
-                    snapshot.dirty.rel_path
-                );
-                self.record_dirty_rejection_checked(
-                    &snapshot,
-                    UploadRejectionReason::NameConflict,
-                    &warn_msg,
-                )
-                .await?;
-                Ok(DirtyFlushOutcome::Rejected {
-                    reason: UploadRejectionReason::NameConflict,
-                    message: warn_msg,
-                })
-            }
-            Err(TransferError::Api(BoxApiError::PreconditionFailed { message, .. })) => {
-                self.handle_precondition_conflict_dirty_upload(snapshot, &message)
-                    .await
-            }
-            Err(err) => {
-                let err_str = err.to_string();
-                self.finalize_transient_dirty_error(&snapshot.dirty, &norm_rel, &err_str)
-                    .await;
-                Err(HydrationError::Transfer(err))
-            }
-        }
+        txn.execute().await
     }
 
     /// Tells Box the new name or folder of an edited file, if it does not know it yet.
@@ -494,6 +556,91 @@ impl HydrationCacheManager {
             })
     }
 
+    /// Shared helper settling a dirty row whose `.stg` file still matches the uploaded snapshot
+    /// (covering both the exact-path case and an enclosing-folder rename with the same Box target).
+    async fn settle_matching_staging_row(
+        &self,
+        row: DirtyStagingFile,
+        stg_path: &Path,
+        disk_size: u64,
+        disk_mtime_ns: i64,
+        mutated_hint: bool,
+        up: &UploadOutcome,
+    ) -> Result<(PostFinalizeIo, bool), HydrationError> {
+        let cur_writers = self.writer_count(row.sync_root_id, &row.rel_path);
+        let stg_check = stg_path.to_path_buf();
+        let cur_meta = tokio::task::spawn_blocking(move || fs::metadata(&stg_check).ok())
+            .await
+            .ok()
+            .flatten();
+        let mutated_during_upload = cur_writers > 0
+            || mutated_hint
+            || cur_meta.as_ref().is_none_or(|m| {
+                m.len() != disk_size
+                    || metadata_mtime_ns(m).unwrap_or(disk_mtime_ns) != disk_mtime_ns
+            });
+
+        if mutated_during_upload {
+            let new_size = cur_meta.as_ref().map(|m| m.len()).unwrap_or(disk_size);
+            let new_mtime = cur_meta
+                .as_ref()
+                .and_then(metadata_mtime_ns)
+                .unwrap_or(disk_mtime_ns);
+            let new_row = NewDirtyStagingFile {
+                sync_root_id: row.sync_root_id,
+                rel_path: row.rel_path,
+                parent_box_id: row.parent_box_id,
+                box_file_id: Some(up.entry.id.clone()),
+                base_etag: up.entry.etag.clone(),
+                base_sha1: Some(up.file_sha1_hex.clone()),
+                content_modified_at: format_mtime_ns_rfc3339(new_mtime),
+                staging_path: row.staging_path,
+                size: new_size,
+                local_mtime_ns: new_mtime,
+                dirty_state: DirtyStagingState::PendingUpload,
+                rejection_reason: None,
+                last_error: None,
+            };
+            self.run_store(move |s| s.upsert_dirty_staging_file(&new_row))
+                .await?;
+            return Ok((PostFinalizeIo::None, false));
+        }
+
+        let settings = self.settings.read().await.clone();
+        let strict_perms = is_path_inside(&settings.cache_dir, self.app_paths.root());
+        let del_id = row.id;
+        let pin_root_id = row.sync_root_id;
+        let pin_box_id = up.entry.id.clone();
+        let is_pinned = self
+            .run_store(move |s| {
+                s.delete_dirty_staging_file(del_id)?;
+                Ok(s.get_pinned_item_by_box_id(pin_root_id, &pin_box_id)?
+                    .is_some())
+            })
+            .await?;
+        let post_io = if is_pinned {
+            let pin_path = pinned_subdir(&settings.cache_dir).join(format!(
+                "{}_{}.pin",
+                row.sync_root_id,
+                sanitize_id(&up.entry.id)
+            ));
+            PostFinalizeIo::MoveToPin {
+                sync_root_id: row.sync_root_id,
+                box_file_id: up.entry.id.clone(),
+                stg_path: stg_path.to_path_buf(),
+                pin_path,
+                strict_perms,
+                size: disk_size,
+                sha1: up.file_sha1_hex.clone(),
+                etag: up.entry.etag.clone(),
+            }
+        } else {
+            PostFinalizeIo::UnlinkIfUnreferenced(row.staging_path)
+        };
+        self.clear_dirty_seq_if_idle(row.sync_root_id, &row.rel_path);
+        Ok((post_io, true))
+    }
+
     /// Finalizes SQLite staging state after an upload completes, notifies `observer.uploaded` with
     /// the final `rel_path` before releasing `write_staging_lock` (only when the upload is still
     /// wanted), and returns `(is_wanted, final_rel_path)`.
@@ -513,32 +660,14 @@ impl HydrationCacheManager {
             ..
         } = snapshot;
 
+        let rej_root = dirty.sync_root_id;
+        let rej_rel = dirty.rel_path.clone();
         let _ = self
-            .store
-            .delete_rejected_upload(dirty.sync_root_id, &dirty.rel_path);
+            .run_store(move |s| s.delete_rejected_upload(rej_root, &rej_rel))
+            .await;
         self.invalidate_file_blocks_except_etag(&up.entry.id, up.entry.etag.as_deref());
 
-        // Finalize strictly under `migration_lock -> write_staging_lock` so concurrent
-        // opens, writes, renames, folder renames, or atomic-save replacements can NEVER
-        // have their live staging file unlinked or SQLite dirty row deleted out from under them.
-        // Heavy disk I/O (moving staged bytes into pinned storage or unlinking superseded files)
-        // runs strictly AFTER releasing `write_staging_lock` while `_upload_guard` still protects
-        // `stg_path` from interference.
-        enum PostFinalizeIo {
-            None,
-            MoveToPin {
-                sync_root_id: i64,
-                box_file_id: String,
-                stg_path: PathBuf,
-                pin_path: PathBuf,
-                strict_perms: bool,
-                size: u64,
-                sha1: String,
-                etag: Option<String>,
-            },
-            UnlinkIfUnreferenced(String),
-        }
-        let mut post_io = PostFinalizeIo::None;
+        let post_io;
         let mut should_reclaim_space = false;
         let mut is_wanted = true;
         let mut final_rel_path = norm_rel.to_string();
@@ -569,95 +698,27 @@ impl HydrationCacheManager {
                     if let Some(obs) = observer {
                         obs.uploaded(&final_rel_path, &up.entry).await;
                     }
-                    let cur_writers = self.writer_count(dirty.sync_root_id, norm_rel);
-                    let cur_seq = self.dirty_seq(dirty.sync_root_id, norm_rel);
-                    let stg_check = stg_path.clone();
-                    let cur_meta =
-                        tokio::task::spawn_blocking(move || fs::metadata(&stg_check).ok())
-                            .await
-                            .ok()
-                            .flatten();
-                    let mutated_during_upload = cur_writers > 0
-                        || cur_seq != start_seq
-                        || cur_meta.as_ref().is_none_or(|m| {
-                            m.len() != disk_size
-                                || metadata_mtime_ns(m).unwrap_or(disk_mtime_ns) != disk_mtime_ns
-                        });
-
-                    if mutated_during_upload {
-                        let new_size = cur_meta.as_ref().map(|m| m.len()).unwrap_or(disk_size);
-                        let new_mtime = cur_meta
-                            .as_ref()
-                            .and_then(metadata_mtime_ns)
-                            .unwrap_or(disk_mtime_ns);
-                        let new_row = NewDirtyStagingFile {
-                            sync_root_id: dirty.sync_root_id,
-                            rel_path: dirty.rel_path,
-                            parent_box_id: dirty.parent_box_id,
-                            box_file_id: Some(up.entry.id.clone()),
-                            base_etag: up.entry.etag.clone(),
-                            base_sha1: Some(up.file_sha1_hex.clone()),
-                            content_modified_at: format_mtime_ns_rfc3339(new_mtime),
-                            staging_path: dirty.staging_path,
-                            size: new_size,
-                            local_mtime_ns: new_mtime,
-                            dirty_state: DirtyStagingState::PendingUpload,
-                            rejection_reason: None,
-                            last_error: None,
-                        };
-                        self.run_store(move |s| s.upsert_dirty_staging_file(&new_row))
-                            .await?;
-                    } else {
-                        let settings = self.settings.read().await.clone();
-                        let strict_perms =
-                            is_path_inside(&settings.cache_dir, self.app_paths.root());
-
-                        let del_id = dirty.id;
-                        let pin_root_id = dirty.sync_root_id;
-                        let pin_box_id = up.entry.id.clone();
-                        let is_pinned = self
-                            .run_store(move |s| {
-                                s.delete_dirty_staging_file(del_id)?;
-                                Ok(s.get_pinned_item_by_box_id(pin_root_id, &pin_box_id)?
-                                    .is_some())
-                            })
-                            .await?;
-                        if is_pinned {
-                            let pin_path = pinned_subdir(&settings.cache_dir).join(format!(
-                                "{}_{}.pin",
-                                dirty.sync_root_id,
-                                sanitize_id(&up.entry.id)
-                            ));
-                            post_io = PostFinalizeIo::MoveToPin {
-                                sync_root_id: dirty.sync_root_id,
-                                box_file_id: up.entry.id.clone(),
-                                stg_path: stg_path.clone(),
-                                pin_path,
-                                strict_perms,
-                                size: disk_size,
-                                sha1: up.file_sha1_hex.clone(),
-                                etag: up.entry.etag.clone(),
-                            };
-                        } else {
-                            post_io = PostFinalizeIo::UnlinkIfUnreferenced(dirty.staging_path);
-                        }
-
-                        self.clear_dirty_seq_if_idle(dirty.sync_root_id, norm_rel);
-                        should_reclaim_space = true;
-                    }
+                    let mutated_hint = self.dirty_seq(dirty.sync_root_id, norm_rel) != start_seq;
+                    let (io_plan, reclaim) = self
+                        .settle_matching_staging_row(
+                            cur,
+                            &stg_path,
+                            disk_size,
+                            disk_mtime_ns,
+                            mutated_hint,
+                            &up,
+                        )
+                        .await?;
+                    post_io = io_plan;
+                    should_reclaim_space = reclaim;
                 }
                 Some(cur) => {
-                    // An atomic save (`adopt_scratch_into_dirty_staging`), copy-on-write edit
-                    // fork, or rename replaced the staging file at `norm_rel` while our upload
-                    // was in flight. Preserve the newer staging file, update its Box target
-                    // metadata ONLY when it does not already point to a different Box file ID,
-                    // and unlink our old `stg_path` only if no SQLite row references it.
                     if cur
                         .box_file_id
                         .as_deref()
                         .is_some_and(|id| id != up.entry.id)
                     {
-                        is_wanted = !self.is_withdrawn(&dirty)?;
+                        is_wanted = !self.is_withdrawn_async(&dirty).await?;
                         if is_wanted {
                             if let Some(obs) = observer {
                                 obs.uploaded(&final_rel_path, &up.entry).await;
@@ -667,129 +728,54 @@ impl HydrationCacheManager {
                         if let Some(obs) = observer {
                             obs.uploaded(&final_rel_path, &up.entry).await;
                         }
-                        self.retarget_dirty_row_to_uploaded(cur, &up)?;
+                        self.retarget_dirty_row_to_uploaded_async(cur, &up).await?;
                     }
                     post_io = PostFinalizeIo::UnlinkIfUnreferenced(dirty.staging_path);
                 }
                 None => {
                     if let Some(rebound) = current_by_id {
-                        // Row `dirty.id` was rebound to another `rel_path` (file rename or
-                        // enclosing folder rename) while our upload was in flight.
                         let same_box_destination = rebound.parent_box_id == dirty.parent_box_id
                             && rel_leaf_name(&rebound.rel_path) == rel_leaf_name(&dirty.rel_path);
                         if same_box_destination {
-                            // Enclosing folder rename: Box kept the exact same `parent_box_id`
-                            // and filename, so `up.entry` landed at the right remote path!
                             final_rel_path = rebound.rel_path.clone();
                             if let Some(obs) = observer {
                                 obs.uploaded(&final_rel_path, &up.entry).await;
                             }
+                            let r_root = rebound.sync_root_id;
+                            let r_rel = rebound.rel_path.clone();
                             let _ = self
-                                .store
-                                .delete_rejected_upload(rebound.sync_root_id, &rebound.rel_path);
+                                .run_store(move |s| s.delete_rejected_upload(r_root, &r_rel))
+                                .await;
                             if rebound.staging_path == dirty.staging_path {
-                                let cur_writers =
-                                    self.writer_count(rebound.sync_root_id, &rebound.rel_path);
-                                let stg_check = stg_path.clone();
-                                let cur_meta = tokio::task::spawn_blocking(move || {
-                                    fs::metadata(&stg_check).ok()
-                                })
-                                .await
-                                .ok()
-                                .flatten();
-                                let mutated = cur_writers > 0
-                                    || rebound.dirty_state != DirtyStagingState::Uploading
-                                    || cur_meta.as_ref().is_none_or(|m| {
-                                        m.len() != disk_size
-                                            || metadata_mtime_ns(m).unwrap_or(disk_mtime_ns)
-                                                != disk_mtime_ns
-                                    });
-                                if mutated {
-                                    let new_size =
-                                        cur_meta.as_ref().map(|m| m.len()).unwrap_or(disk_size);
-                                    let new_mtime = cur_meta
-                                        .as_ref()
-                                        .and_then(metadata_mtime_ns)
-                                        .unwrap_or(disk_mtime_ns);
-                                    let new_row = NewDirtyStagingFile {
-                                        sync_root_id: rebound.sync_root_id,
-                                        rel_path: rebound.rel_path,
-                                        parent_box_id: rebound.parent_box_id,
-                                        box_file_id: Some(up.entry.id.clone()),
-                                        base_etag: up.entry.etag.clone(),
-                                        base_sha1: Some(up.file_sha1_hex.clone()),
-                                        content_modified_at: format_mtime_ns_rfc3339(new_mtime),
-                                        staging_path: rebound.staging_path,
-                                        size: new_size,
-                                        local_mtime_ns: new_mtime,
-                                        dirty_state: DirtyStagingState::PendingUpload,
-                                        rejection_reason: None,
-                                        last_error: None,
-                                    };
-                                    self.run_store(move |s| s.upsert_dirty_staging_file(&new_row))
-                                        .await?;
-                                } else {
-                                    let settings = self.settings.read().await.clone();
-                                    let strict_perms =
-                                        is_path_inside(&settings.cache_dir, self.app_paths.root());
-                                    let del_id = rebound.id;
-                                    let pin_root_id = rebound.sync_root_id;
-                                    let pin_box_id = up.entry.id.clone();
-                                    let is_pinned = self
-                                        .run_store(move |s| {
-                                            s.delete_dirty_staging_file(del_id)?;
-                                            Ok(s.get_pinned_item_by_box_id(
-                                                pin_root_id,
-                                                &pin_box_id,
-                                            )?
-                                            .is_some())
-                                        })
-                                        .await?;
-                                    if is_pinned {
-                                        let pin_path =
-                                            pinned_subdir(&settings.cache_dir).join(format!(
-                                                "{}_{}.pin",
-                                                rebound.sync_root_id,
-                                                sanitize_id(&up.entry.id)
-                                            ));
-                                        post_io = PostFinalizeIo::MoveToPin {
-                                            sync_root_id: rebound.sync_root_id,
-                                            box_file_id: up.entry.id.clone(),
-                                            stg_path: stg_path.clone(),
-                                            pin_path,
-                                            strict_perms,
-                                            size: disk_size,
-                                            sha1: up.file_sha1_hex.clone(),
-                                            etag: up.entry.etag.clone(),
-                                        };
-                                    } else {
-                                        post_io = PostFinalizeIo::UnlinkIfUnreferenced(
-                                            dirty.staging_path,
-                                        );
-                                    }
-                                    self.clear_dirty_seq_if_idle(
-                                        rebound.sync_root_id,
-                                        &rebound.rel_path,
-                                    );
-                                    should_reclaim_space = true;
-                                }
+                                let mutated_hint =
+                                    rebound.dirty_state != DirtyStagingState::Uploading;
+                                let (io_plan, reclaim) = self
+                                    .settle_matching_staging_row(
+                                        rebound,
+                                        &stg_path,
+                                        disk_size,
+                                        disk_mtime_ns,
+                                        mutated_hint,
+                                        &up,
+                                    )
+                                    .await?;
+                                post_io = io_plan;
+                                should_reclaim_space = reclaim;
                             } else {
-                                // Rebound row already forked to a newer `.stg` file; update its
-                                // Box target metadata and drop only our superseded `stg_path`.
-                                self.retarget_dirty_row_to_uploaded(rebound, &up)?;
+                                self.retarget_dirty_row_to_uploaded_async(rebound, &up)
+                                    .await?;
                                 post_io = PostFinalizeIo::UnlinkIfUnreferenced(dirty.staging_path);
                             }
                         } else {
-                            // File was renamed/moved to a different filename or folder while
-                            // uploading: NEVER unlink `stg_path` if `rebound` still owns it!
                             if rebound.box_file_id.as_deref() == Some(up.entry.id.as_str()) {
                                 final_rel_path = rebound.rel_path.clone();
                                 if let Some(obs) = observer {
                                     obs.uploaded(&final_rel_path, &up.entry).await;
                                 }
-                                self.retarget_dirty_row_to_uploaded(rebound, &up)?;
+                                self.retarget_dirty_row_to_uploaded_async(rebound, &up)
+                                    .await?;
                             } else {
-                                is_wanted = !self.is_withdrawn(&dirty)?;
+                                is_wanted = !self.is_withdrawn_async(&dirty).await?;
                                 if is_wanted {
                                     if let Some(obs) = observer {
                                         obs.uploaded(&final_rel_path, &up.entry).await;
@@ -799,8 +785,7 @@ impl HydrationCacheManager {
                             post_io = PostFinalizeIo::UnlinkIfUnreferenced(dirty.staging_path);
                         }
                     } else {
-                        // Row was deleted/unlinked while uploading.
-                        is_wanted = !self.is_withdrawn(&dirty)?;
+                        is_wanted = !self.is_withdrawn_async(&dirty).await?;
                         if is_wanted {
                             if let Some(obs) = observer {
                                 obs.uploaded(&final_rel_path, &up.entry).await;
@@ -869,39 +854,53 @@ impl HydrationCacheManager {
         Ok((is_wanted, final_rel_path))
     }
 
-    fn is_withdrawn(&self, sent: &DirtyStagingFile) -> Result<bool, HydrationError> {
-        Ok(sent.box_file_id.is_none()
-            && self.store.is_withdrawn_upload(
-                sent.sync_root_id,
-                &sent.parent_box_id,
-                &sent.rel_path,
-            )?)
+    async fn is_withdrawn_async(&self, sent: &DirtyStagingFile) -> Result<bool, HydrationError> {
+        if sent.box_file_id.is_some() {
+            return Ok(false);
+        }
+        let root_id = sent.sync_root_id;
+        let parent_box_id = sent.parent_box_id.clone();
+        let rel_path = sent.rel_path.clone();
+        self.run_store(move |s| s.is_withdrawn_upload(root_id, &parent_box_id, &rel_path))
+            .await
     }
 
-    fn retarget_dirty_row_to_uploaded(
+    async fn retarget_dirty_row_to_uploaded_async(
         &self,
         row: DirtyStagingFile,
         up: &UploadOutcome,
     ) -> Result<(), HydrationError> {
-        let cur_path = Path::new(&row.staging_path);
-        let cur_meta = fs::metadata(cur_path).ok();
-        let new_size = cur_meta
-            .as_ref()
-            .map(|m| m.len())
-            .unwrap_or(row.size.max(0) as u64);
-        let new_mtime = cur_meta
-            .as_ref()
-            .and_then(metadata_mtime_ns)
-            .unwrap_or(row.local_mtime_ns);
-        self.store.update_dirty_staging_uploaded_base(
-            row.id,
-            &up.entry.id,
-            up.entry.etag.as_deref(),
-            Some(&up.file_sha1_hex),
-            new_size,
-            new_mtime,
-            format_mtime_ns_rfc3339(new_mtime).as_deref(),
-        )?;
+        let cur_path = PathBuf::from(&row.staging_path);
+        let fallback_size = row.size.max(0) as u64;
+        let fallback_mtime = row.local_mtime_ns;
+        let (new_size, new_mtime) = tokio::task::spawn_blocking(move || {
+            let cur_meta = fs::metadata(&cur_path).ok();
+            let sz = cur_meta.as_ref().map(|m| m.len()).unwrap_or(fallback_size);
+            let mt = cur_meta
+                .as_ref()
+                .and_then(metadata_mtime_ns)
+                .unwrap_or(fallback_mtime);
+            (sz, mt)
+        })
+        .await
+        .unwrap_or((fallback_size, fallback_mtime));
+        let row_id = row.id;
+        let box_id = up.entry.id.clone();
+        let etag = up.entry.etag.clone();
+        let sha1 = up.file_sha1_hex.clone();
+        let mtime_rfc = format_mtime_ns_rfc3339(new_mtime);
+        self.run_store(move |s| {
+            s.update_dirty_staging_uploaded_base(
+                row_id,
+                &box_id,
+                etag.as_deref(),
+                Some(&sha1),
+                new_size,
+                new_mtime,
+                mtime_rfc.as_deref(),
+            )
+        })
+        .await?;
         Ok(())
     }
 

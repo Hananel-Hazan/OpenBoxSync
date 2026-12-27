@@ -1,20 +1,19 @@
 pub mod alerts;
-pub mod blocked_changes;
 pub mod config_snapshot;
+pub mod crash_journal;
 pub mod disks_below;
-pub mod folder_listings;
 pub mod hydration;
 pub mod ignore;
-pub mod kept_folders;
+pub mod retry_issues;
 pub mod safe_copy;
 pub mod schema;
-pub mod skipped_paths;
 pub mod split_backups;
 pub mod tracked;
-pub mod unconfirmed_moves;
-pub mod unconfirmed_transfers;
-pub mod withdrawn_uploads;
 pub mod wrapped_backups;
+
+// Backwards-compatible module aliases for external callers and integration tests.
+pub use self::retry_issues as blocked_changes;
+pub use self::retry_issues as skipped_paths;
 
 pub use self::alerts::{
     format_rejection_signature, ActivityEntry, ActivityHistoryFilter, ActivityHistoryItemDto,
@@ -41,9 +40,8 @@ pub use self::tracked::{
     DiskRootBadgeBatchSnapshot, FolderSubtreeRelocation, TrackedItem, TrackedItemCheck,
     TransferSession, UploadOutcomeCommit,
 };
-pub use self::unconfirmed_moves::UnconfirmedMove;
-pub use self::unconfirmed_transfers::UnconfirmedTransfer;
-pub use self::withdrawn_uploads::WithdrawnUpload;
+pub use self::crash_journal::{UnconfirmedMove, UnconfirmedTransfer, WithdrawnUpload};
+pub use self::retry_issues::{BlockedChange, SkipProblem, BLOCKED_CHANGE_RETRY_SECS};
 pub use self::wrapped_backups::{UpsertWrappedBackup, WrappedBackupRecord};
 use std::sync::atomic::AtomicBool;
 
@@ -54,7 +52,7 @@ use self::schema::{
     migrate_v6_drop_redundant_indexes_if_needed, migrate_v7_folder_listings_rowid_if_needed,
     normalize_db_path, reclaim_space_conn, SCHEMA_SQL,
 };
-use self::unconfirmed_transfers::UnconfirmedBatcher;
+use self::crash_journal::UnconfirmedBatcher;
 use crate::ignore::IgnoreFilter;
 use crate::paths::{ensure_dir_0700, AppPaths};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -405,6 +403,16 @@ pub struct SyncRoot {
 }
 
 impl SyncRoot {
+    /// Returns the effective local directory path for this sync root (honoring any per-machine
+    /// `local_override_path`).
+    pub fn effective_local_path(&self) -> &Path {
+        Path::new(
+            self.local_override_path
+                .as_deref()
+                .unwrap_or(self.local_path.as_str()),
+        )
+    }
+
     /// Changes made on Box may have been missed (first sync unfinished, or the folder was
     /// switched off, held or could not be updated for a while), and Box reports every change only
     /// once. Comparing this folder with what is recorded here is therefore not enough.
@@ -727,6 +735,13 @@ pub struct NewPendingOperation {
     pub sync_root_id: Option<i64>,
     pub label: String,
     pub payload_json: String,
+}
+
+#[derive(Default)]
+pub(super) struct BackupModeExitCleanup {
+    pub(super) removed_splits: usize,
+    pub(super) removed_mapped: usize,
+    pub(super) checked_mapped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1890,9 +1905,6 @@ impl StateStore {
         let prev_mode = get_sync_root_conn(&conn, id)?
             .ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))?
             .sync_mode;
-        let check_splits = prev_mode == SyncMode::BackupUploadOnly
-            && sync_mode != SyncMode::BackupUploadOnly
-            && self.may_have(TableHint::SplitBackups);
         let check_mapped = prev_mode == SyncMode::BackupUploadOnly
             && sync_mode != SyncMode::BackupUploadOnly
             && self.may_have(TableHint::MappedNames);
@@ -1909,87 +1921,9 @@ impl StateStore {
             let mut removed_splits = 0usize;
             let mut removed_mapped = 0usize;
             if prev_mode == SyncMode::BackupUploadOnly && sync_mode != SyncMode::BackupUploadOnly {
-                let _ = tx.execute(
-                    "DELETE FROM meta WHERE key IN (?1, ?2, ?3);",
-                    params![
-                        format!("oversized_file_policy:{id}"),
-                        format!("incompatible_name_policy:{id}"),
-                        format!("pending_namemap_parents:{id}"),
-                    ],
-                )?;
-                if check_splits {
-                    let split_folder_ids: Vec<String> = {
-                        let mut stmt = tx.prepare_cached(
-                            "SELECT split_folder_box_id FROM split_backups WHERE sync_root_id = ?1;",
-                        )?;
-                        let rows = stmt.query_map([id], |row| row.get::<_, String>(0))?;
-                        rows.collect::<Result<Vec<_>, _>>()?
-                    };
-                    if !split_folder_ids.is_empty() {
-                        let mut del_tracked = tx.prepare_cached(
-                            "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
-                        )?;
-                        let mut ins_excl = tx.prepare_cached(
-                            "INSERT OR IGNORE INTO exclusion_rules (sync_root_id, rule_type, pattern, created_at)
-                             VALUES (?1, 'box_item_id', ?2, ?3);",
-                        )?;
-                        for folder_id in &split_folder_ids {
-                            let _ = del_tracked.execute(params![folder_id, id])?;
-                            let _ = ins_excl.execute(params![id, folder_id, now])?;
-                        }
-                        removed_splits =
-                            tx.execute("DELETE FROM split_backups WHERE sync_root_id = ?1;", [id])?;
-                        if self.may_have(TableHint::TransferSessions) {
-                            let _ = tx.execute(
-                                "DELETE FROM transfer_sessions
-                                 WHERE sync_root_id = ?1 AND instr(rel_path, '#split:') > 0;",
-                                [id],
-                            )?;
-                        }
-                    }
-                }
-                if check_mapped {
-                    let mapped_items: Vec<(String, String, String)> = {
-                        let mut stmt = tx.prepare_cached(
-                            "SELECT box_id, item_type, rel_path
-                             FROM tracked_items
-                             WHERE sync_root_id = ?1 AND remote_name IS NOT NULL;",
-                        )?;
-                        let rows = stmt.query_map([id], |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                            ))
-                        })?;
-                        rows.collect::<Result<Vec<_>, _>>()?
-                    };
-                    if !mapped_items.is_empty() {
-                        let mut del_exact = tx.prepare_cached(
-                            "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
-                        )?;
-                        let mut del_desc = tx.prepare_cached(
-                            "DELETE FROM tracked_items
-                             WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
-                        )?;
-                        let mut ins_excl = tx.prepare_cached(
-                            "INSERT OR IGNORE INTO exclusion_rules (sync_root_id, rule_type, pattern, created_at)
-                             VALUES (?1, 'box_item_id', ?2, ?3);",
-                        )?;
-                        for (box_id, item_type_s, rel_path) in &mapped_items {
-                            let _ = ins_excl.execute(params![id, box_id, now])?;
-                            removed_mapped += del_exact.execute(params![box_id, id])?;
-                            if item_type_s == "folder" {
-                                if let Some((_, lower, upper)) =
-                                    tracked::rel_path_prefix_bounds(rel_path)
-                                {
-                                    removed_mapped +=
-                                        del_desc.execute(params![id, lower, upper])?;
-                                }
-                            }
-                        }
-                    }
-                }
+                let cleanup = self.cleanup_backup_mode_exit_tx(&tx, id, &now, None)?;
+                removed_splits = cleanup.removed_splits;
+                removed_mapped = cleanup.removed_mapped;
             }
             tx.commit()?;
             (removed_splits, removed_mapped)
@@ -2007,6 +1941,102 @@ impl StateStore {
             self.refresh_wrapped_backups_hint_under_writer_lock(&conn);
         }
         get_sync_root_conn(&conn, id)?.ok_or_else(|| DbError::NotFound(format!("sync_root {id}")))
+    }
+
+    pub(super) fn cleanup_backup_mode_exit_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        root_id: i64,
+        now: &str,
+        mut preserved_box_ids: Option<&mut Vec<String>>,
+    ) -> Result<BackupModeExitCleanup, DbError> {
+        let mut out = BackupModeExitCleanup::default();
+        let _ = tx.execute(
+            "DELETE FROM meta WHERE key IN (?1, ?2, ?3);",
+            params![
+                format!("oversized_file_policy:{root_id}"),
+                format!("incompatible_name_policy:{root_id}"),
+                format!("pending_namemap_parents:{root_id}"),
+            ],
+        )?;
+        if self.may_have(TableHint::SplitBackups) {
+            let split_folder_ids: Vec<String> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT split_folder_box_id FROM split_backups WHERE sync_root_id = ?1;",
+                )?;
+                let rows = stmt.query_map([root_id], |row| row.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            if !split_folder_ids.is_empty() {
+                let mut del_tracked = tx.prepare_cached(
+                    "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
+                )?;
+                let mut ins_excl = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO exclusion_rules (sync_root_id, rule_type, pattern, created_at)
+                     VALUES (?1, 'box_item_id', ?2, ?3);",
+                )?;
+                for folder_id in &split_folder_ids {
+                    let _ = del_tracked.execute(params![folder_id, root_id])?;
+                    let _ = ins_excl.execute(params![root_id, folder_id, now])?;
+                    if let Some(ref mut list) = preserved_box_ids {
+                        list.push(folder_id.clone());
+                    }
+                }
+                out.removed_splits =
+                    tx.execute("DELETE FROM split_backups WHERE sync_root_id = ?1;", [root_id])?;
+                if self.may_have(TableHint::TransferSessions) {
+                    let _ = tx.execute(
+                        "DELETE FROM transfer_sessions
+                         WHERE sync_root_id = ?1 AND instr(rel_path, '#split:') > 0;",
+                        [root_id],
+                    )?;
+                }
+            }
+        }
+        if self.may_have(TableHint::MappedNames) {
+            out.checked_mapped = true;
+            let mapped_items: Vec<(String, String, String)> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT box_id, item_type, rel_path
+                     FROM tracked_items
+                     WHERE sync_root_id = ?1 AND remote_name IS NOT NULL;",
+                )?;
+                let rows = stmt.query_map([root_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            if !mapped_items.is_empty() {
+                let mut del_exact = tx.prepare_cached(
+                    "DELETE FROM tracked_items WHERE box_id = ?1 AND sync_root_id = ?2;",
+                )?;
+                let mut del_desc = tx.prepare_cached(
+                    "DELETE FROM tracked_items
+                     WHERE sync_root_id = ?1 AND rel_path >= ?2 AND rel_path < ?3;",
+                )?;
+                let mut ins_excl = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO exclusion_rules (sync_root_id, rule_type, pattern, created_at)
+                     VALUES (?1, 'box_item_id', ?2, ?3);",
+                )?;
+                for (box_id, item_type_s, rel_path) in &mapped_items {
+                    let _ = ins_excl.execute(params![root_id, box_id, now])?;
+                    if let Some(ref mut list) = preserved_box_ids {
+                        list.push(box_id.clone());
+                    }
+                    out.removed_mapped += del_exact.execute(params![box_id, root_id])?;
+                    if item_type_s == "folder" {
+                        if let Some((_, lower, upper)) = tracked::rel_path_prefix_bounds(rel_path) {
+                            out.removed_mapped += del_desc.execute(params![root_id, lower, upper])?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn update_sync_root_name(&self, id: i64, name: &str) -> Result<SyncRoot, DbError> {

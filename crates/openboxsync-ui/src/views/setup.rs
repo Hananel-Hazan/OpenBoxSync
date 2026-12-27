@@ -559,41 +559,63 @@ fn render_native_oauth_section(
     }
 
     ui.add_space(8.0);
+    let can_login = !state.setup.auth_busy
+        && custom_urls_ok
+        && !state
+            .setup
+            .client_id
+            .trim()
+            .trim_matches(['"', '\'', '`'])
+            .trim()
+            .is_empty()
+        && !state
+            .setup
+            .client_secret
+            .trim()
+            .trim_matches(['"', '\'', '`'])
+            .trim()
+            .is_empty();
+    if render_login_action_bar(
+        ui,
+        state,
+        bridge,
+        "Sign In with Box",
+        can_login,
+        "Waiting for browser sign-in...",
+    ) {
+        state.setup.port_check_status = None;
+        let endpoints = state.setup.effective_endpoints();
+        bridge.start_native_oauth_login(
+            state.setup.client_id.clone(),
+            state.setup.client_secret.clone(),
+            state.setup.redirect_uri.clone(),
+            state.setup.cloud_preset,
+            endpoints,
+        );
+    }
+}
+
+fn render_login_action_bar(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+    bridge: &IpcBridge,
+    primary_label: &str,
+    can_login: bool,
+    busy_label: &str,
+) -> bool {
+    let palette = state.palette();
+    let mut start_login = false;
     ui.horizontal_wrapped(|ui| {
-        let can_login = !state.setup.auth_busy
-            && custom_urls_ok
-            && !state
-                .setup
-                .client_id
-                .trim()
-                .trim_matches(['"', '\'', '`'])
-                .trim()
-                .is_empty()
-            && !state
-                .setup
-                .client_secret
-                .trim()
-                .trim_matches(['"', '\'', '`'])
-                .trim()
-                .is_empty();
         if ui
-            .add_enabled(can_login, primary_button(palette, "Sign In with Box"))
+            .add_enabled(can_login, primary_button(palette, primary_label))
             .clicked()
         {
             state.setup.trim_inputs_in_place();
             state.setup.clear_auth_feedback();
-            state.setup.port_check_status = None;
             state.setup.auth_busy = true;
             state.setup.login_in_flight = true;
             state.setup.auth_url_preview = None;
-            let endpoints = state.setup.effective_endpoints();
-            bridge.start_native_oauth_login(
-                state.setup.client_id.clone(),
-                state.setup.client_secret.clone(),
-                state.setup.redirect_uri.clone(),
-                state.setup.cloud_preset,
-                endpoints,
-            );
+            start_login = true;
         }
 
         if ui
@@ -611,12 +633,13 @@ fn render_native_oauth_section(
 
         if state.setup.auth_busy {
             throttled_activity_indicator(ui, palette);
-            ui.label("Waiting for browser sign-in...");
+            ui.label(busy_label);
             if state.setup.login_in_flight && ui.button("Cancel").clicked() {
                 bridge.cancel_auth_login();
             }
         }
     });
+    start_login
 }
 
 fn render_box_cli_section(
@@ -687,49 +710,22 @@ fn render_box_cli_section(
     }
     ui.add_space(6.0);
 
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(
-                !state.setup.auth_busy && custom_urls_ok,
-                primary_button(palette, "Sign In with Box CLI"),
-            )
-            .clicked()
-        {
-            state.setup.trim_inputs_in_place();
-            state.setup.clear_auth_feedback();
-            state.setup.cli_output_lines.clear();
-            state.setup.auth_url_preview = None;
-            state.setup.auth_busy = true;
-            state.setup.login_in_flight = true;
-            let endpoints = state.setup.effective_endpoints();
-            bridge.start_cli_login(
-                state.setup.cli_bin.clone(),
-                state.setup.cloud_preset,
-                endpoints,
-            );
-        }
-
-        if ui
-            .add_enabled(
-                !state.setup.auth_busy,
-                egui::Button::new("Verify Saved Login"),
-            )
-            .clicked()
-        {
-            state.setup.clear_auth_feedback();
-            state.setup.auth_busy = true;
-            state.setup.login_in_flight = false;
-            bridge.reload_auth();
-        }
-
-        if state.setup.auth_busy {
-            throttled_activity_indicator(ui, palette);
-            ui.label("Running Box CLI sign-in...");
-            if state.setup.login_in_flight && ui.button("Cancel").clicked() {
-                bridge.cancel_auth_login();
-            }
-        }
-    });
+    if render_login_action_bar(
+        ui,
+        state,
+        bridge,
+        "Sign In with Box CLI",
+        !state.setup.auth_busy && custom_urls_ok,
+        "Running Box CLI sign-in...",
+    ) {
+        state.setup.cli_output_lines.clear();
+        let endpoints = state.setup.effective_endpoints();
+        bridge.start_cli_login(
+            state.setup.cli_bin.clone(),
+            state.setup.cloud_preset,
+            endpoints,
+        );
+    }
 
     if state.setup.auth_busy || !state.setup.cli_output_lines.is_empty() {
         ui.add_space(8.0);

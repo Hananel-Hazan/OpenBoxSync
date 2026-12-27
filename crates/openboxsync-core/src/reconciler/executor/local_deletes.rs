@@ -6,7 +6,7 @@ use super::context::ReconcileExecCtx;
 use super::delete_ops::unlink_local_path;
 use super::folder_ops::path_depth;
 use super::local_moves::remove_empty_dir_if_possible;
-use crate::db::blocked_changes::BlockedChange;
+use crate::db::retry_issues::BlockedChange;
 use crate::ignore::is_worthless_leftover_name;
 use crate::platform::sync_dir;
 use crate::reconciler::planner::{coalesce_rel_prefixes, is_strict_descendant_of, parent_rel_of};

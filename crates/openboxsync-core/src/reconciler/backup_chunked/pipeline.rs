@@ -6,8 +6,8 @@ use super::checkpoint::{
 use super::context::{BackupPassContext, PipelineEnqueueSlice};
 use crate::reconciler::executor::{
     execute_single_transfer_action, flush_dirty_namemap_parents_with_handles,
-    DeferredHeavyUploadTask, DirtyNameMapTracker, TransferActionContext, TransferOutcomeKind,
-    UPLOAD_DB_BATCH_FLUSH_INTERVAL, UPLOAD_DB_BATCH_MAX_ITEMS,
+    DeferredHeavyUploadTask, DirtyNameMapTracker, TransferActionContext, TransferOutcomeAggregator,
+    TransferOutcomeKind, UPLOAD_DB_BATCH_FLUSH_INTERVAL, UPLOAD_DB_BATCH_MAX_ITEMS,
 };
 use crate::reconciler::*;
 use crate::safe_namemap::IncompatibleNamePolicy;
@@ -75,9 +75,7 @@ pub(super) struct PipelineWorkerState {
     heavy_enqueued: Arc<AtomicUsize>,
     heavy_completed: Arc<AtomicUsize>,
     had_active_heavy_since_pool_trim: bool,
-    pub(super) pending_upload_items: Vec<TrackedItem>,
-    pending_upload_activities: Vec<NewActivityEntry>,
-    pending_clear_rejected: Vec<String>,
+    pub(super) agg: TransferOutcomeAggregator,
     dirty_namemap_parents: DirtyNameMapTracker,
     last_upload_flush: std::time::Instant,
     last_ckpt_save: std::time::Instant,
@@ -90,9 +88,6 @@ pub(super) struct PipelineWorkerState {
     saw_external_cancel: bool,
     db_flush_failed: bool,
     first_fatal_err: Option<ReconcileError>,
-    completed_totals: SyncRunTotals,
-    saw_rejected: bool,
-    saw_skipped_transient_local: bool,
 }
 
 struct DriverDeltaReply {
@@ -153,6 +148,9 @@ enum PipelineBackend {
     /// flushes `tracked_items` + `BackupScanCheckpoint` in real time while the fast lane uploads
     /// multi-minute small-file windows.
     Background(BackgroundPipelineHandle),
+    /// Panic-safe transitional/closed state while reclaiming a background driver or after a driver
+    /// panic/cancellation so no throwaway channels or `unreachable!()` panics exist.
+    Closed(BackupScanCheckpoint),
 }
 
 /// Cross-slice heavy-lane (`>= 20 MiB`) upload pipeline for streaming `BackupUploadOnly` runs.
@@ -187,6 +185,7 @@ impl BackupHeavyTransferPipeline {
         match &self.backend {
             PipelineBackend::Inline(state) => &state.durable_ckpt,
             PipelineBackend::Background(bg) => &bg.last_durable_ckpt,
+            PipelineBackend::Closed(ckpt) => ckpt,
         }
     }
 
@@ -196,17 +195,26 @@ impl BackupHeavyTransferPipeline {
         root_may_have_rejected: &mut bool,
     ) {
         if let PipelineBackend::Inline(state) = &mut self.backend {
-            merge_totals(
-                &mut self.cached_totals,
-                std::mem::take(&mut state.completed_totals),
-            );
-            if state.saw_rejected {
+            self.cached_totals
+                .merge_from(std::mem::take(&mut state.agg.totals));
+            if state.agg.saw_rejected {
                 self.cached_saw_rejected = true;
             }
         }
-        merge_totals(dst, std::mem::take(&mut self.cached_totals));
+        dst.merge_from(std::mem::take(&mut self.cached_totals));
         if self.cached_saw_rejected {
             *root_may_have_rejected = true;
+        }
+    }
+
+    fn take_background_handle(&mut self) -> Option<BackgroundPipelineHandle> {
+        let fallback_ckpt = self.durable_ckpt().clone();
+        match std::mem::replace(&mut self.backend, PipelineBackend::Closed(fallback_ckpt)) {
+            PipelineBackend::Background(bg) => Some(bg),
+            other => {
+                self.backend = other;
+                None
+            }
         }
     }
 
@@ -214,43 +222,38 @@ impl BackupHeavyTransferPipeline {
         &mut self,
         engine: &SyncEngine,
         ckpt_key: Option<&str>,
-    ) -> &mut BackgroundPipelineHandle {
+    ) -> Option<&mut BackgroundPipelineHandle> {
         if matches!(self.backend, PipelineBackend::Inline(_)) {
-            let placeholder = PipelineBackend::Background(BackgroundPipelineHandle {
-                cmd_tx: mpsc::unbounded_channel().0,
-                driver: None,
-                pipeline_cancel: CancelSignal::new(),
-                last_durable_ckpt: BackupScanCheckpoint::default(),
-            });
-            let prev = std::mem::replace(&mut self.backend, placeholder);
-            let PipelineBackend::Inline(state) = prev else {
-                unreachable!()
-            };
-            let pipeline_cancel = state.pipeline_cancel.clone();
-            let last_durable_ckpt = state.durable_ckpt.clone();
-            let handles = HeavyPipelineEngineHandle::from_engine(engine);
-            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-            let driver = tokio::spawn(run_background_pipeline_driver(
-                state,
-                handles,
-                ckpt_key.map(str::to_string),
-                cmd_rx,
-            ));
-            self.backend = PipelineBackend::Background(BackgroundPipelineHandle {
-                cmd_tx,
-                driver: Some(driver),
-                pipeline_cancel,
-                last_durable_ckpt,
-            });
+            let fallback_ckpt = self.durable_ckpt().clone();
+            if let PipelineBackend::Inline(state) =
+                std::mem::replace(&mut self.backend, PipelineBackend::Closed(fallback_ckpt))
+            {
+                let pipeline_cancel = state.pipeline_cancel.clone();
+                let last_durable_ckpt = state.durable_ckpt.clone();
+                let handles = HeavyPipelineEngineHandle::from_engine(engine);
+                let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+                let driver = tokio::spawn(run_background_pipeline_driver(
+                    state,
+                    handles,
+                    ckpt_key.map(str::to_string),
+                    cmd_rx,
+                ));
+                self.backend = PipelineBackend::Background(BackgroundPipelineHandle {
+                    cmd_tx,
+                    driver: Some(driver),
+                    pipeline_cancel,
+                    last_durable_ckpt,
+                });
+            }
         }
         match &mut self.backend {
-            PipelineBackend::Background(bg) => bg,
-            PipelineBackend::Inline(_) => unreachable!(),
+            PipelineBackend::Background(bg) => Some(bg),
+            PipelineBackend::Inline(_) | PipelineBackend::Closed(_) => None,
         }
     }
 
     fn apply_driver_delta(&mut self, delta: DriverDeltaReply) -> Result<(), ReconcileError> {
-        merge_totals(&mut self.cached_totals, delta.totals);
+        self.cached_totals.merge_from(delta.totals);
         if delta.saw_rejected {
             self.cached_saw_rejected = true;
         }
@@ -273,11 +276,9 @@ impl BackupHeavyTransferPipeline {
         };
         match joined {
             Ok(mut state) => {
-                merge_totals(
-                    &mut self.cached_totals,
-                    std::mem::take(&mut state.completed_totals),
-                );
-                if state.saw_rejected {
+                self.cached_totals
+                    .merge_from(std::mem::take(&mut state.agg.totals));
+                if state.agg.saw_rejected {
                     self.cached_saw_rejected = true;
                 }
                 self.backend = PipelineBackend::Inline(state);
@@ -336,6 +337,9 @@ impl BackupHeavyTransferPipeline {
                 })?;
                 self.apply_driver_delta(delta)
             }
+            PipelineBackend::Closed(_) => Err(ReconcileError::Io(io::Error::other(
+                "heavy backup pipeline backend is already closed",
+            ))),
         }
     }
 
@@ -361,7 +365,11 @@ impl BackupHeavyTransferPipeline {
             }
         }
 
-        let bg = self.ensure_background_driver(engine, ckpt_key);
+        let Some(bg) = self.ensure_background_driver(engine, ckpt_key) else {
+            return Err(ReconcileError::Io(io::Error::other(
+                "heavy backup pipeline backend is already closed",
+            )));
+        };
         let (tx, rx) = oneshot::channel();
         if bg
             .cmd_tx
@@ -392,10 +400,7 @@ impl BackupHeavyTransferPipeline {
         ext_cancel: Option<&CancelSignal>,
         progress: Option<&SyncProgressCallback>,
     ) -> Result<(), ReconcileError> {
-        if matches!(self.backend, PipelineBackend::Inline(_)) {
-            let PipelineBackend::Inline(state) = &mut self.backend else {
-                unreachable!()
-            };
+        if let PipelineBackend::Inline(state) = &mut self.backend {
             if let Some(ext) = ext_cancel {
                 state.ext_cancel = Some(ext.clone());
             }
@@ -405,15 +410,8 @@ impl BackupHeavyTransferPipeline {
             let handles = HeavyPipelineEngineHandle::from_engine(engine);
             return state.drain_all(&handles, ckpt_key).await;
         }
-        let placeholder = PipelineBackend::Background(BackgroundPipelineHandle {
-            cmd_tx: mpsc::unbounded_channel().0,
-            driver: None,
-            pipeline_cancel: CancelSignal::new(),
-            last_durable_ckpt: self.durable_ckpt().clone(),
-        });
-        let prev = std::mem::replace(&mut self.backend, placeholder);
-        let PipelineBackend::Background(bg) = prev else {
-            unreachable!()
+        let Some(bg) = self.take_background_handle() else {
+            return Ok(());
         };
         let (tx, rx) = oneshot::channel();
         let send_ok = bg
@@ -447,25 +445,15 @@ impl BackupHeavyTransferPipeline {
         ckpt_key: Option<&str>,
         ext_cancel: Option<&CancelSignal>,
     ) -> Result<(), ReconcileError> {
-        if matches!(self.backend, PipelineBackend::Inline(_)) {
-            let PipelineBackend::Inline(state) = &mut self.backend else {
-                unreachable!()
-            };
+        if let PipelineBackend::Inline(state) = &mut self.backend {
             if let Some(ext) = ext_cancel {
                 state.ext_cancel = Some(ext.clone());
             }
             let handles = HeavyPipelineEngineHandle::from_engine(engine);
             return state.yield_and_drain_in_flight(&handles, ckpt_key).await;
         }
-        let placeholder = PipelineBackend::Background(BackgroundPipelineHandle {
-            cmd_tx: mpsc::unbounded_channel().0,
-            driver: None,
-            pipeline_cancel: CancelSignal::new(),
-            last_durable_ckpt: self.durable_ckpt().clone(),
-        });
-        let prev = std::mem::replace(&mut self.backend, placeholder);
-        let PipelineBackend::Background(bg) = prev else {
-            unreachable!()
+        let Some(bg) = self.take_background_handle() else {
+            return Ok(());
         };
         let (tx, rx) = oneshot::channel();
         let send_ok = bg
@@ -495,10 +483,7 @@ impl BackupHeavyTransferPipeline {
         ckpt_key: Option<&str>,
         ext_cancel: Option<&CancelSignal>,
     ) {
-        if matches!(self.backend, PipelineBackend::Inline(_)) {
-            let PipelineBackend::Inline(state) = &mut self.backend else {
-                unreachable!()
-            };
+        if let PipelineBackend::Inline(state) = &mut self.backend {
             if let Some(ext) = ext_cancel {
                 state.ext_cancel = Some(ext.clone());
             }
@@ -506,15 +491,8 @@ impl BackupHeavyTransferPipeline {
             state.abort_and_flush_best_effort(&handles, ckpt_key).await;
             return;
         }
-        let placeholder = PipelineBackend::Background(BackgroundPipelineHandle {
-            cmd_tx: mpsc::unbounded_channel().0,
-            driver: None,
-            pipeline_cancel: CancelSignal::new(),
-            last_durable_ckpt: self.durable_ckpt().clone(),
-        });
-        let prev = std::mem::replace(&mut self.backend, placeholder);
-        let PipelineBackend::Background(bg) = prev else {
-            unreachable!()
+        let Some(bg) = self.take_background_handle() else {
+            return;
         };
         let (tx, rx) = oneshot::channel();
         // Signal immediate cancellation so any in-flight Box HTTP namemap flush or heavy upload
@@ -539,6 +517,9 @@ impl BackupHeavyTransferPipeline {
             PipelineBackend::Inline(state) => state,
             PipelineBackend::Background(_) => {
                 panic!("inline_state_mut called while background driver is active")
+            }
+            PipelineBackend::Closed(_) => {
+                panic!("inline_state_mut called while pipeline backend is closed")
             }
         }
     }
@@ -565,22 +546,6 @@ impl BackupHeavyTransferPipeline {
     }
 }
 
-fn merge_totals(dst: &mut SyncRunTotals, taken: SyncRunTotals) {
-    dst.actions_executed += taken.actions_executed;
-    dst.uploads += taken.uploads;
-    dst.downloads += taken.downloads;
-    dst.remote_moves += taken.remote_moves;
-    dst.local_moves += taken.local_moves;
-    dst.remote_deletes += taken.remote_deletes;
-    dst.local_deletes += taken.local_deletes;
-    dst.small_conflicts_resolved += taken.small_conflicts_resolved;
-    dst.large_conflicts_flagged += taken.large_conflicts_flagged;
-    dst.read_only_preserved += taken.read_only_preserved;
-    dst.read_only_restored += taken.read_only_restored;
-    dst.uploads_rejected += taken.uploads_rejected;
-    dst.case_collisions_skipped += taken.case_collisions_skipped;
-}
-
 async fn run_background_pipeline_driver(
     mut state: Box<PipelineWorkerState>,
     handles: HeavyPipelineEngineHandle,
@@ -602,7 +567,7 @@ async fn run_background_pipeline_driver(
             state.pipeline_cancel.cancel();
             state.clear_unstarted_queued_heavy();
         }
-        let has_pending_flush = (!state.pending_upload_items.is_empty() || state.ckpt_dirty)
+        let has_pending_flush = (!state.agg.pending_items.is_empty() || state.ckpt_dirty)
             && !state.db_flush_failed
             && state.first_fatal_err.is_none();
 
@@ -632,8 +597,8 @@ async fn run_background_pipeline_driver(
                             .enqueue_slice(&handles, active_ckpt_key.as_deref(), *slice)
                             .await;
                         let delta = DriverDeltaReply {
-                            totals: std::mem::take(&mut state.completed_totals),
-                            saw_rejected: state.saw_rejected,
+                            totals: std::mem::take(&mut state.agg.totals),
+                            saw_rejected: state.agg.saw_rejected,
                             durable_ckpt: state.durable_ckpt.clone(),
                             result,
                         };
@@ -669,8 +634,8 @@ async fn run_background_pipeline_driver(
                             .check_error_and_unwind_if_needed(&handles, active_ckpt_key.as_deref())
                             .await;
                         let delta = DriverDeltaReply {
-                            totals: std::mem::take(&mut state.completed_totals),
-                            saw_rejected: state.saw_rejected,
+                            totals: std::mem::take(&mut state.agg.totals),
+                            saw_rejected: state.agg.saw_rejected,
                             durable_ckpt: state.durable_ckpt.clone(),
                             result,
                         };
@@ -742,7 +707,7 @@ async fn run_background_pipeline_driver(
                 state.release_pools_if_heavy_drained_idle();
             }
             _ = flush_tick.tick(), if has_pending_flush => {
-                if !state.pending_upload_items.is_empty()
+                if !state.agg.pending_items.is_empty()
                     && state.last_upload_flush.elapsed() >= UPLOAD_DB_BATCH_FLUSH_INTERVAL
                 {
                     if let Err(db_err) = state.flush_pending_db(&handles) {
@@ -841,9 +806,12 @@ impl PipelineWorkerState {
             heavy_enqueued: Arc::new(AtomicUsize::new(0)),
             heavy_completed: Arc::new(AtomicUsize::new(0)),
             had_active_heavy_since_pool_trim: false,
-            pending_upload_items: Vec::with_capacity(UPLOAD_DB_BATCH_MAX_ITEMS),
-            pending_upload_activities: Vec::with_capacity(UPLOAD_DB_BATCH_MAX_ITEMS),
-            pending_clear_rejected: Vec::new(),
+            agg: {
+                let mut agg = TransferOutcomeAggregator::default();
+                agg.pending_items.reserve(UPLOAD_DB_BATCH_MAX_ITEMS);
+                agg.pending_activities.reserve(UPLOAD_DB_BATCH_MAX_ITEMS);
+                agg
+            },
             dirty_namemap_parents: DirtyNameMapTracker::new(root.id),
             last_upload_flush: now,
             last_ckpt_save: now,
@@ -856,9 +824,6 @@ impl PipelineWorkerState {
             saw_external_cancel: false,
             db_flush_failed: false,
             first_fatal_err: None,
-            completed_totals: SyncRunTotals::default(),
-            saw_rejected: false,
-            saw_skipped_transient_local: false,
         }
     }
 
@@ -1005,15 +970,15 @@ impl PipelineWorkerState {
     }
 
     fn flush_pending_db(&mut self, handles: &HeavyPipelineEngineHandle) -> Result<(), DbError> {
-        if !self.pending_upload_items.is_empty() || !self.pending_upload_activities.is_empty() {
+        if !self.agg.pending_items.is_empty() || !self.agg.pending_activities.is_empty() {
             let should_refresh_last_sync = self
                 .last_sync_meta_refresh
                 .is_none_or(|t| t.elapsed() >= LAST_SYNC_CHECKPOINT_REFRESH_INTERVAL);
             let refresh_ts = should_refresh_last_sync
                 .then(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
             match handles.store.bulk_record_uploaded_items_with_last_sync(
-                &self.pending_upload_items,
-                &self.pending_upload_activities,
+                &self.agg.pending_items,
+                &self.agg.pending_activities,
                 refresh_ts.as_deref(),
             ) {
                 Ok(()) => {
@@ -1021,12 +986,12 @@ impl PipelineWorkerState {
                         self.actions_at_last_sync_refresh = self.total_actions_observed;
                         self.last_sync_meta_refresh = Some(std::time::Instant::now());
                     }
-                    self.pending_upload_items.clear();
-                    self.pending_upload_activities.clear();
+                    self.agg.pending_items.clear();
+                    self.agg.pending_activities.clear();
                     self.last_upload_flush = std::time::Instant::now();
                 }
                 Err(db_err) => {
-                    // Never clear `pending_upload_items` on DB failure, and prevent any
+                    // Never clear `pending_items` on DB failure, and prevent any
                     // subsequent checkpoint advance or persistence past unflushed rows.
                     self.db_flush_failed = true;
                     self.pipeline_cancel.cancel();
@@ -1034,11 +999,11 @@ impl PipelineWorkerState {
                 }
             }
         }
-        if !self.pending_clear_rejected.is_empty() {
+        if !self.agg.pending_clear_rejected.is_empty() {
             let _ = handles
                 .store
-                .bulk_delete_rejected_uploads(self.root_id, &self.pending_clear_rejected);
-            self.pending_clear_rejected.clear();
+                .bulk_delete_rejected_uploads(self.root_id, &self.agg.pending_clear_rejected);
+            self.agg.pending_clear_rejected.clear();
         }
         Ok(())
     }
@@ -1136,85 +1101,33 @@ impl PipelineWorkerState {
                             self.pending_slices[idx].remaining_heavy.saturating_sub(1);
                     }
                 }
-                match kind {
-                    TransferOutcomeKind::Uploaded {
-                        namemap_dirty_parent,
-                    } => {
-                        self.completed_totals.uploads += 1;
-                        self.committed_heavy_uploads += 1;
-                        self.completed_totals.actions_executed += 1;
-                        self.actions_since_ckpt += 1;
-                        self.total_actions_observed += 1;
-                        if self.durable_ckpt.active_unit.is_some() {
-                            self.ckpt_dirty = true;
-                        }
-                        if let Some((pid, prel)) = namemap_dirty_parent {
-                            self.dirty_namemap_parents.mark(&handles.store, pid, prel);
-                        }
+                let flags =
+                    self.agg
+                        .record(&handles.store, &mut self.dirty_namemap_parents, kind);
+                if flags.uploaded {
+                    self.committed_heavy_uploads += 1;
+                    self.actions_since_ckpt += 1;
+                    if self.durable_ckpt.active_unit.is_some() {
+                        self.ckpt_dirty = true;
                     }
-                    TransferOutcomeKind::UploadedBatched {
-                        tracked,
-                        activity,
-                        clear_rejected_rel,
-                        namemap_dirty_parent,
-                    } => {
-                        self.completed_totals.uploads += 1;
-                        self.committed_heavy_uploads += 1;
-                        self.completed_totals.actions_executed += 1;
-                        self.actions_since_ckpt += 1;
-                        self.total_actions_observed += 1;
-                        if self.durable_ckpt.active_unit.is_some() {
-                            self.ckpt_dirty = true;
-                        }
-                        if let Some((pid, prel)) = namemap_dirty_parent {
-                            self.dirty_namemap_parents.mark(&handles.store, pid, prel);
-                        }
-                        self.pending_upload_items.push(*tracked);
-                        self.pending_upload_activities.push(*activity);
-                        if let Some(rej_rel) = clear_rejected_rel {
-                            self.pending_clear_rejected.push(rej_rel);
-                        }
-                        if self.pending_upload_items.len() >= UPLOAD_DB_BATCH_MAX_ITEMS
-                            || self.last_upload_flush.elapsed() >= UPLOAD_DB_BATCH_FLUSH_INTERVAL
-                        {
-                            if let Err(db_err) = self.flush_pending_db(handles) {
-                                if self.first_fatal_err.is_none() {
-                                    self.first_fatal_err = Some(ReconcileError::Db(db_err));
-                                }
-                            }
-                        }
+                } else if flags.observed_action {
+                    self.actions_since_ckpt += 1;
+                }
+                if flags.observed_action {
+                    self.total_actions_observed += 1;
+                }
+                if flags.yielded_split {
+                    self.clear_unstarted_queued_heavy();
+                    if let Some(ref p) = self.yield_probe {
+                        p.mark_yielded();
                     }
-                    TransferOutcomeKind::UploadRejected => {
-                        self.completed_totals.uploads_rejected += 1;
-                        self.saw_rejected = true;
-                    }
-                    TransferOutcomeKind::AdoptedExisting {
-                        namemap_dirty_parent,
-                    } => {
-                        self.completed_totals.actions_executed += 1;
-                        self.actions_since_ckpt += 1;
-                        self.total_actions_observed += 1;
-                        if let Some((pid, prel)) = namemap_dirty_parent {
-                            self.dirty_namemap_parents.mark(&handles.store, pid, prel);
+                }
+                if flags.buffered_db_row && self.agg.should_flush_db(false, self.last_upload_flush)
+                {
+                    if let Err(db_err) = self.flush_pending_db(handles) {
+                        if self.first_fatal_err.is_none() {
+                            self.first_fatal_err = Some(ReconcileError::Db(db_err));
                         }
-                    }
-                    TransferOutcomeKind::SkippedTransientLocal => {
-                        self.saw_skipped_transient_local = true;
-                    }
-                    TransferOutcomeKind::SetAside => {}
-                    TransferOutcomeKind::YieldedSplitBackup => {
-                        self.clear_unstarted_queued_heavy();
-                        if let Some(ref p) = self.yield_probe {
-                            p.mark_yielded();
-                        }
-                    }
-                    TransferOutcomeKind::Downloaded
-                    | TransferOutcomeKind::DownloadedBatched { .. }
-                    | TransferOutcomeKind::SmallConflictResolved { .. }
-                    | TransferOutcomeKind::LargeConflictFlagged
-                    | TransferOutcomeKind::ReadOnlyPreserved => {
-                        self.completed_totals.actions_executed += 1;
-                        self.total_actions_observed += 1;
                     }
                 }
             }
@@ -1255,8 +1168,8 @@ impl PipelineWorkerState {
         )
         .await?;
         if rej > 0 {
-            self.completed_totals.uploads_rejected += rej;
-            self.saw_rejected = true;
+            self.agg.totals.uploads_rejected += rej;
+            self.agg.saw_rejected = true;
         }
         Ok(())
     }
@@ -1281,7 +1194,7 @@ impl PipelineWorkerState {
 
         // Flush pending `tracked_items` rows BEFORE advancing `durable_ckpt` or persisting any
         // checkpoint so SQLite and the durable scan cursor can never drift on DB flush failure.
-        if force_save || save_due || (has_ready_slices && !self.pending_upload_items.is_empty()) {
+        if force_save || save_due || (has_ready_slices && !self.agg.pending_items.is_empty()) {
             if let Err(db_err) = self.flush_pending_db(handles) {
                 if self.first_fatal_err.is_none() {
                     self.first_fatal_err = Some(ReconcileError::Db(db_err));
@@ -1403,8 +1316,8 @@ impl PipelineWorkerState {
                 .advance_contiguous_cursor(handles, ckpt_key, true)
                 .await;
         }
-        if self.saw_skipped_transient_local {
-            self.saw_skipped_transient_local = false;
+        if self.agg.saw_skipped_transient_local {
+            self.agg.saw_skipped_transient_local = false;
             let _ = handles
                 .store
                 .refresh_skipped_paths_alerts(self.root_id, Utc::now());
@@ -1583,8 +1496,8 @@ impl PipelineWorkerState {
                 self.record_fatal_and_cancel(err);
             }
         }
-        if self.saw_skipped_transient_local {
-            self.saw_skipped_transient_local = false;
+        if self.agg.saw_skipped_transient_local {
+            self.agg.saw_skipped_transient_local = false;
             let _ = handles
                 .store
                 .refresh_skipped_paths_alerts(self.root_id, Utc::now());
@@ -1656,8 +1569,8 @@ impl PipelineWorkerState {
                 }
             }
         }
-        if self.saw_skipped_transient_local {
-            self.saw_skipped_transient_local = false;
+        if self.agg.saw_skipped_transient_local {
+            self.agg.saw_skipped_transient_local = false;
             let _ = handles
                 .store
                 .refresh_skipped_paths_alerts(self.root_id, Utc::now());

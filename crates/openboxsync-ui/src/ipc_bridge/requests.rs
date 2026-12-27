@@ -21,12 +21,76 @@ use openboxsync_core::pacing::AdaptivePacingPolicy;
 use openboxsync_core::paths::{
     open_url_on_host, spawn_detached_daemon, AppPaths, DetachedDaemonLaunch,
 };
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+
+struct AuthFlowEmitter {
+    tx: mpsc::Sender<UiEvent>,
+    ctx_cell: Arc<OnceLock<egui::Context>>,
+    auth_gen: Arc<AtomicU64>,
+    gen: u64,
+}
+
+impl AuthFlowEmitter {
+    fn emit_if_current(&self, ev: UiEvent) {
+        if self.auth_gen.load(Ordering::SeqCst) == self.gen {
+            let _ = self.tx.send(ev);
+            if let Some(ctx) = self.ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+struct AuthFlowHandle {
+    paths: AppPaths,
+    api_base: String,
+    tx: mpsc::Sender<UiEvent>,
+    ctx_cell: Arc<OnceLock<egui::Context>>,
+    auth_gen: Arc<AtomicU64>,
+    gen: u64,
+    cancel_rx: watch::Receiver<bool>,
+}
+
+impl AuthFlowHandle {
+    fn is_current(&self) -> bool {
+        self.auth_gen.load(Ordering::SeqCst) == self.gen
+    }
+
+    fn emitter(&self) -> AuthFlowEmitter {
+        AuthFlowEmitter {
+            tx: self.tx.clone(),
+            ctx_cell: Arc::clone(&self.ctx_cell),
+            auth_gen: Arc::clone(&self.auth_gen),
+            gen: self.gen,
+        }
+    }
+
+    fn emit_if_current(&self, ev: UiEvent) {
+        if self.is_current() {
+            let _ = self.tx.send(ev);
+            if let Some(ctx) = self.ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    async fn finish_with_provider(
+        &self,
+        provider: &dyn AuthProvider,
+    ) -> Result<AuthReloadInfo, AuthError> {
+        let (effective_api, _) =
+            resolve_configured_api_urls(&self.paths, &self.api_base, DEFAULT_BOX_UPLOAD_BASE_URL);
+        reload_or_probe_daemon(&self.paths, &effective_api, provider)
+            .await
+            .map_err(AuthError::Http)
+    }
+}
 
 impl IpcBridge {
     pub fn refresh_all(&self) {
@@ -141,19 +205,14 @@ impl IpcBridge {
         });
     }
 
-    pub fn start_native_oauth_login_with_endpoints(&self, req: NativeOAuthLoginRequest) {
-        let NativeOAuthLoginRequest {
-            client_id,
-            client_secret,
-            redirect_uri,
-            preset,
-            endpoints,
-            timeout,
-            open_browser,
-        } = req;
-        // Advance `auth_gen` BEFORE cancelling the prior flow so the prior task observes the
-        // newer generation immediately upon waking from `cancel_rx` and never emits a stale
-        // `AuthFlowCancelled` event that could clobber the superseding login flow.
+    /// Shared lifecycle wrapper for browser OAuth and Box CLI sign-in flows: advances `auth_gen`
+    /// BEFORE cancelling any prior flow (preventing stale `AuthFlowCancelled` clobber), manages
+    /// `auth_cancel_tx` cleanup, and dispatches generation-guarded `UiEvent`s + repaints.
+    fn spawn_auth_login_flow<F, Fut>(&self, run: F)
+    where
+        F: FnOnce(AuthFlowHandle) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<AuthReloadInfo, AuthError>> + Send + 'static,
+    {
         let gen = self.auth_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
@@ -166,80 +225,22 @@ impl IpcBridge {
             }
         }
 
-        let paths = self.paths.clone();
-        let api_base = self.api_base_url.clone();
+        let handle = AuthFlowHandle {
+            paths: self.paths.clone(),
+            api_base: self.api_base_url.clone(),
+            tx: self.tx.clone(),
+            ctx_cell: Arc::clone(&self.egui_ctx),
+            auth_gen: Arc::clone(&self.auth_gen),
+            gen,
+            cancel_rx,
+        };
         let tx = self.tx.clone();
         let ctx_cell = Arc::clone(&self.egui_ctx);
         let cancel_slot = Arc::clone(&self.auth_cancel_tx);
         let auth_gen_arc = Arc::clone(&self.auth_gen);
 
         self.rt.spawn(async move {
-            let ev = match (async {
-                paths.ensure_dirs().map_err(AuthError::Io)?;
-                let clean_redirect = sanitize_oauth_input(&redirect_uri);
-                let redirect_opt = if clean_redirect.is_empty() {
-                    None
-                } else {
-                    Some(clean_redirect)
-                };
-                let cfg = OAuth2ClientConfig::with_endpoints(
-                    client_id,
-                    client_secret,
-                    redirect_opt,
-                    preset,
-                    endpoints,
-                );
-                let provider = NativeOAuth2Provider::new(cfg.clone(), paths.oauth_tokens_path())?;
-                let (host, port, expected_path) =
-                    parse_loopback_callback_target(&cfg.redirect_uri)?;
-
-                if *cancel_rx.borrow() || auth_gen_arc.load(Ordering::SeqCst) != gen {
-                    return Err(AuthError::LoginCancelled);
-                }
-
-                let listener = TcpListener::bind((host.as_str(), port))
-                    .await
-                    .map_err(|e| {
-                        AuthError::Io(std::io::Error::new(
-                            e.kind(),
-                            format_loopback_bind_error(&host, port, &e),
-                        ))
-                    })?;
-                let state = NativeOAuth2Provider::generate_state();
-                let auth_url = provider.build_authorize_url(&state)?;
-
-                if auth_gen_arc.load(Ordering::SeqCst) == gen {
-                    let _ = tx.send(UiEvent::AuthUrlGenerated(auth_url.to_string()));
-                    if let Some(ctx) = ctx_cell.get() {
-                        ctx.request_repaint();
-                    }
-                }
-
-                if open_browser && auth_gen_arc.load(Ordering::SeqCst) == gen {
-                    let _ = open_url_on_host(auth_url.as_str(), Some(paths.root()));
-                }
-
-                provider
-                    .login_with_listener(listener, &state, &expected_path, timeout, Some(cancel_rx))
-                    .await?;
-                // Not earlier: a sign-in that is given up must leave the working one as it is.
-                openboxsync_core::auth::oauth2::save_oauth_config_under_lock(
-                    &paths.oauth_tokens_path(),
-                    &paths.oauth_client_path(),
-                    &paths.auth_mode_path(),
-                    &cfg,
-                    preset,
-                )
-                .await?;
-
-                let (effective_api, _) =
-                    resolve_configured_api_urls(&paths, &api_base, DEFAULT_BOX_UPLOAD_BASE_URL);
-                reload_or_probe_daemon(&paths, &effective_api, &provider)
-                    .await
-                    .map_err(AuthError::Http)
-            })
-            .await
-            {
+            let ev = match run(handle).await {
                 Ok(info) => UiEvent::AuthFlowCompleted(Ok(info)),
                 Err(AuthError::LoginCancelled) => UiEvent::AuthFlowCancelled,
                 Err(err) => UiEvent::AuthFlowCompleted(Err(err.to_string())),
@@ -260,6 +261,72 @@ impl IpcBridge {
                     ctx.request_repaint();
                 }
             }
+        });
+    }
+
+    pub fn start_native_oauth_login_with_endpoints(&self, req: NativeOAuthLoginRequest) {
+        let NativeOAuthLoginRequest {
+            client_id,
+            client_secret,
+            redirect_uri,
+            preset,
+            endpoints,
+            timeout,
+            open_browser,
+        } = req;
+        self.spawn_auth_login_flow(move |flow| async move {
+            flow.paths.ensure_dirs().map_err(AuthError::Io)?;
+            let clean_redirect = sanitize_oauth_input(&redirect_uri);
+            let redirect_opt = if clean_redirect.is_empty() {
+                None
+            } else {
+                Some(clean_redirect)
+            };
+            let cfg = OAuth2ClientConfig::with_endpoints(
+                client_id,
+                client_secret,
+                redirect_opt,
+                preset,
+                endpoints,
+            );
+            let provider = NativeOAuth2Provider::new(cfg.clone(), flow.paths.oauth_tokens_path())?;
+            let (host, port, expected_path) = parse_loopback_callback_target(&cfg.redirect_uri)?;
+
+            if *flow.cancel_rx.borrow() || !flow.is_current() {
+                return Err(AuthError::LoginCancelled);
+            }
+
+            let listener = TcpListener::bind((host.as_str(), port))
+                .await
+                .map_err(|e| {
+                    AuthError::Io(std::io::Error::new(
+                        e.kind(),
+                        format_loopback_bind_error(&host, port, &e),
+                    ))
+                })?;
+            let state = NativeOAuth2Provider::generate_state();
+            let auth_url = provider.build_authorize_url(&state)?;
+
+            flow.emit_if_current(UiEvent::AuthUrlGenerated(auth_url.to_string()));
+            if open_browser && flow.is_current() {
+                let _ = open_url_on_host(auth_url.as_str(), Some(flow.paths.root()));
+            }
+
+            let cancel_rx = flow.cancel_rx.clone();
+            provider
+                .login_with_listener(listener, &state, &expected_path, timeout, Some(cancel_rx))
+                .await?;
+            // Not earlier: a sign-in that is given up must leave the working one as it is.
+            openboxsync_core::auth::oauth2::save_oauth_config_under_lock(
+                &flow.paths.oauth_tokens_path(),
+                &flow.paths.oauth_client_path(),
+                &flow.paths.auth_mode_path(),
+                &cfg,
+                preset,
+            )
+            .await?;
+
+            flow.finish_with_provider(&provider).await
         });
     }
 
@@ -286,91 +353,33 @@ impl IpcBridge {
         timeout: Duration,
         open_browser: bool,
     ) {
-        // Advance `auth_gen` BEFORE cancelling the prior flow so the prior task observes the
-        // newer generation immediately upon waking from `cancel_rx` and never emits a stale
-        // `AuthFlowCancelled` event that could clobber the superseding login flow.
-        let gen = self.auth_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        {
-            let mut guard = self
-                .auth_cancel_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some((_, prev_tx)) = guard.replace((gen, cancel_tx)) {
-                let _ = prev_tx.send(true);
-            }
-        }
-
-        let paths = self.paths.clone();
-        let api_base = self.api_base_url.clone();
-        let tx = self.tx.clone();
-        let ctx_cell = Arc::clone(&self.egui_ctx);
-        let cancel_slot = Arc::clone(&self.auth_cancel_tx);
-        let auth_gen_arc = Arc::clone(&self.auth_gen);
-
-        self.rt.spawn(async move {
-            let tx_stream = tx.clone();
-            let ctx_stream = Arc::clone(&ctx_cell);
-            let gen_stream = Arc::clone(&auth_gen_arc);
-            let ev = match (async {
-                paths.ensure_dirs().map_err(AuthError::Io)?;
-                let cleaned_bin = sanitize_oauth_input(&cli_bin);
-                let bin = if cleaned_bin.is_empty() {
-                    "box".to_string()
-                } else {
-                    cleaned_bin
-                };
-                let mode = AuthModeConfig::cli(PathBuf::from(&bin), preset, &endpoints);
-                let mut cfg = BoxCliConfig::new(paths.root());
-                cfg.bin_path = PathBuf::from(bin);
-                let provider = BoxCliBridgeProvider::new(cfg);
-
-                provider
-                    .stream_login(timeout, open_browser, Some(cancel_rx), move |cli_ev| {
-                        if gen_stream.load(Ordering::SeqCst) != gen {
-                            return;
-                        }
-                        match cli_ev {
-                            CliLoginEvent::OutputLine(line) => {
-                                let _ = tx_stream.send(UiEvent::CliLoginOutputLine(line));
-                            }
-                            CliLoginEvent::AuthUrl(url) => {
-                                let _ = tx_stream.send(UiEvent::AuthUrlGenerated(url));
-                            }
-                        }
-                        if let Some(ctx) = ctx_stream.get() {
-                            ctx.request_repaint();
-                        }
-                    })
-                    .await?;
-                mode.save(&paths.auth_mode_path())?;
-
-                let (effective_api, _) =
-                    resolve_configured_api_urls(&paths, &api_base, DEFAULT_BOX_UPLOAD_BASE_URL);
-                reload_or_probe_daemon(&paths, &effective_api, &provider)
-                    .await
-                    .map_err(AuthError::Http)
-            })
-            .await
-            {
-                Ok(info) => UiEvent::AuthFlowCompleted(Ok(info)),
-                Err(AuthError::LoginCancelled) => UiEvent::AuthFlowCancelled,
-                Err(err) => UiEvent::AuthFlowCompleted(Err(err.to_string())),
+        self.spawn_auth_login_flow(move |flow| async move {
+            flow.paths.ensure_dirs().map_err(AuthError::Io)?;
+            let cleaned_bin = sanitize_oauth_input(&cli_bin);
+            let bin = if cleaned_bin.is_empty() {
+                "box".to_string()
+            } else {
+                cleaned_bin
             };
+            let mode = AuthModeConfig::cli(PathBuf::from(&bin), preset, &endpoints);
+            let mut cfg = BoxCliConfig::new(flow.paths.root());
+            cfg.bin_path = PathBuf::from(bin);
+            let provider = BoxCliBridgeProvider::new(cfg);
 
-            {
-                let mut guard = cancel_slot.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.as_ref().is_some_and(|(id, _)| *id == gen) {
-                    *guard = None;
-                }
-            }
+            let emitter = flow.emitter();
+            let cancel_rx = flow.cancel_rx.clone();
+            provider
+                .stream_login(timeout, open_browser, Some(cancel_rx), move |cli_ev| {
+                    let ev = match cli_ev {
+                        CliLoginEvent::OutputLine(line) => UiEvent::CliLoginOutputLine(line),
+                        CliLoginEvent::AuthUrl(url) => UiEvent::AuthUrlGenerated(url),
+                    };
+                    emitter.emit_if_current(ev);
+                })
+                .await?;
+            mode.save(&flow.paths.auth_mode_path())?;
 
-            if auth_gen_arc.load(Ordering::SeqCst) == gen {
-                let _ = tx.send(ev);
-                if let Some(ctx) = ctx_cell.get() {
-                    ctx.request_repaint();
-                }
-            }
+            flow.finish_with_provider(&provider).await
         });
     }
 

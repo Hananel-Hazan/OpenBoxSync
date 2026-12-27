@@ -316,11 +316,7 @@ impl DaemonController {
             if !policy.has_any_active_automation() {
                 // True zero-idle-CPU park when no schedules, metered rules, or battery rules exist.
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
+                    _ = shutdown_rx.wait_for(|v| *v) => break,
                     _ = self.pacing_wake.notified() => {}
                 }
             } else {
@@ -342,11 +338,7 @@ impl DaemonController {
                 .max(Duration::from_millis(25));
 
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
+                    _ = shutdown_rx.wait_for(|v| *v) => break,
                     _ = self.pacing_wake.notified() => {}
                     _ = tokio::time::sleep(delay) => {}
                 }

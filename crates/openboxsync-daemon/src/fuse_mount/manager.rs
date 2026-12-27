@@ -207,11 +207,7 @@ impl OnlineOnlyMountHandle {
 
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
+                    _ = crate::wait_for_shutdown(&mut shutdown_rx) => break,
                     ready = fd_for_loop.ready(NEWS_OR_END) => {
                         let Ok(mut guard) = ready else {
                             break;

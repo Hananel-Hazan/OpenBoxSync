@@ -6,7 +6,6 @@ use super::super::protocol::{
     FATTR_SIZE, FUSE_ROOT_ID, VIRTUAL_NOINDEX_INO, VIRTUAL_ROOT_MARKER_INO,
 };
 use super::super::VIRTUAL_NOINDEX_FILENAME;
-use super::replaced_files::{GoneFile, OldFileOnBox};
 use super::{
     OnlineOnlyFs, OpenFileHandle, EVICTED_NODE_ERRNO, FAST_INLINE_FLUSH_BUDGET,
     NEGATIVE_GENERAL_LOOKUP_TTL,
@@ -17,7 +16,9 @@ use openboxsync_core::startup::{LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAM
 use openboxsync_core::transfers::{
     format_mtime_ns_rfc3339, metadata_mtime_ns, parse_rfc3339_to_system_time,
 };
-use openboxsync_core::virtual_fs::{current_unix_ns, join_rel, InodeRecord, NodeBacking};
+use openboxsync_core::virtual_fs::{
+    current_unix_ns, join_rel, DisplacedCloudFile, DisplacedRemoteState, InodeRecord, NodeBacking,
+};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1178,12 +1179,22 @@ impl OnlineOnlyFs {
             match self.client.delete_file(box_id, etag.as_deref()).await {
                 Ok(()) => {
                     if let Some(spec) = target_rec.remote_file_spec(self.root.id) {
-                        let gone = GoneFile {
-                            parent_box_id: spec.parent_box_id.clone(),
-                            on_box: OldFileOnBox::InTrash(spec),
-                            scratch_copy: None,
-                        };
-                        self.just_gone.note(&target_rec.rel_path, gone);
+                        self.deferred_deletes.record(
+                            &target_rec.rel_path,
+                            DisplacedCloudFile {
+                                sync_root_id: spec.sync_root_id,
+                                box_file_id: Some(spec.box_file_id),
+                                parent_box_id: spec.parent_box_id,
+                                rel_path: spec.rel_path,
+                                size: spec.size,
+                                base_etag: spec.etag,
+                                base_sha1: spec.sha1,
+                                content_modified_at: spec.content_modified_at,
+                                remote_state: DisplacedRemoteState::InTrash,
+                                scratch_copy: None,
+                                recorded_at: std::time::Instant::now(),
+                            },
+                        );
                     }
                 }
                 Err(BoxApiError::NotFound(_)) => {}

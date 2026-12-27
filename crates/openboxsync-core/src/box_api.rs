@@ -199,6 +199,8 @@ struct BoxApiTelemetry {
     rate_limited_total: AtomicU64,
     retries_total: AtomicU64,
     upload_bytes_total: AtomicU64,
+    /// Successful HTTP responses received from Box (proving Box is reachable without heuristics).
+    box_responses_total: AtomicU64,
 }
 
 impl BoxApiTelemetry {
@@ -1115,6 +1117,11 @@ impl BoxApiClient {
     /// Returns a lock-free reading of cumulative uploaded bytes observed by this client.
     pub fn upload_bytes_total(&self) -> u64 {
         self.telemetry.upload_bytes_total.load(Ordering::Relaxed)
+    }
+
+    /// Returns a lock-free monotonic count of successful HTTP responses received from Box.
+    pub fn box_responses_total(&self) -> u64 {
+        self.telemetry.box_responses_total.load(Ordering::Relaxed)
     }
 
     /// Returns a point-in-time snapshot of outgoing request, `429`, retry, and active upload pacing state.
@@ -2148,6 +2155,9 @@ impl BoxApiClient {
 
             let status = resp.status();
             if status.is_success() {
+                self.telemetry
+                    .box_responses_total
+                    .fetch_add(1, Ordering::Relaxed);
                 return self.parse_json_response_cancellable(resp).await;
             }
             if status == StatusCode::UNAUTHORIZED && !refreshed_after_401 {
@@ -3122,6 +3132,9 @@ impl BoxApiClient {
             if status.is_success()
                 || (policy.allow_416 && status == StatusCode::RANGE_NOT_SATISFIABLE)
             {
+                self.telemetry
+                    .box_responses_total
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(resp);
             }
 
