@@ -3315,3 +3315,611 @@ int main(int argc, char **argv)
         String::from_utf8_lossy(&run_out.stderr)
     );
 }
+
+/// High-fan-out single-directory badge query stress test (25,000 files in ONE flat folder):
+/// - Part A: 25,000-file flat `ActiveTwoWay` folder queried via full 2,048-path `QueryPathBadges`
+///   IPC batches (asserting exact `Offline`/`Error`/`Ignored`/`Untracked` statuses + folder roll-up
+///   and non-quadratic latency with cached ignore compilation).
+/// - Part B: 25,000-file flat `OnlineOnly` `MetadataTable` + `DirRollupIndex` batch roll-up.
+/// - Part C (Linux `/dev/fuse`): live 25,000-file flat `OnlineOnly` FUSE mount queried via batched
+///   1,024-path `QueryPathBadges` IPC exercising `OnlineOnlyFs::query_rel_path_badges` end-to-end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_single_flat_folder_25k_badge_query_scaling_disk_and_online_only() {
+    use openboxsync_core::db::PinnedItem;
+    use openboxsync_core::ipc::MAX_BADGE_QUERY_PATHS;
+    use openboxsync_core::virtual_fs::meta_cache::{
+        eval_dir_rollup_with_index, DirRollupIndex, MetadataTable, VIRTUAL_ROOT_NODE_ID,
+    };
+    use openboxsync_core::virtual_fs::NodeBacking;
+    use std::time::Instant;
+
+    const TOTAL_FILES: usize = 25_000;
+    const ERROR_INDICES: [usize; 4] = [10, 5_000, 12_500, 24_990];
+
+    // --- Part A: 25,000-file ONE-flat-folder `ActiveTwoWay` disk root via daemon IPC ---
+    let tmp = TempDir::new().unwrap();
+    let state_root = tmp.path().join("OpenBoxSync.AppImage.home");
+    let real_home = tmp.path().join("real-home");
+    let disk_root = real_home.join("BoxFlat25k");
+    let flat_dir = disk_root.join("Flat25k");
+    fs::create_dir_all(&flat_dir).unwrap();
+
+    // Create 25,000 real files in ONE single flat directory in parallel.
+    let flat_dir_ref = &flat_dir;
+    let mtimes: Vec<Option<i64>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(8);
+        let chunk = TOTAL_FILES.div_ceil(8);
+        for worker in 0..8usize {
+            let start = worker * chunk;
+            let end = ((worker + 1) * chunk).min(TOTAL_FILES);
+            handles.push(scope.spawn(move || {
+                let mut out = Vec::with_capacity(end.saturating_sub(start));
+                for i in start..end {
+                    let p = flat_dir_ref.join(format!("item_{i:05}.dat"));
+                    fs::File::create(&p).unwrap();
+                    let meta = fs::symlink_metadata(&p).unwrap();
+                    out.push(openboxsync_core::transfers::metadata_mtime_ns(&meta));
+                }
+                out
+            }));
+        }
+        let mut all = Vec::with_capacity(TOTAL_FILES);
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        all
+    });
+    fs::write(disk_root.join(".boxignore"), "*.ignored_probe\n").unwrap();
+    let boxignore_meta = fs::symlink_metadata(disk_root.join(".boxignore")).unwrap();
+    let ignored_1 = flat_dir.join("skip_a.ignored_probe");
+    let ignored_2 = flat_dir.join("skip_b.ignored_probe");
+    fs::write(&ignored_1, b"ignored").unwrap();
+    fs::write(&ignored_2, b"ignored").unwrap();
+
+    let paths = AppPaths::from_root(state_root);
+    paths.ensure_dirs().unwrap();
+    let host_mt = MountTable::from_proc_mountinfo()
+        .unwrap_or_else(|_| MountTable::from_mount_points([tmp.path().to_path_buf()]));
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("machine-flat-25k").unwrap();
+    store.set_event_stream_position("cursor-flat-25k").unwrap();
+    let root = initialize_sync_root(
+        &store,
+        &host_mt,
+        "0",
+        "BoxFlat25k",
+        SyncMode::ActiveTwoWay,
+        &disk_root,
+        None,
+    )
+    .unwrap();
+    store
+        .update_sync_root_last_full_scan(root.id, chrono::Utc::now())
+        .unwrap();
+
+    let now_s = openboxsync_core::db::format_utc(chrono::Utc::now());
+    let sha1_empty = Some("da39a3ee5e6b4b0d3255bfef95601890afd80709".to_string());
+    let etag_one = Some("1".to_string());
+    store
+        .bulk_upsert_tracked_items(&[
+            TrackedItem {
+                box_id: "fld_flat25k".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::Folder,
+                rel_path: "Flat25k".to_string(),
+                name: "Flat25k".to_string(),
+                size: 0,
+                sha1: None,
+                etag: etag_one.clone(),
+                remote_modified_at: Some(now_s.clone()),
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s.clone(),
+                remote_name: None,
+            },
+            TrackedItem {
+                box_id: "file_boxignore_flat25k".to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some("0".to_string()),
+                item_type: ItemType::File,
+                rel_path: ".boxignore".to_string(),
+                name: ".boxignore".to_string(),
+                size: boxignore_meta.len() as i64,
+                sha1: Some(sha1_hex(b"*.ignored_probe\n")),
+                etag: etag_one.clone(),
+                remote_modified_at: Some(now_s.clone()),
+                local_mtime_ns: openboxsync_core::transfers::metadata_mtime_ns(&boxignore_meta),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s.clone(),
+                remote_name: None,
+            },
+        ])
+        .unwrap();
+
+    for chunk_start in (0..TOTAL_FILES).step_by(5_000) {
+        let chunk_end = (chunk_start + 5_000).min(TOTAL_FILES);
+        let mut batch = Vec::with_capacity(chunk_end - chunk_start);
+        for (idx, mtime_opt) in mtimes.iter().enumerate().take(chunk_end).skip(chunk_start) {
+            let name = format!("item_{idx:05}.dat");
+            batch.push(TrackedItem {
+                box_id: format!("f25k_{idx:05}"),
+                sync_root_id: root.id,
+                parent_box_id: Some("fld_flat25k".to_string()),
+                item_type: ItemType::File,
+                rel_path: format!("Flat25k/{name}"),
+                name,
+                size: 0,
+                sha1: sha1_empty.clone(),
+                etag: etag_one.clone(),
+                remote_modified_at: None,
+                local_mtime_ns: *mtime_opt,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: None,
+                updated_at: now_s.clone(),
+                remote_name: None,
+            });
+        }
+        store.bulk_upsert_tracked_items(&batch).unwrap();
+    }
+    assert_eq!(
+        store.count_tracked_items_for_root(root.id).unwrap() as usize,
+        TOTAL_FILES + 2
+    );
+    drop(store);
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk_size": 0,
+            "next_stream_position": "cursor-flat-25k",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
+
+    let env = StartupEnvironment {
+        app_paths: paths.clone(),
+        real_user_home: RealUserHome::from_path(real_home.clone()),
+        machine_id: "machine-flat-25k".to_string(),
+        mount_table: host_mt,
+        current_exec: Some(tmp.path().join("openboxsync")),
+        now: chrono::Utc::now(),
+        now_system: SystemTime::now(),
+        stale_boxpart_age: DEFAULT_STALE_BOXPART_AGE,
+    };
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.spawn_ui_on_startup = false;
+    cfg.low_freq_check_interval = Duration::from_secs(3600);
+    cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+
+    let daemon = start_daemon(cfg).await.unwrap();
+    let sock = daemon.socket_path.clone();
+    let settle_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let st = daemon.status().await;
+        if st.phase == DaemonPhase::Idle && st.queued_operations_total == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "25K flat-folder daemon did not settle: {st:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Record 4 rejected uploads inside `Flat25k` after startup settles so `item_{idx}` and the
+    // enclosing `Flat25k` folder evaluate to `Error` alongside 24,996 `Offline` siblings.
+    {
+        let st = StateStore::open_in_app_paths(&paths).unwrap();
+        for idx in ERROR_INDICES {
+            st.upsert_rejected_upload(&NewRejectedUpload {
+                sync_root_id: root.id,
+                rel_path: format!("Flat25k/item_{idx:05}.dat"),
+                item_type: ItemType::File,
+                reason: UploadRejectionReason::Forbidden,
+                message: format!("rejected probe {idx}"),
+                size: 0,
+                mtime_ns: mtimes[idx].unwrap_or(0),
+            })
+            .unwrap();
+        }
+    }
+
+    // Assemble a full MAX_BADGE_QUERY_PATHS (2,048) query spanning the entire 25K flat folder.
+    let mut query_paths: Vec<String> = Vec::with_capacity(MAX_BADGE_QUERY_PATHS);
+    let mut expected_statuses: Vec<PathBadgeStatus> = Vec::with_capacity(MAX_BADGE_QUERY_PATHS);
+
+    query_paths.push(flat_dir.display().to_string());
+    expected_statuses.push(PathBadgeStatus::Error); // folder rolls up the 4 rejected files
+    for idx in ERROR_INDICES {
+        query_paths.push(
+            flat_dir
+                .join(format!("item_{idx:05}.dat"))
+                .display()
+                .to_string(),
+        );
+        expected_statuses.push(PathBadgeStatus::Error);
+    }
+    query_paths.push(ignored_1.display().to_string());
+    expected_statuses.push(PathBadgeStatus::Ignored);
+    query_paths.push(ignored_2.display().to_string());
+    expected_statuses.push(PathBadgeStatus::Ignored);
+    query_paths.push(real_home.join("outside_flat25k.txt").display().to_string());
+    expected_statuses.push(PathBadgeStatus::Untracked);
+    query_paths.push(
+        flat_dir
+            .join("missing_in_flat25k.dat")
+            .display()
+            .to_string(),
+    );
+    expected_statuses.push(PathBadgeStatus::Untracked);
+
+    let mut stride_idx = 0usize;
+    while query_paths.len() < MAX_BADGE_QUERY_PATHS {
+        let file_idx = (stride_idx * 12) % TOTAL_FILES;
+        stride_idx += 1;
+        if ERROR_INDICES.contains(&file_idx) {
+            continue;
+        }
+        query_paths.push(
+            flat_dir
+                .join(format!("item_{file_idx:05}.dat"))
+                .display()
+                .to_string(),
+        );
+        expected_statuses.push(PathBadgeStatus::Offline);
+    }
+    assert_eq!(query_paths.len(), MAX_BADGE_QUERY_PATHS);
+
+    // Warm up ignore cache with 1 batch, then time 3 consecutive 2,048-path batches (6,144 paths).
+    let _ = IpcClient::send(
+        &sock,
+        &IpcRequest::QueryPathBadges {
+            paths: query_paths.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut batch_ms: Vec<f64> = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let resp = IpcClient::send(
+            &sock,
+            &IpcRequest::QueryPathBadges {
+                paths: query_paths.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        batch_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+        let IpcResponse::Ok(IpcPayload::PathBadges(entries)) = resp else {
+            panic!("expected PathBadges, got {resp:?}");
+        };
+        assert_eq!(entries.len(), MAX_BADGE_QUERY_PATHS);
+        for (pos, (entry, &want)) in entries.iter().zip(expected_statuses.iter()).enumerate() {
+            assert_eq!(
+                entry.status, want,
+                "disk 25K flat-folder badge mismatch at slot {pos} ({})",
+                entry.path
+            );
+        }
+    }
+    let worst_disk_batch_ms = batch_ms.into_iter().fold(0.0f64, f64::max);
+    let max_disk_batch_ms = if cfg!(windows) && cfg!(debug_assertions) {
+        3000.0
+    } else if cfg!(debug_assertions) {
+        1500.0
+    } else {
+        350.0
+    };
+    assert!(
+        worst_disk_batch_ms < max_disk_batch_ms,
+        "2,048-path batch over 25K flat disk folder took {worst_disk_batch_ms:.1} ms (budget < {max_disk_batch_ms:.1} ms)"
+    );
+
+    daemon.shutdown();
+    daemon.wait().await;
+
+    // --- Part B: Cross-platform 25,000-file ONE-flat-folder `MetadataTable` + `DirRollupIndex` ---
+    let mut meta = MetadataTable::new("flat_online_root", 30_000);
+    let mut child_inos = Vec::with_capacity(TOTAL_FILES);
+    for i in 0..TOTAL_FILES {
+        let name = format!("cloud_{i:05}.dat");
+        let ino = meta.upsert_node(
+            VIRTUAL_ROOT_NODE_ID,
+            name.clone(),
+            name,
+            NodeBacking::RemoteFile {
+                box_id: format!("ol_{i:05}"),
+                parent_box_id: "flat_online_root".to_string(),
+                size: 4096,
+                sha1: None,
+                etag: Some("1".to_string()),
+                content_modified_at: None,
+                modified_ns: 1,
+            },
+        );
+        child_inos.push(ino);
+    }
+    let _ = meta.commit_folder_listing(VIRTUAL_ROOT_NODE_ID, child_inos);
+    assert_eq!(
+        meta.dir_cache[&VIRTUAL_ROOT_NODE_ID].child_inos.len(),
+        TOTAL_FILES
+    );
+
+    let mut pinned_rows: Vec<PinnedItem> = Vec::with_capacity(100);
+    for i in (0..TOTAL_FILES).step_by(250) {
+        pinned_rows.push(PinnedItem {
+            id: i as i64 + 1,
+            sync_root_id: 1,
+            box_id: format!("ol_{i:05}"),
+            item_type: ItemType::File,
+            rel_path: format!("cloud_{i:05}.dat"),
+            pinned_path: None,
+            expected_size: Some(4096),
+            expected_sha1: None,
+            expected_etag: Some("1".to_string()),
+            hydrated: true,
+            created_at: now_s.clone(),
+            updated_at: now_s.clone(),
+        });
+    }
+    let mut resident_map: HashMap<String, u64> = HashMap::new();
+    for i in (5..TOTAL_FILES).step_by(500) {
+        resident_map.insert(format!("ol_{i:05}"), 1024);
+    }
+
+    let rollup_t0 = Instant::now();
+    let idx = DirRollupIndex::build(&meta, &pinned_rows, &resident_map);
+    let rolled_partial =
+        eval_dir_rollup_with_index(&meta, VIRTUAL_ROOT_NODE_ID, "", false, &idx, &resident_map);
+    let empty_resident = HashMap::new();
+    let idx_cold = DirRollupIndex::build(&meta, &[], &empty_resident);
+    let rolled_cold = eval_dir_rollup_with_index(
+        &meta,
+        VIRTUAL_ROOT_NODE_ID,
+        "",
+        false,
+        &idx_cold,
+        &empty_resident,
+    );
+    let rollup_ms = rollup_t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(rolled_partial, PathBadgeStatus::PartialOffline);
+    assert_eq!(rolled_cold, PathBadgeStatus::OnlineOnly);
+    let max_rollup_ms = if cfg!(debug_assertions) { 250.0 } else { 50.0 };
+    assert!(
+        rollup_ms < max_rollup_ms,
+        "25K flat-folder DirRollupIndex evaluation took {rollup_ms:.2} ms (budget < {max_rollup_ms:.1} ms)"
+    );
+
+    // --- Part C (Linux `/dev/fuse`): Live 25,000-file ONE-flat-folder `OnlineOnly` FUSE batch ---
+    #[cfg(target_os = "linux")]
+    {
+        use openboxsync_core::db::NewPinnedItem;
+
+        if !require_or_probe_fuse_for_tests() {
+            eprintln!(
+                "skipping Part C (25K live FUSE flat-folder badge batch): /dev/fuse unavailable"
+            );
+            return;
+        }
+
+        struct Flat25kFolderResponder {
+            entries: Arc<Vec<serde_json::Value>>,
+        }
+        impl Respond for Flat25kFolderResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let mut offset = 0usize;
+                let mut limit = 1000usize;
+                for (k, v) in request.url.query_pairs() {
+                    if k == "offset" {
+                        if let Ok(n) = v.parse::<usize>() {
+                            offset = n;
+                        }
+                    } else if k == "limit" {
+                        if let Ok(n) = v.parse::<usize>() {
+                            limit = n.min(1000);
+                        }
+                    }
+                }
+                let start = offset.min(self.entries.len());
+                let end = (start + limit).min(self.entries.len());
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "total_count": self.entries.len(),
+                    "offset": start,
+                    "limit": limit,
+                    "entries": &self.entries[start..end],
+                }))
+            }
+        }
+
+        let fuse_server = MockServer::start().await;
+        mount_idle_events_mock(&fuse_server).await;
+
+        let pin_payload = b"pinned-25k-payload".to_vec();
+        let pin_sha1 = sha1_hex(&pin_payload);
+        let mut entries_json = Vec::with_capacity(TOTAL_FILES);
+        for i in 0..TOTAL_FILES {
+            entries_json.push(json!({
+                "type": "file",
+                "id": format!("fx25k_{i:05}"),
+                "name": format!("cloud_{i:05}.dat"),
+                "size": pin_payload.len(),
+                "sha1": pin_sha1,
+                "etag": "1",
+                "content_modified_at": "2026-11-29T12:00:00Z",
+                "parent": { "type": "folder", "id": "folder_flat25k_online" },
+                "item_status": "active"
+            }));
+        }
+        for (i, entry) in entries_json.iter().take(5).enumerate() {
+            Mock::given(method("GET"))
+                .and(path(format!("/2.0/files/fx25k_{i:05}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(entry.clone()))
+                .mount(&fuse_server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/folder_flat25k_online/items"))
+            .respond_with(Flat25kFolderResponder {
+                entries: Arc::new(entries_json),
+            })
+            .mount(&fuse_server)
+            .await;
+
+        let fuse_tmp = TempDir::new().unwrap();
+        let fuse_paths = AppPaths::from_root(fuse_tmp.path().join(".AppImage.home"));
+        let fuse_real_home = RealUserHome::from_path(fuse_tmp.path().join("real-home"));
+        fs::create_dir_all(fuse_real_home.path()).unwrap();
+        let mount_dir = fuse_tmp.path().join("OnlineFlat25k");
+        let _guard = MountCleanupGuard(mount_dir.clone());
+
+        let fuse_store = StateStore::open_in_app_paths(&fuse_paths).unwrap();
+        fuse_store.set_initialized(true).unwrap();
+        fuse_store.set_machine_id("machine-fuse-flat25k").unwrap();
+        let fuse_mt = MountTable::from_proc_mountinfo()
+            .unwrap_or_else(|_| MountTable::from_mount_points([fuse_tmp.path().to_path_buf()]));
+        let fuse_root = initialize_sync_root(
+            &fuse_store,
+            &fuse_mt,
+            "folder_flat25k_online",
+            "OnlineFlat25k",
+            SyncMode::OnlineOnly,
+            &mount_dir,
+            None,
+        )
+        .unwrap();
+
+        let pin_dir = fuse_paths.default_hydration_cache_dir().join("pinned");
+        fs::create_dir_all(&pin_dir).unwrap();
+        for i in 0..5usize {
+            let pin_file = pin_dir.join(format!("{}_fx25k_{i:05}.pin", fuse_root.id));
+            fs::write(&pin_file, &pin_payload).unwrap();
+            fuse_store
+                .upsert_pinned_item(&NewPinnedItem {
+                    sync_root_id: fuse_root.id,
+                    box_id: format!("fx25k_{i:05}"),
+                    item_type: ItemType::File,
+                    rel_path: format!("cloud_{i:05}.dat"),
+                    pinned_path: Some(pin_file.to_string_lossy().into_owned()),
+                    expected_size: Some(pin_payload.len() as u64),
+                    expected_sha1: Some(pin_sha1.clone()),
+                    expected_etag: Some("1".to_string()),
+                    hydrated: true,
+                })
+                .unwrap();
+        }
+        drop(fuse_store);
+
+        let fuse_env = make_test_env(fuse_paths.clone(), fuse_real_home, "machine-fuse-flat25k");
+        let mut fuse_cfg = DaemonConfig::new(fuse_paths, fuse_env);
+        fuse_cfg.enable_tray = false;
+        fuse_cfg.enable_notifications = false;
+        fuse_cfg.auth_override = Some(Arc::new(DummyAuth));
+        fuse_cfg.api_base_url = fuse_server.uri();
+        fuse_cfg.upload_base_url = fuse_server.uri();
+        fuse_cfg.use_live_mount_table = true;
+
+        let fuse_daemon = start_daemon(fuse_cfg).await.unwrap();
+        let fuse_sock = fuse_daemon.socket_path.clone();
+
+        // Warm live FUSE MetadataTable with all 25,000 entries via ONE readdir pass.
+        let mdir_read = mount_dir.clone();
+        let dir_entry_count = tokio::task::spawn_blocking(move || {
+            fs::read_dir(&mdir_read).unwrap().flatten().count()
+        })
+        .await
+        .unwrap();
+        assert!(
+            dir_entry_count >= TOTAL_FILES,
+            "expected >= {TOTAL_FILES} entries from 25K flat FUSE readdir, got {dir_entry_count}"
+        );
+
+        let mut fuse_query_paths = Vec::with_capacity(1024);
+        let mut fuse_expected = Vec::with_capacity(1024);
+        fuse_query_paths.push(mount_dir.display().to_string());
+        fuse_expected.push(PathBadgeStatus::PartialOffline);
+        for i in 0..5usize {
+            fuse_query_paths.push(
+                mount_dir
+                    .join(format!("cloud_{i:05}.dat"))
+                    .display()
+                    .to_string(),
+            );
+            fuse_expected.push(PathBadgeStatus::Offline);
+        }
+        fuse_query_paths.push(mount_dir.join("not_a_cloud_file.dat").display().to_string());
+        fuse_expected.push(PathBadgeStatus::Untracked);
+        let mut s = 0usize;
+        while fuse_query_paths.len() < 1024 {
+            let idx = 5 + ((s * 24) % (TOTAL_FILES - 5));
+            s += 1;
+            fuse_query_paths.push(
+                mount_dir
+                    .join(format!("cloud_{idx:05}.dat"))
+                    .display()
+                    .to_string(),
+            );
+            fuse_expected.push(PathBadgeStatus::OnlineOnly);
+        }
+
+        // Time 3 consecutive 1,024-path batched IPC queries against the live 25K FUSE mount.
+        let mut fuse_batch_ms: Vec<f64> = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let resp = IpcClient::send(
+                &fuse_sock,
+                &IpcRequest::QueryPathBadges {
+                    paths: fuse_query_paths.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            fuse_batch_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let IpcResponse::Ok(IpcPayload::PathBadges(entries)) = resp else {
+                panic!("expected PathBadges, got {resp:?}");
+            };
+            assert_eq!(entries.len(), fuse_query_paths.len());
+            for (pos, (entry, &want)) in entries.iter().zip(fuse_expected.iter()).enumerate() {
+                assert_eq!(
+                    entry.status, want,
+                    "live 25K FUSE flat-folder badge mismatch at slot {pos} ({})",
+                    entry.path
+                );
+            }
+        }
+        let worst_fuse_batch_ms = fuse_batch_ms.into_iter().fold(0.0f64, f64::max);
+        let max_fuse_batch_ms = if cfg!(debug_assertions) {
+            1000.0
+        } else {
+            250.0
+        };
+        assert!(
+            worst_fuse_batch_ms < max_fuse_batch_ms,
+            "1,024-path batch over live 25K FUSE flat folder took {worst_fuse_batch_ms:.1} ms (budget < {max_fuse_batch_ms:.1} ms)"
+        );
+
+        fuse_daemon.shutdown();
+        fuse_daemon.wait().await;
+    }
+}

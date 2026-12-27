@@ -63,6 +63,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"
+proptest = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 wiremock = "0.6"
 base64 = "0.22"

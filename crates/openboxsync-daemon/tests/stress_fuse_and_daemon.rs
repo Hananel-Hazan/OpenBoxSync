@@ -1971,3 +1971,353 @@ async fn test_stress_online_only_tree_larger_than_metadata_cap_lists_completely(
         .await
         .expect("daemon shutdown after large online-only tree test timed out");
 }
+
+/// High-fan-out single-directory FUSE stress test: 25,000 files in ONE flat folder mounted with
+/// a `MetadataTable` cap 12x smaller than the folder (`2,048`), exercising real marker-paginated
+/// Box listings (25 pages of 1,000), kernel `FUSE_READDIRPLUS` pagination, LRU eviction under cap,
+/// random-access `LOOKUP`/`GETATTR` on evicted entries, and distributed unlinks across start,
+/// middle, and end of the flat folder.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_stress_25k_flat_folder_fuse_readdirplus_eviction_and_unlink() {
+    use std::collections::HashSet;
+
+    const FILE_COUNT: usize = 25_000;
+    const METADATA_CAP: usize = 2_048;
+    const BOX_PAGE_LIMIT: usize = 1_000;
+
+    if !require_or_probe_fuse_for_tests() {
+        eprintln!("skipping 25K flat-folder FUSE stress test: /dev/fuse unavailable");
+        return;
+    }
+
+    struct Flat25kState {
+        server_uri: String,
+        preencoded_items: Vec<String>,
+        deleted_ids: HashSet<String>,
+        flat_items_calls: usize,
+    }
+
+    struct Flat25kResponder {
+        state: Arc<Mutex<Flat25kState>>,
+    }
+
+    impl Respond for Flat25kResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let method = req.method.as_str();
+            let path = req.url.path();
+
+            if method == "GET" && path == "/2.0/users/me" {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "u-flat25k",
+                    "name": "Flat25K User",
+                    "login": "flat25k@example.test",
+                    "space_amount": 100_000_000_000u64,
+                    "space_used": 1_000_000u64,
+                    "max_upload_size": 5_000_000_000u64
+                }));
+            }
+            if method == "OPTIONS" && path == "/2.0/events" {
+                let uri = self.state.lock().unwrap().server_uri.clone();
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "entries": [{ "url": format!("{uri}/realtime") }]
+                }));
+            }
+            if method == "GET" && path == "/realtime" {
+                return ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(30))
+                    .set_body_json(json!({ "message": "reconnect" }));
+            }
+            if method == "GET" && path == "/2.0/events" {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "chunk_size": 0,
+                    "next_stream_position": "25000",
+                    "entries": []
+                }));
+            }
+            if method == "GET" && path == "/2.0/folders/root_25k/items" {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "total_count": 1,
+                    "limit": BOX_PAGE_LIMIT,
+                    "entries": [{
+                        "id": "flat_25k",
+                        "type": "folder",
+                        "name": "Flat25K",
+                        "etag": "1",
+                        "parent": { "id": "root_25k", "type": "folder" },
+                        "item_status": "active",
+                        "modified_at": "2026-12-06T12:00:00Z"
+                    }]
+                }));
+            }
+            if method == "GET" && path == "/2.0/folders/flat_25k/items" {
+                let mut start = 0usize;
+                let mut limit = BOX_PAGE_LIMIT;
+                for (k, v) in req.url.query_pairs() {
+                    if k == "marker" || k == "offset" {
+                        if let Ok(parsed) = v.parse::<usize>() {
+                            start = parsed;
+                        }
+                    } else if k == "limit" {
+                        if let Ok(parsed) = v.parse::<usize>() {
+                            limit = parsed.clamp(1, BOX_PAGE_LIMIT);
+                        }
+                    }
+                }
+                let (body, count_written) = {
+                    let mut st = self.state.lock().unwrap();
+                    st.flat_items_calls += 1;
+                    let mut json_buf = String::with_capacity(limit * 240 + 96);
+                    json_buf.push_str("{\"limit\":");
+                    json_buf.push_str(&limit.to_string());
+                    json_buf.push_str(",\"entries\":[");
+                    let mut written = 0usize;
+                    let mut cursor = start;
+                    while cursor < FILE_COUNT && written < limit {
+                        let id = format!("f25k_{cursor:05}");
+                        if !st.deleted_ids.contains(&id) {
+                            if written > 0 {
+                                json_buf.push(',');
+                            }
+                            json_buf.push_str(&st.preencoded_items[cursor]);
+                            written += 1;
+                        }
+                        cursor += 1;
+                    }
+                    json_buf.push(']');
+                    if cursor < FILE_COUNT {
+                        json_buf.push_str(",\"next_marker\":\"");
+                        json_buf.push_str(&cursor.to_string());
+                        json_buf.push('"');
+                    }
+                    json_buf.push('}');
+                    (json_buf, written)
+                };
+                let _ = count_written;
+                return ResponseTemplate::new(200).set_body_raw(body, "application/json");
+            }
+            if method == "GET" && path == "/2.0/folders/root_25k" {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "root_25k",
+                    "type": "folder",
+                    "name": "Online25K",
+                    "etag": "1",
+                    "item_status": "active",
+                    "modified_at": "2026-12-06T12:00:00Z"
+                }));
+            }
+            if method == "GET" && path == "/2.0/folders/flat_25k" {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "flat_25k",
+                    "type": "folder",
+                    "name": "Flat25K",
+                    "etag": "1",
+                    "parent": { "id": "root_25k", "type": "folder" },
+                    "item_status": "active",
+                    "modified_at": "2026-12-06T12:00:00Z"
+                }));
+            }
+            if method == "DELETE" && path.starts_with("/2.0/files/") {
+                let file_id = path.trim_start_matches("/2.0/files/");
+                let mut st = self.state.lock().unwrap();
+                if st.deleted_ids.insert(file_id.to_string()) {
+                    return ResponseTemplate::new(204);
+                }
+                return ResponseTemplate::new(404);
+            }
+            ResponseTemplate::new(404)
+        }
+    }
+
+    let t_start = Instant::now();
+    let server = MockServer::start().await;
+    let preencoded_items: Vec<String> = (0..FILE_COUNT)
+        .map(|cursor| {
+            format!(
+                "{{\"id\":\"f25k_{cursor:05}\",\"type\":\"file\",\"name\":\"item_{cursor:05}.txt\",\"size\":{},\"sha1\":\"da39a3ee5e6b4b0d3255bfef95601890afd80709\",\"etag\":\"1\",\"parent\":{{\"id\":\"flat_25k\",\"type\":\"folder\"}},\"item_status\":\"active\",\"modified_at\":\"2026-12-06T12:00:00Z\",\"content_modified_at\":\"2026-12-06T12:00:00Z\"}}",
+                100 + (cursor % 900)
+            )
+        })
+        .collect();
+    let state = Arc::new(Mutex::new(Flat25kState {
+        server_uri: server.uri(),
+        preencoded_items,
+        deleted_ids: HashSet::new(),
+        flat_items_calls: 0,
+    }));
+    Mock::given(any())
+        .respond_with(Flat25kResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+    paths.ensure_dirs().unwrap();
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    let fuse_dir = tmp.path().join("Flat25KMount");
+    let _mount_guard = MountCleanupGuard(fuse_dir.clone());
+
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("fuse-flat25k-machine").unwrap();
+    let mounts =
+        MountTable::from_proc_mountinfo().unwrap_or_else(|_| MountTable::from_mount_points(["/"]));
+    let _root = initialize_sync_root(
+        &store,
+        &mounts,
+        "root_25k",
+        "Online25K",
+        SyncMode::OnlineOnly,
+        &fuse_dir,
+        None,
+    )
+    .unwrap();
+    drop(store);
+
+    let mut env = make_test_env(paths.clone(), real_home, "fuse-flat25k-machine");
+    env.mount_table = mounts.clone();
+    let mut cfg = DaemonConfig::new(paths.clone(), env);
+    cfg.enable_tray = false;
+    cfg.enable_notifications = false;
+    cfg.headless_mode = true;
+    cfg.api_base_url = server.uri();
+    cfg.upload_base_url = server.uri();
+    cfg.auth_override = Some(Arc::new(DummyAuth));
+    cfg.reconcile_policy = make_test_policy();
+    cfg.use_live_mount_table = true;
+    cfg.mount_config = OnlineOnlyMountConfig {
+        max_metadata_entries: METADATA_CAP,
+        dir_cache_ttl: Duration::from_secs(600),
+        ..OnlineOnlyMountConfig::default()
+    };
+    let daemon = start_daemon(cfg).await.unwrap();
+    let flat_dir = fuse_dir.join("Flat25K");
+
+    let read_flat_dir_names = |dir: PathBuf| {
+        tokio::task::spawn_blocking(move || -> (Vec<String>, Vec<String>) {
+            let mut names = Vec::with_capacity(FILE_COUNT);
+            let mut errs = Vec::new();
+            let rd = fs::read_dir(&dir).expect("read_dir on 25K flat folder");
+            for entry in rd {
+                match entry {
+                    Ok(e) => names.push(e.file_name().to_string_lossy().into_owned()),
+                    Err(err) => errs.push(err.to_string()),
+                }
+            }
+            (names, errs)
+        })
+    };
+
+    // 1. First full READDIRPLUS pagination pass over all 25,000 files in ONE flat folder.
+    let (names_pass1, errs_pass1) = read_flat_dir_names(flat_dir.clone()).await.unwrap();
+    assert!(
+        errs_pass1.is_empty(),
+        "unexpected read_dir errors on 25K flat folder: {errs_pass1:?}"
+    );
+    assert_eq!(
+        names_pass1.len(),
+        FILE_COUNT,
+        "first pass must paginate all 25,000 entries without skips or duplicates"
+    );
+    let unique_pass1: HashSet<String> = names_pass1.into_iter().collect();
+    assert_eq!(
+        unique_pass1.len(),
+        FILE_COUNT,
+        "first pass contained duplicate filenames"
+    );
+    assert!(unique_pass1.contains("item_00000.txt"));
+    assert!(unique_pass1.contains("item_12500.txt"));
+    assert!(unique_pass1.contains("item_24999.txt"));
+
+    // 2. Second full pass verifies repeated pagination stays exact under the 2,048 metadata cap.
+    let (names_pass2, errs_pass2) = read_flat_dir_names(flat_dir.clone()).await.unwrap();
+    assert!(errs_pass2.is_empty());
+    assert_eq!(names_pass2.len(), FILE_COUNT);
+    let unique_pass2: HashSet<String> = names_pass2.into_iter().collect();
+    assert_eq!(unique_pass2, unique_pass1);
+
+    // 3. Random-access LOOKUP/GETATTR across evicted early entries, middle entries, and tail entries,
+    //    plus exclusive-create protection on an evicted existing file.
+    let flat_probe = flat_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        for idx in [0usize, 12_500, 24_999] {
+            let path = flat_probe.join(format!("item_{idx:05}.txt"));
+            let meta = fs::metadata(&path)
+                .unwrap_or_else(|e| panic!("metadata failed for item_{idx:05}.txt: {e}"));
+            assert_eq!(meta.len(), (100 + (idx % 900)) as u64);
+        }
+        let err = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(flat_probe.join("item_00000.txt"))
+            .expect_err("O_EXCL create must fail on evicted existing file");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    })
+    .await
+    .unwrap();
+
+    // 4. Unlink files spanning start (evicted), middle, and end (resident) of the 25K folder.
+    let delete_indices: Vec<usize> = vec![0, 1, 12_500, 12_501, 24_998, 24_999];
+    let delete_names: HashSet<String> = delete_indices
+        .iter()
+        .map(|i| format!("item_{i:05}.txt"))
+        .collect();
+    let flat_del = flat_dir.clone();
+    let delete_indices_c = delete_indices.clone();
+    tokio::task::spawn_blocking(move || {
+        for idx in delete_indices_c {
+            let p = flat_del.join(format!("item_{idx:05}.txt"));
+            fs::remove_file(&p)
+                .unwrap_or_else(|e| panic!("unlink failed for item_{idx:05}.txt: {e}"));
+            let err =
+                fs::metadata(&p).expect_err("unlinked file must immediately return ENOENT on stat");
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        }
+    })
+    .await
+    .unwrap();
+
+    // Confirm mock Box received every exact deletion.
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.deleted_ids.len(), delete_indices.len());
+        for idx in &delete_indices {
+            assert!(
+                st.deleted_ids.contains(&format!("f25k_{idx:05}")),
+                "missing remote DELETE for f25k_{idx:05}"
+            );
+        }
+    }
+
+    // 5. Final full pagination pass after unlinks: exact 24,940 remaining entries, zero deleted.
+    let (names_after, errs_after) = read_flat_dir_names(flat_dir.clone()).await.unwrap();
+    assert!(errs_after.is_empty());
+    assert_eq!(names_after.len(), FILE_COUNT - delete_indices.len());
+    let unique_after: HashSet<String> = names_after.into_iter().collect();
+    assert_eq!(unique_after.len(), FILE_COUNT - delete_indices.len());
+    for del_name in &delete_names {
+        assert!(
+            !unique_after.contains(del_name),
+            "unlinked entry {del_name} must not reappear in READDIRPLUS"
+        );
+    }
+
+    let elapsed = t_start.elapsed();
+    eprintln!(
+        "25K flat-folder FUSE stress (2x 25K READDIRPLUS + evicted lookups + {} unlinks + final walk) finished in {:?}",
+        delete_indices.len(),
+        elapsed
+    );
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "25K flat-folder FUSE stress exceeded latency ceiling: {elapsed:?}"
+    );
+
+    daemon.shutdown();
+    tokio::time::timeout(Duration::from_secs(10), daemon.wait())
+        .await
+        .expect("daemon shutdown after 25K flat-folder stress test timed out");
+}

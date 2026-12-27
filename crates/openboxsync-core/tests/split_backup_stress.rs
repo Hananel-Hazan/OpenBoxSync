@@ -3946,3 +3946,329 @@ async fn test_split_backup_cancel_responsiveness_and_fallback_whole_hash_part_ve
         );
     }
 }
+
+/// 12. Mid-split-manifest crash-resume across cold `StateStore` + `SyncEngine` reopens:
+///     - Case A: Crash after Parts 1..2 of 5 are durably checkpointed in SQLite `split_backups`
+///       (before `MANIFEST.json`); reopen a fresh `StateStore` + `SyncEngine` from disk, assert
+///       resume skips already-uploaded Parts 1..2 (verified via mock upload counts), uploads ONLY
+///       Parts 3..5 + `RESTORE.txt` + `MANIFEST.json` strictly last, and passes verified restore
+///       with bit-identical SHA-256.
+///     - Case B: Crash right after ALL 4 data parts are uploaded, specifically on `MANIFEST.json`
+///       upload; reopen fresh `StateStore` + `SyncEngine`, assert resume uploads 0 data parts and
+///       converges cleanly by uploading `MANIFEST.json`, followed by verified SHA-256 restore.
+#[tokio::test]
+async fn test_mid_split_manifest_crash_resume_cold_reopen_parts_and_manifest_only() {
+    use ring::digest as ring_digest;
+
+    let sha256_hex =
+        |bytes: &[u8]| hex::encode(ring_digest::digest(&ring_digest::SHA256, bytes).as_ref());
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("state.sqlite");
+    let account_cap = Some(512 * KIB); // adaptive part size = 256 KiB
+    let chunked_threshold = 128 * KIB;
+    let h = setup_backup_harness(&tmp, account_cap, account_cap, chunked_threshold, 0).await;
+    h.store
+        .set_root_oversized_file_policy(
+            h.root.id,
+            OversizedFilePolicy::Split {
+                part_size_bytes: None,
+            },
+        )
+        .unwrap();
+
+    let server_uri = h._server.uri();
+    let sync_dir = h.sync_dir.clone();
+    let mount_table = h.mount_table.clone();
+    let root_id = h.root.id;
+    let state = Arc::clone(&h.state);
+
+    let reopen_fresh = || async {
+        let store = Arc::new(StateStore::open(&db_path).unwrap());
+        let root = store
+            .list_sync_roots()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == root_id)
+            .expect("reopened backup root must exist");
+        let client = make_api_client(&server_uri, 0);
+        let fetched = client.get_current_user_limits().await.unwrap();
+        assert_eq!(fetched.max_upload_size_bytes, account_cap);
+        let policy = ReconcilePolicy {
+            hostname: "stress-host".to_string(),
+            today: Some(NaiveDate::from_ymd_opt(2026, 12, 22).unwrap()),
+            ..ReconcilePolicy::default()
+        };
+        let executor = TwoLaneExecutor::new(QueueConfig {
+            fast_lane_workers: 4,
+            heavy_lane_workers: 2,
+            heavy_threshold_bytes: chunked_threshold,
+        });
+        let transfer_config = TransferConfig {
+            chunked_threshold_bytes: chunked_threshold,
+            part_upload_concurrency: 1,
+            hash_buffer_bytes: 64 * KIB as usize,
+            enable_delta_plan: false,
+        };
+        let engine = SyncEngine::new(
+            client.clone(),
+            Arc::clone(&store),
+            executor,
+            transfer_config,
+            policy,
+        )
+        .with_mount_table(mount_table.clone());
+        (store, root, client, engine)
+    };
+
+    // ================= Case A: Crash after Parts 1..2 of 5 before MANIFEST.json =================
+    fs::create_dir_all(sync_dir.join("datasets")).unwrap();
+    let payload_a = deterministic_bytes((4 * 256 * KIB + 32 * KIB) as usize, 903_001);
+    let sha256_a = sha256_hex(&payload_a);
+    fs::write(sync_dir.join("datasets/case_a.bin"), &payload_a).unwrap();
+
+    state
+        .lock()
+        .unwrap()
+        .inject_500_on_upload_names
+        .insert("part_0003.bin".to_string());
+
+    let err_a = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .expect_err("expected injected 500 on part_0003.bin");
+    assert!(err_a.to_string().contains("500"));
+
+    let partial_a = h
+        .store
+        .get_split_backup_by_rel_path(root_id, "datasets/case_a.bin")
+        .unwrap()
+        .expect("split_backups row must checkpoint Parts 1..2 before crash");
+    assert_eq!(partial_a.state, SplitBackupState::Uploading);
+    assert_eq!(partial_a.parts.len(), 2);
+    assert!(partial_a.manifest_box_id.is_none());
+    let split_folder_a = partial_a.split_folder_box_id.clone();
+
+    // Cold crash & reopen fresh StateStore + BoxApiClient + SyncEngine against same SQLite DB.
+    let StressHarness {
+        _server,
+        store: old_store,
+        client: old_client,
+        engine: old_engine,
+        ..
+    } = h;
+    drop(old_engine);
+    drop(old_client);
+    drop(old_store);
+
+    {
+        let mut st = state.lock().unwrap();
+        st.inject_500_on_upload_names.clear();
+        st.op_log.clear();
+    }
+
+    let (store_a, root_a, client_a, engine_a) = reopen_fresh().await;
+    let rep_a = engine_a
+        .reconcile_local_full_disk_diff(&root_a)
+        .await
+        .unwrap();
+    assert!(matches!(rep_a, SyncRunReport::Completed { uploads: 1, .. }));
+
+    let committed_a = store_a
+        .get_split_backup_by_rel_path(root_id, "datasets/case_a.bin")
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed_a.state, SplitBackupState::Committed);
+    assert_eq!(committed_a.parts.len(), 5);
+    assert!(committed_a.manifest_box_id.is_some());
+    assert_eq!(
+        committed_a.whole_file_sha256.as_deref(),
+        Some(sha256_a.as_str())
+    );
+    {
+        let st = state.lock().unwrap();
+        for idx in 1..=5u32 {
+            let pname = format!("part_{idx:04}.bin");
+            assert_eq!(
+                st.upload_count_for_folder_and_name(&split_folder_a, &pname),
+                1,
+                "Case A: {pname} must have exactly 1 upload total (Parts 1..2 never re-uploaded)"
+            );
+        }
+        assert!(
+            !st.op_log
+                .iter()
+                .any(|e| e.contains("part_0001.bin") || e.contains("part_0002.bin")),
+            "Case A resume op_log must not re-upload Parts 1..2: {:?}",
+            st.op_log
+        );
+        let manifest_pos = st
+            .op_log
+            .iter()
+            .position(|e| e.contains(SPLIT_BACKUP_MANIFEST_NAME))
+            .expect("MANIFEST.json missing from Case A resume op_log");
+        let last_part_pos = st
+            .op_log
+            .iter()
+            .rposition(|e| e.contains("part_0005.bin"))
+            .expect("part_0005.bin missing from Case A resume op_log");
+        assert!(last_part_pos < manifest_pos);
+        assert_eq!(manifest_pos, st.op_log.len() - 1);
+    }
+
+    // Verified restore of Case A proves bit-identical SHA-256.
+    let restore_a_dir = tmp.path().join("restore_case_a");
+    let restore_a_rep = execute_verified_restore(
+        &client_a,
+        &RestoreOptions {
+            box_folder_id: "0".to_string(),
+            target_dir: restore_a_dir.clone(),
+            prefix: Some("datasets/case_a.bin".to_string()),
+            dry_run: false,
+            verify_only: false,
+            conflict_policy: RestoreConflictPolicy::Overwrite,
+            concurrency: 2,
+            cancel: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(restore_a_rep.split_backups_restored, 1);
+    let restored_a_bytes = fs::read(restore_a_dir.join("datasets/case_a.bin")).unwrap();
+    assert_eq!(sha256_hex(&restored_a_bytes), sha256_a);
+    assert_eq!(restored_a_bytes, payload_a);
+
+    // ================= Case B: Crash specifically on MANIFEST.json after all 4 parts =================
+    let payload_b = deterministic_bytes((3 * 256 * KIB + 48 * KIB) as usize, 903_002);
+    let sha256_b = sha256_hex(&payload_b);
+    fs::write(sync_dir.join("datasets/case_b.bin"), &payload_b).unwrap();
+
+    {
+        let mut st = state.lock().unwrap();
+        st.op_log.clear();
+        st.inject_500_on_upload_names
+            .insert(SPLIT_BACKUP_MANIFEST_NAME.to_string());
+    }
+
+    let err_b = engine_a
+        .reconcile_local_full_disk_diff(&root_a)
+        .await
+        .expect_err("expected injected 500 specifically on MANIFEST.json");
+    assert!(err_b.to_string().contains("500"));
+
+    let partial_b = store_a
+        .get_split_backup_by_rel_path(root_id, "datasets/case_b.bin")
+        .unwrap()
+        .expect("split_backups row must checkpoint all 4 data parts before MANIFEST crash");
+    assert_eq!(partial_b.state, SplitBackupState::Uploading);
+    assert_eq!(
+        partial_b.parts.len(),
+        4,
+        "all 4 data parts must already be checkpointed before MANIFEST.json fails"
+    );
+    assert!(partial_b.manifest_box_id.is_none());
+    let split_folder_b = partial_b.split_folder_box_id.clone();
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.op_log.iter().any(|e| e.contains(&format!(
+                "INJECT_500_POST_FILE:{SPLIT_BACKUP_MANIFEST_NAME}"
+            ))),
+            "expected injected 500 specifically on MANIFEST.json; op_log={:?}",
+            st.op_log
+        );
+        let remote_names = st.active_file_names_in_folder(&split_folder_b);
+        for idx in 1..=4u32 {
+            assert!(remote_names.contains(&format!("part_{idx:04}.bin")));
+        }
+        assert!(!remote_names.contains(SPLIT_BACKUP_MANIFEST_NAME));
+    }
+
+    // Cold crash & reopen fresh StateStore + BoxApiClient + SyncEngine.
+    drop(engine_a);
+    drop(client_a);
+    drop(store_a);
+    {
+        let mut st = state.lock().unwrap();
+        st.inject_500_on_upload_names.clear();
+        st.op_log.clear();
+    }
+
+    let (store_b, root_b, client_b, engine_b) = reopen_fresh().await;
+    let rep_b = engine_b
+        .reconcile_local_full_disk_diff(&root_b)
+        .await
+        .unwrap();
+    assert!(matches!(rep_b, SyncRunReport::Completed { uploads: 1, .. }));
+
+    let committed_b = store_b
+        .get_split_backup_by_rel_path(root_id, "datasets/case_b.bin")
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed_b.state, SplitBackupState::Committed);
+    assert_eq!(committed_b.parts.len(), 4);
+    assert!(committed_b.manifest_box_id.is_some());
+    assert_eq!(
+        committed_b.whole_file_sha256.as_deref(),
+        Some(sha256_b.as_str())
+    );
+    {
+        let st = state.lock().unwrap();
+        for idx in 1..=4u32 {
+            let pname = format!("part_{idx:04}.bin");
+            assert_eq!(
+                st.upload_count_for_folder_and_name(&split_folder_b, &pname),
+                1,
+                "Case B: {pname} must NOT be re-uploaded on MANIFEST-only resume"
+            );
+        }
+        assert!(
+            !st.op_log.iter().any(|e| e.contains("part_")),
+            "Case B resume must perform 0 data part uploads; op_log={:?}",
+            st.op_log
+        );
+        assert_eq!(
+            st.upload_count_for_folder_and_name(&split_folder_b, SPLIT_BACKUP_MANIFEST_NAME),
+            1,
+            "Case B: MANIFEST.json must be uploaded once on resume"
+        );
+    }
+
+    // Steady-state pass after convergence must make 0 uploads.
+    state.lock().unwrap().op_log.clear();
+    let noop_rep = engine_b
+        .reconcile_local_full_disk_diff(&root_b)
+        .await
+        .unwrap();
+    assert!(matches!(
+        noop_rep,
+        SyncRunReport::Completed {
+            actions_executed: 0,
+            uploads: 0,
+            ..
+        }
+    ));
+
+    // Standalone split restore of Case B verifies bit-identical SHA-256.
+    let restored_b_path = tmp.path().join("restored_case_b.bin");
+    let restore_b_rep = restore_split_backup(
+        Some(&client_b),
+        &SplitRestoreOptions {
+            source: SplitRestoreSource::BoxFolder {
+                folder_id: split_folder_b,
+            },
+            output_path: Some(restored_b_path.clone()),
+            verify_only: false,
+            overwrite: true,
+            cancel: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(restore_b_rep.verified_ok);
+    let restored_b_bytes = fs::read(&restored_b_path).unwrap();
+    assert_eq!(sha256_hex(&restored_b_bytes), sha256_b);
+    assert_eq!(restored_b_bytes, payload_b);
+    drop(_server);
+}

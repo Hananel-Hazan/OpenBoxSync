@@ -1402,3 +1402,539 @@ fn test_ring_sha256_matches_nist_vectors_across_migrated_helpers() {
     expected_tfp_input.extend_from_slice(b"sendmail\0/usr/sbin/sendmail");
     assert_eq!(tfp, sha256_hex(&expected_tfp_input));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_chunked_mid_json_tcp_truncation_and_malformed_binary_bodies() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let chunked_get_attempts = Arc::new(AtomicUsize::new(0));
+    let chunked_post_attempts = Arc::new(AtomicUsize::new(0));
+    let binary_json_attempts = Arc::new(AtomicUsize::new(0));
+    let syntax_err_attempts = Arc::new(AtomicUsize::new(0));
+
+    let cg = Arc::clone(&chunked_get_attempts);
+    let cp = Arc::clone(&chunked_post_attempts);
+    let bj = Arc::clone(&binary_json_attempts);
+    let se = Arc::clone(&syntax_err_attempts);
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cg = Arc::clone(&cg);
+            let cp = Arc::clone(&cp);
+            let bj = Arc::clone(&bj);
+            let se = Arc::clone(&se);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::with_capacity(1024);
+                let mut tmp = [0u8; 512];
+                loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() > 16 * 1024 {
+                        break;
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&req_buf);
+                let first_line = req_text.lines().next().unwrap_or("");
+
+                if first_line.starts_with("GET /2.0/files/f-chunk-drop") {
+                    let n = cg.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Send a partial HTTP/1.1 chunked JSON body with NO terminating `0\r\n\r\n`
+                        // and sever the TCP connection mid-chunk.
+                        let partial = r#"{"id":"f-chunk-drop","type":"file""#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}",
+                            partial.len() + 32,
+                            partial
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = r#"{"id":"f-chunk-drop","type":"file","name":"chunk-ok.txt","size":5,"etag":"1"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                } else if first_line.starts_with("POST /2.0/folders") {
+                    cp.fetch_add(1, Ordering::SeqCst);
+                    // Partial chunked JSON response on non-idempotent POST.
+                    let partial = r#"{"id":"dir-chunk","type":"folder""#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}",
+                        partial.len() + 40,
+                        partial
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /2.0/folders/0/items") {
+                    let body = r#"{"entries":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /2.0/files/f-bin-200") {
+                    bj.fetch_add(1, Ordering::SeqCst);
+                    let mut raw = Vec::new();
+                    let payload: &[u8] =
+                        &[0xFF, 0xFE, 0x00, 0x80, 0xC0, 0xAF, b'{', 0xED, 0xA0, 0x80];
+                    raw.extend_from_slice(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        )
+                        .as_bytes(),
+                    );
+                    raw.extend_from_slice(payload);
+                    let _ = stream.write_all(&raw).await;
+                } else if first_line.starts_with("GET /2.0/files/f-bad-syntax") {
+                    se.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"id":"f-bad-syntax","type":"file","broken":[}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /2.0/files/f-bin-err") {
+                    let mut payload = vec![0xFFu8; 2048];
+                    payload[0] = b'B';
+                    payload[1] = 0xC3; // truncated 2-byte UTF-8 sequence boundary
+                    let mut raw = Vec::new();
+                    raw.extend_from_slice(
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        )
+                        .as_bytes(),
+                    );
+                    raw.extend_from_slice(&payload);
+                    let _ = stream.write_all(&raw).await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let base_url = format!("http://{addr}");
+    let client = BoxApiClient::new(
+        Arc::new(TestBearerAuth::new("tok-malformed")),
+        BoxApiConfig {
+            api_base_url: base_url.clone(),
+            upload_base_url: base_url,
+            max_retries: 2,
+            base_retry_delay: Duration::from_millis(10),
+            request_timeout: Duration::from_secs(5),
+        },
+    )
+    .unwrap()
+    .with_max_error_body_bytes(64);
+
+    // 1. Chunked mid-JSON TCP drop on idempotent GET retries and recovers.
+    let recovered = client.get_file_info("f-chunk-drop").await.unwrap();
+    assert_eq!(recovered.id, "f-chunk-drop");
+    assert_eq!(recovered.name, "chunk-ok.txt");
+    assert_eq!(chunked_get_attempts.load(Ordering::SeqCst), 2);
+
+    // 2. Chunked mid-JSON TCP drop on non-idempotent POST does NOT retry.
+    let post_err = client
+        .create_folder("0", "ChunkedNoRetry")
+        .await
+        .expect_err("truncated chunked POST must fail without retrying");
+    assert!(matches!(
+        post_err,
+        BoxApiError::Http(_) | BoxApiError::Json(_)
+    ));
+    assert_eq!(chunked_post_attempts.load(Ordering::SeqCst), 1);
+
+    // 3. Raw binary / invalid UTF-8 200 OK body fails immediately with BoxApiError::Json (0 retries).
+    let bin_err = client
+        .get_file_info("f-bin-200")
+        .await
+        .expect_err("binary garbage 200 body must fail with JSON parse error");
+    assert!(matches!(bin_err, BoxApiError::Json(_)));
+    assert_eq!(binary_json_attempts.load(Ordering::SeqCst), 1);
+
+    // 4. Complete syntactically invalid JSON fails immediately without retrying (not EOF truncation).
+    let syn_err = client
+        .get_file_info("f-bad-syntax")
+        .await
+        .expect_err("malformed syntax JSON must fail immediately");
+    assert!(matches!(syn_err, BoxApiError::Json(_)));
+    assert_eq!(syntax_err_attempts.load(Ordering::SeqCst), 1);
+
+    // 5. Oversized invalid-UTF-8 400 error body is lossily decoded & bounded cleanly without OOM/panic.
+    let err_bin = client
+        .get_file_info("f-bin-err")
+        .await
+        .expect_err("400 binary error must map cleanly to BoxApiError::Api");
+    match err_bin {
+        BoxApiError::Api {
+            status, message, ..
+        } => {
+            assert_eq!(status, 400);
+            assert!(message.starts_with('B'));
+            // Each of the <= 64 raw bytes expands to at most 3 UTF-8 bytes (U+FFFD).
+            assert!(message.len() <= 64 * 3);
+        }
+        other => panic!("expected BoxApiError::Api(400), got: {other:?}"),
+    }
+
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_simultaneous_cross_bucket_429_and_401_refresh_storm() {
+    use openboxsync_core::auth::oauth2::{
+        NativeOAuth2Provider, OAuth2ClientConfig, StoredOAuth2Tokens,
+    };
+    use openboxsync_core::auth::{BoxCloudEndpoints, BoxCloudPreset};
+    use tokio::sync::Barrier;
+
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let tokens_path = tmp.path().join("oauth2_tokens.json");
+
+    // Seed initial token `tok-v1` (not yet expired by local clock, but rejected with 401 by server).
+    StoredOAuth2Tokens {
+        access_token: "tok-v1".to_string(),
+        refresh_token: "rt-v1".to_string(),
+        expires_in: 3600,
+        obtained_at: chrono::Utc::now().timestamp(),
+        token_type: "bearer".to_string(),
+    }
+    .save(&tokens_path)
+    .unwrap();
+
+    let oauth_cfg = OAuth2ClientConfig::with_endpoints(
+        "storm-client-id",
+        "storm-client-secret",
+        None,
+        BoxCloudPreset::Standard,
+        BoxCloudEndpoints {
+            authorize_url: format!("{}/oauth2/authorize", server.uri()),
+            token_url: format!("{}/oauth2/token", server.uri()),
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+        },
+    );
+    let auth = Arc::new(NativeOAuth2Provider::new(oauth_cfg, tokens_path.clone()).unwrap());
+
+    // Track single-flight OAuth refresh hits and per-bucket 429 cooldown compliance windows.
+    let refresh_hits = Arc::new(AtomicUsize::new(0));
+    let general_429_sent = Arc::new(AtomicUsize::new(0));
+    let upload_429_sent = Arc::new(AtomicUsize::new(0));
+    let general_during_cooldown = Arc::new(AtomicUsize::new(0));
+    let upload_during_cooldown = Arc::new(AtomicUsize::new(0));
+    let general_window = Arc::new(std::sync::Mutex::new(None::<(Instant, Instant)>));
+    let upload_window = Arc::new(std::sync::Mutex::new(None::<(Instant, Instant)>));
+
+    struct TokenRefreshResponder {
+        refresh_hits: Arc<AtomicUsize>,
+    }
+    impl Respond for TokenRefreshResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            self.refresh_hits.fetch_add(1, Ordering::SeqCst);
+            let body = String::from_utf8_lossy(&req.body);
+            assert!(
+                body.contains("refresh_token=rt-v1"),
+                "expected rotating refresh_token=rt-v1, got: {body}"
+            );
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(60))
+                .set_body_json(json!({
+                    "access_token": "tok-v2",
+                    "refresh_token": "rt-v2",
+                    "expires_in": 3600,
+                    "token_type": "bearer"
+                }))
+        }
+    }
+
+    fn is_v2_authorized(req: &Request) -> bool {
+        req.headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|h| h == "Bearer tok-v2")
+    }
+
+    fn unauthorized_401() -> ResponseTemplate {
+        ResponseTemplate::new(401).set_body_json(json!({
+            "type": "error",
+            "status": 401,
+            "code": "unauthorized",
+            "message": "Expired access token"
+        }))
+    }
+
+    fn record_or_check_cooldown(
+        sent_flag: &AtomicUsize,
+        window_lock: &std::sync::Mutex<Option<(Instant, Instant)>>,
+        violations: &AtomicUsize,
+    ) -> Option<ResponseTemplate> {
+        let now = Instant::now();
+        if sent_flag.fetch_add(1, Ordering::SeqCst) == 0 {
+            // Grace buffer of 200ms allows already-in-flight peer requests launched before the
+            // client observed this 429; any retry firing inside [+200ms, +850ms] is a violation.
+            *window_lock.lock().unwrap() = Some((
+                now + Duration::from_millis(200),
+                now + Duration::from_millis(850),
+            ));
+            return Some(
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "1")
+                    .set_body_json(json!({
+                        "type": "error",
+                        "status": 429,
+                        "code": "rate_limit_exceeded",
+                        "message": "Storm rate limit"
+                    })),
+            );
+        }
+        if let Some((start, end)) = *window_lock.lock().unwrap() {
+            if now >= start && now <= end {
+                violations.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        None
+    }
+
+    struct GeneralBucketResponder {
+        kind: &'static str,
+        server_uri: String,
+        sent_429: Arc<AtomicUsize>,
+        window: Arc<std::sync::Mutex<Option<(Instant, Instant)>>>,
+        violations: Arc<AtomicUsize>,
+    }
+    impl Respond for GeneralBucketResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            if !is_v2_authorized(req) {
+                return unauthorized_401();
+            }
+            if let Some(rl) =
+                record_or_check_cooldown(&self.sent_429, &self.window, &self.violations)
+            {
+                return rl;
+            }
+            match self.kind {
+                "file_info" => ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "f-gen",
+                    "type": "file",
+                    "name": "meta.txt",
+                    "size": 10,
+                    "etag": "1"
+                })),
+                "events" => ResponseTemplate::new(200).set_body_json(json!({
+                    "entries": [],
+                    "chunk_size": 0,
+                    "next_stream_position": "pos-storm-99"
+                })),
+                "hydration_redirect" => ResponseTemplate::new(302).insert_header(
+                    "Location",
+                    format!("{}/cdn/hyd/chunk", self.server_uri).as_str(),
+                ),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    struct UploadBucketResponder {
+        sent_429: Arc<AtomicUsize>,
+        window: Arc<std::sync::Mutex<Option<(Instant, Instant)>>>,
+        violations: Arc<AtomicUsize>,
+        seq: AtomicUsize,
+    }
+    impl Respond for UploadBucketResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            if !is_v2_authorized(req) {
+                return unauthorized_401();
+            }
+            if let Some(rl) =
+                record_or_check_cooldown(&self.sent_429, &self.window, &self.violations)
+            {
+                return rl;
+            }
+            let id = self.seq.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(201).set_body_json(json!({
+                "entries": [{
+                    "id": format!("f-up-{id}"),
+                    "type": "file",
+                    "name": format!("up-{id}.bin"),
+                    "size": 8,
+                    "etag": "1"
+                }]
+            }))
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/oauth2/token"))
+        .respond_with(TokenRefreshResponder {
+            refresh_hits: Arc::clone(&refresh_hits),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-gen"))
+        .respond_with(GeneralBucketResponder {
+            kind: "file_info",
+            server_uri: server.uri(),
+            sent_429: Arc::clone(&general_429_sent),
+            window: Arc::clone(&general_window),
+            violations: Arc::clone(&general_during_cooldown),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(GeneralBucketResponder {
+            kind: "events",
+            server_uri: server.uri(),
+            sent_429: Arc::clone(&general_429_sent),
+            window: Arc::clone(&general_window),
+            violations: Arc::clone(&general_during_cooldown),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-hyd/content"))
+        .respond_with(GeneralBucketResponder {
+            kind: "hydration_redirect",
+            server_uri: server.uri(),
+            sent_429: Arc::clone(&general_429_sent),
+            window: Arc::clone(&general_window),
+            violations: Arc::clone(&general_during_cooldown),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/cdn/hyd/chunk"))
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(b"hyd-data".as_slice()))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(UploadBucketResponder {
+            sent_429: Arc::clone(&upload_429_sent),
+            window: Arc::clone(&upload_window),
+            violations: Arc::clone(&upload_during_cooldown),
+            seq: AtomicUsize::new(0),
+        })
+        .mount(&server)
+        .await;
+
+    let client = BoxApiClient::new(
+        auth,
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 4,
+            base_retry_delay: Duration::from_millis(20),
+            request_timeout: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+
+    // Launch 12 concurrent tasks across all 4 workloads simultaneously behind a barrier.
+    let barrier = Arc::new(Barrier::new(12));
+    let mut handles = Vec::with_capacity(12);
+
+    // 3x General metadata GET
+    for _ in 0..3 {
+        let c = client.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            b.wait().await;
+            let entry = c.get_file_info("f-gen").await.unwrap();
+            assert_eq!(entry.id, "f-gen");
+        }));
+    }
+
+    // 3x UploadWrite POST
+    for i in 0..3 {
+        let c = client.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            b.wait().await;
+            let entry = c
+                .upload_new_file(
+                    "0",
+                    &format!("up-{i}.bin"),
+                    Bytes::from_static(b"12345678"),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(entry.id.starts_with("f-up-"));
+        }));
+    }
+
+    // 3x FUSE hydration range download GET -> 302 -> CDN 206
+    for i in 0..3 {
+        let c = client.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            b.wait().await;
+            let resp = c
+                .download_file_byte_range("f-hyd", i * 8, i * 8 + 7, Some("etag-hyd"))
+                .await
+                .unwrap();
+            assert_eq!(resp.bytes().await.unwrap().as_ref(), b"hyd-data");
+        }));
+    }
+
+    // 3x /2.0/events GET
+    for _ in 0..3 {
+        let c = client.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            b.wait().await;
+            let ev = c.get_events("pos-0", 100).await.unwrap();
+            assert_eq!(ev.next_stream_position, "pos-storm-99");
+        }));
+    }
+
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    assert_eq!(
+        refresh_hits.load(Ordering::SeqCst),
+        1,
+        "all 12 simultaneous 401s across all 4 workloads must coalesce into a single OAuth refresh"
+    );
+    assert_eq!(
+        general_during_cooldown.load(Ordering::SeqCst),
+        0,
+        "General/Events/Hydration tasks must respect shared General 429 cooldown"
+    );
+    assert_eq!(
+        upload_during_cooldown.load(Ordering::SeqCst),
+        0,
+        "UploadWrite tasks must respect shared UploadWrite 429 cooldown"
+    );
+    assert!(
+        client.telemetry_snapshot().rate_limited_total >= 2,
+        "expected >= 2 cross-bucket 429s observed, got {}",
+        client.telemetry_snapshot().rate_limited_total
+    );
+
+    // Persisted token cache on disk must hold the rotated token pair.
+    let saved = StoredOAuth2Tokens::load(&tokens_path).unwrap().unwrap();
+    assert_eq!(saved.access_token, "tok-v2");
+    assert_eq!(saved.refresh_token, "rt-v2");
+}

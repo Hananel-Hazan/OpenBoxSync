@@ -1151,3 +1151,347 @@ mod reply_guard_tests {
         assert_eq!(ok_hdr.error, 0);
     }
 }
+
+#[cfg(test)]
+mod dispatch_proptests {
+    use super::super::protocol::{
+        pod_to_bytes, try_read_pod, FuseAttrOut, FuseInHeader, FuseOutHeader, FuseSetattrIn,
+        FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE, FUSE_ACCESS, FUSE_BATCH_FORGET, FUSE_CREATE,
+        FUSE_DESTROY, FUSE_FLUSH, FUSE_FORGET, FUSE_FSYNC, FUSE_FSYNCDIR, FUSE_GETATTR,
+        FUSE_GETXATTR, FUSE_INIT, FUSE_INTERRUPT, FUSE_LISTXATTR, FUSE_LOOKUP, FUSE_MKDIR,
+        FUSE_MKNOD, FUSE_OPEN, FUSE_OPENDIR, FUSE_READ, FUSE_READDIR, FUSE_READDIRPLUS,
+        FUSE_RELEASE, FUSE_RELEASEDIR, FUSE_REMOVEXATTR, FUSE_RENAME, FUSE_RENAME2, FUSE_RMDIR,
+        FUSE_ROOT_ID, FUSE_SETATTR, FUSE_SETXATTR, FUSE_STATFS, FUSE_SYNCFS, FUSE_UNLINK,
+        FUSE_WRITE,
+    };
+    use super::super::test_support::{mock_box, save_new, unmounted_folder, OnlineFolderParts};
+    use super::write_io::decode_fuse_setattr_mtime;
+    use super::*;
+    use proptest::prelude::*;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    fn make_nonblocking_pipe() -> (fs::File, OwnedFd) {
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0
+        );
+        let reader = unsafe { fs::File::from_raw_fd(fds[0]) };
+        let writer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        (reader, writer)
+    }
+
+    fn drain_pipe(mut reader: &fs::File) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => panic!("unexpected pipe read error: {e}"),
+            }
+        }
+        out
+    }
+
+    fn known_or_arbitrary_opcode() -> impl Strategy<Value = u32> {
+        prop_oneof![
+            3 => prop::sample::select(vec![
+                FUSE_LOOKUP,
+                FUSE_FORGET,
+                FUSE_GETATTR,
+                FUSE_SETATTR,
+                FUSE_MKNOD,
+                FUSE_MKDIR,
+                FUSE_UNLINK,
+                FUSE_RMDIR,
+                FUSE_RENAME,
+                FUSE_OPEN,
+                FUSE_READ,
+                FUSE_WRITE,
+                FUSE_STATFS,
+                FUSE_RELEASE,
+                FUSE_FSYNC,
+                FUSE_SETXATTR,
+                FUSE_GETXATTR,
+                FUSE_LISTXATTR,
+                FUSE_REMOVEXATTR,
+                FUSE_FLUSH,
+                FUSE_INIT,
+                FUSE_OPENDIR,
+                FUSE_READDIR,
+                FUSE_RELEASEDIR,
+                FUSE_FSYNCDIR,
+                FUSE_ACCESS,
+                FUSE_CREATE,
+                FUSE_INTERRUPT,
+                FUSE_DESTROY,
+                FUSE_BATCH_FORGET,
+                FUSE_READDIRPLUS,
+                FUSE_RENAME2,
+                FUSE_SYNCFS,
+            ]),
+            1 => any::<u32>(),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 512,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_decode_fuse_setattr_mtime_never_panics_and_preserves_bounds(
+            mtime in prop_oneof![
+                any::<u64>(),
+                prop::sample::select(vec![
+                    0u64,
+                    1u64,
+                    (-1i64) as u64,
+                    (-3600i64) as u64,
+                    i64::MIN as u64,
+                    i64::MAX as u64,
+                    10_000_000_000u64,
+                    u64::MAX,
+                ]),
+            ],
+            mtimensec in prop_oneof![
+                any::<u32>(),
+                prop::sample::select(vec![0u32, 999_999_999u32, 1_000_000_000u32, u32::MAX]),
+            ],
+        ) {
+            let (sys_time, unix_ns) = decode_fuse_setattr_mtime(mtime, mtimensec);
+            let secs = mtime as i64;
+            let clamped_nsec = mtimensec.min(999_999_999);
+            if secs < 0 {
+                prop_assert!(unix_ns <= 0, "negative time64_t must never wrap positive");
+                prop_assert!(sys_time <= std::time::UNIX_EPOCH);
+            } else {
+                prop_assert!(unix_ns >= 0, "non-negative time64_t must never wrap negative");
+                prop_assert!(sys_time >= std::time::UNIX_EPOCH);
+                if let Some(exact_ns) = (secs as i128)
+                    .checked_mul(1_000_000_000)
+                    .and_then(|s| s.checked_add(clamped_nsec as i128))
+                    .and_then(|total| i64::try_from(total).ok())
+                {
+                    prop_assert_eq!(unix_ns, exact_ns);
+                } else {
+                    prop_assert_eq!(unix_ns, i64::MAX);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_dispatch_packet_handles_arbitrary_raw_and_framed_packets_without_panic() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_server, _tmp, folder, _running) = rt.block_on(async {
+            let (server, _on_box) = mock_box().await;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+            let (folder, running) = unmounted_folder(parts);
+            save_new(&folder, ".fuzz_scratch.swp", b"scratch-seed").await;
+            (server, tmp, folder, running)
+        });
+        let scratch_ino =
+            rt.block_on(async { folder.meta.lock().await.by_rel_path[".fuzz_scratch.swp"] });
+
+        let (reader, writer) = make_nonblocking_pipe();
+        let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+            cases: 160,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+
+        // 1. Completely arbitrary raw byte slices (0..=256 bytes), including truncated headers.
+        let raw_strat = prop::collection::vec(any::<u8>(), 0..=256);
+        runner
+            .run(&raw_strat, |packet| {
+                rt.block_on(async {
+                    folder
+                        .dispatch_packet(writer.as_raw_fd(), packet.clone())
+                        .await;
+                    // Keep each proptest case stateless & prevent huge random `FUSE_READ.size`
+                    // from hitting an fd opened by an earlier fuzz iteration.
+                    folder.file_handles.lock().await.clear();
+                    folder.dir_handles.lock().await.clear();
+                });
+                let reply = drain_pipe(&reader);
+                if packet.len() < size_of::<FuseInHeader>() {
+                    prop_assert!(reply.is_empty());
+                } else {
+                    let hdr: FuseInHeader = try_read_pod(&packet).unwrap();
+                    let expects_reply =
+                        !matches!(hdr.opcode, FUSE_FORGET | FUSE_BATCH_FORGET | FUSE_INTERRUPT);
+                    if expects_reply {
+                        let out_hdr: FuseOutHeader = try_read_pod(&reply)
+                            .expect("dispatch_packet must always emit a FuseOutHeader reply");
+                        prop_assert_eq!(out_hdr.unique, hdr.unique);
+                        prop_assert_eq!(out_hdr.len as usize, reply.len());
+                    } else {
+                        prop_assert!(reply.is_empty());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // 2. Structured headers with arbitrary opcodes, huge declared `len`, and arbitrary bodies.
+        let framed_strat = (
+            known_or_arbitrary_opcode(),
+            any::<u32>(),
+            any::<u64>(),
+            prop_oneof![
+                Just(0u64),
+                Just(FUSE_ROOT_ID),
+                Just(scratch_ino),
+                any::<u64>()
+            ],
+            prop::collection::vec(any::<u8>(), 0..=160),
+        );
+        runner
+            .run(
+                &framed_strat,
+                |(opcode, declared_len, unique, nodeid, body)| {
+                    let mut packet = pod_to_bytes(&FuseInHeader {
+                        len: declared_len,
+                        opcode,
+                        unique,
+                        nodeid,
+                        uid: 1000,
+                        gid: 1000,
+                        pid: 0,
+                        total_extlen: 0,
+                        padding: 0,
+                    });
+                    packet.extend_from_slice(&body);
+                    rt.block_on(async {
+                        folder.dispatch_packet(writer.as_raw_fd(), packet).await;
+                        folder.file_handles.lock().await.clear();
+                        folder.dir_handles.lock().await.clear();
+                    });
+                    let reply = drain_pipe(&reader);
+                    let expects_reply =
+                        !matches!(opcode, FUSE_FORGET | FUSE_BATCH_FORGET | FUSE_INTERRUPT);
+                    if expects_reply {
+                        let out_hdr: FuseOutHeader = try_read_pod(&reply).expect(
+                            "framed dispatch_packet must always emit a FuseOutHeader reply",
+                        );
+                        prop_assert_eq!(out_hdr.unique, unique);
+                        prop_assert_eq!(out_hdr.len as usize, reply.len());
+                    } else {
+                        prop_assert!(reply.is_empty());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn prop_dispatch_setattr_handles_arbitrary_bitmasks_timestamps_modes_and_sizes_without_panic() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_server, _tmp, folder, _running, scratch_ino, dirty_ino) = rt.block_on(async {
+            let (server, _on_box) = mock_box().await;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+            let (folder, running) = unmounted_folder(parts);
+            save_new(&folder, ".setattr_fuzz.swp", b"scratch").await;
+            save_new(&folder, "setattr_dirty.txt", b"dirty").await;
+            let scratch_ino = folder.meta.lock().await.by_rel_path[".setattr_fuzz.swp"];
+            let dirty_ino = folder.meta.lock().await.by_rel_path["setattr_dirty.txt"];
+            (server, tmp, folder, running, scratch_ino, dirty_ino)
+        });
+
+        let (reader, writer) = make_nonblocking_pipe();
+        let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+            cases: 160,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        });
+        let strat = (
+            prop::sample::select(vec![FUSE_ROOT_ID, scratch_ino, dirty_ino, 999_999u64]),
+            any::<u32>(),
+            prop_oneof![
+                0u64..=4096,
+                prop::sample::select(vec![0u64, 1u64, i64::MAX as u64, u64::MAX]),
+            ],
+            any::<u64>(),
+            any::<u32>(),
+            any::<u32>(),
+            any::<u64>(),
+            any::<u32>(),
+            any::<u32>(),
+        );
+        runner
+            .run(
+                &strat,
+                |(nodeid, mut valid, size, mtime, mtimensec, mode, fh, uid, gid)| {
+                    // Avoid writing multi-exabyte sparse dirty files that would spend time hashing;
+                    // extreme size truncation is still exercised against `LocalScratchFile` and `FUSE_ROOT_ID`.
+                    if nodeid == dirty_ino && size > 4096 {
+                        valid &= !FATTR_SIZE;
+                    }
+                    // Ensure mtime/now/size flag combinations stay well exercised.
+                    let setattr = FuseSetattrIn {
+                        valid,
+                        fh,
+                        size,
+                        mtime,
+                        mtimensec,
+                        mode,
+                        uid,
+                        gid,
+                        ..FuseSetattrIn::default()
+                    };
+                    let mut pkt = pod_to_bytes(&FuseInHeader {
+                        len: (size_of::<FuseInHeader>() + size_of::<FuseSetattrIn>()) as u32,
+                        opcode: FUSE_SETATTR,
+                        unique: 4242,
+                        nodeid,
+                        uid: 1000,
+                        gid: 1000,
+                        pid: 0,
+                        total_extlen: 0,
+                        padding: 0,
+                    });
+                    pkt.extend_from_slice(&pod_to_bytes(&setattr));
+                    rt.block_on(folder.dispatch_packet(writer.as_raw_fd(), pkt));
+                    let reply = drain_pipe(&reader);
+                    let out_hdr: FuseOutHeader = try_read_pod(&reply)
+                        .expect("FUSE_SETATTR must always emit a FuseOutHeader reply");
+                    prop_assert_eq!(out_hdr.unique, 4242);
+                    prop_assert_eq!(out_hdr.len as usize, reply.len());
+                    if out_hdr.error == 0 {
+                        prop_assert_eq!(
+                            reply.len(),
+                            size_of::<FuseOutHeader>() + size_of::<FuseAttrOut>()
+                        );
+                        if (valid & (FATTR_MTIME | FATTR_MTIME_NOW)) == FATTR_MTIME
+                            && nodeid != 999_999
+                        {
+                            let attr_out: FuseAttrOut =
+                                try_read_pod(&reply[size_of::<FuseOutHeader>()..]).unwrap();
+                            prop_assert!(attr_out.attr.mtimensec < 1_000_000_000);
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+}

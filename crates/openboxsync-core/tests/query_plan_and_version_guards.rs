@@ -328,6 +328,32 @@ fn test_critical_sqlite_queries_never_degrade_to_full_table_scan() {
              ORDER BY name ASC;",
         ),
         (
+            "list_direct_tracked_subfolders_by_parent_legacy_null_subfolder",
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at, remote_name
+             FROM tracked_items
+             WHERE sync_root_id = 1
+               AND parent_box_id IS NULL
+               AND item_type = 'folder'
+               AND rel_path >= 'Dept/'
+               AND rel_path < 'Dept0'
+               AND instr(substr(rel_path, 6), '/') = 0
+             ORDER BY rel_path ASC;",
+        ),
+        (
+            "list_direct_tracked_subfolders_by_parent_legacy_null_root",
+            "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                    size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                    sync_state, last_synced_at, updated_at, remote_name
+             FROM tracked_items
+             WHERE sync_root_id = 1
+               AND parent_box_id IS NULL
+               AND item_type = 'folder'
+               AND instr(rel_path, '/') = 0
+             ORDER BY rel_path ASC;",
+        ),
+        (
             "rebind_dirty_staging_exact",
             "SELECT id, rel_path FROM dirty_staging_files
              WHERE sync_root_id = 1 AND rel_path = 'Dept'
@@ -479,6 +505,36 @@ fn test_critical_sqlite_queries_never_degrade_to_full_table_scan() {
          WHERE parent_box_id = 'dir_001' AND sync_root_id = 1 AND item_type = 'folder'
          ORDER BY name ASC;",
         "idx_tracked_items_parent_v3",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "list_direct_tracked_subfolders_by_parent_legacy_null_subfolder_no_temp_btree",
+        "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                sync_state, last_synced_at, updated_at, remote_name
+         FROM tracked_items
+         WHERE sync_root_id = 1
+           AND parent_box_id IS NULL
+           AND item_type = 'folder'
+           AND rel_path >= 'Dept/'
+           AND rel_path < 'Dept0'
+           AND instr(substr(rel_path, 6), '/') = 0
+         ORDER BY rel_path ASC;",
+        "idx_tracked_items_null_parent",
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &store,
+        "list_direct_tracked_subfolders_by_parent_legacy_null_root_no_temp_btree",
+        "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                sync_state, last_synced_at, updated_at, remote_name
+         FROM tracked_items
+         WHERE sync_root_id = 1
+           AND parent_box_id IS NULL
+           AND item_type = 'folder'
+           AND instr(rel_path, '/') = 0
+         ORDER BY rel_path ASC;",
+        "idx_tracked_items_null_parent",
     );
     assert_query_plan_contains_without_temp_btree(
         &store,
@@ -711,6 +767,310 @@ fn test_dirty_staging_path_index_created_on_fresh_upgrade_and_legacy_v3_migratio
         "SELECT EXISTS(SELECT 1 FROM dirty_staging_files WHERE staging_path = '/tmp/x');",
         "COVERING INDEX idx_dirty_staging_path",
     );
+}
+
+#[test]
+fn test_query_plan_guards_populated_analyzed_dirty_staging_path_and_subfolders_by_parent() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("populated_plan_guard.sqlite");
+    let store = StateStore::open(&db_path).unwrap();
+
+    let two_way_root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "0".to_string(),
+            name: "MainTwoWay".to_string(),
+            sync_mode: SyncMode::ActiveTwoWay,
+            local_path: tmp.path().join("MainTwoWay").display().to_string(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-plan-two-way".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+    let online_root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "900".to_string(),
+            name: "OnlineMount".to_string(),
+            sync_mode: SyncMode::OnlineOnly,
+            local_path: tmp.path().join("OnlineMount").display().to_string(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-plan-online".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+
+    let now_s = format_utc(Utc::now());
+    let mut items = Vec::with_capacity(2_100);
+    for d in 0..20 {
+        let dept = format!("Dept_{d:02}");
+        let dept_id = format!("dir_dept_{d:02}");
+        items.push(TrackedItem {
+            box_id: dept_id.clone(),
+            sync_root_id: two_way_root.id,
+            parent_box_id: Some("0".to_string()),
+            item_type: ItemType::Folder,
+            rel_path: dept.clone(),
+            name: dept.clone(),
+            size: 0,
+            sha1: None,
+            etag: Some("1".to_string()),
+            remote_modified_at: Some(now_s.clone()),
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now_s.clone()),
+            updated_at: now_s.clone(),
+            remote_name: None,
+        });
+        for s in 0..5 {
+            let sub_name = format!("Sub_{s:02}");
+            let sub_rel = format!("{dept}/{sub_name}");
+            let sub_id = format!("dir_sub_{d:02}_{s:02}");
+            items.push(TrackedItem {
+                box_id: sub_id.clone(),
+                sync_root_id: two_way_root.id,
+                parent_box_id: Some(dept_id.clone()),
+                item_type: ItemType::Folder,
+                rel_path: sub_rel.clone(),
+                name: sub_name,
+                size: 0,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: Some(now_s.clone()),
+                local_mtime_ns: None,
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now_s.clone()),
+                updated_at: now_s.clone(),
+                remote_name: None,
+            });
+            for f in 0..18 {
+                let fname = format!("file_{f:02}.dat");
+                items.push(TrackedItem {
+                    box_id: format!("file_{d:02}_{s:02}_{f:02}"),
+                    sync_root_id: two_way_root.id,
+                    parent_box_id: Some(sub_id.clone()),
+                    item_type: ItemType::File,
+                    rel_path: format!("{sub_rel}/{fname}"),
+                    name: fname,
+                    size: 4096,
+                    sha1: Some(format!("{:040x}", d * 1000 + s * 100 + f)),
+                    etag: Some("1".to_string()),
+                    remote_modified_at: Some(now_s.clone()),
+                    local_mtime_ns: Some(1_700_000_000_000_000_000),
+                    local_dev: Some(1),
+                    local_ino: Some((d * 1000 + s * 100 + f + 1) as i64),
+                    sync_state: SyncState::Synced,
+                    last_synced_at: Some(now_s.clone()),
+                    updated_at: now_s.clone(),
+                    remote_name: None,
+                });
+            }
+        }
+    }
+    // Include legacy `parent_box_id IS NULL` folders at root and nested levels so `ANALYZE`
+    // builds realistic stats for `idx_tracked_items_null_parent`.
+    for idx in 0..3 {
+        let root_legacy = format!("LegacyRoot_{idx:02}");
+        items.push(TrackedItem {
+            box_id: format!("legacy_root_{idx:02}"),
+            sync_root_id: two_way_root.id,
+            parent_box_id: None,
+            item_type: ItemType::Folder,
+            rel_path: root_legacy.clone(),
+            name: root_legacy,
+            size: 0,
+            sha1: None,
+            etag: Some("1".to_string()),
+            remote_modified_at: Some(now_s.clone()),
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now_s.clone()),
+            updated_at: now_s.clone(),
+            remote_name: None,
+        });
+        let sub_legacy_name = format!("LegacySub_{idx:02}");
+        items.push(TrackedItem {
+            box_id: format!("legacy_sub_{idx:02}"),
+            sync_root_id: two_way_root.id,
+            parent_box_id: None,
+            item_type: ItemType::Folder,
+            rel_path: format!("Dept_03/{sub_legacy_name}"),
+            name: sub_legacy_name,
+            size: 0,
+            sha1: None,
+            etag: Some("1".to_string()),
+            remote_modified_at: Some(now_s.clone()),
+            local_mtime_ns: None,
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now_s.clone()),
+            updated_at: now_s.clone(),
+            remote_name: None,
+        });
+    }
+    store.bulk_upsert_tracked_items(&items).unwrap();
+
+    let mut target_staging_path = String::new();
+    for i in 0..200 {
+        let stg = tmp
+            .path()
+            .join(format!("staging/staged_{i:03}.bin"))
+            .display()
+            .to_string();
+        if i == 137 {
+            target_staging_path = stg.clone();
+        }
+        store
+            .upsert_dirty_staging_file(&NewDirtyStagingFile {
+                sync_root_id: online_root.id,
+                rel_path: format!("drafts/doc_{i:03}.txt"),
+                parent_box_id: "900".to_string(),
+                box_file_id: Some(format!("online_f_{i:03}")),
+                base_etag: Some("1".to_string()),
+                base_sha1: None,
+                content_modified_at: None,
+                staging_path: stg,
+                size: 128 + i as u64,
+                local_mtime_ns: 1_700_000_000_000 + i as i64,
+                dirty_state: DirtyStagingState::PendingUpload,
+                rejection_reason: None,
+                last_error: None,
+            })
+            .unwrap();
+    }
+    drop(store);
+
+    // Populate `sqlite_stat1` so SQLite's cost-based query planner makes cardinality-aware choices.
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch("ANALYZE;").unwrap();
+    }
+    let analyzed = StateStore::open(&db_path).unwrap();
+
+    // 1. Exact SQL executed by `StateStore::has_dirty_staging_with_path` (`db/hydration.rs`):
+    //    must use `idx_dirty_staging_path` (never `SCAN dirty_staging_files`).
+    let has_dirty_sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM dirty_staging_files WHERE staging_path = '{}');",
+        target_staging_path.replace('\'', "''")
+    );
+    assert_uses_index_without_full_table_scan(
+        &analyzed,
+        "populated_has_dirty_staging_with_path",
+        &has_dirty_sql,
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &analyzed,
+        "populated_has_dirty_staging_with_path_covering_idx",
+        &has_dirty_sql,
+        "COVERING INDEX idx_dirty_staging_path",
+    );
+    assert!(analyzed
+        .has_dirty_staging_with_path(&target_staging_path)
+        .unwrap());
+    assert!(!analyzed
+        .has_dirty_staging_with_path("/nonexistent/staged_999.bin")
+        .unwrap());
+
+    // 2. Exact SQL shapes executed by `StateStore::list_direct_tracked_subfolders_by_parent`
+    //    (`db/tracked.rs`): primary query + both legacy `parent_box_id IS NULL` branches.
+    let subfolders_primary_sql = format!(
+        "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                sync_state, last_synced_at, updated_at, remote_name
+         FROM tracked_items
+         WHERE parent_box_id = 'dir_dept_03' AND sync_root_id = {} AND item_type = 'folder'
+         ORDER BY name ASC;",
+        two_way_root.id
+    );
+    assert_uses_index_without_full_table_scan(
+        &analyzed,
+        "populated_list_direct_tracked_subfolders_by_parent_primary",
+        &subfolders_primary_sql,
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &analyzed,
+        "populated_list_direct_tracked_subfolders_by_parent_primary_idx",
+        &subfolders_primary_sql,
+        "idx_tracked_items_parent_v3",
+    );
+
+    let subfolders_legacy_sub_sql = format!(
+        "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                sync_state, last_synced_at, updated_at, remote_name
+         FROM tracked_items
+         WHERE sync_root_id = {}
+           AND parent_box_id IS NULL
+           AND item_type = 'folder'
+           AND rel_path >= 'Dept_03/'
+           AND rel_path < 'Dept_030'
+           AND instr(substr(rel_path, 9), '/') = 0
+         ORDER BY rel_path ASC;",
+        two_way_root.id
+    );
+    assert_uses_index_without_full_table_scan(
+        &analyzed,
+        "populated_list_direct_tracked_subfolders_by_parent_legacy_sub",
+        &subfolders_legacy_sub_sql,
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &analyzed,
+        "populated_list_direct_tracked_subfolders_by_parent_legacy_sub_idx",
+        &subfolders_legacy_sub_sql,
+        "idx_tracked_items_null_parent",
+    );
+
+    let subfolders_legacy_root_sql = format!(
+        "SELECT box_id, sync_root_id, parent_box_id, item_type, rel_path, name,
+                size, sha1, etag, remote_modified_at, local_mtime_ns, local_dev, local_ino,
+                sync_state, last_synced_at, updated_at, remote_name
+         FROM tracked_items
+         WHERE sync_root_id = {}
+           AND parent_box_id IS NULL
+           AND item_type = 'folder'
+           AND instr(rel_path, '/') = 0
+         ORDER BY rel_path ASC;",
+        two_way_root.id
+    );
+    assert_uses_index_without_full_table_scan(
+        &analyzed,
+        "populated_list_direct_tracked_subfolders_by_parent_legacy_root",
+        &subfolders_legacy_root_sql,
+    );
+    assert_query_plan_contains_without_temp_btree(
+        &analyzed,
+        "populated_list_direct_tracked_subfolders_by_parent_legacy_root_idx",
+        &subfolders_legacy_root_sql,
+        "idx_tracked_items_null_parent",
+    );
+
+    // Runtime parity on the populated DB across root and subfolder (including legacy NULL-parent rows).
+    let root_by_parent = analyzed
+        .list_direct_tracked_subfolders_by_parent(two_way_root.id, "0", "")
+        .unwrap();
+    let root_by_prefix = analyzed
+        .list_direct_tracked_subfolders(two_way_root.id, "")
+        .unwrap();
+    assert_eq!(root_by_parent.len(), 23);
+    assert_eq!(root_by_parent, root_by_prefix);
+
+    let dept03_by_parent = analyzed
+        .list_direct_tracked_subfolders_by_parent(two_way_root.id, "dir_dept_03", "Dept_03")
+        .unwrap();
+    let dept03_by_prefix = analyzed
+        .list_direct_tracked_subfolders(two_way_root.id, "Dept_03")
+        .unwrap();
+    assert_eq!(dept03_by_parent.len(), 8);
+    assert_eq!(dept03_by_parent, dept03_by_prefix);
 }
 
 #[test]

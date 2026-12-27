@@ -43,6 +43,7 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 openboxsync-test-support = { path = "../openboxsync-test-support" }
+proptest.workspace = true
 sha1.workspace = true
 tempfile.workspace = true
 wiremock.workspace = true

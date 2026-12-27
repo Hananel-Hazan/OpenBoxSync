@@ -2573,3 +2573,333 @@ async fn test_redirect_url_cache_api_call_budget_and_zero_idle_cache_and_fd_budg
         "0 leaked FDs after idle sweep"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_continuous_churn_soak_flat_rss_fds_and_bounded_sqlite_wal() {
+    use openboxsync_core::db::{ActivityLevel, NewActivityEntry};
+
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("OpenBoxSync.AppImage.home"));
+    app_paths.ensure_dirs().unwrap();
+    let db_path = app_paths.db_path();
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+    let store = Arc::new(StateStore::open_in_app_paths(&app_paths).unwrap());
+    let host_mt = MountTable::from_proc_mountinfo()
+        .unwrap_or_else(|_| MountTable::from_mount_points([tmp.path().to_path_buf()]));
+
+    let sync_dir = tmp.path().join("SoakTwoWay");
+    let online_dir = tmp.path().join("SoakOnline");
+    fs::create_dir_all(&sync_dir).unwrap();
+    fs::create_dir_all(&online_dir).unwrap();
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(MockBoxState::new(
+        server.uri(),
+        "0",
+        "SoakBox",
+        64 * 1024,
+    )));
+    // Seed a dedicated subfolder for the OnlineOnly hydration churn files + one for ActiveTwoWay.
+    let (twoway_box_id, online_box_id, online_specs) = {
+        let mut st = state.lock().unwrap();
+        let tw_id = st.alloc_id();
+        st.folders.insert(
+            tw_id.clone(),
+            MockFolder {
+                id: tw_id.clone(),
+                name: "SoakTwoWay".to_string(),
+                parent_id: Some("0".to_string()),
+                etag: 1,
+            },
+        );
+        let on_id = st.alloc_id();
+        st.folders.insert(
+            on_id.clone(),
+            MockFolder {
+                id: on_id.clone(),
+                name: "SoakOnline".to_string(),
+                parent_id: Some("0".to_string()),
+                etag: 1,
+            },
+        );
+        let mut specs = Vec::new();
+        for idx in 0..12usize {
+            let name = format!("blob_{idx:02}.bin");
+            let data = deterministic_bytes(96 * 1024, 0x50A4_0000 + idx as u64);
+            let f = st.seed_file(&on_id, &name, data);
+            specs.push((f.id, name, f.sha1, f.etag.to_string(), f.bytes.len() as u64));
+        }
+        (tw_id, on_id, specs)
+    };
+
+    Mock::given(any())
+        .respond_with(StatefulBoxResponder::new(Arc::clone(&state)))
+        .mount(&server)
+        .await;
+
+    let twoway_root = initialize_sync_root(
+        &store,
+        &host_mt,
+        &twoway_box_id,
+        "SoakTwoWay",
+        SyncMode::ActiveTwoWay,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+    let online_root = initialize_sync_root(
+        &store,
+        &host_mt,
+        &online_box_id,
+        "SoakOnline",
+        SyncMode::OnlineOnly,
+        &online_dir,
+        None,
+    )
+    .unwrap();
+
+    let remote_specs: Vec<RemoteFileSpec> = online_specs
+        .into_iter()
+        .map(|(box_file_id, rel_path, sha1, etag, size)| RemoteFileSpec {
+            sync_root_id: online_root.id,
+            box_file_id,
+            parent_box_id: online_box_id.clone(),
+            rel_path,
+            size,
+            sha1: Some(sha1),
+            etag: Some(etag),
+            content_modified_at: None,
+        })
+        .collect();
+
+    let client = Arc::new(
+        BoxApiClient::new(
+            Arc::new(StaticAuth),
+            BoxApiConfig {
+                api_base_url: server.uri(),
+                upload_base_url: server.uri(),
+                max_retries: 2,
+                base_retry_delay: Duration::from_millis(2),
+                request_timeout: Duration::from_secs(10),
+            },
+        )
+        .unwrap(),
+    );
+
+    let cache_dir = app_paths.default_hydration_cache_dir();
+    store
+        .save_hydration_settings(
+            &app_paths,
+            &HydrationSettings {
+                cache_dir: cache_dir.clone(),
+                max_cache_bytes: 256 * 1024,
+                idle_evict_secs: 0,
+                thumbnailer_guard_bytes: 2 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+    let manager = HydrationCacheManager::open(
+        app_paths.clone(),
+        Arc::clone(&store),
+        Arc::clone(&client),
+        HydrationConfig {
+            block_size_bytes: 32 * 1024,
+            transfer_config: TransferConfig::default(),
+            ..HydrationConfig::default()
+        },
+    )
+    .unwrap();
+
+    let engine = SyncEngine::new(
+        (*client).clone(),
+        Arc::clone(&store),
+        TwoLaneExecutor::new(QueueConfig {
+            fast_lane_workers: 4,
+            heavy_lane_workers: 1,
+            heavy_threshold_bytes: 512 * 1024,
+        }),
+        TransferConfig {
+            chunked_threshold_bytes: 512 * 1024,
+            part_upload_concurrency: 1,
+            hash_buffer_bytes: 32 * 1024,
+            enable_delta_plan: false,
+        },
+        ReconcilePolicy::default(),
+    )
+    .with_mount_table(host_mt);
+
+    const WARMUP_ITERS: usize = 30;
+    const SOAK_ITERS: usize = 240;
+    let total_iters = WARMUP_ITERS + SOAK_ITERS;
+    let mut read_buf = vec![0u8; 32 * 1024];
+
+    let mut rss_warmup_kib: Option<u64> = None;
+    let mut fds_warmup: Option<usize> = None;
+    let mut tmp_fds_warmup: usize = 0;
+
+    let started = Instant::now();
+    for iter in 0..total_iters {
+        let slot = iter % 8;
+        let path_a = sync_dir.join(format!("churn_{slot:02}_a.txt"));
+        let path_b = sync_dir.join(format!("churn_{slot:02}_b.txt"));
+        let payload = format!("soak-iter-{iter:04}-slot-{slot:02}-{}", "x".repeat(512));
+
+        // 1. Local create / modify / rename / delete churn in ActiveTwoWay root.
+        match iter % 4 {
+            0 => {
+                fs::write(&path_a, payload.as_bytes()).unwrap();
+            }
+            1 => {
+                fs::write(&path_a, payload.as_bytes()).unwrap();
+                if path_b.exists() {
+                    let _ = fs::remove_file(&path_b);
+                }
+            }
+            2 => {
+                if path_a.exists() {
+                    fs::rename(&path_a, &path_b).unwrap();
+                } else {
+                    fs::write(&path_b, payload.as_bytes()).unwrap();
+                }
+            }
+            _ => {
+                let _ = fs::remove_file(&path_a);
+                let _ = fs::remove_file(&path_b);
+            }
+        }
+
+        // Reconcile every 8 iterations (33 full ActiveTwoWay passes across the soak).
+        if iter % 8 == 7 {
+            let rep = engine
+                .reconcile_and_sync_root_with_hooks(&twoway_root, true, None, None)
+                .await
+                .unwrap();
+            assert!(
+                matches!(rep, SyncRunReport::Completed { .. }),
+                "unexpected soak reconcile report at iter {iter}: {rep:?}"
+            );
+        }
+
+        // 2. Hydration cache populate + read + LRU eviction churn (12 * 96 KiB > 256 KiB cap).
+        let spec = &remote_specs[iter % remote_specs.len()];
+        let block_off = ((iter % 3) * 32 * 1024) as u64;
+        let n = manager
+            .read_at(spec, block_off, &mut read_buf)
+            .await
+            .unwrap();
+        assert_eq!(n, 32 * 1024);
+
+        // Periodic dirty staging write + close + discard + clean cache eviction cycle.
+        if iter % 15 == 0 {
+            let dirty_rel = format!("scratch_dirty_{}.txt", iter % 4);
+            let handle = manager
+                .open_writable_new(online_root.id, &online_box_id, &dirty_rel, true)
+                .await
+                .unwrap();
+            let dirty_bytes = format!("dirty-soak-{iter}").into_bytes();
+            handle.write_at(0, &dirty_bytes).unwrap();
+            handle.sync_and_close().unwrap();
+            if let Some(dirty_row) = store
+                .get_dirty_staging_by_rel_path(online_root.id, &dirty_rel)
+                .unwrap()
+            {
+                let _ = store.discard_dirty_staging_file(dirty_row.id).unwrap();
+                let _ = fs::remove_file(&dirty_row.staging_path);
+            }
+            let _ = manager.evict_expired_clean_blocks().await.unwrap();
+        }
+
+        // 3. SQLite activity log ring-buffer churn (270 * 5 = 1,350 rows > 1,000-row cap).
+        for sub in 0..5usize {
+            store
+                .log_activity(&NewActivityEntry {
+                    level: ActivityLevel::Info,
+                    category: "soak".to_string(),
+                    sync_root_id: Some(twoway_root.id),
+                    box_id: None,
+                    rel_path: Some(format!("churn_{slot:02}_a.txt")),
+                    message: format!("soak cycle {iter}.{sub}"),
+                    details_json: None,
+                })
+                .unwrap();
+        }
+
+        if iter % 40 == 39 {
+            let _ = store.reclaim_space().unwrap();
+        }
+
+        if iter + 1 == WARMUP_ITERS {
+            let _ = manager.evict_expired_clean_blocks().await.unwrap();
+            let _ = store.reclaim_space().unwrap();
+            rss_warmup_kib = current_rss_kib();
+            fds_warmup = current_open_fd_count();
+            tmp_fds_warmup = count_open_fds_under(tmp.path());
+        }
+    }
+
+    // Final settle: finish last sync, sweep all clean cache blocks, and truncate SQLite WAL.
+    let final_rep = engine
+        .reconcile_and_sync_root_with_hooks(&twoway_root, true, None, None)
+        .await
+        .unwrap();
+    assert!(matches!(final_rep, SyncRunReport::Completed { .. }));
+    let _ = manager.empty_clean_cache().await.unwrap();
+    let cache_stats = manager.stats().await.unwrap();
+    assert_eq!(
+        cache_stats.clean_cache_bytes, 0,
+        "clean hydration cache must sweep back to 0 bytes after idle eviction"
+    );
+    let _ = store.reclaim_space().unwrap();
+    store.integrity_check().unwrap();
+
+    // 1. Bounded SQLite WAL + activity_log ring-buffer cap (all platforms).
+    let wal_bytes = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert!(
+        wal_bytes <= 512 * 1024,
+        "SQLite WAL must remain strictly bounded after checkpoint/reclaim (got {wal_bytes} B)"
+    );
+    let recent_activity = store.recent_activity(2000).unwrap();
+    assert!(
+        recent_activity.len() <= 1000,
+        "activity_log ring buffer must remain capped at 1000 rows (got {})",
+        recent_activity.len()
+    );
+
+    // 2. Linux RSS & open-FD leak bounds (gated cleanly for Windows compatibility).
+    #[cfg(target_os = "linux")]
+    {
+        let rss_start = rss_warmup_kib.expect("Linux /proc/self/status VmRSS must be readable");
+        let rss_end = current_rss_kib().expect("Linux /proc/self/status VmRSS must be readable");
+        let rss_growth_kib = rss_end.saturating_sub(rss_start);
+        assert!(
+            rss_growth_kib <= 64 * 1024,
+            "VmRSS grew by {rss_growth_kib} KiB over {SOAK_ITERS} churn iterations (warmup={rss_start} KiB, end={rss_end} KiB, elapsed={:?})",
+            started.elapsed()
+        );
+
+        assert_eq!(
+            count_open_fds_under(&cache_dir),
+            0,
+            "0 open FDs may remain under hydration cache dir after soak"
+        );
+        assert_eq!(
+            count_open_fds_under(&sync_dir),
+            0,
+            "0 open FDs may remain under sync dir after soak"
+        );
+        let tmp_fds_end = count_open_fds_under(tmp.path());
+        assert!(
+            tmp_fds_end <= tmp_fds_warmup + 2,
+            "open FDs under soak tempdir leaked: warmup={tmp_fds_warmup}, end={tmp_fds_end}"
+        );
+        let fds_start = fds_warmup.expect("Linux /proc/self/fd must be readable");
+        let fds_end = current_open_fd_count().expect("Linux /proc/self/fd must be readable");
+        assert!(
+            fds_end <= fds_start + 64,
+            "process-wide open FD count grew excessively during soak: warmup={fds_start}, end={fds_end}"
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = (rss_warmup_kib, fds_warmup, tmp_fds_warmup, started);
+}

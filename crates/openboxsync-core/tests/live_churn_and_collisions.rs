@@ -1158,3 +1158,357 @@ async fn test_backup_upload_only_skips_unconfirmed_transfer_journal() {
     assert_eq!(remote["small.txt"].1, b"small-backup-payload");
     assert_eq!(remote["chunked.bin"].1.len(), 96 * 1024);
 }
+
+/// High-fan-out single-directory stress test (25,000 files in ONE flat `ActiveTwoWay` folder):
+/// verifies non-quadratic 3-way planning on 25K deletes, the `>50` local delete circuit breaker
+/// protecting Box/SQLite on mass local deletions, approved bulk local-delete convergence, and
+/// remote-side bulk-delete convergence down to exact survivors with zero leaked FDs or bloat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_active_two_way_25k_flat_folder_delete_circuit_breaker_and_bulk_convergence() {
+    use openboxsync_core::db::{format_utc, SyncState, TrackedItem};
+    use openboxsync_core::ipc::{clear_circuit_breaker_report, load_circuit_breaker_report};
+    use openboxsync_core::reconciler::{
+        reconcile_three_way, LocalSnapshotEntry, ReconcileOutcome, RemoteSnapshotEntry, SyncAction,
+    };
+    use openboxsync_core::transfers::metadata_mtime_ns;
+    use std::time::Instant;
+
+    const TOTAL_FILES: usize = 25_000;
+    const LOCAL_DELETE_BATCH: usize = 1_000;
+    const SURVIVOR_COUNT: usize = 50;
+    const REMOTE_DELETE_COUNT: usize = TOTAL_FILES - LOCAL_DELETE_BATCH - SURVIVOR_COUNT;
+
+    let tmp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(LiveMockBoxState::new(
+        server.uri(),
+        "0",
+        64 * 1024,
+    )));
+    let (store, root, sync_dir, engine) =
+        setup_engine(&tmp, &server, SyncMode::ActiveTwoWay, 128 * 1024, 64 * 1024);
+
+    let flat_dir = sync_dir.join("Flat25k");
+    fs::create_dir_all(&flat_dir).unwrap();
+    let payload: Vec<u8> = b"v1\n\0".to_vec();
+    let payload_sha1 = sha1_hex(&payload);
+    let now_s = format_utc(chrono::Utc::now());
+
+    // 1. Populate 25,000 real files inside ONE flat directory in parallel.
+    let payload_ref = &payload;
+    let flat_dir_ref = &flat_dir;
+    let mtimes: Vec<i64> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(8);
+        let chunk = TOTAL_FILES.div_ceil(8);
+        for worker in 0..8usize {
+            let start = worker * chunk;
+            let end = ((worker + 1) * chunk).min(TOTAL_FILES);
+            handles.push(scope.spawn(move || {
+                let mut local_mtimes = Vec::with_capacity(end.saturating_sub(start));
+                for i in start..end {
+                    let p = flat_dir_ref.join(format!("item_{i:05}.dat"));
+                    fs::write(&p, payload_ref).unwrap();
+                    let meta = fs::symlink_metadata(&p).unwrap();
+                    local_mtimes.push(metadata_mtime_ns(&meta).unwrap_or(0));
+                }
+                local_mtimes
+            }));
+        }
+        let mut all = Vec::with_capacity(TOTAL_FILES);
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        all
+    });
+    assert_eq!(mtimes.len(), TOTAL_FILES);
+
+    // 2. Seed matching Box mock state and SQLite `tracked_items` baseline (25,001 rows).
+    let (flat_box_id, file_box_ids) = {
+        let mut st = state.lock().unwrap();
+        let folder = st.seed_folder("0", "Flat25k");
+        let mut ids = Vec::with_capacity(TOTAL_FILES);
+        for i in 0..TOTAL_FILES {
+            let mf = st.seed_file(&folder.id, &format!("item_{i:05}.dat"), payload.clone());
+            ids.push(mf.id);
+        }
+        (folder.id, ids)
+    };
+
+    let mut baseline: Vec<TrackedItem> = Vec::with_capacity(TOTAL_FILES + 1);
+    baseline.push(TrackedItem {
+        box_id: flat_box_id.clone(),
+        sync_root_id: root.id,
+        parent_box_id: Some("0".to_string()),
+        item_type: ItemType::Folder,
+        rel_path: "Flat25k".to_string(),
+        name: "Flat25k".to_string(),
+        size: 0,
+        sha1: None,
+        etag: Some("1".to_string()),
+        remote_modified_at: Some(now_s.clone()),
+        local_mtime_ns: None,
+        local_dev: None,
+        local_ino: None,
+        sync_state: SyncState::Synced,
+        last_synced_at: Some(now_s.clone()),
+        updated_at: now_s.clone(),
+        remote_name: None,
+    });
+    for i in 0..TOTAL_FILES {
+        let name = format!("item_{i:05}.dat");
+        baseline.push(TrackedItem {
+            box_id: file_box_ids[i].clone(),
+            sync_root_id: root.id,
+            parent_box_id: Some(flat_box_id.clone()),
+            item_type: ItemType::File,
+            rel_path: format!("Flat25k/{name}"),
+            name,
+            size: payload.len() as i64,
+            sha1: Some(payload_sha1.clone()),
+            etag: Some("1".to_string()),
+            remote_modified_at: Some("2026-06-01T12:00:00Z".to_string()),
+            local_mtime_ns: Some(mtimes[i]),
+            local_dev: None,
+            local_ino: None,
+            sync_state: SyncState::Synced,
+            last_synced_at: Some(now_s.clone()),
+            updated_at: now_s.clone(),
+            remote_name: None,
+        });
+    }
+    for chunk in baseline.chunks(5_000) {
+        store.bulk_upsert_tracked_items(chunk).unwrap();
+    }
+    assert_eq!(
+        store.count_tracked_items_for_root(root.id).unwrap() as usize,
+        TOTAL_FILES + 1
+    );
+
+    Mock::given(any())
+        .respond_with(LiveMockBoxResponder::new(Arc::clone(&state)))
+        .mount(&server)
+        .await;
+
+    // 3. Pure 25K flat-folder TwoWay planner stress: removing ALL 25,000 files locally must trip
+    //    the >50 circuit breaker immediately, and with approved unlimited budget must plan all
+    //    25,000 DeleteRemote actions in non-quadratic time.
+    let remote_full: Vec<RemoteSnapshotEntry> = baseline
+        .iter()
+        .map(|t| RemoteSnapshotEntry {
+            box_id: t.box_id.clone(),
+            parent_box_id: t.parent_box_id.clone(),
+            rel_path: t.rel_path.clone(),
+            name: t.name.clone(),
+            item_type: t.item_type,
+            size: t.size.max(0) as u64,
+            sha1: t.sha1.clone(),
+            etag: t.etag.clone(),
+            modified_at: t.remote_modified_at.clone(),
+            content_modified_at: t.remote_modified_at.clone(),
+        })
+        .collect();
+    let local_only_folder = vec![LocalSnapshotEntry {
+        rel_path: "Flat25k".to_string(),
+        name: "Flat25k".to_string(),
+        item_type: ItemType::Folder,
+        size: 0,
+        mtime_ns: 0,
+        dev: None,
+        ino: None,
+        sha1: None,
+        remote_name: None,
+    }];
+
+    let plan_t0 = Instant::now();
+    let cb_outcome = reconcile_three_way(
+        root.id,
+        &baseline,
+        &local_only_folder,
+        &remote_full,
+        engine.policy(),
+        |_| None,
+    );
+    match cb_outcome {
+        ReconcileOutcome::CircuitBreakerTripped {
+            detected_file_deletes,
+            limit,
+            ..
+        } => {
+            assert_eq!(detected_file_deletes, TOTAL_FILES);
+            assert_eq!(limit, 50);
+        }
+        other => panic!("expected CircuitBreakerTripped on 25K local deletes, got {other:?}"),
+    }
+
+    let approved_policy = ReconcilePolicy {
+        max_local_deletes_per_batch: usize::MAX,
+        ..engine.policy().clone()
+    };
+    let approved_outcome = reconcile_three_way(
+        root.id,
+        &baseline,
+        &local_only_folder,
+        &remote_full,
+        &approved_policy,
+        |_| None,
+    );
+    let plan_elapsed = plan_t0.elapsed();
+    match approved_outcome {
+        ReconcileOutcome::Planned { actions } => {
+            let del_count = actions
+                .iter()
+                .filter(|a| matches!(a, SyncAction::DeleteRemote { .. }))
+                .count();
+            assert_eq!(del_count, TOTAL_FILES);
+        }
+        other => panic!("expected Planned 25K DeleteRemote actions, got {other:?}"),
+    }
+    let max_plan_secs = if cfg!(debug_assertions) { 15.0 } else { 3.0 };
+    assert!(
+        plan_elapsed.as_secs_f64() < max_plan_secs,
+        "25K flat-folder TwoWay delete planning took {:.2}s (budget < {max_plan_secs:.1}s)",
+        plan_elapsed.as_secs_f64()
+    );
+    drop(remote_full);
+    drop(baseline);
+
+    // 4. End-to-end `SyncEngine`: mass local delete of 1,000 files in the 25K flat folder trips
+    //    the >50 circuit breaker and leaves ALL 25,000 Box files & 25,001 SQLite rows untouched.
+    std::thread::scope(|scope| {
+        let chunk = LOCAL_DELETE_BATCH.div_ceil(4);
+        for worker in 0..4usize {
+            let start = worker * chunk;
+            let end = ((worker + 1) * chunk).min(LOCAL_DELETE_BATCH);
+            scope.spawn(move || {
+                for i in start..end {
+                    fs::remove_file(flat_dir_ref.join(format!("item_{i:05}.dat"))).unwrap();
+                }
+            });
+        }
+    });
+
+    let cb_t0 = Instant::now();
+    let rep_cb = engine.reconcile_local_full_disk_diff(&root).await.unwrap();
+    let cb_elapsed = cb_t0.elapsed();
+    match rep_cb {
+        SyncRunReport::CircuitBreakerTripped {
+            detected_file_deletes,
+            limit,
+            ..
+        } => {
+            assert_eq!(detected_file_deletes, LOCAL_DELETE_BATCH);
+            assert_eq!(limit, 50);
+        }
+        other => panic!("expected SyncRunReport::CircuitBreakerTripped, got {other:?}"),
+    }
+    assert_eq!(
+        state.lock().unwrap().files.len(),
+        TOTAL_FILES,
+        "circuit breaker must prevent any Box deletions"
+    );
+    assert_eq!(
+        store.count_tracked_items_for_root(root.id).unwrap() as usize,
+        TOTAL_FILES + 1,
+        "circuit breaker must preserve all SQLite tracked_items"
+    );
+    let saved_cb = load_circuit_breaker_report(&store).expect("circuit breaker report persisted");
+    assert_eq!(saved_cb.detected_file_deletes, LOCAL_DELETE_BATCH);
+    let max_cb_secs = if cfg!(debug_assertions) { 20.0 } else { 5.0 };
+    assert!(
+        cb_elapsed.as_secs_f64() < max_cb_secs,
+        "25K flat-folder circuit-breaker pass took {:.2}s (budget < {max_cb_secs:.1}s)",
+        cb_elapsed.as_secs_f64()
+    );
+
+    // 5. Approved bulk local-delete convergence across the 25K flat folder (1,000 Box deletes).
+    clear_circuit_breaker_report(&store).unwrap();
+    let approved_engine = engine.with_policy_override(approved_policy);
+    let rep_approved = approved_engine
+        .reconcile_local_full_disk_diff(&root)
+        .await
+        .unwrap();
+    match rep_approved {
+        SyncRunReport::Completed {
+            remote_deletes,
+            uploads,
+            downloads,
+            ..
+        } => {
+            assert_eq!(remote_deletes, LOCAL_DELETE_BATCH);
+            assert_eq!(uploads, 0);
+            assert_eq!(downloads, 0);
+        }
+        other => panic!("expected Completed for approved bulk local deletes, got {other:?}"),
+    }
+    assert_eq!(
+        state.lock().unwrap().files.len(),
+        TOTAL_FILES - LOCAL_DELETE_BATCH
+    );
+    assert_eq!(
+        store.count_tracked_items_for_root(root.id).unwrap() as usize,
+        TOTAL_FILES - LOCAL_DELETE_BATCH + 1
+    );
+
+    // 6. Remote-side bulk delete convergence: remove 23,950 files on Box (leaving 50 survivors)
+    //    and run full 3-way sync — must unlink all 23,950 local files & prune SQLite cleanly
+    //    without O(N^2) blowups, preserving the exact 50 survivors on disk, SQLite, and Box.
+    {
+        let mut st = state.lock().unwrap();
+        for id in &file_box_ids[LOCAL_DELETE_BATCH..(TOTAL_FILES - SURVIVOR_COUNT)] {
+            assert!(st.files.remove(id).is_some());
+        }
+        assert_eq!(st.files.len(), SURVIVOR_COUNT);
+    }
+
+    let rem_t0 = Instant::now();
+    let rep_remote = engine.reconcile_and_sync_root(&root, true).await.unwrap();
+    let rem_elapsed = rem_t0.elapsed();
+    match rep_remote {
+        SyncRunReport::Completed {
+            local_deletes,
+            remote_deletes,
+            uploads,
+            downloads,
+            ..
+        } => {
+            assert_eq!(local_deletes, REMOTE_DELETE_COUNT);
+            assert_eq!(remote_deletes, 0);
+            assert_eq!(uploads, 0);
+            assert_eq!(downloads, 0);
+        }
+        other => panic!("expected Completed for 23,950 remote-side deletes, got {other:?}"),
+    }
+
+    let remaining_disk: usize = fs::read_dir(&flat_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .count();
+    assert_eq!(remaining_disk, SURVIVOR_COUNT);
+    assert!(!flat_dir
+        .join(format!("item_{LOCAL_DELETE_BATCH:05}.dat"))
+        .exists());
+    for i in (TOTAL_FILES - SURVIVOR_COUNT)..TOTAL_FILES {
+        assert!(
+            flat_dir.join(format!("item_{i:05}.dat")).is_file(),
+            "survivor item_{i:05}.dat must remain on disk"
+        );
+    }
+    assert_eq!(
+        store.count_tracked_items_for_root(root.id).unwrap() as usize,
+        SURVIVOR_COUNT + 1,
+        "SQLite must retain only Flat25k folder + 50 surviving files"
+    );
+    assert_eq!(state.lock().unwrap().files.len(), SURVIVOR_COUNT);
+    assert_eq!(
+        count_open_fds_under(&sync_dir),
+        0,
+        "zero leaked file descriptors after 25K flat-folder bulk deletes"
+    );
+    let max_rem_secs = if cfg!(debug_assertions) { 60.0 } else { 15.0 };
+    assert!(
+        rem_elapsed.as_secs_f64() < max_rem_secs,
+        "23,950 remote-side local deletes took {:.2}s (budget < {max_rem_secs:.1}s)",
+        rem_elapsed.as_secs_f64()
+    );
+}

@@ -2532,7 +2532,35 @@ mod replaced_file_tests {
             .unwrap()
             .fh;
         folder.op_write(fh, 0, b"unsent-dst").await.unwrap();
+        // Snapshot pre-existing background tasks (such as 600s coalesced-flush sleepers from
+        // earlier `save_new` calls) so we await ONLY the flush spawned by this `op_release` while
+        // Box is still offline, preventing it from racing into the `offline = false` + 403 setup.
+        let prior_flushes: Vec<_> = {
+            let mut guard = folder
+                .background_flushes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
         folder.op_release(fh).await.unwrap();
+        let release_flushes: Vec<_> = {
+            let mut guard = folder
+                .background_flushes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        {
+            let mut guard = folder
+                .background_flushes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.extend(prior_flushes);
+        }
+        for handle in release_flushes {
+            let _ = handle.await;
+        }
+        assert!(folder.hydration.wait_for_active_uploads(None).await);
         on_box.lock().unwrap().offline = false;
         on_box
             .lock()

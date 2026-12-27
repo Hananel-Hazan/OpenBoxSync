@@ -759,3 +759,267 @@ pub(crate) fn hydration_err_to_errno(err: HydrationError) -> i32 {
         HydrationError::Db(_) => libc::EIO,
     }
 }
+
+#[cfg(test)]
+mod wire_proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn decode_fuse_dirents(buf: &[u8]) -> Vec<(u64, u64, u32, Vec<u8>)> {
+        assert_eq!(buf.len() % 8, 0, "dirent buffer must be 8-byte aligned");
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off < buf.len() {
+            assert!(
+                off + size_of::<FuseDirentHeader>() <= buf.len(),
+                "truncated FuseDirentHeader at offset {off}"
+            );
+            let hdr: FuseDirentHeader = unsafe { read_pod_unaligned(buf, off) };
+            let name_start = off + size_of::<FuseDirentHeader>();
+            let name_end = name_start + hdr.namelen as usize;
+            assert!(name_end <= buf.len(), "dirent namelen exceeds buffer");
+            let raw_len = size_of::<FuseDirentHeader>() + hdr.namelen as usize;
+            let aligned_len = (raw_len + 7) & !7;
+            assert!(
+                off + aligned_len <= buf.len(),
+                "dirent aligned record exceeds buffer"
+            );
+            assert!(
+                buf[name_end..off + aligned_len].iter().all(|&b| b == 0),
+                "dirent padding bytes must be zero-filled"
+            );
+            out.push((
+                hdr.ino,
+                hdr.off,
+                hdr.typ,
+                buf[name_start..name_end].to_vec(),
+            ));
+            off += aligned_len;
+        }
+        assert_eq!(off, buf.len());
+        out
+    }
+
+    fn decode_fuse_dirent_plus(buf: &[u8]) -> Vec<(u64, u64, u32, Vec<u8>, u64)> {
+        assert_eq!(buf.len() % 8, 0, "direntplus buffer must be 8-byte aligned");
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off < buf.len() {
+            assert!(
+                off + size_of::<FuseDirentPlusHeader>() <= buf.len(),
+                "truncated FuseDirentPlusHeader at offset {off}"
+            );
+            let hdr: FuseDirentPlusHeader = unsafe { read_pod_unaligned(buf, off) };
+            let name_start = off + size_of::<FuseDirentPlusHeader>();
+            let name_end = name_start + hdr.dirent.namelen as usize;
+            assert!(name_end <= buf.len(), "direntplus namelen exceeds buffer");
+            let raw_len = size_of::<FuseDirentPlusHeader>() + hdr.dirent.namelen as usize;
+            let aligned_len = (raw_len + 7) & !7;
+            assert!(
+                off + aligned_len <= buf.len(),
+                "direntplus aligned record exceeds buffer"
+            );
+            assert!(
+                buf[name_end..off + aligned_len].iter().all(|&b| b == 0),
+                "direntplus padding bytes must be zero-filled"
+            );
+            out.push((
+                hdr.dirent.ino,
+                hdr.dirent.off,
+                hdr.dirent.typ,
+                buf[name_start..name_end].to_vec(),
+                hdr.entry_out.nodeid,
+            ));
+            off += aligned_len;
+        }
+        assert_eq!(off, buf.len());
+        out
+    }
+
+    fn dirent_name_strategy() -> impl Strategy<Value = String> {
+        prop_oneof![
+            "[a-zA-Z0-9._ -]{1,48}",
+            "[^\\x00/]{1,64}",
+            prop::collection::vec(
+                prop::char::any().prop_filter("no nul/slash", |&c| c != '\0' && c != '/'),
+                1..=80
+            )
+            .prop_map(|chars| {
+                let mut s: String = chars.into_iter().collect();
+                while s.len() > 255 {
+                    s.pop();
+                }
+                if s.is_empty() {
+                    s.push('a');
+                }
+                s
+            }),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 256,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn prop_try_read_pod_and_cstr_parsers_never_panic_on_arbitrary_bytes(
+            bytes in prop::collection::vec(any::<u8>(), 0..=256),
+            xattr_max in any::<u32>(),
+        ) {
+            let hdr = try_read_pod::<FuseInHeader>(&bytes);
+            prop_assert_eq!(hdr.is_some(), bytes.len() >= size_of::<FuseInHeader>());
+
+            let setattr = try_read_pod::<FuseSetattrIn>(&bytes);
+            prop_assert_eq!(setattr.is_some(), bytes.len() >= size_of::<FuseSetattrIn>());
+
+            let write_in = try_read_pod::<FuseWriteIn>(&bytes);
+            prop_assert_eq!(write_in.is_some(), bytes.len() >= size_of::<FuseWriteIn>());
+
+            if let Some((s, rest)) = parse_cstr(&bytes) {
+                prop_assert!(!s.as_bytes().contains(&0));
+                prop_assert_eq!(s.len() + 1 + rest.len(), bytes.len());
+                prop_assert_eq!(bytes[s.len()], 0);
+            }
+            if let Some((a, b)) = parse_two_cstrs(&bytes) {
+                prop_assert!(!a.as_bytes().contains(&0));
+                prop_assert!(!b.as_bytes().contains(&0));
+                prop_assert!(a.len() + b.len() + 2 <= bytes.len());
+            }
+
+            match encode_xattr_reply(&bytes, xattr_max) {
+                Ok(out) => {
+                    if xattr_max == 0 {
+                        let sz: FuseGetxattrOut = try_read_pod(&out).unwrap();
+                        prop_assert_eq!(sz.size as usize, bytes.len());
+                    } else {
+                        prop_assert_eq!(out, bytes);
+                    }
+                }
+                Err(errno) => {
+                    prop_assert_eq!(errno, libc::ERANGE);
+                    prop_assert!(xattr_max > 0 && (xattr_max as usize) < bytes.len());
+                }
+            }
+        }
+
+        #[test]
+        fn prop_parse_two_cstrs_round_trips_valid_utf8_names(
+            first in "[^\\x00]{0,64}",
+            second in "[^\\x00]{0,64}",
+            trailing in prop::collection::vec(any::<u8>(), 0..=16),
+        ) {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(first.as_bytes());
+            raw.push(0);
+            raw.extend_from_slice(second.as_bytes());
+            raw.push(0);
+            raw.extend_from_slice(&trailing);
+            let parsed = parse_two_cstrs(&raw);
+            prop_assert_eq!(parsed, Some((first.as_str(), second.as_str())));
+        }
+
+        #[test]
+        fn prop_append_fuse_dirent_paginates_with_8_byte_alignment_and_exact_roundtrip(
+            entries in prop::collection::vec((1u64..100_000, dirent_name_strategy(), prop_oneof![Just(libc::DT_REG as u32), Just(libc::DT_DIR as u32)]), 0..=40),
+            page_cap in 32usize..=2048,
+        ) {
+            let mut decoded_all = Vec::new();
+            let mut idx = 0usize;
+            while idx < entries.len() {
+                let mut page = Vec::new();
+                let start_idx = idx;
+                while idx < entries.len() {
+                    let (ino, ref name, dt) = entries[idx];
+                    let next_off = (idx + 1) as u64;
+                    let before_len = page.len();
+                    if append_fuse_dirent(&mut page, page_cap, ino, next_off, dt, name.as_bytes()) {
+                        prop_assert!(page.len() <= page_cap);
+                        prop_assert_eq!(page.len() % 8, 0);
+                        idx += 1;
+                    } else {
+                        prop_assert_eq!(page.len(), before_len, "failed append must leave buffer untouched");
+                        break;
+                    }
+                }
+                if idx == start_idx {
+                    // Single entry larger than `page_cap`: verify record size actually exceeds `page_cap`.
+                    let raw_len = size_of::<FuseDirentHeader>() + entries[idx].1.len();
+                    let aligned_len = (raw_len + 7) & !7;
+                    prop_assert!(aligned_len > page_cap);
+                    // Emit into an exact-fit buffer so we still validate the entry itself.
+                    let (ino, ref name, dt) = entries[idx];
+                    prop_assert!(append_fuse_dirent(&mut page, aligned_len, ino, (idx + 1) as u64, dt, name.as_bytes()));
+                    idx += 1;
+                }
+                decoded_all.extend(decode_fuse_dirents(&page));
+            }
+
+            prop_assert_eq!(decoded_all.len(), entries.len());
+            for (i, ((got_ino, got_off, got_dt, got_name), (exp_ino, exp_name, exp_dt))) in
+                decoded_all.iter().zip(entries.iter()).enumerate()
+            {
+                prop_assert_eq!(*got_ino, *exp_ino);
+                prop_assert_eq!(*got_off, (i + 1) as u64);
+                prop_assert_eq!(*got_dt, *exp_dt);
+                prop_assert_eq!(got_name.as_slice(), exp_name.as_bytes());
+            }
+        }
+
+        #[test]
+        fn prop_append_fuse_dirent_plus_paginates_with_8_byte_alignment_and_exact_roundtrip(
+            entries in prop::collection::vec((1u64..100_000, dirent_name_strategy(), prop_oneof![Just(libc::DT_REG as u32), Just(libc::DT_DIR as u32)]), 0..=30),
+            page_cap in 160usize..=4096,
+        ) {
+            let mut decoded_all = Vec::new();
+            let mut idx = 0usize;
+            while idx < entries.len() {
+                let mut page = Vec::new();
+                let start_idx = idx;
+                while idx < entries.len() {
+                    let (ino, ref name, dt) = entries[idx];
+                    let next_off = (idx + 1) as u64;
+                    let entry_out = FuseEntryOut {
+                        nodeid: ino,
+                        ..FuseEntryOut::default()
+                    };
+                    let before_len = page.len();
+                    if append_fuse_dirent_plus(&mut page, page_cap, entry_out, ino, next_off, dt, name.as_bytes()) {
+                        prop_assert!(page.len() <= page_cap);
+                        prop_assert_eq!(page.len() % 8, 0);
+                        idx += 1;
+                    } else {
+                        prop_assert_eq!(page.len(), before_len, "failed direntplus append must leave buffer untouched");
+                        break;
+                    }
+                }
+                if idx == start_idx {
+                    let raw_len = size_of::<FuseDirentPlusHeader>() + entries[idx].1.len();
+                    let aligned_len = (raw_len + 7) & !7;
+                    prop_assert!(aligned_len > page_cap);
+                    let (ino, ref name, dt) = entries[idx];
+                    let entry_out = FuseEntryOut {
+                        nodeid: ino,
+                        ..FuseEntryOut::default()
+                    };
+                    prop_assert!(append_fuse_dirent_plus(&mut page, aligned_len, entry_out, ino, (idx + 1) as u64, dt, name.as_bytes()));
+                    idx += 1;
+                }
+                decoded_all.extend(decode_fuse_dirent_plus(&page));
+            }
+
+            prop_assert_eq!(decoded_all.len(), entries.len());
+            for (i, ((got_ino, got_off, got_dt, got_name, got_nodeid), (exp_ino, exp_name, exp_dt))) in
+                decoded_all.iter().zip(entries.iter()).enumerate()
+            {
+                prop_assert_eq!(*got_ino, *exp_ino);
+                prop_assert_eq!(*got_nodeid, *exp_ino);
+                prop_assert_eq!(*got_off, (i + 1) as u64);
+                prop_assert_eq!(*got_dt, *exp_dt);
+                prop_assert_eq!(got_name.as_slice(), exp_name.as_bytes());
+            }
+        }
+    }
+}

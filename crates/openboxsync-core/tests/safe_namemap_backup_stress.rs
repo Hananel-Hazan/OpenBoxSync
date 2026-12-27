@@ -213,6 +213,7 @@ struct SafeNameMapBoxState {
     waf_blocked_names: HashSet<String>,
     waf_blocked_payload_substrings: Vec<Vec<u8>>,
     server_invalid_names: HashSet<String>,
+    inject_500_on_namemap_writes_or_deletes: bool,
     total_requests: usize,
     namemap_api_hits: usize,
     invalid_box_name_api_hits: usize,
@@ -253,6 +254,7 @@ impl SafeNameMapBoxState {
             waf_blocked_names: HashSet::new(),
             waf_blocked_payload_substrings: Vec::new(),
             server_invalid_names: HashSet::new(),
+            inject_500_on_namemap_writes_or_deletes: false,
             total_requests: 0,
             namemap_api_hits: 0,
             invalid_box_name_api_hits: 0,
@@ -577,6 +579,14 @@ impl Respond for SafeNameMapBoxResponder {
             let mut st = self.state.lock().unwrap();
             if is_reserved_namemap_filename(&name) {
                 st.namemap_api_hits += 1;
+                if st.inject_500_on_namemap_writes_or_deletes {
+                    st.op_log
+                        .push(format!("INJECT_500_NAMEMAP_POST_FILE:parent={parent_id}"));
+                    return ResponseTemplate::new(500).set_body_json(json!({
+                        "type": "error", "status": 500, "code": "internal_server_error",
+                        "message": "Simulated crash while creating name-map sidecar"
+                    }));
+                }
             }
             if let Some(err_resp) = st.reject_if_invalid_box_name(&name) {
                 return err_resp;
@@ -840,6 +850,19 @@ impl Respond for SafeNameMapBoxResponder {
                     return ResponseTemplate::new(200).set_body_json(st.file_json(&f));
                 }
                 "DELETE" => {
+                    if st.inject_500_on_namemap_writes_or_deletes
+                        && st
+                            .files
+                            .get(fid)
+                            .is_some_and(|f| is_reserved_namemap_filename(&f.name))
+                    {
+                        st.namemap_api_hits += 1;
+                        st.op_log.push(format!("INJECT_500_NAMEMAP_DELETE:{fid}"));
+                        return ResponseTemplate::new(500).set_body_json(json!({
+                            "type": "error", "status": 500, "code": "internal_server_error",
+                            "message": "Simulated crash while deleting name-map sidecar"
+                        }));
+                    }
                     if let Some(removed) = st.files.remove(fid) {
                         if is_reserved_namemap_filename(&removed.name) {
                             st.namemap_api_hits += 1;
@@ -866,6 +889,14 @@ impl Respond for SafeNameMapBoxResponder {
             let mut st = self.state.lock().unwrap();
             if is_reserved_namemap_filename(&name) {
                 st.namemap_api_hits += 1;
+                if st.inject_500_on_namemap_writes_or_deletes {
+                    st.op_log
+                        .push(format!("INJECT_500_NAMEMAP_POST_FILE:parent={parent_id}"));
+                    return ResponseTemplate::new(500).set_body_json(json!({
+                        "type": "error", "status": 500, "code": "internal_server_error",
+                        "message": "Simulated crash while creating name-map sidecar"
+                    }));
+                }
             }
             if st.waf_blocked_names.contains(&name) || st.payload_triggers_waf(&bytes) {
                 st.op_log
@@ -960,6 +991,14 @@ impl Respond for SafeNameMapBoxResponder {
             };
             if is_reserved_namemap_filename(&effective_name) {
                 st.namemap_api_hits += 1;
+                if st.inject_500_on_namemap_writes_or_deletes {
+                    st.op_log
+                        .push(format!("INJECT_500_NAMEMAP_POST_VERSION:id={fid}"));
+                    return ResponseTemplate::new(500).set_body_json(json!({
+                        "type": "error", "status": 500, "code": "internal_server_error",
+                        "message": "Simulated crash while updating name-map sidecar"
+                    }));
+                }
             }
             if st.waf_blocked_names.contains(&effective_name) || st.payload_triggers_waf(&bytes) {
                 st.op_log
@@ -5339,4 +5378,403 @@ async fn test_safemap_and_waf_non_recursive_folder_delete_flushes_sidecar_before
     assert!(load_pending_namemap_parents(&h.store, h.root.id)
         .unwrap()
         .is_empty());
+}
+
+/// 19. Mid-SafeNameMap-sidecar crash-resume across a cold `StateStore`/`SyncEngine` reopen:
+///     - Sub-case A (upload crash): Mapped emoji folder/file and WAF gzip-wrapped PHP file upload
+///       and persist `pending_namemap_parents:<root_id>` in SQLite, then fail before writing
+///       `.openboxsync-namemap.json`. Reopening a fresh `StateStore` + `SyncEngine` against the
+///       same DB and running the next pass flushes both sidecars with 0 data re-uploads and
+///       converges to a byte-exact SQLite-free verified restore.
+///     - Sub-case B (mapped-child delete crash): Deleting the mapped/WAF files inside the folder
+///       persists `pending_namemap_parents` then fails on sidecar delete; cold reopen cleanly
+///       removes the obsolete sidecar while keeping plain siblings intact.
+///     - Sub-case C (non-recursive folder delete crash): Deleting the enclosing folder with a glob
+///       exclusion fails on parent sidecar delete; cold reopen cleans the sidecar BEFORE deleting
+///       the parent folder with zero `400 folder_not_empty`, zero zombie folders, and empty state.
+#[tokio::test]
+async fn test_mid_safemap_sidecar_crash_resume_upload_and_delete_convergence() {
+    use openboxsync_core::db::ExclusionRuleType;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("state.sqlite");
+    let h = setup_namemap_harness(&tmp, Some(5 * GIB), Some(5 * GIB), 20 * MIB).await;
+    h.store
+        .set_root_incompatible_name_policy(h.root.id, IncompatibleNamePolicy::SafeMap)
+        .unwrap();
+    h.store
+        .set_root_backup_delete_policy(h.root.id, BackupDeletePolicy::MirrorUnlimited)
+        .unwrap();
+    // Unanchored exclusion rule ensures folder deletion exercises non-recursive per-item cleanup.
+    h.store
+        .add_exclusion_rule(h.root.id, ExclusionRuleType::Glob, "*.keep")
+        .unwrap();
+
+    let server_uri = h.server_uri.clone();
+    let sync_dir = h.sync_dir.clone();
+    let mount_table = h.mount_table.clone();
+    let root_id = h.root.id;
+    let state = Arc::clone(&h.state);
+
+    let reopen_fresh = || {
+        let store = Arc::new(StateStore::open(&db_path).unwrap());
+        let root = store
+            .list_sync_roots()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == root_id)
+            .expect("reopened sync root must exist");
+        let client = make_api_client(&server_uri, 0);
+        let policy = ReconcilePolicy {
+            hostname: "namemap-stress-host".to_string(),
+            today: Some(NaiveDate::from_ymd_opt(2026, 12, 22).unwrap()),
+            ..ReconcilePolicy::default()
+        };
+        let executor = TwoLaneExecutor::new(QueueConfig {
+            fast_lane_workers: 4,
+            heavy_lane_workers: 2,
+            heavy_threshold_bytes: 20 * MIB,
+        });
+        let transfer_config = TransferConfig {
+            chunked_threshold_bytes: 20 * MIB,
+            part_upload_concurrency: 1,
+            hash_buffer_bytes: 64 * KIB as usize,
+            enable_delta_plan: false,
+        };
+        let engine = SyncEngine::new(
+            client.clone(),
+            Arc::clone(&store),
+            executor,
+            transfer_config,
+            policy,
+        )
+        .with_mount_table(mount_table.clone());
+        (store, root, client, engine)
+    };
+
+    {
+        let mut st = state.lock().unwrap();
+        st.waf_blocked_payload_substrings.push(b"<?php".to_vec());
+        st.inject_500_on_namemap_writes_or_deletes = true;
+    }
+
+    let proj_dir = sync_dir.join("proj");
+    let inner_dir = proj_dir.join("notes_\u{1F9EA}");
+    fs::create_dir_all(&inner_dir).unwrap();
+    let pdf_bytes = b"mapped-emoji-report-payload".to_vec();
+    let php_bytes = b"<?php echo 'hello-safemap'; ?>".to_vec();
+    let plain_bytes = b"plain-sibling-stays".to_vec();
+    fs::write(inner_dir.join("report_\u{1F9EA}.pdf"), &pdf_bytes).unwrap();
+    fs::write(inner_dir.join("handler.php"), &php_bytes).unwrap();
+    fs::write(inner_dir.join("plain.txt"), &plain_bytes).unwrap();
+
+    // --- Sub-case A: Crash mid-sidecar flush right after mapped/WAF files upload ---
+    let err_a = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .expect_err("expected injected HTTP 500 during sidecar flush");
+    assert!(
+        err_a.to_string().contains("500") || err_a.to_string().contains("sidecar"),
+        "unexpected error on sidecar crash: {err_a}"
+    );
+
+    let proj_box_id = h
+        .store
+        .get_tracked_item_by_rel_path(root_id, "proj")
+        .unwrap()
+        .expect("proj folder must be tracked")
+        .box_id;
+    let inner_box_id = h
+        .store
+        .get_tracked_item_by_rel_path(root_id, "proj/notes_\u{1F9EA}")
+        .unwrap()
+        .expect("mapped subfolder must be tracked")
+        .box_id;
+    let pending_after_upload_crash: HashMap<String, String> =
+        load_pending_namemap_parents(&h.store, root_id)
+            .unwrap()
+            .into_iter()
+            .collect();
+    assert_eq!(
+        pending_after_upload_crash
+            .get(&proj_box_id)
+            .map(String::as_str),
+        Some("proj"),
+        "proj must stay durably queued in pending_namemap_parents after sidecar crash"
+    );
+    assert_eq!(
+        pending_after_upload_crash
+            .get(&inner_box_id)
+            .map(String::as_str),
+        Some("proj/notes_\u{1F9EA}"),
+        "mapped subfolder must stay durably queued in pending_namemap_parents after sidecar crash"
+    );
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.read_namemap_in_folder(&proj_box_id).is_none()
+                && st.read_namemap_in_folder(&inner_box_id).is_none(),
+            "neither sidecar should exist on Box before crash recovery"
+        );
+        assert_eq!(
+            st.files.len(),
+            3,
+            "all 3 uploaded data files must already be present on Box"
+        );
+    }
+
+    // Simulate process death & cold reopen against the same SQLite file and mock Box server.
+    let NameMapStressHarness {
+        _server,
+        store: old_store,
+        engine: old_engine,
+        ..
+    } = h;
+    drop(old_engine);
+    drop(old_store);
+    {
+        let mut st = state.lock().unwrap();
+        st.inject_500_on_namemap_writes_or_deletes = false;
+        st.reset_counters();
+    }
+
+    let (store_a, root_a, client_a, engine_a) = reopen_fresh();
+    let rep_a = engine_a
+        .reconcile_local_full_disk_diff(&root_a)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rep_a,
+            SyncRunReport::Completed {
+                uploads: 0,
+                uploads_rejected: 0,
+                ..
+            }
+        ),
+        "cold reopen recovery should flush sidecars with zero data re-uploads, got {rep_a:?}"
+    );
+    assert!(
+        load_pending_namemap_parents(&store_a, root_id)
+            .unwrap()
+            .is_empty(),
+        "pending_namemap_parents must be empty after upload sidecar recovery"
+    );
+    {
+        let st = state.lock().unwrap();
+        let proj_manifest = st
+            .read_namemap_in_folder(&proj_box_id)
+            .expect("proj sidecar must be flushed after cold reopen");
+        assert!(proj_manifest
+            .entries
+            .values()
+            .any(|e| e.original_name == "notes_\u{1F9EA}" && e.item_type == ItemType::Folder));
+        let inner_manifest = st
+            .read_namemap_in_folder(&inner_box_id)
+            .expect("inner sidecar must be flushed after cold reopen");
+        assert!(inner_manifest
+            .entries
+            .values()
+            .any(|e| e.original_name == "report_\u{1F9EA}.pdf"));
+        assert!(inner_manifest
+            .entries
+            .values()
+            .any(|e| e.original_name == "handler.php"));
+        assert_eq!(
+            st.upload_counts_by_name
+                .keys()
+                .cloned()
+                .collect::<HashSet<_>>(),
+            HashSet::from([BACKUP_NAMEMAP_FILENAME.to_string()]),
+            "only sidecar JSONs may upload during crash recovery: {:?}",
+            st.upload_counts_by_name
+        );
+    }
+
+    // Verify SQLite-free restore reconstructs every mapped & WAF-unwrapped file byte-for-byte.
+    let restore_dir = tmp.path().join("restore_after_sidecar_recovery");
+    let restore_rep = execute_verified_restore_with_decoder(
+        &client_a,
+        &RestoreOptions {
+            box_folder_id: "0".to_string(),
+            target_dir: restore_dir.clone(),
+            prefix: None,
+            dry_run: false,
+            verify_only: false,
+            conflict_policy: RestoreConflictPolicy::Overwrite,
+            concurrency: 2,
+            cancel: None,
+        },
+        &BackupNameMapFolderDecoder::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restore_rep.files_downloaded, 3);
+    assert_eq!(
+        fs::read(restore_dir.join("proj/notes_\u{1F9EA}/report_\u{1F9EA}.pdf")).unwrap(),
+        pdf_bytes
+    );
+    assert_eq!(
+        fs::read(restore_dir.join("proj/notes_\u{1F9EA}/handler.php")).unwrap(),
+        php_bytes
+    );
+    assert_eq!(
+        fs::read(restore_dir.join("proj/notes_\u{1F9EA}/plain.txt")).unwrap(),
+        plain_bytes
+    );
+
+    // --- Sub-case B: Crash mid-sidecar delete after deleting all mapped/WAF files in subfolder ---
+    {
+        let mut st = state.lock().unwrap();
+        st.inject_500_on_namemap_writes_or_deletes = true;
+        st.reset_counters();
+    }
+    fs::remove_file(inner_dir.join("report_\u{1F9EA}.pdf")).unwrap();
+    fs::remove_file(inner_dir.join("handler.php")).unwrap();
+    let err_b = engine_a
+        .reconcile_local_full_disk_diff(&root_a)
+        .await
+        .expect_err("expected HTTP 500 when deleting obsolete inner sidecar");
+    assert!(
+        err_b.to_string().contains("500") || err_b.to_string().contains("sidecar"),
+        "unexpected error on sidecar delete crash: {err_b}"
+    );
+    let pending_after_del_crash: HashMap<String, String> =
+        load_pending_namemap_parents(&store_a, root_id)
+            .unwrap()
+            .into_iter()
+            .collect();
+    assert_eq!(
+        pending_after_del_crash
+            .get(&inner_box_id)
+            .map(String::as_str),
+        Some("proj/notes_\u{1F9EA}"),
+        "inner folder must remain pending in SQLite when sidecar deletion crashes"
+    );
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .read_namemap_in_folder(&inner_box_id)
+            .is_some(),
+        "stale inner sidecar must still exist on Box prior to recovery"
+    );
+
+    drop(engine_a);
+    drop(client_a);
+    drop(store_a);
+    {
+        let mut st = state.lock().unwrap();
+        st.inject_500_on_namemap_writes_or_deletes = false;
+        st.reset_counters();
+    }
+
+    let (store_b, root_b, client_b, engine_b) = reopen_fresh();
+    let rep_b = engine_b
+        .reconcile_local_full_disk_diff(&root_b)
+        .await
+        .unwrap();
+    assert!(matches!(rep_b, SyncRunReport::Completed { .. }));
+    assert!(
+        load_pending_namemap_parents(&store_b, root_id)
+            .unwrap()
+            .is_empty(),
+        "pending_namemap_parents must clear after sidecar deletion recovery"
+    );
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.read_namemap_in_folder(&inner_box_id).is_none(),
+            "obsolete inner sidecar must be removed on Box once zero mapped children remain"
+        );
+        assert!(
+            st.files
+                .values()
+                .any(|f| f.parent_id == inner_box_id && f.name == "plain.txt"),
+            "plain sibling file must remain intact on Box"
+        );
+    }
+
+    // --- Sub-case C: Crash mid-sidecar delete during non-recursive deletion of `proj` ---
+    {
+        let mut st = state.lock().unwrap();
+        st.inject_500_on_namemap_writes_or_deletes = true;
+        st.reset_counters();
+    }
+    fs::remove_dir_all(&proj_dir).unwrap();
+    let err_c = engine_b
+        .reconcile_local_full_disk_diff(&root_b)
+        .await
+        .expect_err("expected HTTP 500 when flushing proj sidecar before parent folder delete");
+    assert!(
+        err_c.to_string().contains("500") || err_c.to_string().contains("sidecar"),
+        "unexpected error on folder-delete sidecar crash: {err_c}"
+    );
+    let pending_after_folder_crash: HashMap<String, String> =
+        load_pending_namemap_parents(&store_b, root_id)
+            .unwrap()
+            .into_iter()
+            .collect();
+    assert_eq!(
+        pending_after_folder_crash
+            .get(&proj_box_id)
+            .map(String::as_str),
+        Some("proj"),
+        "proj must remain durably queued in SQLite after folder-delete sidecar crash"
+    );
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .op_log
+            .iter()
+            .any(|e| e.starts_with("DELETE_FOLDER_400_NOT_EMPTY:")),
+        "sidecar flush failure must abort BEFORE attempting non-recursive parent delete"
+    );
+
+    drop(engine_b);
+    drop(client_b);
+    drop(store_b);
+    {
+        let mut st = state.lock().unwrap();
+        st.inject_500_on_namemap_writes_or_deletes = false;
+        st.reset_counters();
+    }
+
+    let (store_c, root_c, _client_c, engine_c) = reopen_fresh();
+    let rep_c = engine_c
+        .reconcile_local_full_disk_diff(&root_c)
+        .await
+        .unwrap();
+    assert!(matches!(rep_c, SyncRunReport::Completed { .. }));
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.folders.len(),
+            1,
+            "only Box root '0' should remain after crash-resumed delete (zero zombies): {:?}",
+            st.folders.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            st.files.is_empty(),
+            "zero files or orphaned sidecars should remain on Box: {:?}",
+            st.files.values().map(|f| &f.name).collect::<Vec<_>>()
+        );
+        assert!(
+            !st.op_log
+                .iter()
+                .any(|e| e.starts_with("DELETE_FOLDER_400_NOT_EMPTY:")),
+            "crash-resumed folder delete must flush sidecar BEFORE parent delete; op_log={:?}",
+            st.op_log
+        );
+    }
+    assert!(store_c
+        .list_tracked_items_for_root(root_id)
+        .unwrap()
+        .is_empty());
+    assert!(load_pending_namemap_parents(&store_c, root_id)
+        .unwrap()
+        .is_empty());
+    drop(_server);
 }
