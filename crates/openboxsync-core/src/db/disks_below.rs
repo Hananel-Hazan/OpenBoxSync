@@ -185,6 +185,15 @@ impl StateStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Relative paths of currently mounted sub-disks recorded inside `sync_root_id`.
+    pub fn list_mounted_disks_below(&self, sync_root_id: i64) -> Result<Vec<String>, DbError> {
+        Ok(self
+            .disks_below(sync_root_id)?
+            .into_iter()
+            .filter_map(|(rel, is_mounted)| is_mounted.then_some(rel))
+            .collect())
+    }
+
     /// Where in the folder a disk belongs that is not mounted now.
     pub fn missing_disks(&self, sync_root_id: i64) -> Result<Vec<String>, DbError> {
         if !self.may_have(TableHint::DisksBelowRoots) {

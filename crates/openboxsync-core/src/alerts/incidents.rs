@@ -47,6 +47,7 @@ pub enum AlertIncidentKind {
     BlockedBoxChanges,
     SafeCopyFailed,
     DaemonUnreachable,
+    DiskHealth,
 }
 
 impl AlertIncidentKind {
@@ -67,6 +68,7 @@ impl AlertIncidentKind {
             Self::BlockedBoxChanges => "blocked_box_changes",
             Self::SafeCopyFailed => "safe_copy_failed",
             Self::DaemonUnreachable => "daemon_unreachable",
+            Self::DiskHealth => "disk_health",
         }
     }
 
@@ -87,6 +89,7 @@ impl AlertIncidentKind {
             "blocked_box_changes" => Some(Self::BlockedBoxChanges),
             "safe_copy_failed" => Some(Self::SafeCopyFailed),
             "daemon_unreachable" => Some(Self::DaemonUnreachable),
+            "disk_health" => Some(Self::DiskHealth),
             _ => None,
         }
     }
@@ -107,14 +110,19 @@ impl AlertIncidentKind {
             | Self::UnreadableScanDirs
             | Self::ChronicSkippedLiveFiles
             | Self::BlockedBoxChanges
-            | Self::SafeCopyFailed => AlertIncidentSeverity::Warning,
+            | Self::SafeCopyFailed
+            | Self::DiskHealth => AlertIncidentSeverity::Warning,
         }
     }
 
     pub fn coalesce_secs(self) -> u64 {
-        match self.default_severity() {
-            AlertIncidentSeverity::Critical => CRITICAL_COALESCE_SECS,
-            AlertIncidentSeverity::Warning => BATCH_COALESCE_SECS,
+        match self {
+            // Disk health trouble opens an alert right away (10s coalesce bundles multi-disk probes).
+            Self::DiskHealth => CRITICAL_COALESCE_SECS,
+            _ => match self.default_severity() {
+                AlertIncidentSeverity::Critical => CRITICAL_COALESCE_SECS,
+                AlertIncidentSeverity::Warning => BATCH_COALESCE_SECS,
+            },
         }
     }
 
@@ -135,6 +143,7 @@ impl AlertIncidentKind {
             Self::BlockedBoxChanges => "Files From Box That Could Not Be Brought Here",
             Self::SafeCopyFailed => "Daily Safety Backup of Local Records Failed",
             Self::DaemonUnreachable => "OpenBoxSync Daemon Down / Unreachable",
+            Self::DiskHealth => "Local Disk Health Warning",
         }
     }
 
@@ -144,6 +153,11 @@ impl AlertIncidentKind {
 
     pub fn root_key(self, root_id: i64) -> String {
         format!("{}:root:{root_id}", self.as_str())
+    }
+
+    /// Stable per-disk incident key (`disk_health:<hashed_disk_id>`), strictly serial-free.
+    pub fn disk_key(self, disk_id: &str) -> String {
+        format!("{}:{disk_id}", self.as_str())
     }
 }
 

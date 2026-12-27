@@ -493,6 +493,41 @@ pub(super) async fn spawn_background_workers(
         ));
     }
 
+    // 9b. Background local disk health monitor (UDisks2/sysfs/Win32 + read faults; strictly
+    //     observational, never wakes sleeping disks, starts self-tests, or changes syncing).
+    if config.enable_background_disk_health_checks {
+        let ctrl_for_disks = Arc::clone(controller);
+        let mut disk_shutdown = shutdown_rx.clone();
+        let initial_delay = config.initial_disk_health_check_delay;
+        let check_interval = config
+            .disk_health_check_interval
+            .max(Duration::from_secs(60));
+        tasks.push(tokio::spawn(async move {
+            tokio::select! {
+                _ = crate::wait_for_shutdown(&mut disk_shutdown) => return,
+                _ = tokio::time::sleep(initial_delay) => {}
+            }
+            tokio::select! {
+                _ = crate::wait_for_shutdown(&mut disk_shutdown) => return,
+                _ = ctrl_for_disks.run_disk_health_check_pass() => {}
+            }
+            let mut interval = tokio::time::interval(check_interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = crate::wait_for_shutdown(&mut disk_shutdown) => break,
+                    _ = interval.tick() => {
+                        tokio::select! {
+                            _ = crate::wait_for_shutdown(&mut disk_shutdown) => break,
+                            _ = ctrl_for_disks.run_disk_health_check_pass() => {}
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
     let ctrl_for_sign_in = Arc::clone(controller);
     let sign_in_shutdown = shutdown_rx.clone();
     let sign_in_check_interval = config.sign_in_check_interval;

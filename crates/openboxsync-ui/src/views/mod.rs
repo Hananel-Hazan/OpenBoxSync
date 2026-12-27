@@ -3,6 +3,7 @@ pub mod adopt;
 pub mod alert_email;
 pub mod conflicts;
 pub mod dir_picker;
+pub mod disks;
 pub mod folders;
 pub mod overview;
 pub mod recovery;

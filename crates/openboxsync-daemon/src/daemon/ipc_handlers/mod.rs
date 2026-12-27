@@ -409,6 +409,7 @@ impl DaemonController {
             IpcRequest::UpdateWeeklyReportSchedule { schedule } => {
                 self.ipc_update_weekly_report_schedule(schedule).await
             }
+            IpcRequest::GetDiskHealth { refresh } => self.ipc_get_disk_health(refresh).await,
             IpcRequest::ExportConfigSnapshot => self.handle_export_config_snapshot().await,
             IpcRequest::ImportConfigSnapshot {
                 snapshot,

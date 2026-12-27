@@ -185,6 +185,9 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                 });
             });
 
+            // Prominent disk health warning banner when any monitored local disk has an unacknowledged warning
+            crate::views::disks::render_overview_disk_warning_banner(ui, state, bridge, &status);
+
             // Active adaptive pacing callout (when throttled by schedule or auto-paused on metered/battery)
             if let Some(ref ts) = status.transfer_settings {
                 if let Some(ref reason) = ts.pacing_active_reason {
@@ -622,6 +625,9 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                     });
                 });
             });
+
+            // 3b. Local Disk Health Card (monitored local disks for synced folders, cache & records)
+            crate::views::disks::render_disk_health_card(ui, state, bridge, &status);
 
             // Quick getting-started strip if no folders are configured yet
             if status.roots.is_empty() && status.auth_configured {
@@ -1073,6 +1079,40 @@ pub(crate) fn overview_hero_summary(status: &DaemonStatus) -> (&'static str, &'s
             "One or more folders need a connected drive or attention. Your other folders continue syncing normally.",
             Tone::Warning,
         )
+    } else if status.phase == DaemonPhase::Idle
+        && status.active_transfers.is_empty()
+        && !show_last_error
+    {
+        if let Some(ref dh) = status.disk_health {
+            let unacked_failing = dh.disks.iter().any(|d| {
+                d.state == openboxsync_core::disk_health::DiskHealthState::Failing && !d.snoozed
+            });
+            let unacked_watch = dh.disks.iter().any(|d| {
+                d.state == openboxsync_core::disk_health::DiskHealthState::Watch && !d.snoozed
+            });
+            if unacked_failing {
+                return (
+                    "Local disk is failing",
+                    "Your files are up to date, but a local disk holding synced data or records shows failing health.",
+                    Tone::Danger,
+                );
+            }
+            if unacked_watch {
+                return (
+                    "Local disk health warning",
+                    "Your files are up to date, but a local disk shows early warning signs.",
+                    Tone::Warning,
+                );
+            }
+            if dh.failing_count > 0 || dh.watch_count > 0 {
+                return (
+                    "Up to date (acknowledged disk warning)",
+                    "Syncing is caught up, and an acknowledged disk warning remains open below.",
+                    Tone::Warning,
+                );
+            }
+        }
+        friendly_status_summary(status.phase, status.active_transfers.len(), show_last_error)
     } else {
         friendly_status_summary(status.phase, status.active_transfers.len(), show_last_error)
     }
@@ -1127,6 +1167,7 @@ mod tests {
             transfer_settings: None,
             api_telemetry: None,
             alert_email: None,
+            disk_health: None,
             max_upload_size_bytes: None,
             last_sync_at: None,
             last_error: None,
@@ -1190,5 +1231,93 @@ mod tests {
 
         let friendly_timeout = friendly_action_error(None, &timeout_msg, false);
         assert!(friendly_timeout.contains("try again"));
+    }
+
+    #[test]
+    fn test_overview_hero_surfaces_disk_health_warnings_and_acknowledgement() {
+        use openboxsync_core::disk_health::{
+            DiskBusKind, DiskHealthEntryDto, DiskHealthState, DiskHealthSummaryDto,
+        };
+
+        let make_disk = |state: DiskHealthState, acked: bool| DiskHealthEntryDto {
+            disk_id: "disk-0123456789abcdef".to_string(),
+            display_name: "TOSHIBA HDWD130".to_string(),
+            bus_kind: DiskBusKind::Ata,
+            is_ssd: Some(false),
+            roles: vec!["Synced: data0".to_string()],
+            state,
+            state_label: state.display_label().to_string(),
+            smart_available: true,
+            bad_sectors: Some(690),
+            bad_sectors_delta: Some(0),
+            reallocated_sectors: Some(450),
+            pending_sectors: Some(240),
+            offline_uncorrectable: Some(0),
+            media_errors: None,
+            udma_crc_errors: Some(1),
+            wear_used_pct: None,
+            avail_spare_pct: None,
+            spare_thresh_pct: None,
+            fs_errors: 0,
+            read_fault_files: 0,
+            temperature_c: Some(43),
+            power_on_hours: Some(55804),
+            slowness_active: false,
+            slowness_detail: None,
+            reasons: Vec::new(),
+            summary: "690 bad or waiting sectors".to_string(),
+            incident_key: "disk_health:disk-0123456789abcdef".to_string(),
+            acknowledged: acked,
+            snoozed: acked,
+            last_checked_at: "2026-12-26T00:00:00Z".to_string(),
+        };
+
+        let mut st = sample_status();
+        st.disk_health = Some(DiskHealthSummaryDto {
+            disks: vec![make_disk(DiskHealthState::Failing, false)],
+            monitored_count: 1,
+            worst_state: Some(DiskHealthState::Failing),
+            failing_count: 1,
+            watch_count: 0,
+            unavailable_count: 0,
+            healthy_count: 0,
+            unacknowledged_trouble_count: 1,
+            last_checked_at: Some("2026-12-26T00:00:00Z".to_string()),
+        });
+        let (title, _, tone) = overview_hero_summary(&st);
+        assert_eq!(tone, Tone::Danger);
+        assert_eq!(title, "Local disk is failing");
+
+        // Acknowledging clears Danger back to Warning, never green "Everything is up to date".
+        st.disk_health = Some(DiskHealthSummaryDto {
+            disks: vec![make_disk(DiskHealthState::Failing, true)],
+            monitored_count: 1,
+            worst_state: Some(DiskHealthState::Failing),
+            failing_count: 1,
+            watch_count: 0,
+            unavailable_count: 0,
+            healthy_count: 0,
+            unacknowledged_trouble_count: 0,
+            last_checked_at: Some("2026-12-26T00:00:00Z".to_string()),
+        });
+        let (title, _, tone) = overview_hero_summary(&st);
+        assert_eq!(tone, Tone::Warning);
+        assert!(title.contains("acknowledged"));
+
+        // Healthy disk restores green Success hero.
+        st.disk_health = Some(DiskHealthSummaryDto {
+            disks: vec![make_disk(DiskHealthState::Healthy, false)],
+            monitored_count: 1,
+            worst_state: Some(DiskHealthState::Healthy),
+            failing_count: 0,
+            watch_count: 0,
+            unavailable_count: 0,
+            healthy_count: 1,
+            unacknowledged_trouble_count: 0,
+            last_checked_at: Some("2026-12-26T00:00:00Z".to_string()),
+        });
+        let (title, _, tone) = overview_hero_summary(&st);
+        assert_eq!(tone, Tone::Success);
+        assert_eq!(title, "Everything is up to date");
     }
 }

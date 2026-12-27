@@ -767,6 +767,8 @@ pub struct SystemBackupPublicStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsnoozed_alert_incidents: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_health: Option<crate::disk_health::DiskHealthSummaryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_upload_size_bytes: Option<u64>,
     pub last_sync_at: Option<String>,
     pub updated_at: String,
@@ -1004,6 +1006,7 @@ impl SystemBackupPublicStatus {
                 .map(|a| a.open_incidents_count)
                 .unwrap_or(0),
             unsnoozed_alert_incidents: None,
+            disk_health: status.disk_health.clone(),
             max_upload_size_bytes: status.max_upload_size_bytes,
             last_sync_at: status.last_sync_at.clone(),
             updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -1282,6 +1285,7 @@ mod tests {
             transfer_settings: None,
             api_telemetry: None,
             alert_email: None,
+            disk_health: None,
             max_upload_size_bytes: None,
             last_sync_at: None,
             last_error: None,
@@ -1395,6 +1399,7 @@ mod tests {
                 upload_pacing_multi_host: true,
             }),
             alert_email: None,
+            disk_health: None,
             max_upload_size_bytes: Some(50 * 1024 * 1024 * 1024),
             last_sync_at: None,
             last_error: Some("/home/alice/super_secret".to_string()),
@@ -1538,6 +1543,7 @@ mod tests {
             alert_email_verified: None,
             open_alert_incidents: 0,
             unsnoozed_alert_incidents: None,
+            disk_health: None,
             max_upload_size_bytes: None,
             last_sync_at: Some("2026-12-13T07:43:34Z".to_string()),
             updated_at: "2026-12-13T20:00:00Z".to_string(),

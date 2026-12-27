@@ -106,7 +106,8 @@ impl OpenBoxSyncUiApp {
                 | UiEvent::AlertCodeVerified(_)
                 | UiEvent::AlertTestEmailSent(_)
                 | UiEvent::AlertIncidentsLoaded(_)
-                | UiEvent::AlertIncidentAcked(_)) => {
+                | UiEvent::AlertIncidentAcked(_)
+                | UiEvent::DiskHealthLoaded(_)) => {
                     self.handle_alert_email_event(ev);
                 }
                 ev @ (UiEvent::ConfigProfileExported(_)
@@ -1044,6 +1045,8 @@ impl OpenBoxSyncUiApp {
                     self.state.alert_email_ui.feedback = Some((true, msg));
                     self.bridge.list_alert_incidents(false, 50);
                     self.bridge.refresh_alert_email_status();
+                    self.bridge.refresh_status();
+                    self.bridge.refresh_disk_health(false);
                 }
                 Err(err) => {
                     self.state.alert_email_ui.feedback = Some((
@@ -1052,6 +1055,20 @@ impl OpenBoxSyncUiApp {
                     ));
                 }
             },
+            UiEvent::DiskHealthLoaded(res) => {
+                self.state.disk_health_refresh_in_flight = false;
+                match res {
+                    Ok(snap) => {
+                        self.state.disk_health_snapshot = Some(snap);
+                    }
+                    Err(err) => {
+                        self.state.banner = Some((
+                            false,
+                            friendly_action_error(None, &err, self.state.show_technical()),
+                        ));
+                    }
+                }
+            }
             _ => unreachable!("unexpected UiEvent routed to handle_alert_email_event"),
         }
     }

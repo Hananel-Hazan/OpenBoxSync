@@ -108,6 +108,8 @@ pub struct TraySnapshot {
     pub active_transfers: Vec<ActiveTransferSummary>,
     pub recent_transfers: Vec<RecentTransferSummary>,
     pub pacing_active_reason: Option<String>,
+    pub disk_health_unacked_failing: usize,
+    pub disk_health_unacked_watch: usize,
 }
 
 impl Default for TraySnapshot {
@@ -133,6 +135,8 @@ impl Default for TraySnapshot {
             active_transfers: Vec::new(),
             recent_transfers: Vec::new(),
             pacing_active_reason: None,
+            disk_health_unacked_failing: 0,
+            disk_health_unacked_watch: 0,
         }
     }
 }
@@ -180,6 +184,32 @@ impl From<&DaemonStatus> for TraySnapshot {
                 .transfer_settings
                 .as_ref()
                 .and_then(|t| t.pacing_active_reason.clone()),
+            disk_health_unacked_failing: s
+                .disk_health
+                .as_ref()
+                .map(|dh| {
+                    dh.disks
+                        .iter()
+                        .filter(|d| {
+                            d.state == openboxsync_core::disk_health::DiskHealthState::Failing
+                                && !d.snoozed
+                        })
+                        .count()
+                })
+                .unwrap_or(0),
+            disk_health_unacked_watch: s
+                .disk_health
+                .as_ref()
+                .map(|dh| {
+                    dh.disks
+                        .iter()
+                        .filter(|d| {
+                            d.state == openboxsync_core::disk_health::DiskHealthState::Watch
+                                && !d.snoozed
+                        })
+                        .count()
+                })
+                .unwrap_or(0),
         }
     }
 }
@@ -191,6 +221,7 @@ impl TraySnapshot {
         }
         if self.recovery_issues_count > 0
             || self.pending_conflicts > 0
+            || self.disk_health_unacked_failing > 0
             || matches!(
                 self.phase,
                 DaemonPhase::PausedNeedsRecovery | DaemonPhase::AuthRequired | DaemonPhase::Error
@@ -230,7 +261,17 @@ impl TraySnapshot {
                         "s"
                     }
                 );
-                if self.rejected_uploads_count > 0 {
+                if self.disk_health_unacked_watch > 0 {
+                    format!(
+                        "{base} — {} disk warning{}",
+                        self.disk_health_unacked_watch,
+                        if self.disk_health_unacked_watch == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    )
+                } else if self.rejected_uploads_count > 0 {
                     format!(
                         "{base} — {} skipped upload{}",
                         self.rejected_uploads_count,
@@ -309,6 +350,16 @@ impl TraySnapshot {
                         "{} large conflict{} awaiting choice",
                         self.pending_conflicts,
                         if self.pending_conflicts == 1 { "" } else { "s" }
+                    )
+                } else if self.disk_health_unacked_failing > 0 {
+                    format!(
+                        "Disk failing ({} disk{}) — open Overview for details",
+                        self.disk_health_unacked_failing,
+                        if self.disk_health_unacked_failing == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
                     )
                 } else if self.phase == DaemonPhase::AuthRequired {
                     "Box re-authentication required".to_string()

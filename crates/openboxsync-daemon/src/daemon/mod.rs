@@ -238,6 +238,12 @@ pub struct DaemonConfig {
     /// Poll interval when metered-network or battery rules are enabled (`30s` default; parked with
     /// zero timer wakeups when no adaptive pacing rules are active).
     pub pacing_poll_interval: Duration,
+    /// Enable periodic local disk health monitoring (UDisks2/sysfs/Win32 + read faults).
+    pub enable_background_disk_health_checks: bool,
+    /// Initial delay after boot before running the first background disk health probe.
+    pub initial_disk_health_check_delay: Duration,
+    /// Interval between background disk health probes (`15m` default).
+    pub disk_health_check_interval: Duration,
 }
 
 impl DaemonConfig {
@@ -281,6 +287,9 @@ impl DaemonConfig {
             pacing_env_override: None,
             pacing_clock_override: None,
             pacing_poll_interval: Duration::from_secs(30),
+            enable_background_disk_health_checks: false,
+            initial_disk_health_check_delay: crate::disk_health::DEFAULT_DISK_HEALTH_INITIAL_DELAY,
+            disk_health_check_interval: crate::disk_health::DEFAULT_DISK_HEALTH_CHECK_INTERVAL,
         }
     }
 }
@@ -583,6 +592,7 @@ pub struct DaemonController {
     /// itself makes 0 API calls while the 24h SQLite cache is fresh).
     pub(super) last_user_limits_check_epoch: AtomicI64,
     pub(super) refusal_retry_wait: StdMutex<RefusalRetryWait>,
+    pub(super) disk_health_state: Arc<Mutex<crate::disk_health::DiskHealthMonitorState>>,
     #[cfg(target_os = "linux")]
     kept_offline: kept_offline::KeptOffline,
 }

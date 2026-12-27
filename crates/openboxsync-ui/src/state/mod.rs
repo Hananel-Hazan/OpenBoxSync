@@ -51,8 +51,8 @@ use crate::theme::{ThemePalette, UiDensity, UiPreferences, UiTheme};
 use crate::views::dir_picker::DirPickerModalState;
 use openboxsync_core::db::{ActivityEntry, SyncMode};
 use openboxsync_core::ipc::{
-    BadgesStatusDto, ConflictSummary, DaemonStatus, HydrationStatusDto, PathBadgeEntry,
-    RootStatusSummary, SystemCheckInfo, MAX_BADGE_QUERY_PATHS,
+    BadgesStatusDto, ConflictSummary, DaemonStatus, DiskHealthSnapshotDto, HydrationStatusDto,
+    PathBadgeEntry, RootStatusSummary, SystemCheckInfo, MAX_BADGE_QUERY_PATHS,
 };
 use openboxsync_core::paths::AppPaths;
 use openboxsync_core::startup::is_strict_subpath;
@@ -110,6 +110,8 @@ pub struct UiAppState {
     pub sync_now_in_flight: bool,
     pub scan_in_flight: bool,
     pub move_cache_in_flight: bool,
+    pub disk_health_snapshot: Option<DiskHealthSnapshotDto>,
+    pub disk_health_refresh_in_flight: bool,
     pub resolving_conflict_ids: HashSet<String>,
     pub move_copy_in_flight_ids: HashSet<i64>,
     pub banner: Option<(bool, String)>,
@@ -194,6 +196,8 @@ impl UiAppState {
             sync_now_in_flight: false,
             scan_in_flight: false,
             move_cache_in_flight: false,
+            disk_health_snapshot: None,
+            disk_health_refresh_in_flight: false,
             resolving_conflict_ids: HashSet::new(),
             move_copy_in_flight_ids: HashSet::new(),
             banner: None,

@@ -81,6 +81,7 @@ fn publish_system_boot_status(config: &DaemonConfig) {
         alert_email_verified: prev_pub.as_ref().and_then(|p| p.alert_email_verified),
         open_alert_incidents: prev_pub.as_ref().map_or(0, |p| p.open_alert_incidents),
         unsnoozed_alert_incidents: prev_pub.as_ref().and_then(|p| p.unsnoozed_alert_incidents),
+        disk_health: prev_pub.as_ref().and_then(|p| p.disk_health.clone()),
         max_upload_size_bytes: prev_pub.as_ref().and_then(|p| p.max_upload_size_bytes),
         last_sync_at: prev_pub.and_then(|p| p.last_sync_at),
         updated_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -675,6 +676,9 @@ async fn start_with_records(
         pending_rejection_retry_roots: StdMutex::new(HashMap::new()),
         last_user_limits_check_epoch: AtomicI64::new(0),
         refusal_retry_wait: StdMutex::default(),
+        disk_health_state: Arc::new(Mutex::new(
+            crate::disk_health::DiskHealthMonitorState::default(),
+        )),
         #[cfg(target_os = "linux")]
         kept_offline: Default::default(),
     });

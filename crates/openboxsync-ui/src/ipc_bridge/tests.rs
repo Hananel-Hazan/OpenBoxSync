@@ -590,6 +590,7 @@ fn test_ipc_bridge_serializes_status_actions_fifo_retries_sync_busy_and_honors_c
                                 transfer_settings: None,
                                 api_telemetry: None,
                                 alert_email: None,
+                                disk_health: None,
                                 max_upload_size_bytes: None,
                                 last_sync_at: None,
                                 last_error: None,

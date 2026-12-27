@@ -28,11 +28,11 @@ use openboxsync_core::db::{ActivityEntry, SyncMode};
 use openboxsync_core::ipc::{
     ActivityHistorySnapshotDto, AppConfigSnapshot, BadgesStatusDto, BoxFolderListing,
     BoxLinksResultDto, BoxWebUrlsResultDto, ConfigImportDryRunReport, ConflictSummary,
-    DaemonStatus, DeselectDirtyPolicyDto, DiagnosticBundleReport, HydrationStatusDto,
-    IgnorePathTestResultDto, IgnoreRulesSnapshotDto, IgnoreRulesUpdateResultDto, IpcClient,
-    IpcPayload, IpcRequest, IpcResponse, NoisyFolderAdvisorDto, PathBadgeEntry, RootStatusSummary,
-    ShareSettingsDto, SystemCheckInfo, TransferSettingsDto, UnsyncedRemoteFoldersDto,
-    UpdateStatusDto,
+    DaemonStatus, DeselectDirtyPolicyDto, DiagnosticBundleReport, DiskHealthSnapshotDto,
+    HydrationStatusDto, IgnorePathTestResultDto, IgnoreRulesSnapshotDto,
+    IgnoreRulesUpdateResultDto, IpcClient, IpcPayload, IpcRequest, IpcResponse,
+    NoisyFolderAdvisorDto, PathBadgeEntry, RootStatusSummary, ShareSettingsDto, SystemCheckInfo,
+    TransferSettingsDto, UnsyncedRemoteFoldersDto, UpdateStatusDto,
 };
 use openboxsync_core::paths::AppPaths;
 use std::collections::HashSet;
@@ -300,6 +300,7 @@ pub enum UiEvent {
     AlertTestEmailSent(Result<String, String>),
     AlertIncidentsLoaded(Result<Vec<openboxsync_core::alerts::AlertIncidentDto>, String>),
     AlertIncidentAcked(Result<(openboxsync_core::alerts::AlertIncidentDto, String), String>),
+    DiskHealthLoaded(Result<DiskHealthSnapshotDto, String>),
     ConfigProfileExported(Result<String, String>),
     ConfigProfileDryRunReady {
         source_path: String,

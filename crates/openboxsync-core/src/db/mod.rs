@@ -1,6 +1,7 @@
 pub mod alerts;
 pub mod config_snapshot;
 pub mod crash_journal;
+pub mod disk_health;
 pub mod disks_below;
 pub mod hydration;
 pub mod ignore;
@@ -890,10 +891,11 @@ pub(super) enum TableHint {
     SkippedPaths = 15,
     DisksBelowRoots = 16,
     FolderListings = 17,
+    DiskHealth = 18,
 }
 
 impl TableHint {
-    pub(super) const COUNT: usize = 18;
+    pub(super) const COUNT: usize = 19;
 
     const ALL: [Self; Self::COUNT] = [
         Self::DirtyStaging,
@@ -914,6 +916,7 @@ impl TableHint {
         Self::SkippedPaths,
         Self::DisksBelowRoots,
         Self::FolderListings,
+        Self::DiskHealth,
     ];
 
     pub(super) const fn probe_sql(self) -> &'static str {
@@ -944,6 +947,7 @@ impl TableHint {
             Self::SkippedPaths => "SELECT EXISTS(SELECT 1 FROM skipped_paths LIMIT 1);",
             Self::DisksBelowRoots => "SELECT EXISTS(SELECT 1 FROM disks_below_roots LIMIT 1);",
             Self::FolderListings => "SELECT EXISTS(SELECT 1 FROM folder_listings LIMIT 1);",
+            Self::DiskHealth => "SELECT EXISTS(SELECT 1 FROM disk_health_state LIMIT 1);",
         }
     }
 }

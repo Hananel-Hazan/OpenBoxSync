@@ -708,6 +708,23 @@ pub fn export_diagnostic_bundle_zip(
 
     let scrubbed_status = build_scrubbed_daemon_status(store, &roots, live_status, &ctx);
     let alert_health = build_alert_health(store, alert_cfg.as_ref(), &ctx);
+    let mut scrubbed_disk_health = store
+        .build_disk_health_snapshot(Utc::now())
+        .unwrap_or_default();
+    for disk in &mut scrubbed_disk_health.disks {
+        disk.display_name = scrub_diagnostic_text(&disk.display_name, &ctx);
+        disk.summary = scrub_diagnostic_text(&disk.summary, &ctx);
+        disk.slowness_detail = disk
+            .slowness_detail
+            .as_deref()
+            .map(|s| scrub_diagnostic_text(s, &ctx));
+        for role in &mut disk.roles {
+            *role = scrub_diagnostic_text(role, &ctx);
+        }
+        for reason in &mut disk.reasons {
+            reason.message = scrub_diagnostic_text(&reason.message, &ctx);
+        }
+    }
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut included_files: Vec<String> = Vec::new();
@@ -735,6 +752,12 @@ pub fn export_diagnostic_bundle_zip(
         &mut included_files,
         "alert_health.json",
         &alert_health,
+    )?;
+    push_json_entry(
+        &mut entries,
+        &mut included_files,
+        "disk_health.json",
+        &scrubbed_disk_health,
     )?;
 
     if options.include_perf {
@@ -808,6 +831,7 @@ pub fn export_diagnostic_bundle_zip(
             "email_addresses".to_string(),
             "os_user_home_and_state_root_paths".to_string(),
             "sync_root_paths_and_private_filenames".to_string(),
+            "disk_serial_numbers_hashed".to_string(),
         ],
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)

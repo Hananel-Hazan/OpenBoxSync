@@ -1,5 +1,6 @@
 mod cli;
 mod cli_alerts;
+mod cli_disks;
 mod cli_ignore_audit;
 mod cli_ops;
 mod cli_recipe;
@@ -29,6 +30,7 @@ use cli::{
     SubtreePathArgs, TargetRootArgs, UnsyncPathsArgs, UpdateCommandArgs,
 };
 use cli_alerts::{run_alerts_command, AlertsCommandArgs};
+use cli_disks::{run_disks_command, DisksCommandArgs};
 use cli_ops::{
     run_activity_command, run_config_command, run_diagnostics_command, ActivityCommandArgs,
     ConfigCommandArgs, DiagnosticsCommandArgs,
@@ -199,6 +201,8 @@ enum Commands {
     Alerts(AlertsCommandArgs),
     /// Show, send on demand, or schedule weekly backup status report emails (default Mon 07:00 local time)
     Report(ReportCommandArgs),
+    /// Inspect health of local disks holding synced folders, cache, or records (or acknowledge warnings)
+    Disks(DisksCommandArgs),
     /// Export or validate/import a versioned non-secret settings profile JSON
     Config(ConfigCommandArgs),
     /// Export tiny plain-text machine reconstruction recipes (Conda, pip, editor extensions, Git remotes, OS packages) with zero secrets
@@ -572,6 +576,7 @@ async fn async_main(
         Some(Commands::Report(args)) => {
             Box::pin(run_report_command(&paths, system_mode, headless_mode, args)).await
         }
+        Some(Commands::Disks(args)) => Box::pin(run_disks_command(&paths, system_mode, args)).await,
         Some(Commands::Config(args)) => {
             Box::pin(run_config_command(&paths, system_mode, args)).await
         }
@@ -841,6 +846,7 @@ async fn run_daemon_entrypoint(
     cfg.enable_notifications = !headless_mode && !cli.no_notifications;
     cfg.use_live_mount_table = true;
     cfg.enable_background_update_checks = !system_mode;
+    cfg.enable_background_disk_health_checks = true;
     cfg.spawn_ui_on_startup =
         !headless_mode && !cli.no_ui_on_startup && !cli.no_tray && has_graphical_display;
     cfg.force_spawn_ui_on_startup =

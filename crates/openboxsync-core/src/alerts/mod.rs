@@ -48,8 +48,8 @@ pub use self::report::{
     load_weekly_report_next_retry_at, next_weekly_report_at, parse_report_time_hm,
     parse_report_weekday, render_report_html, render_report_plain_text, scheduled_slots_around,
     send_backup_status_report_now, update_weekly_report_schedule_in_paths,
-    BackupReportBaselineSnapshot, BackupReportTotals, BackupStatusReport, ReportOpenIssueSummary,
-    RootReportBaseline, RootStatusReportRow, WeeklyReportDispatchOutcome,
+    BackupReportBaselineSnapshot, BackupReportTotals, BackupStatusReport, DiskStatusReportRow,
+    ReportOpenIssueSummary, RootReportBaseline, RootStatusReportRow, WeeklyReportDispatchOutcome,
     META_WEEKLY_REPORT_LAST_SENT_AT, META_WEEKLY_REPORT_NEXT_RETRY_AT,
     META_WEEKLY_REPORT_RETRY_ATTEMPTS, META_WEEKLY_REPORT_SNAPSHOT_JSON,
 };

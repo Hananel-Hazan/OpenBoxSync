@@ -17,6 +17,10 @@ pub use crate::db::{
     ConfigImportRootAction, ConfigImportRootPlan, ConfigImportValidationIssue, RetryableItemTarget,
 };
 pub use crate::diagnostics::{DiagnosticBundleOptions, DiagnosticBundleReport};
+pub use crate::disk_health::{
+    DiskBusKind, DiskHealthEntryDto, DiskHealthReason, DiskHealthSnapshotDto, DiskHealthState,
+    DiskHealthSummaryDto,
+};
 use crate::ignore::{
     classify_boxignore_diff, normalize_rel_path, validate_user_ignore_pattern, BoxignoreDiffKind,
     GlobalIgnoreRule, IgnoreFilter, IgnorePathEvaluation, IgnorePresetId, IgnoreProfileBundle,
@@ -1228,6 +1232,8 @@ pub struct DaemonStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert_email: Option<AlertEmailSummaryDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_health: Option<DiskHealthSummaryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_upload_size_bytes: Option<u64>,
     pub last_sync_at: Option<String>,
     pub last_error: Option<String>,
@@ -2423,6 +2429,10 @@ pub enum IpcRequest {
     UpdateWeeklyReportSchedule {
         schedule: WeeklyReportSchedule,
     },
+    GetDiskHealth {
+        #[serde(default)]
+        refresh: bool,
+    },
     ExportConfigSnapshot,
     ImportConfigSnapshot {
         snapshot: Box<AppConfigSnapshot>,
@@ -2478,6 +2488,7 @@ impl IpcRequest {
                 | Self::GetAlertEmailStatus
                 | Self::ListAlertIncidents { .. }
                 | Self::GetBackupReport
+                | Self::GetDiskHealth { .. }
                 | Self::ExportConfigSnapshot
                 | Self::QueryActivityHistory { .. }
         )
@@ -2653,6 +2664,7 @@ pub enum IpcPayload {
     BoxLinksResolved(BoxLinksResultDto),
     BoxWebUrlsResolved(BoxWebUrlsResultDto),
     ShareSettings(ShareSettingsDto),
+    DiskHealth(DiskHealthSnapshotDto),
 }
 
 /// Async client talking over `.AppImage.home/run.sock` using newline-delimited JSON.
@@ -3019,6 +3031,7 @@ mod tests {
             transfer_settings: None,
             api_telemetry: None,
             alert_email: None,
+            disk_health: None,
             max_upload_size_bytes: None,
             last_sync_at: None,
             last_error: None,

@@ -8,6 +8,7 @@ pub mod box_api;
 pub mod db;
 pub mod desktop_args;
 pub mod diagnostics;
+pub mod disk_health;
 pub mod hydration;
 pub mod ignore;
 pub mod ipc;

@@ -373,12 +373,91 @@ impl DaemonController {
                         dto.snoozed_until.as_deref().unwrap_or("later")
                     )
                 };
+                self.refresh_tray().await;
+                if self.system_mode {
+                    let _ = self.build_status().await;
+                }
                 IpcResponse::Ok(IpcPayload::AlertIncidentUpdated {
                     incident: dto,
                     message: msg,
                 })
             }
             Ok(Err(e)) => ipc_err_owned("not_found", e.to_string()),
+            Err(e) => ipc_err_owned("internal_error", e.to_string()),
+        }
+    }
+
+    pub(in crate::daemon) async fn run_disk_health_check_pass(
+        &self,
+    ) -> openboxsync_core::disk_health::DiskHealthSnapshotDto {
+        let cache_dir = self
+            .store
+            .load_hydration_settings(&self.paths)
+            .map(|s| s.cache_dir)
+            .unwrap_or_else(|_| self.paths.default_hydration_cache_dir());
+        let mut mon = self.disk_health_state.lock().await;
+        let (inputs, present_mounts, configured_roles) =
+            crate::disk_health::probe_monitored_local_disks(
+                &self.paths,
+                &self.store,
+                &cache_dir,
+                &mut mon,
+            )
+            .await;
+        let (snapshot, desktop_alerts, alerts_changed) =
+            crate::disk_health::reconcile_disk_health_pass(
+                &self.store,
+                &inputs,
+                &present_mounts,
+                &configured_roles,
+                Utc::now(),
+                &mut mon,
+            );
+        drop(mon);
+
+        for alert in desktop_alerts {
+            let urgency = if alert.state == openboxsync_core::disk_health::DiskHealthState::Failing
+            {
+                NotificationUrgency::Critical
+            } else {
+                NotificationUrgency::Normal
+            };
+            let spec = crate::notifications::NotificationSpec::replaceable(
+                format!("disk_health:{}", alert.disk_id),
+                alert.title,
+                alert.body,
+                urgency,
+                false,
+                None,
+            );
+            self.notifier.notify_spec(spec);
+        }
+        if alerts_changed {
+            self.wake_alert_dispatcher();
+        }
+        self.refresh_tray().await;
+        if self.system_mode {
+            let _ = self.build_status().await;
+        }
+        snapshot
+    }
+
+    pub(super) async fn ipc_get_disk_health(&self, refresh: bool) -> IpcResponse {
+        if refresh {
+            let snap = self.run_disk_health_check_pass().await;
+            return IpcResponse::Ok(IpcPayload::DiskHealth(snap));
+        }
+        let store = Arc::clone(&self.store);
+        match tokio::task::spawn_blocking(move || store.build_disk_health_snapshot(Utc::now()))
+            .await
+        {
+            Ok(Ok(snap)) if !snap.disks.is_empty() => IpcResponse::Ok(IpcPayload::DiskHealth(snap)),
+            Ok(Ok(_)) => {
+                // First inspection before initial background probe: run one immediate check.
+                let snap = self.run_disk_health_check_pass().await;
+                IpcResponse::Ok(IpcPayload::DiskHealth(snap))
+            }
+            Ok(Err(e)) => ipc_err_owned("db_error", e.to_string()),
             Err(e) => ipc_err_owned("internal_error", e.to_string()),
         }
     }

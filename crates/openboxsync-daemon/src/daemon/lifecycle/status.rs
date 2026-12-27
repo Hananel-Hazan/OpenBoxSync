@@ -266,6 +266,7 @@ impl DaemonController {
                 openboxsync_core::box_api::load_cached_user_account_limits(&store)
                     .and_then(|l| l.max_upload_size_bytes)
             });
+            let disk_health = store.build_disk_health_summary(Utc::now()).ok().flatten();
             let status = DaemonStatus {
                 pid: std::process::id(),
                 version: Some(current_version),
@@ -303,6 +304,7 @@ impl DaemonController {
                 transfer_settings,
                 api_telemetry,
                 alert_email: alert_email_summary,
+                disk_health,
                 max_upload_size_bytes,
                 last_sync_at: effective_last_sync_at,
                 last_error,
@@ -404,6 +406,7 @@ impl DaemonController {
                 transfer_settings: None,
                 api_telemetry: None,
                 alert_email: None,
+                disk_health: None,
                 max_upload_size_bytes: None,
                 last_sync_at: None,
                 last_error: Some("status worker interrupted".to_string()),

@@ -784,4 +784,65 @@ CREATE TABLE IF NOT EXISTS wrapped_backup_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_wrapped_backup_items_root ON wrapped_backup_items(sync_root_id);
+
+CREATE TABLE IF NOT EXISTS disk_health_state (
+    disk_id                TEXT PRIMARY KEY NOT NULL,
+    display_name           TEXT NOT NULL,
+    bus_kind               TEXT NOT NULL DEFAULT 'unknown',
+    is_ssd                 INTEGER,
+    roles_json             TEXT NOT NULL DEFAULT '[]',
+    mount_points_json      TEXT NOT NULL DEFAULT '[]',
+    state                  TEXT NOT NULL CHECK (state IN ('healthy', 'watch', 'failing', 'unavailable')),
+    smart_available        INTEGER NOT NULL DEFAULT 0,
+    smart_failing          INTEGER NOT NULL DEFAULT 0,
+    reallocated_sectors    INTEGER,
+    pending_sectors        INTEGER,
+    offline_uncorrectable  INTEGER,
+    reported_uncorrectable INTEGER,
+    media_errors           INTEGER,
+    bad_sectors_total      INTEGER,
+    bad_sectors_baseline   INTEGER,
+    udma_crc_errors        INTEGER,
+    udma_crc_baseline      INTEGER,
+    wear_used_pct          INTEGER,
+    avail_spare_pct        INTEGER,
+    spare_thresh_pct       INTEGER,
+    fs_errors              INTEGER NOT NULL DEFAULT 0,
+    fs_errors_baseline     INTEGER NOT NULL DEFAULT 0,
+    read_fault_files       INTEGER NOT NULL DEFAULT 0,
+    temperature_c          INTEGER,
+    power_on_hours         INTEGER,
+    slowness_active        INTEGER NOT NULL DEFAULT 0,
+    slowness_detail        TEXT,
+    reasons_json           TEXT NOT NULL DEFAULT '[]',
+    summary                TEXT NOT NULL DEFAULT '',
+    watermark_json         TEXT NOT NULL DEFAULT '{}',
+    first_seen_at          TEXT NOT NULL,
+    last_checked_at        TEXT NOT NULL,
+    last_smart_updated_at  TEXT,
+    active                 INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS disk_health_daily (
+    disk_id              TEXT NOT NULL REFERENCES disk_health_state(disk_id) ON DELETE CASCADE,
+    day_utc              TEXT NOT NULL,
+    bad_sectors_min      INTEGER,
+    bad_sectors_max      INTEGER,
+    media_errors_min     INTEGER,
+    media_errors_max     INTEGER,
+    udma_crc_min         INTEGER,
+    udma_crc_max         INTEGER,
+    fs_errors_min        INTEGER NOT NULL DEFAULT 0,
+    fs_errors_max        INTEGER NOT NULL DEFAULT 0,
+    wear_used_pct_max    INTEGER,
+    temp_c_max           INTEGER,
+    read_fault_files_max INTEGER NOT NULL DEFAULT 0,
+    light_reads          INTEGER NOT NULL DEFAULT 0,
+    light_read_ms        INTEGER NOT NULL DEFAULT 0,
+    medium_reads         INTEGER NOT NULL DEFAULT 0,
+    medium_read_ms       INTEGER NOT NULL DEFAULT 0,
+    heavy_reads          INTEGER NOT NULL DEFAULT 0,
+    heavy_read_ms        INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (disk_id, day_utc)
+);
 ";

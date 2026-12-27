@@ -1,4 +1,5 @@
 pub mod daemon;
+pub mod disk_health;
 #[cfg(target_os = "linux")]
 pub mod fuse_mount;
 #[cfg(windows)]

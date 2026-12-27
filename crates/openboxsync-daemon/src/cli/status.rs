@@ -163,6 +163,23 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
         };
         println!("  Alert Email:      {verified_txt} ({incident_detail})");
     }
+    if let Some(ref dh) = pub_status.disk_health {
+        if dh.monitored_count > 0 {
+            let unacked = if dh.unacknowledged_trouble_count > 0 {
+                format!(", {} unacknowledged", dh.unacknowledged_trouble_count)
+            } else {
+                String::new()
+            };
+            println!(
+                "  Disks:            {} monitored (healthy={}, watch={}, failing={}, cannot_check={}{unacked})",
+                dh.monitored_count,
+                dh.healthy_count,
+                dh.watch_count,
+                dh.failing_count,
+                dh.unavailable_count
+            );
+        }
+    }
     if let Some(deletes) = pub_status.circuit_breaker_deletes {
         let extra = if pub_status.circuit_breaker_paused_roots.len() > 1 {
             format!(
@@ -621,6 +638,36 @@ pub fn print_status(status: &DaemonStatus) {
     println!("  Pending Conflicts:{}", status.pending_conflicts);
     if status.rejected_uploads_count > 0 {
         println!("  Skipped Uploads:  {}", status.rejected_uploads_count);
+    }
+    if let Some(ref dh) = status.disk_health {
+        if dh.monitored_count > 0 {
+            let unacked = if dh.unacknowledged_trouble_count > 0 {
+                format!(", {} unacknowledged", dh.unacknowledged_trouble_count)
+            } else {
+                String::new()
+            };
+            println!(
+                "  Disks:            {} monitored (healthy={}, watch={}, failing={}, cannot_check={}{unacked})",
+                dh.monitored_count,
+                dh.healthy_count,
+                dh.watch_count,
+                dh.failing_count,
+                dh.unavailable_count
+            );
+            for d in &dh.disks {
+                if d.state != openboxsync_core::disk_health::DiskHealthState::Healthy {
+                    let ack_tag = if d.acknowledged {
+                        " [acknowledged]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "    - [{}] {}{ack_tag}: {}",
+                        d.state_label, d.display_name, d.summary
+                    );
+                }
+            }
+        }
     }
     if let Some(ref last) = status.last_sync_at {
         println!("  Last Sync:        {last}");

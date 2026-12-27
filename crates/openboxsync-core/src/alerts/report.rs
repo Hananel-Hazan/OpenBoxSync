@@ -7,6 +7,10 @@ use super::ops::AlertOperationError;
 use super::transport::{build_transport, AlertEmailMessage, AlertEmailTransport};
 use super::{local_hostname_label, sanitize_single_line, sanitize_single_line_display};
 use crate::db::{format_utc, DbError, RootReportAggregate, StateStore, SyncMode};
+use crate::disk_health::{
+    format_bad_sectors_count, format_bad_sectors_delta, format_power_on_hours,
+    format_temperature_c, DiskHealthState,
+};
 use crate::ipc::load_circuit_breaker_reports;
 use crate::paths::AppPaths;
 use crate::reconciler::{backup_checkpoint_meta_key, read_backup_checkpoint_progress};
@@ -112,6 +116,29 @@ pub struct ReportOpenIssueSummary {
     pub snoozed: bool,
 }
 
+/// Compact serial-free disk row included in the "Disks" section of every status report email.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskStatusReportRow {
+    pub disk_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    pub state: DiskHealthState,
+    pub state_label: String,
+    #[serde(default)]
+    pub acknowledged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bad_sectors: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bad_sectors_delta: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_c: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_on_hours: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupStatusReport {
     pub host_name: String,
@@ -127,6 +154,8 @@ pub struct BackupStatusReport {
     pub next_scheduled_at: Option<String>,
     pub rows: Vec<RootStatusReportRow>,
     pub totals: BackupReportTotals,
+    #[serde(default)]
+    pub disks: Vec<DiskStatusReportRow>,
     #[serde(default)]
     pub open_issues: Vec<ReportOpenIssueSummary>,
     pub paused_roots_count: usize,
@@ -670,6 +699,35 @@ pub fn build_backup_status_report<Tz: TimeZone>(
         baseline_seeded_at,
     );
 
+    let disk_snapshot = store
+        .build_disk_health_snapshot(now_utc)
+        .unwrap_or_default();
+    let disks: Vec<DiskStatusReportRow> = disk_snapshot
+        .disks
+        .into_iter()
+        .map(|d| {
+            let note = (d.state != DiskHealthState::Healthy && !d.summary.is_empty())
+                .then(|| sanitize_single_line_display(&d.summary));
+            DiskStatusReportRow {
+                disk_id: d.disk_id,
+                display_name: sanitize_single_line(&d.display_name, 64),
+                roles: d
+                    .roles
+                    .into_iter()
+                    .map(|r| sanitize_single_line(&r, 48))
+                    .collect(),
+                state: d.state,
+                state_label: d.state_label,
+                acknowledged: d.acknowledged,
+                bad_sectors: d.bad_sectors,
+                bad_sectors_delta: d.bad_sectors_delta,
+                temperature_c: d.temperature_c,
+                power_on_hours: d.power_on_hours,
+                note,
+            }
+        })
+        .collect();
+
     Ok(BackupStatusReport {
         host_name: sanitize_single_line(host_name, 64),
         version: crate::APP_VERSION.to_string(),
@@ -695,6 +753,7 @@ pub fn build_backup_status_report<Tz: TimeZone>(
             skipped_count: total_skipped,
             pending_conflicts: total_conflicts,
         },
+        disks,
         open_issues,
         paused_roots_count: paused_cb_ids.len(),
     })
@@ -931,6 +990,12 @@ where
     let now = parse_utc(&report.generated_at).unwrap_or_else(Utc::now);
     let period = format_period_line(report, tz);
     let active_unsnoozed = report.open_issues.iter().filter(|i| !i.snoozed).count();
+    let unacked_disk_trouble = report
+        .disks
+        .iter()
+        .filter(|d| d.state.is_trouble() && !d.acknowledged)
+        .count();
+    let any_disk_trouble = report.disks.iter().any(|d| d.state.is_trouble());
     let health_label = if report.paused_roots_count > 0 {
         format!(
             "ACTION NEEDED ({} paused folder(s), {} open issue(s))",
@@ -939,8 +1004,12 @@ where
         )
     } else if active_unsnoozed > 0 {
         format!("ATTENTION ({active_unsnoozed} active issue(s))")
+    } else if unacked_disk_trouble > 0 {
+        format!("ATTENTION ({unacked_disk_trouble} disk warning(s))")
     } else if !report.open_issues.is_empty() {
         format!("OPEN ISSUES ({} acknowledged)", report.open_issues.len())
+    } else if any_disk_trouble {
+        "OPEN ISSUES (disk warning acknowledged)".to_string()
     } else {
         "Healthy".to_string()
     };
@@ -1046,6 +1115,75 @@ where
         }
     }
 
+    out.push_str("\nDisks:\n");
+    if report.disks.is_empty() {
+        out.push_str("  No local disk readings recorded yet.\n");
+    } else {
+        let mut disk_rows: Vec<[String; 7]> = Vec::with_capacity(report.disks.len() + 1);
+        disk_rows.push([
+            "Disk".to_string(),
+            "Used For".to_string(),
+            "State".to_string(),
+            "Bad Sectors".to_string(),
+            "Change".to_string(),
+            "Temp".to_string(),
+            "Age".to_string(),
+        ]);
+        for d in &report.disks {
+            let state_cell = if d.acknowledged && d.state.is_trouble() {
+                format!("{} [ack]", d.state_label)
+            } else {
+                d.state_label.clone()
+            };
+            let roles_cell = if d.roles.is_empty() {
+                "-".to_string()
+            } else {
+                d.roles.join(", ")
+            };
+            disk_rows.push([
+                d.display_name.clone(),
+                roles_cell,
+                state_cell,
+                format_bad_sectors_count(d.bad_sectors),
+                format_bad_sectors_delta(d.bad_sectors_delta),
+                format_temperature_c(d.temperature_c),
+                format_power_on_hours(d.power_on_hours),
+            ]);
+        }
+        let mut d_widths = [0usize; 7];
+        for r in &disk_rows {
+            for (i, cell) in r.iter().enumerate() {
+                d_widths[i] = d_widths[i].max(cell.chars().count());
+            }
+        }
+        for (row_idx, r) in disk_rows.iter().enumerate() {
+            for (col_idx, cell) in r.iter().enumerate() {
+                if col_idx > 0 {
+                    out.push_str(" | ");
+                }
+                let pad = d_widths[col_idx].saturating_sub(cell.chars().count());
+                if col_idx <= 2 {
+                    out.push_str(cell);
+                    out.push_str(&" ".repeat(pad));
+                } else {
+                    out.push_str(&" ".repeat(pad));
+                    out.push_str(cell);
+                }
+            }
+            out.push('\n');
+            if row_idx == 0 {
+                let sep_len: usize = d_widths.iter().sum::<usize>() + (d_widths.len() - 1) * 3;
+                out.push_str(&"-".repeat(sep_len));
+                out.push('\n');
+            }
+        }
+        for d in &report.disks {
+            if let Some(ref note) = d.note {
+                out.push_str(&format!("  Note ({}): {note}\n", d.display_name));
+            }
+        }
+    }
+
     if !report.open_issues.is_empty() {
         out.push_str("\nOpen Issues:\n");
         for (idx, issue) in report.open_issues.iter().enumerate() {
@@ -1110,11 +1248,17 @@ where
     let now = parse_utc(&report.generated_at).unwrap_or_else(Utc::now);
     let period = format_period_line(report, tz);
     let active_unsnoozed = report.open_issues.iter().filter(|i| !i.snoozed).count();
+    let unacked_disk_trouble = report
+        .disks
+        .iter()
+        .filter(|d| d.state.is_trouble() && !d.acknowledged)
+        .count();
+    let any_disk_trouble = report.disks.iter().any(|d| d.state.is_trouble());
     let (badge_bg, badge_fg, badge_text) = if report.paused_roots_count > 0 {
         ("#fee2e2", "#991b1b", "Action Needed")
-    } else if active_unsnoozed > 0 {
+    } else if active_unsnoozed > 0 || unacked_disk_trouble > 0 {
         ("#fef3c7", "#92400e", "Attention Needed")
-    } else if !report.open_issues.is_empty() {
+    } else if !report.open_issues.is_empty() || any_disk_trouble {
         ("#fef3c7", "#92400e", "Acknowledged Issues")
     } else {
         ("#dcfce7", "#166534", "Healthy")
@@ -1240,6 +1384,82 @@ where
         );
     }
 
+    let mut disks_html = String::new();
+    disks_html.push_str(
+        "<div style=\"margin-top:20px;\">\
+         <h2 style=\"margin:0 0 8px 0;font-size:15px;color:#0f172a;\">Disks</h2>",
+    );
+    if report.disks.is_empty() {
+        disks_html.push_str(
+            "<p style=\"margin:0;font-size:13px;color:#64748b;\">No local disk readings recorded yet.</p>",
+        );
+    } else {
+        disks_html.push_str(
+            "<table style=\"width:100%;border-collapse:collapse;font-size:13px;border:1px solid #e2e8f0;\">\
+             <thead>\
+             <tr style=\"background:#1e293b;color:#ffffff;\">\
+             <th style=\"padding:8px 10px;text-align:left;\">Disk</th>\
+             <th style=\"padding:8px 10px;text-align:left;\">Used For</th>\
+             <th style=\"padding:8px 10px;text-align:left;\">State</th>\
+             <th style=\"padding:8px 10px;text-align:right;\">Bad Sectors</th>\
+             <th style=\"padding:8px 10px;text-align:right;\">Change</th>\
+             <th style=\"padding:8px 10px;text-align:right;\">Temp</th>\
+             <th style=\"padding:8px 10px;text-align:right;\">Age</th>\
+             </tr>\
+             </thead>\
+             <tbody>",
+        );
+        for (idx, d) in report.disks.iter().enumerate() {
+            let bg = if idx % 2 == 1 { "#f8fafc" } else { "#ffffff" };
+            let state_color = match d.state {
+                DiskHealthState::Failing => "#b91c1c",
+                DiskHealthState::Watch => "#b45309",
+                DiskHealthState::Unavailable => "#64748b",
+                DiskHealthState::Healthy => "#15803d",
+            };
+            let state_txt = if d.acknowledged && d.state.is_trouble() {
+                format!("{} (acknowledged)", d.state_label)
+            } else {
+                d.state_label.clone()
+            };
+            let roles_txt = if d.roles.is_empty() {
+                "-".to_string()
+            } else {
+                d.roles.join(", ")
+            };
+            let note_html = d
+                .note
+                .as_deref()
+                .map(|n| {
+                    format!(
+                        "<div style=\"font-size:11px;color:#64748b;margin-top:2px;\">{}</div>",
+                        html_escape(n)
+                    )
+                })
+                .unwrap_or_default();
+            disks_html.push_str(&format!(
+                "<tr style=\"background:{bg};\">\
+                 <td style=\"padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:left;\"><strong>{}</strong>{note_html}</td>\
+                 <td style=\"padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:left;\">{}</td>\
+                 <td style=\"padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:left;font-weight:700;color:{state_color};white-space:nowrap;\">{}</td>\
+                 <td style=\"padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:right;white-space:nowrap;\">{}</td>\
+                 <td style=\"padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:right;white-space:nowrap;\">{}</td>\
+                 <td style=\"padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:right;white-space:nowrap;\">{}</td>\
+                 <td style=\"padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:right;white-space:nowrap;\">{}</td>\
+                 </tr>",
+                html_escape(&d.display_name),
+                html_escape(&roles_txt),
+                html_escape(&state_txt),
+                html_escape(&format_bad_sectors_count(d.bad_sectors)),
+                html_escape(&format_bad_sectors_delta(d.bad_sectors_delta)),
+                html_escape(&format_temperature_c(d.temperature_c)),
+                html_escape(&format_power_on_hours(d.power_on_hours)),
+            ));
+        }
+        disks_html.push_str("</tbody></table>");
+    }
+    disks_html.push_str("</div>");
+
     let mut issues_html = String::new();
     if !report.open_issues.is_empty() {
         issues_html.push_str(
@@ -1297,6 +1517,7 @@ where
          </thead>\
          <tbody>{rows_html}</tbody>\
          </table>\
+         {disks_html}\
          {issues_html}\
          <p style=\"margin:18px 0 0 0;font-size:12px;color:#64748b;\">\
          Weekly schedule: <strong>{}</strong>{next_sched_html}\
@@ -1322,7 +1543,12 @@ where
     Tz::Offset: std::fmt::Display,
 {
     let active_unsnoozed = report.open_issues.iter().filter(|i| !i.snoozed).count();
-    let tag = if report.paused_roots_count > 0 || active_unsnoozed > 0 {
+    let unacked_disk_trouble = report
+        .disks
+        .iter()
+        .filter(|d| d.state.is_trouble() && !d.acknowledged)
+        .count();
+    let tag = if report.paused_roots_count > 0 || active_unsnoozed > 0 || unacked_disk_trouble > 0 {
         "[OpenBoxSync][Attention]"
     } else {
         "[OpenBoxSync]"
@@ -2098,6 +2324,7 @@ mod tests {
                 skipped_count: 2,
                 pending_conflicts: 0,
             },
+            disks: Vec::new(),
             open_issues: vec![ReportOpenIssueSummary {
                 key: "skipped_paths:root:1".to_string(),
                 severity: "warning".to_string(),

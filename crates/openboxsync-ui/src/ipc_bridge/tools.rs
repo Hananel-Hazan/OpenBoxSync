@@ -559,6 +559,26 @@ impl IpcBridge {
         self.send_ack_alert_incident(incident_key, None, true);
     }
 
+    pub fn refresh_disk_health(&self, refresh: bool) {
+        let sock = self.paths.socket_path();
+        let tx = self.tx.clone();
+        let ctx_cell = Arc::clone(&self.egui_ctx);
+        self.rt.spawn(async move {
+            let res = match IpcClient::send(&sock, &IpcRequest::GetDiskHealth { refresh }).await {
+                Ok(IpcResponse::Ok(IpcPayload::DiskHealth(snap))) => Ok(snap),
+                Ok(IpcResponse::Ok(other)) => {
+                    Err(format!("unexpected disk_health payload: {other:?}"))
+                }
+                Ok(IpcResponse::Error { code, message }) => Err(format!("[{code}] {message}")),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(UiEvent::DiskHealthLoaded(res));
+            if let Some(ctx) = ctx_cell.get() {
+                ctx.request_repaint();
+            }
+        });
+    }
+
     fn send_ack_alert_incident(
         &self,
         incident_key: String,
