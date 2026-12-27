@@ -2,6 +2,7 @@ mod cli;
 mod cli_alerts;
 mod cli_disks;
 mod cli_ignore_audit;
+mod cli_metrics;
 mod cli_ops;
 mod cli_recipe;
 mod cli_report;
@@ -31,6 +32,7 @@ use cli::{
 };
 use cli_alerts::{run_alerts_command, AlertsCommandArgs};
 use cli_disks::{run_disks_command, DisksCommandArgs};
+use cli_metrics::{run_metrics_command, MetricsCommandArgs};
 use cli_ops::{
     run_activity_command, run_config_command, run_diagnostics_command, ActivityCommandArgs,
     ConfigCommandArgs, DiagnosticsCommandArgs,
@@ -203,6 +205,8 @@ enum Commands {
     Report(ReportCommandArgs),
     /// Inspect health of local disks holding synced folders, cache, or records (or acknowledge warnings)
     Disks(DisksCommandArgs),
+    /// Manage opt-in privacy-safe Prometheus / OpenMetrics textfile export (`status|enable|disable|show`)
+    Metrics(MetricsCommandArgs),
     /// Export or validate/import a versioned non-secret settings profile JSON
     Config(ConfigCommandArgs),
     /// Export tiny plain-text machine reconstruction recipes (Conda, pip, editor extensions, Git remotes, OS packages) with zero secrets
@@ -577,6 +581,20 @@ async fn async_main(
             Box::pin(run_report_command(&paths, system_mode, headless_mode, args)).await
         }
         Some(Commands::Disks(args)) => Box::pin(run_disks_command(&paths, system_mode, args)).await,
+        Some(Commands::Metrics(args)) => {
+            let allow_default_sys_fallback = cli.home.is_none()
+                && std::env::var_os("APPIMAGE").is_none()
+                && !paths.root().extension().is_some_and(|e| e == "home")
+                && std::env::var_os("OPENBOXSYNC_HOME").is_none()
+                && std::env::var_os("BOXSYNC_HOME").is_none();
+            Box::pin(run_metrics_command(
+                &paths,
+                system_mode,
+                allow_default_sys_fallback,
+                args,
+            ))
+            .await
+        }
         Some(Commands::Config(args)) => {
             Box::pin(run_config_command(&paths, system_mode, args)).await
         }

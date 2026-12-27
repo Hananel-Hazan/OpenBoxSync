@@ -1226,7 +1226,13 @@ fn test_cli_badges_install_status_uninstall_zero_leftovers_and_thunar_uca_preser
     let install_out = Command::new(bin)
         .arg("--home")
         .arg(&state_root)
-        .args(["badges", "install", "--no-refresh-caches", "--json"])
+        .args([
+            "badges",
+            "install",
+            "--all",
+            "--no-refresh-caches",
+            "--json",
+        ])
         .arg("--real-home-override")
         .arg(&fake_home_existing)
         .output()

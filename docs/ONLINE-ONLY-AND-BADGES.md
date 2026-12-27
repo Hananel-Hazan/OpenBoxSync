@@ -90,20 +90,23 @@ Status badges roll up recursively from child files to parent directories across 
 Badges are always visible inside `openboxsync --ui --folders`. Host file-manager integrations are **strictly opt-in** and **zero-leftover removable**:
 
 ```bash
-# Opt in to host file-manager badges & right-click menus (or toggle in --ui --folders)
-./OpenBoxSync-x86_64.AppImage badges install
+# Opt in to host file-manager badges & right-click menus for detected file managers on this PC
+# (pass --all to install integrations for all five Linux file managers regardless of detection)
+./OpenBoxSync-x86_64.AppImage badges install [--all]
 ./OpenBoxSync-x86_64.AppImage badges status
 
-# Cleanly remove 100% of OpenBoxSync-managed plugins, emblems, and menus
+# Cleanly remove 100% of OpenBoxSync-managed plugins, emblems, and menus (including GIO emblems)
 ./OpenBoxSync-x86_64.AppImage badges uninstall
 ```
+
+By default, `badges install` installs integrations **only for file managers detected on your computer**, keeping unused desktop directories completely untouched. When badges are enabled, OpenBoxSync's startup self-healing automatically detects newly installed file managers or newly added Python bindings (`python3-nautilus`, `nemo-python`, `python3-caja`) and updates your integrations on the next launch. All non-KDE Python extensions watch `~/.config/openboxsync/badges.json` via GLib's event-driven `Gio.FileMonitor` for instant live badge refreshes with `0%` idle CPU, clear stale `"syncing"` icons cleanly if the daemon stops, and install a matching `openboxsync.svg` icon alongside cross-theme verified menu icons (`Adwaita`, `Yaru`, `Mint-Y`, `MATE`, `Elementary-Xfce`, and `Breeze`).
 
 | File Manager | Installed Files (under your real `$HOME`) | Prerequisites & Notes |
 | :--- | :--- | :--- |
 | **KDE Plasma 6 Dolphin** *(Primary daily-tested setup)* | `~/.local/lib/qt6/plugins/kf6/overlayicon/openboxsync-dolphin-badges.so` (`KF6` `KOverlayIconPlugin`), `~/.local/share/kio/servicemenus/openboxsync.desktop`, user `QT_PLUGIN_PATH` env | Restart Dolphin (`dolphin --quit`) after enabling so it loads the plugin. *(If using a generic Ubuntu 22.04 CI AppImage on a KF6 distro, installing `cmake extra-cmake-modules qt6-base-dev libkf6kio-dev libkf6coreaddons-dev` lets `badges install` compile the native `.so` automatically.)* |
-| **GNOME Files (`Nautilus`)** *(Community-supported)* | `~/.local/share/nautilus-python/extensions/openboxsync_badges.py` | Install `python3-nautilus` (`nautilus-python`) and restart Nautilus (`nautilus -q`). |
-| **Cinnamon (`Nemo`)** *(Community-supported)* | `~/.local/share/nemo-python/extensions/openboxsync_badges.py` | Install `python3-nemo` (`nemo-python`) and restart Nemo (`nemo -q`). |
-| **MATE (`Caja`)** *(Community-supported)* | `~/.local/share/caja-python/extensions/openboxsync_badges.py` | Install `python3-caja` (`caja-python`) and restart Caja (`caja -q`). |
-| **XFCE (`Thunar`)** *(Community-supported)* | Reversible OpenBoxSync `<action>` entries in `~/.config/Thunar/uca.xml` + GIO `metadata::emblems` helper | Right-click *OpenBoxSync → Copy Box Link / Open on Box Website / Keep on This PC / Keep Online-Only / Unsync / Show Unsynced Box Folders / Refresh from Box / Open Folders & Cache*. Existing custom actions in `uca.xml` are preserved intact on uninstall. |
+| **GNOME Files (`Nautilus` 3 & 4)** *(Container-verified on Ubuntu 22.04 & 24.04)* | `~/.local/share/nautilus-python/extensions/openboxsync_badges.py` | Install `python3-nautilus` (Ubuntu/Debian) or `nautilus-python` (Fedora/Arch), then restart GNOME Files (`nautilus -q`). Includes full 8-item selection and 7-item folder-background submenus plus live event-driven badges. |
+| **Cinnamon (`Nemo`)** *(Container-verified on Ubuntu 22.04 & 24.04)* | `~/.local/share/nemo-python/extensions/openboxsync_badges.py` (plus automatic `~/.local/share/nemo/actions/openboxsync-*.nemo_action` fallback when `nemo-python` is not installed) | Works out of the box on fresh Linux Mint with native `.nemo_action` right-click menus. Install `nemo-python` and restart Nemo (`nemo -q`) for live status badges and synced-folder-aware submenus (startup self-healing removes the fallback `.nemo_action` files automatically to prevent duplicates). |
+| **MATE (`Caja`)** *(Container-verified on Ubuntu 22.04 & 24.04)* | `~/.local/share/caja-python/extensions/openboxsync_badges.py` | Install `python3-caja` (Ubuntu MATE/Debian) or `python-caja` (Fedora/Arch), then restart Caja (`caja -q`). Includes full 8-item selection and 7-item background submenus plus live event-driven badges. |
+| **XFCE (`Thunar`)** *(Container-verified on Ubuntu 22.04 & 24.04)* | Reversible OpenBoxSync `<action>` entries in `~/.config/Thunar/uca.xml` + in-process `gi.repository.Gio` `metadata::emblems` helper | Clean `OpenBoxSync` submenu (`Copy Box Link`, `Open on Box Website`, `Keep on This PC (Offline)`, `Keep Online-Only (0 B Here)`, `Unsync from This PC (Keep on Box)`, `Show Unsynced Box Folders Here...`, `Refresh from Box`, `Open OpenBoxSync Folders & Cache...`) plus event-driven GIO status emblems that preserve user emblems (`emblem-favorite`) and clear cleanly on `badges uninstall`. Existing custom actions in `uca.xml` are preserved intact. |
 
-> **Help test non-KDE file managers:** KDE Plasma 6 Wayland + Dolphin is the primary daily-tested setup. If you use GNOME Files, Nemo, Caja, or Thunar and hit any badge or menu quirks, please open a [Bug Report](https://github.com/Hananel-Hazan/OpenBoxSync/issues/new?template=bug_report.md) with your `openboxsync badges status` output!
+> **Help test non-KDE file managers:** Nautilus 3 & 4, Nemo, Caja, and Thunar are verified end-to-end in Ubuntu 22.04 and 24.04 containers alongside daily KDE Plasma 6 Wayland + Dolphin usage. If you hit any distro-specific quirk, please open a [Bug Report](https://github.com/Hananel-Hazan/OpenBoxSync/issues/new?template=bug_report.md) with your `openboxsync badges status` output!

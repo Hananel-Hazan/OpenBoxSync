@@ -160,24 +160,50 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                     if state.badges_action_in_flight {
                         muted_text(ui, palette, "Updating...");
                     } else if let Some(ref b_dto) = state.badges_status {
-                        let active_labels: Vec<&str> = b_dto
+                        let ready_labels: Vec<&str> = b_dto
                             .targets
                             .iter()
-                            .filter(|t| t.installed)
+                            .filter(|t| t.installed && t.ready)
                             .map(|t| t.label.as_str())
                             .collect();
-                        if active_labels.is_empty() {
-                            muted_text(ui, palette, "(Off)");
-                        } else {
+                        let partial_targets: Vec<&openboxsync_core::ipc::BadgeIntegrationTargetDto> =
+                            b_dto
+                                .targets
+                                .iter()
+                                .filter(|t| t.installed && !t.ready)
+                                .collect();
+                        if !ready_labels.is_empty() {
                             status_pill(
                                 ui,
                                 palette,
                                 Tone::Success,
-                                format!("Active: {}", active_labels.join(" • ")),
+                                format!("Active: {}", ready_labels.join(" • ")),
                             );
+                        }
+                        if !partial_targets.is_empty() {
+                            let names: Vec<&str> = partial_targets
+                                .iter()
+                                .map(|t| t.label.as_str())
+                                .collect();
+                            status_pill(
+                                ui,
+                                palette,
+                                Tone::Warning,
+                                format!("Needs setup: {}", names.join(" • ")),
+                            );
+                        }
+                        if ready_labels.is_empty() && partial_targets.is_empty() {
+                            muted_text(ui, palette, "(Off)");
                         }
                     }
                 });
+                if let Some(ref b_dto) = state.badges_status {
+                    for t in b_dto.targets.iter().filter(|t| t.installed && !t.ready) {
+                        if let Some(ref note) = t.note {
+                            muted_text(ui, palette, format!("{}: {note}", t.label));
+                        }
+                    }
+                }
 
                 ui.add_space(4.0);
                 ui.separator();

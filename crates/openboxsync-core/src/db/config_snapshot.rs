@@ -81,6 +81,10 @@ pub struct AppConfigSnapshot {
     #[serde(default)]
     pub default_shared_link_access: SharedLinkAccess,
     pub systemd_service_enabled: bool,
+    #[serde(default)]
+    pub prometheus_metrics_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prometheus_metrics_path: Option<String>,
     pub auto_update_check_enabled: bool,
     pub skipped_update_version: Option<String>,
     pub transfer_settings: TransferRuntimeSettings,
@@ -221,6 +225,18 @@ fn diff_runtime_preferences(
             current.systemd_service_enabled, incoming.systemd_service_enabled
         ));
     }
+    if current.prometheus_metrics_enabled != incoming.prometheus_metrics_enabled {
+        changes.push(format!(
+            "prometheus_metrics_enabled: {} -> {}",
+            current.prometheus_metrics_enabled, incoming.prometheus_metrics_enabled
+        ));
+    }
+    if current.prometheus_metrics_path != incoming.prometheus_metrics_path {
+        changes.push(format!(
+            "prometheus_metrics_path: {:?} -> {:?}",
+            current.prometheus_metrics_path, incoming.prometheus_metrics_path
+        ));
+    }
     if current.auto_update_check_enabled != incoming.auto_update_check_enabled {
         changes.push(format!(
             "auto_update_check_enabled: {} -> {}",
@@ -315,6 +331,7 @@ impl StateStore {
             });
         }
 
+        let metrics_settings = self.prometheus_metrics_settings()?;
         Ok(AppConfigSnapshot {
             snapshot_version: APP_CONFIG_SNAPSHOT_VERSION,
             app_version: crate::APP_VERSION.to_string(),
@@ -326,6 +343,8 @@ impl StateStore {
             notification_mode: self.notification_mode()?,
             default_shared_link_access: self.default_shared_link_access()?,
             systemd_service_enabled: self.systemd_service_enabled()?,
+            prometheus_metrics_enabled: metrics_settings.enabled,
+            prometheus_metrics_path: metrics_settings.output_path,
             auto_update_check_enabled: is_auto_update_check_enabled(self)?,
             skipped_update_version: skipped_update_version(self)?,
             transfer_settings: self.transfer_runtime_settings()?,
@@ -406,6 +425,24 @@ impl StateStore {
                     code: "invalid_ignore_pattern".to_string(),
                     field: format!("global_ignore_patterns[{idx}]"),
                     message: format!("Invalid global ignore pattern `{trimmed}`: {err}"),
+                });
+            }
+        }
+
+        if let Some(raw_metrics_path) = snapshot
+            .prometheus_metrics_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Err(err) =
+                crate::service::validate_prometheus_metrics_path(paths, raw_metrics_path)
+            {
+                issues.push(ConfigImportValidationIssue {
+                    severity: ConfigImportIssueSeverity::Error,
+                    code: "invalid_prometheus_metrics_path".to_string(),
+                    field: "prometheus_metrics_path".to_string(),
+                    message: err,
                 });
             }
         }
@@ -1170,6 +1207,21 @@ fn apply_runtime_preferences_tx(
         bool_str(snapshot.systemd_service_enabled),
         now,
     )?;
+    set_meta_tx(
+        tx,
+        super::META_PROMETHEUS_METRICS_ENABLED,
+        bool_str(snapshot.prometheus_metrics_enabled),
+        now,
+    )?;
+    match snapshot
+        .prometheus_metrics_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(path) => set_meta_tx(tx, super::META_PROMETHEUS_METRICS_PATH, path, now)?,
+        None => delete_meta_tx(tx, super::META_PROMETHEUS_METRICS_PATH)?,
+    }
     set_meta_tx(
         tx,
         META_UPDATE_AUTO_CHECK_ENABLED,

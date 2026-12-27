@@ -396,6 +396,41 @@ sudo systemctl enable --now openboxsync-system.service openboxsync-system-watchd
 - Even if compromised, the kernel enforces read-only access to `/home` while `auth/` (`0700`), `state.sqlite` (`0600`), and `run.sock` (`0600`) remain unreadable to ordinary local users.
 - Exports only sanitized health summary metrics (daemon state, last sync timestamp, active transfer count, active root/stage progress counts, Box API/rate-limit counters, and root names/modes — zero tokens, file paths, or account emails) to `/var/lib/openboxsync/public-status.json` (`0644`), which desktop users can view automatically in the read-only **System Backup Service** monitor card inside `openboxsync --ui` (**Settings**).
 
+### Optional Prometheus / OpenMetrics Export (`openboxsync --system metrics`)
+
+For Prometheus / Grafana / Alertmanager / `prometheus-node-exporter` monitoring on backup servers, OpenBoxSync provides a strictly **opt-in**, **zero-listening-port**, and **strictly privacy-safe** metrics exporter:
+
+- **Zero private leaks by design:** Every metric label comes from a fixed closed-set enum (plus sanitized version on `openboxsync_info`). Exported output contains **zero** file paths, folder or backup root names, usernames, emails, or disk serials/models.
+- **Zero idle overhead when off:** Disabled by default (writes no `.prom` file). When enabled, updates atomically (`0644`) immediately on status changes plus a slow 5-minute (`300s`) heartbeat refresh so freshness alerts distinguish a quiet idle daemon from a stalled process, and writes a final `openboxsync_up 0` snapshot on graceful shutdown.
+- **Works with `prometheus-node-exporter` textfile collector or on-demand CLI stdout:**
+
+```bash
+# 1. Enable default textfile export to /var/lib/openboxsync/public-metrics.prom (0644)
+sudo openboxsync --system metrics enable
+
+# Or write directly to prometheus-node-exporter's textfile collector directory
+sudo openboxsync --system metrics enable \
+  --output /var/lib/node_exporter/textfile_collector/openboxsync.prom
+
+# When using a custom directory outside /var/lib/openboxsync, regenerate the systemd unit
+# so ReadWritePaths= allows the service user to write that collector directory:
+sudo openboxsync --system service install \
+  --prometheus-metrics \
+  --metrics-output /var/lib/node_exporter/textfile_collector/openboxsync.prom \
+  --with-watchdog
+sudo systemctl daemon-reload && sudo systemctl restart openboxsync-system.service
+
+# 2. Inspect settings or print metrics to stdout on demand (non-root read-only supported)
+openboxsync --system metrics status
+openboxsync --system metrics show
+openboxsync --system status --metrics
+
+# 3. Disable export and cleanly remove the `.prom` file
+sudo openboxsync --system metrics disable
+```
+
+Exported metric families include `openboxsync_info`, `openboxsync_up`, `openboxsync_healthy`, `openboxsync_health_exit_code`, `openboxsync_paused`, `openboxsync_phase{phase=...}`, `openboxsync_start_time_seconds`, `openboxsync_last_sync_timestamp_seconds`, `openboxsync_metrics_updated_timestamp_seconds`, `openboxsync_roots{mode=...,enabled=...}`, `openboxsync_waiting_folders`, `openboxsync_circuit_breaker_tripped_roots`, `openboxsync_backed_up_items`, `openboxsync_backed_up_files`, `openboxsync_backed_up_bytes`, `openboxsync_uploaded_bytes_total`, `openboxsync_upload_rate_bytes_per_second`, `openboxsync_in_flight_transfers{lane=...}`, `openboxsync_queued_operations`, `openboxsync_pending_items{state=...}`, `openboxsync_pending_conflicts`, `openboxsync_skipped_uploads`, `openboxsync_skipped_uploads_by_reason{reason=...}`, `openboxsync_warnings`, `openboxsync_warnings_by_category{category=...}`, `openboxsync_alert_email_verified`, `openboxsync_open_alerts`, `openboxsync_open_alerts_unsnoozed`, `openboxsync_open_alerts_by_kind{kind=...}`, `openboxsync_disks_monitored`, `openboxsync_disks{state=...}`, `openboxsync_disks_unacknowledged_trouble`, `openboxsync_api_requests_total`, `openboxsync_api_rate_limited_total`, and `openboxsync_api_retries_total`.
+
 ### Fast-Root-First Scheduling, Rolling-Window Checkpointing, Scan Priority & Delete Policy
 
 When multiple uncompleted `BackupUploadOnly` or `LowFreqClone` roots are due at once, OpenBoxSync automatically probes each root with a bounded millisecond-scale check (`<= 10,000` entries / `150 ms`) and runs small critical roots (such as `/etc`) first before multi-terabyte drives so system configuration is backed up within minutes. For large `BackupUploadOnly` volumes (on both initial and scheduled scans, including giant folders and flat directories), OpenBoxSync streams folders in rolling `4,096`-item windows with durable per-folder and mid-folder checkpoints in SQLite `meta` so server restarts skip already-completed folders immediately while keeping RAM flat. If one root trips its mass-deletion safety guard, OpenBoxSync pauses **only that root** so healthy sibling backup drives keep syncing normally. You can also set per-root scan priority and per-root (or `all`) local deletion handling (`mirror` default 50-file guard, `smart` size-aware guard up to 5% capped at 2,000 files or `smart:<MAX>:<PCT>%`, `keep-on-box` append-only archive, `limit:<N>` custom guard, or `unlimited` to mirror deletes to Box Trash without a file-count limit while keeping mount/root-marker safety checks strictly enforced):

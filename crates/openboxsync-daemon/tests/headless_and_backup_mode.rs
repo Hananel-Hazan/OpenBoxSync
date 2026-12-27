@@ -1812,6 +1812,9 @@ async fn test_system_status_cli_falls_back_to_public_status_on_socket_permission
         unsnoozed_alert_incidents: Some(2),
         disk_health: None,
         max_upload_size_bytes: None,
+        backed_up_files_total: None,
+        backed_up_bytes_total: None,
+        pending_items_by_state: None,
         last_sync_at: Some("2026-12-13T07:43:34Z".to_string()),
         updated_at: "2026-12-13T20:00:00Z".to_string(),
     };

@@ -44,8 +44,12 @@ Each `--ui` window runs inside the short-lived `openboxsync-ui` helper process a
 Append `--json` to any command for machine-readable scripting output:
 
 ```bash
-# Status & monitoring exit codes (0=OK, 2=unreachable, 3=setup/auth, 4=recovery, 5=conflicts)
-./OpenBoxSync-x86_64.AppImage status [--check] [--email-on-failure] [--alert-cmd <CMD>] [--json]
+# Status, monitoring exit codes (0=OK, 2=unreachable, 3=setup/auth, 4=recovery, 5=conflicts) & Prometheus metrics
+./OpenBoxSync-x86_64.AppImage status [--check] [--email-on-failure] [--alert-cmd <CMD>] [--metrics] [--json]
+./OpenBoxSync-x86_64.AppImage [--system] metrics status [--json]
+./OpenBoxSync-x86_64.AppImage [--system] metrics enable [--output <PATH.prom> | --default-output] [--json]
+./OpenBoxSync-x86_64.AppImage [--system] metrics disable [--json]
+./OpenBoxSync-x86_64.AppImage [--system] metrics show
 
 # Verified error-alert emails & persistent daily reminders (HTTPS Email API, SMTP over TLS, or sendmail)
 # Recommended for servers/universities (port 443, zero SMTP): Resend (`onboarding@resend.dev` -> signup email) or Brevo
@@ -97,7 +101,7 @@ Append `--json` to any command for machine-readable scripting output:
 ./OpenBoxSync-x86_64.AppImage bandwidth schedule add [--preset work-hours|overnight-unlimited | --days every-day|weekdays|weekends --start HH:MM --end HH:MM [--upload-kbps <N>] [--download-kbps <N>] [--pause]] [--label <NAME>] [--json]
 ./OpenBoxSync-x86_64.AppImage bandwidth schedule remove <INDEX> [--json]
 ./OpenBoxSync-x86_64.AppImage bandwidth schedule clear [--json]
-./OpenBoxSync-x86_64.AppImage service install [--start] [--with-watchdog] [--watchdog-interval-secs 300] [--print-only] [--no-systemctl]
+./OpenBoxSync-x86_64.AppImage service install [--start] [--with-watchdog] [--watchdog-interval-secs 300] [--prometheus-metrics] [--metrics-output <PATH.prom>] [--print-only] [--no-systemctl]
 ./OpenBoxSync-x86_64.AppImage service status [--json]
 ./OpenBoxSync-x86_64.AppImage service uninstall [--no-systemctl]
 
@@ -182,8 +186,8 @@ By default (`skip`), files and folders with Box-forbidden names (trailing spaces
 
 # File & recursive folder badge inspection and opt-in host integration
 ./OpenBoxSync-x86_64.AppImage query-badges <PATH>...  # Alias: path-badges
-./OpenBoxSync-x86_64.AppImage badges install [--dolphin-plugin-so <PATH>] [--no-refresh-caches]
-./OpenBoxSync-x86_64.AppImage badges status
+./OpenBoxSync-x86_64.AppImage badges install [--all] [--dolphin-plugin-so <PATH>] [--no-refresh-caches]
+./OpenBoxSync-x86_64.AppImage badges status [--json]
 ./OpenBoxSync-x86_64.AppImage badges uninstall [--no-refresh-caches] [--unregister-cloud-roots]
 ```
 

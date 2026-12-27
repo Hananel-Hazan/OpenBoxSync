@@ -786,6 +786,7 @@ pub async fn run_setup_command(ctx: SetupRuntimeContext<'_>, args: SetupCommandA
             max_download_kbps: (rt.max_download_kbps > 0).then_some(rt.max_download_kbps),
             enable_watchdog: false,
             watchdog_interval_secs: DEFAULT_WATCHDOG_INTERVAL_SECS,
+            prometheus_metrics_path: None,
         };
         service_status = Some(install_systemd_user_service(
             &store,

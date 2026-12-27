@@ -58,8 +58,8 @@ use openboxsync_core::auth::sign_in::{SignIn, WatchedAuthProvider};
 use openboxsync_core::auth::{resolve_configured_api_urls, AuthModeConfig, AuthProvider};
 use openboxsync_core::badges::{
     bump_file_manager_badge_epoch, heal_file_manager_badges_with_cache_refresh,
-    install_file_manager_badges, query_file_manager_badges_status, uninstall_file_manager_badges,
-    BadgesInstallOptions,
+    install_file_manager_badges, query_file_manager_badges_status,
+    refresh_file_manager_badge_caches, uninstall_file_manager_badges, BadgesInstallOptions,
 };
 use openboxsync_core::box_api::{
     BandwidthLimiter, BoxApiClient, BoxEvent, UploadWritePacingSnapshot, DEFAULT_BOX_API_BASE_URL,
@@ -108,7 +108,11 @@ use openboxsync_core::reconciler::{
     BackupYieldProbe, DeselectDirtyPolicy, ReconcileError, ReconcilePolicy,
     RemoteEventsCycleOutcome, SyncEngine, SyncProgressCallback, SyncRunReport,
 };
-use openboxsync_core::service::SystemBackupPublicStatus;
+use openboxsync_core::service::{
+    remove_prometheus_metrics_file, render_prometheus_metrics, resolve_prometheus_metrics_path,
+    validate_prometheus_metrics_path, write_prometheus_metrics_atomic,
+    PrometheusMetricsSnapshotOptions, SystemBackupPublicStatus, PROMETHEUS_METRICS_HEARTBEAT_SECS,
+};
 use openboxsync_core::startup::{
     bring_marker_into_folder, capture_mount_and_device, concern_single_folders,
     detect_unmounted_roots, effective_sync_root_path, find_enclosing_disk_root,
@@ -244,6 +248,8 @@ pub struct DaemonConfig {
     pub initial_disk_health_check_delay: Duration,
     /// Interval between background disk health probes (`15m` default).
     pub disk_health_check_interval: Duration,
+    /// Heartbeat refresh interval for opt-in Prometheus/OpenMetrics textfile export (`5m` default).
+    pub metrics_heartbeat_interval: Duration,
 }
 
 impl DaemonConfig {
@@ -290,8 +296,19 @@ impl DaemonConfig {
             enable_background_disk_health_checks: false,
             initial_disk_health_check_delay: crate::disk_health::DEFAULT_DISK_HEALTH_INITIAL_DELAY,
             disk_health_check_interval: crate::disk_health::DEFAULT_DISK_HEALTH_CHECK_INTERVAL,
+            metrics_heartbeat_interval: Duration::from_secs(PROMETHEUS_METRICS_HEARTBEAT_SECS),
         }
     }
+}
+
+#[derive(Default)]
+pub(super) struct PublicMetricsRuntimeCache {
+    pub(super) last_written_at: Option<Instant>,
+    pub(super) last_written_path: Option<PathBuf>,
+    pub(super) last_written_fingerprint: Option<String>,
+    /// Cached `(tracked_items_sum, upload_bytes_total) -> (files_total, bytes_total)` so idle
+    /// status ticks do not re-scan `tracked_items`.
+    pub(super) backed_up_totals_cache: Option<((u64, u64), (u64, u64))>,
 }
 
 pub(super) struct RuntimeState {
@@ -521,6 +538,7 @@ pub struct DaemonController {
     pub(super) shutdown_tx: watch::Sender<bool>,
     pub(super) shutdown_cancel: CancelSignal,
     pub(super) started_at: Instant,
+    pub(super) started_at_unix_secs: u64,
     pub(super) reconcile_policy: ReconcilePolicy,
     pub(super) hydration_config: HydrationConfig,
     pub(super) updater_config: UpdaterConfig,
@@ -545,6 +563,8 @@ pub struct DaemonController {
     pub(super) events_wake: Arc<Notify>,
     pub(super) hydration_wake: Arc<Notify>,
     pub(super) last_public_status_fingerprint: Arc<StdMutex<Option<String>>>,
+    pub(super) public_metrics_cache: Arc<StdMutex<PublicMetricsRuntimeCache>>,
+    pub(super) metrics_heartbeat_interval: Duration,
     pub(super) last_disks_below_snapshot:
         StdMutex<Option<std::collections::BTreeMap<i64, std::collections::BTreeSet<String>>>>,
     pub(super) next_weekly_report_check_epoch: AtomicI64,

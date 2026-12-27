@@ -85,6 +85,19 @@ pub const DEFAULT_LOW_FREQ_SCAN_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// Minimum allowed periodic scan interval (`60s`).
 pub const MIN_LOW_FREQ_SCAN_INTERVAL_SECS: u64 = 60;
 
+/// SQLite `meta` key toggling optional Prometheus/OpenMetrics textfile export (`"true"` / `"false"`).
+pub const META_PROMETHEUS_METRICS_ENABLED: &str = "prometheus_metrics_enabled";
+/// SQLite `meta` key holding an optional custom `.prom` output file path (defaults to `<state_root>/public-metrics.prom`).
+pub const META_PROMETHEUS_METRICS_PATH: &str = "prometheus_metrics_path";
+
+/// Opt-in Prometheus/OpenMetrics textfile export settings stored in SQLite `meta`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrometheusMetricsSettings {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+}
+
 /// Persisted bandwidth rate limits (`0` = unlimited, in KiB/s), `LowFreqClone` scan interval,
 /// and adaptive pacing policy (time-of-day schedules, metered-network, and battery rules).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1654,6 +1667,82 @@ impl StateStore {
 
     pub fn file_manager_badges_enabled(&self) -> Result<bool, DbError> {
         Ok(self.get_meta("file_manager_badges_enabled")?.as_deref() == Some("true"))
+    }
+
+    /// Loads opt-in Prometheus/OpenMetrics textfile export settings from SQLite `meta`
+    /// (disabled by default).
+    pub fn prometheus_metrics_settings(&self) -> Result<PrometheusMetricsSettings, DbError> {
+        let enabled = self.get_meta(META_PROMETHEUS_METRICS_ENABLED)?.as_deref() == Some("true");
+        let output_path = self
+            .get_meta(META_PROMETHEUS_METRICS_PATH)?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok(PrometheusMetricsSettings {
+            enabled,
+            output_path,
+        })
+    }
+
+    /// Persists opt-in Prometheus/OpenMetrics textfile export settings to SQLite `meta`.
+    pub fn set_prometheus_metrics_settings(
+        &self,
+        settings: &PrometheusMetricsSettings,
+    ) -> Result<(), DbError> {
+        self.set_meta(
+            META_PROMETHEUS_METRICS_ENABLED,
+            if settings.enabled { "true" } else { "false" },
+        )?;
+        match settings
+            .output_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(path) => self.set_meta(META_PROMETHEUS_METRICS_PATH, path)?,
+            None => {
+                let _ = self.delete_meta(META_PROMETHEUS_METRICS_PATH)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts non-synced `tracked_items` grouped by `sync_state` using the sparse partial index
+    /// `idx_tracked_items_non_synced` (`O(1)` when all tracked items are synced).
+    pub fn count_non_synced_tracked_items_by_state(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, usize>, DbError> {
+        let conn = self.lock_read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT sync_state, COUNT(*)
+             FROM tracked_items
+             WHERE sync_state IN ('pending_upload', 'pending_download', 'conflict_pending_user', 'error')
+             GROUP BY sync_state
+             ORDER BY sync_state ASC;",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = std::collections::BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let state: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            if count > 0 {
+                out.insert(state, count as usize);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Summarizes total backed-up tracked file count and total bytes across all roots using the
+    /// covering partial index `idx_tracked_items_root_file_size`.
+    pub fn summarize_backed_up_file_totals(&self) -> Result<(u64, u64), DbError> {
+        let conn = self.lock_read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN size > 0 THEN size ELSE 0 END), 0)
+             FROM tracked_items
+             WHERE item_type = 'file';",
+        )?;
+        let (files, bytes): (i64, i64) =
+            stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok((files.max(0) as u64, bytes.max(0) as u64))
     }
 
     /// Inspects lifecycle metadata left by the previous daemon run to distinguish a clean

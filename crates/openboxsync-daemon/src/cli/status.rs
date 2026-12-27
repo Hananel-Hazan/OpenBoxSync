@@ -34,6 +34,10 @@ pub struct StatusCommandArgs {
     /// Emit raw JSON response
     #[arg(long)]
     pub json: bool,
+
+    /// Emit privacy-safe Prometheus / OpenMetrics text exposition to stdout (zero paths or serials)
+    #[arg(long, conflicts_with_all = ["check", "json"])]
+    pub metrics: bool,
 }
 
 pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: Option<&str>) {
@@ -347,6 +351,14 @@ where
     F: FnOnce(&DaemonStatus),
 {
     let sock = paths.socket_path();
+    if args.metrics {
+        return crate::cli_metrics::print_prometheus_metrics_to_stdout(
+            paths,
+            system_mode,
+            allow_default_system_fallback,
+        )
+        .await;
+    }
     if !args.check {
         return run_status_display(
             paths,

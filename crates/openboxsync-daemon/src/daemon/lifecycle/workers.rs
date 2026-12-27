@@ -404,13 +404,16 @@ pub(super) async fn spawn_background_workers(
         }
     }));
 
-    // 7. Periodic sanitized `public-status.json` refresh for headless `--system` backup services
-    //    so multi-hour initial scans/uploads keep live counters current without requiring sudo.
+    // 7. Periodic sanitized `public-status.json` & opt-in `public-metrics.prom` heartbeat refresh
+    //    for headless `--system` backup services so multi-hour scans keep live counters current.
     if config.system_mode {
         let ctrl_for_pub = Arc::clone(controller);
         let mut pub_shutdown = shutdown_rx.clone();
+        let pub_tick = Duration::from_secs(30)
+            .min(config.metrics_heartbeat_interval)
+            .max(Duration::from_millis(50));
         tasks.push(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            let mut interval = tokio::time::interval(pub_tick);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
             loop {

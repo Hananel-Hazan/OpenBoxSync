@@ -270,6 +270,7 @@ async fn test_real_glib_gio_desktop_launchers_thunar_uca_six_item_menu_and_pytho
         &BadgesInstallOptions {
             dolphin_plugin_so_override: None,
             refresh_desktop_caches: false,
+            install_all_targets: true,
         },
     )
     .unwrap();
@@ -1071,4 +1072,261 @@ async fn test_self_updater_smoke_check_gate_symlink_preservation_rollback_and_up
     assert_eq!(fs::read(&real_appimage).unwrap(), b"working-v0.5.0");
     assert!(!prev_path.exists());
     sweep_stale_appimage_update_artifacts(&real_appimage);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_non_kde_file_managers_nemo_actions_live_monitor_and_startup_badge_healing() {
+    use openboxsync_core::badges::{
+        install_file_manager_badges_with_caps, render_nemo_action_files,
+        uninstall_file_manager_badges, BadgesInstallOptions, BadgesRuntimeConfig,
+        HostFileManagerCapabilities, NEMO_NATIVE_ACTION_FILENAMES,
+    };
+    use openboxsync_core::startup::{real_seam_tests_required, StartupValidator};
+
+    let tmp = TempDir::new().unwrap();
+    let real_home_dir = tmp.path().join("real-home");
+    let state_home = tmp.path().join("state $50% #obs");
+    let tricky_bin = tmp.path().join("Apps $100% #1").join("openboxsync");
+    fs::create_dir_all(tricky_bin.parent().unwrap()).unwrap();
+    fs::write(&tricky_bin, b"#!/bin/sh\n").unwrap();
+    fs::create_dir_all(&real_home_dir).unwrap();
+
+    let paths = AppPaths::from_root(&state_home);
+    paths.ensure_dirs().unwrap();
+    let real_home = RealUserHome::from_path(&real_home_dir);
+
+    // 1. Verify all 8 native Cinnamon `.nemo_action` files parse cleanly under real `GLib.KeyFile`
+    //    and `GLib.shell_parse_argv`, and that the Python extension supports 7-item background
+    //    menus, Nemo `.nemo_action` deduplication, and live `Gio.FileMonitor` epoch refreshes.
+    let rendered_nemo = render_nemo_action_files(&tricky_bin, &paths, &real_home);
+    assert_eq!(rendered_nemo.len(), NEMO_NATIVE_ACTION_FILENAMES.len());
+    let nemo_dir = tmp.path().join("nemo-actions");
+    fs::create_dir_all(&nemo_dir).unwrap();
+    for (filename, content) in &rendered_nemo {
+        fs::write(nemo_dir.join(filename), content).unwrap();
+    }
+
+    let gi_check = Command::new("python3")
+        .args([
+            "-c",
+            "import gi; gi.require_version('GLib', '2.0'); gi.require_version('Gio', '2.0'); from gi.repository import GLib, Gio",
+        ])
+        .status();
+    let has_gi = gi_check.is_ok_and(|s| s.success());
+    if !has_gi {
+        assert!(
+            !real_seam_tests_required(),
+            "OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS=1 requires python3-gi (GLib/Gio) on Linux"
+        );
+    } else {
+        let store_tmp = StateStore::open_in_app_paths(&paths).unwrap();
+        let all_caps = HostFileManagerCapabilities::all_detected_and_ready();
+        install_file_manager_badges_with_caps(
+            Some(&store_tmp),
+            &paths,
+            &real_home,
+            &tricky_bin,
+            &BadgesInstallOptions {
+                refresh_desktop_caches: false,
+                dolphin_plugin_so_override: None,
+                install_all_targets: true,
+            },
+            &all_caps,
+        )
+        .unwrap();
+        let nemo_py =
+            real_home_dir.join(".local/share/nemo-python/extensions/openboxsync_badges.py");
+        assert!(nemo_py.is_file());
+
+        let sync_dir = tmp.path().join("Box Root");
+        let nested_dir = sync_dir.join("Nested");
+        let test_file = nested_dir.join("-adv $file 50% #1.txt");
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(&test_file, b"payload").unwrap();
+
+        let py_script = r#"
+import importlib.util, json, os, sys, types, urllib.parse
+import gi
+gi.require_version("GLib", "2.0")
+gi.require_version("Gio", "2.0")
+from gi.repository import GLib, Gio, GObject
+
+nemo_dir, nemo_py, real_home_p, expected_bin, expected_home, sync_dir, test_file = sys.argv[1:8]
+
+# A. Validate all 8 `.nemo_action` files via real GLib.KeyFile + GLib.shell_parse_argv
+action_files = sorted(f for f in os.listdir(nemo_dir) if f.endswith(".nemo_action"))
+assert len(action_files) == 8, f"expected 8 nemo actions, got {action_files}"
+for fname in action_files:
+    kf = GLib.KeyFile.new()
+    assert kf.load_from_file(os.path.join(nemo_dir, fname), GLib.KeyFileFlags.NONE)
+    assert kf.get_boolean("Nemo Action", "Active") is True
+    assert kf.get_string("Nemo Action", "Quote") == "double"
+    assert kf.get_boolean("Nemo Action", "EscapeSpaces") is False
+    raw_exec = kf.get_string("Nemo Action", "Exec")
+    expanded = raw_exec.replace("%F", '"' + test_file.replace('"', '\\"') + '"')
+    ok, argv = GLib.shell_parse_argv(expanded)
+    assert ok and argv[0] == "/bin/sh" and argv[1] == "-c" and argv[3] == "sh" and argv[4] == test_file, (
+        f"unexpected parsed argv for {fname}: {argv!r}"
+    )
+    assert expected_bin in argv[2] and expected_home in argv[2], f"missing bin/home in {fname}: {argv[2]!r}"
+
+# B. Exercise Python extension for Nemo: 7-item background menu, native `.nemo_action`
+#    deduplication, and live Gio.FileMonitor badge_epoch refresh on GLib.MainLoop!
+fake_nemo = types.ModuleType("gi.repository.Nemo")
+class _InfoProvider: pass
+class _MenuProvider: pass
+class _Menu:
+    def __init__(self): self.items = []
+    def append_item(self, item): self.items.append(item)
+class _MenuItem:
+    def __init__(self, name="", label="", tip="", icon=""):
+        self.name = name; self.label = label; self.tip = tip; self.icon = icon; self.submenu = None
+    def set_submenu(self, sub): self.submenu = sub
+    def connect(self, *_a): pass
+class _OpRes:
+    COMPLETE = 0
+    IN_PROGRESS = 1
+fake_nemo.InfoProvider = _InfoProvider
+fake_nemo.MenuProvider = _MenuProvider
+fake_nemo.Menu = _Menu
+fake_nemo.MenuItem = _MenuItem
+fake_nemo.OperationResult = _OpRes
+fake_nemo.info_provider_update_complete_invoke = lambda *a: None
+sys.modules["gi.repository.Nemo"] = fake_nemo
+setattr(gi.repository, "Nemo", fake_nemo)
+
+spec = importlib.util.spec_from_file_location("obs_nemo_ext", nemo_py)
+mod = importlib.util.module_from_spec(spec)
+# Point real home resolution at the isolated temp real_home_p BEFORE module starts its FileMonitor!
+mod.resolve_real_user_home = lambda override_home=None: override_home or real_home_p
+spec.loader.exec_module(mod)
+# Re-bind monitor to isolated real_home_p
+mod.resolve_real_user_home = lambda override_home=None: override_home or real_home_p
+mod._BADGES_CFG_MONITOR = None
+mod._start_badges_config_monitor()
+
+class _FakeFileInfo:
+    def __init__(self, path):
+        self._path = path
+        self.invalidated = 0
+        self.emblems = []
+    def get_uri(self):
+        return "file://" + urllib.parse.quote(self._path)
+    def is_directory(self):
+        return os.path.isdir(self._path)
+    def add_emblem(self, e):
+        self.emblems.append(e)
+    def invalidate_extension_info(self):
+        self.invalidated += 1
+
+ext = mod.OpenBoxSyncExtension()
+mod._CACHE.put_many({
+    test_file: {"path": test_file, "status": "offline", "sync_root_id": 1, "sync_mode": "active_two_way", "is_dir": False},
+    sync_dir: {"path": sync_dir, "status": "offline", "sync_root_id": 1, "sync_mode": "active_two_way", "is_dir": True},
+})
+fi_file = _FakeFileInfo(test_file)
+fi_dir = _FakeFileInfo(sync_dir)
+ext.update_file_info_full(ext, object(), object(), fi_file)
+assert fi_file.emblems == ["emblem-openboxsync-offline"]
+
+bg_top = ext.get_background_items(None, fi_dir)
+assert len(bg_top) == 1
+bg_labels = [it.label for it in bg_top[0].submenu.items]
+assert len(bg_labels) == 7, f"expected 7 background items, got {bg_labels}"
+assert "Keep on This PC (Offline)" in bg_labels and "Keep Online-Only (0 B Here)" in bg_labels
+
+# Nemo native `.nemo_action` deduplication
+nemo_actions_user = os.path.join(real_home_p, ".local", "share", "nemo", "actions")
+os.makedirs(nemo_actions_user, exist_ok=True)
+marker = os.path.join(nemo_actions_user, "openboxsync-01-copy-link.nemo_action")
+with open(marker, "w", encoding="utf-8") as fh:
+    fh.write("[Nemo Action]\nActive=true\n")
+assert ext.get_file_items(None, [fi_file]) == []
+assert ext.get_background_items(None, fi_dir) == []
+os.remove(marker)
+assert len(ext.get_file_items(None, [fi_file])) == 1
+
+# Live Gio.FileMonitor badge_epoch invalidation on real GLib.MainLoop
+cfg_file = os.path.join(real_home_p, ".config", "openboxsync", "badges.json")
+with open(cfg_file, "r", encoding="utf-8") as fh:
+    cfg_data = json.load(fh)
+loop = GLib.MainLoop()
+def bump():
+    cfg_data["badge_epoch"] = int(cfg_data.get("badge_epoch", 1)) + 1
+    tmp_p = cfg_file + ".tmp"
+    with open(tmp_p, "w", encoding="utf-8") as fh:
+        json.dump(cfg_data, fh)
+    os.replace(tmp_p, cfg_file)
+    return False
+GLib.timeout_add(120, bump)
+GLib.timeout_add(900, lambda: (loop.quit(), False)[1])
+loop.run()
+assert fi_file.invalidated >= 1, f"expected Gio.FileMonitor to invalidate fi_file on epoch bump, got {fi_file.invalidated}"
+"#;
+
+        let py_out = Command::new("python3")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .arg("-c")
+            .arg(py_script)
+            .arg(&nemo_dir)
+            .arg(&nemo_py)
+            .arg(&real_home_dir)
+            .arg(&tricky_bin)
+            .arg(paths.root())
+            .arg(&sync_dir)
+            .arg(&test_file)
+            .output()
+            .unwrap();
+        assert!(
+            py_out.status.success(),
+            "non-KDE Nemo action & live monitor test failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&py_out.stdout),
+            String::from_utf8_lossy(&py_out.stderr)
+        );
+        uninstall_file_manager_badges(Some(&store_tmp), &paths, &real_home, false).unwrap();
+    }
+
+    // 2. Verify StartupValidator sets `badges_healed = true` when a new file manager or binding
+    //    changes the host capability signature (daemon startup self-healing).
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+    store.set_initialized(true).unwrap();
+    store.set_machine_id("m-badge-heal").unwrap();
+    let initial_caps = HostFileManagerCapabilities {
+        thunar_installed: true,
+        python3_available: true,
+        gio_available: true,
+        ..HostFileManagerCapabilities::default()
+    };
+    install_file_manager_badges_with_caps(
+        Some(&store),
+        &paths,
+        &real_home,
+        &tricky_bin,
+        &BadgesInstallOptions::default(),
+        &initial_caps,
+    )
+    .unwrap();
+    // Simulate a stale capability signature (e.g., before a new file manager was installed).
+    let cfg_path = real_home_dir.join(".config/openboxsync/badges.json");
+    let mut cfg_val: BadgesRuntimeConfig =
+        serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    cfg_val.detected_signature = "d:0|n:0:0|m:0:0|c:0:0|t:0:0".to_string();
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_val).unwrap()).unwrap();
+
+    let mut env = make_test_env(paths.clone(), real_home.clone(), "m-badge-heal");
+    env.current_exec = Some(tricky_bin.clone());
+    let report = StartupValidator::validate(&store, &env, None, None)
+        .await
+        .unwrap();
+    assert!(
+        report.badges_healed,
+        "StartupValidator must report badges_healed = true when detected_signature changes"
+    );
+
+    uninstall_file_manager_badges(Some(&store), &paths, &real_home, false).unwrap();
+    assert!(
+        fs::read_dir(&real_home_dir).unwrap().next().is_none(),
+        "badges uninstall must leave zero leftovers in real_home"
+    );
 }

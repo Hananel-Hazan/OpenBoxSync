@@ -658,4 +658,95 @@ impl DaemonController {
             fuse_available,
         }
     }
+
+    pub(super) async fn ipc_get_metrics_settings(&self) -> IpcResponse {
+        let store = Arc::clone(&self.store);
+        let paths = self.paths.clone();
+        match tokio::task::spawn_blocking(move || {
+            let settings = store
+                .prometheus_metrics_settings()
+                .map_err(|e| ("db_error", e.to_string()))?;
+            let effective =
+                resolve_prometheus_metrics_path(&paths, settings.output_path.as_deref());
+            Ok::<_, (&'static str, String)>(openboxsync_core::ipc::MetricsSettingsDto {
+                enabled: settings.enabled,
+                effective_path: effective.display().to_string(),
+                custom_output_path: settings.output_path,
+                file_exists: effective.is_file(),
+                heartbeat_interval_secs: PROMETHEUS_METRICS_HEARTBEAT_SECS,
+            })
+        })
+        .await
+        {
+            Ok(Ok(dto)) => IpcResponse::Ok(IpcPayload::MetricsSettings(dto)),
+            Ok(Err(err)) => ipc_err(err),
+            Err(err) => ipc_err_owned("internal_error", err.to_string()),
+        }
+    }
+
+    pub(super) async fn ipc_set_metrics_settings(
+        &self,
+        enabled: bool,
+        output_path: Option<String>,
+        clear_output_path: bool,
+    ) -> IpcResponse {
+        let store = Arc::clone(&self.store);
+        let paths = self.paths.clone();
+        let metrics_cache = Arc::clone(&self.public_metrics_cache);
+        let updated = tokio::task::spawn_blocking(move || {
+            let mut settings = store
+                .prometheus_metrics_settings()
+                .map_err(|e| ("db_error", e.to_string()))?;
+            let prev_effective =
+                resolve_prometheus_metrics_path(&paths, settings.output_path.as_deref());
+            if clear_output_path {
+                settings.output_path = None;
+            } else if let Some(raw) = output_path {
+                let validated = validate_prometheus_metrics_path(&paths, &raw)
+                    .map_err(|msg| ("invalid_metrics_path", msg))?;
+                settings.output_path = Some(validated.to_string_lossy().into_owned());
+            }
+            settings.enabled = enabled;
+            store
+                .set_prometheus_metrics_settings(&settings)
+                .map_err(|e| ("db_error", e.to_string()))?;
+            let next_effective =
+                resolve_prometheus_metrics_path(&paths, settings.output_path.as_deref());
+            if !settings.enabled {
+                let _ = remove_prometheus_metrics_file(&prev_effective);
+                let _ = remove_prometheus_metrics_file(&next_effective);
+            } else if prev_effective != next_effective {
+                let _ = remove_prometheus_metrics_file(&prev_effective);
+            }
+            {
+                let mut guard = metrics_cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard.last_written_at = None;
+                guard.last_written_fingerprint = None;
+                if !settings.enabled {
+                    guard.last_written_path = None;
+                }
+            }
+            Ok::<_, (&'static str, String)>((settings, next_effective))
+        })
+        .await;
+
+        let (settings, effective) = match updated {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => return ipc_err(err),
+            Err(err) => return ipc_err_owned("internal_error", err.to_string()),
+        };
+
+        if settings.enabled && self.system_mode {
+            let _ = self.build_status().await;
+        }
+        IpcResponse::Ok(IpcPayload::MetricsSettings(
+            openboxsync_core::ipc::MetricsSettingsDto {
+                enabled: settings.enabled,
+                effective_path: effective.display().to_string(),
+                custom_output_path: settings.output_path,
+                file_exists: effective.is_file(),
+                heartbeat_interval_secs: PROMETHEUS_METRICS_HEARTBEAT_SECS,
+            },
+        ))
+    }
 }

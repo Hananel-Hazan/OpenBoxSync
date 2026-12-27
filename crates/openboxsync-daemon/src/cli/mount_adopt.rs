@@ -291,6 +291,10 @@ pub struct BadgesInstallArgs {
     #[arg(long)]
     pub no_refresh_caches: bool,
 
+    /// Install integrations for all supported Linux file managers (instead of only detected ones)
+    #[arg(long)]
+    pub all: bool,
+
     /// Emit raw JSON response
     #[arg(long)]
     pub json: bool,
@@ -355,7 +359,11 @@ pub async fn run_badges_command(paths: &AppPaths, args: BadgesCommandArgs) -> Re
             Ok(())
         }
         BadgesSubcommand::Install(inst) => {
-            if use_daemon_ipc && inst.dolphin_plugin_so.is_none() && !inst.no_refresh_caches {
+            if use_daemon_ipc
+                && inst.dolphin_plugin_so.is_none()
+                && !inst.no_refresh_caches
+                && !inst.all
+            {
                 return run_ipc_command(
                     paths,
                     IpcRequest::SetFileManagerBadges { enabled: true },
@@ -374,6 +382,7 @@ pub async fn run_badges_command(paths: &AppPaths, args: BadgesCommandArgs) -> Re
                 &BadgesInstallOptions {
                     refresh_desktop_caches: !inst.no_refresh_caches,
                     dolphin_plugin_so_override: inst.dolphin_plugin_so,
+                    install_all_targets: inst.all,
                 },
             )?;
             if inst.json {
@@ -461,15 +470,21 @@ pub(super) fn print_badges_status(dto: &BadgesStatusDto) {
         dto.dolphin_plugin_binary_installed
     );
     for t in &dto.targets {
-        println!(
-            "  - [{}] {}",
-            if t.installed {
-                "installed"
-            } else {
-                "not installed"
-            },
-            t.label
-        );
+        let state_lbl = if t.installed && t.ready {
+            "ready"
+        } else if t.installed {
+            "installed"
+        } else if t.detected {
+            "detected, not installed"
+        } else {
+            "not detected"
+        };
+        println!("  - [{state_lbl}] {}", t.label);
+        if (t.installed || t.detected) && t.note.is_some() {
+            if let Some(ref note) = t.note {
+                println!("      {note}");
+            }
+        }
     }
 }
 

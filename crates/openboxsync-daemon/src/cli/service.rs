@@ -91,6 +91,14 @@ pub struct ServiceInstallArgs {
     #[arg(long, default_value_t = DEFAULT_WATCHDOG_INTERVAL_SECS)]
     pub watchdog_interval_secs: u64,
 
+    /// Enable opt-in Prometheus/OpenMetrics textfile export (`public-metrics.prom`) on `--system` servers
+    #[arg(long)]
+    pub prometheus_metrics: bool,
+
+    /// Optional custom `.prom` output file path (adds its parent directory to `ReadWritePaths=` in `--system` unit)
+    #[arg(long)]
+    pub metrics_output: Option<PathBuf>,
+
     #[arg(long)]
     pub json: bool,
 }
@@ -157,6 +165,26 @@ fn run_service_install(
     let eff_down = ctx
         .max_download_kbps
         .or((rt.max_download_kbps > 0).then_some(rt.max_download_kbps));
+    let mut metrics_settings = store.prometheus_metrics_settings().unwrap_or_default();
+    if inst.prometheus_metrics || inst.metrics_output.is_some() {
+        metrics_settings.enabled = true;
+        if let Some(ref custom_path) = inst.metrics_output {
+            let validated = openboxsync_core::service::validate_prometheus_metrics_path(
+                ctx.paths,
+                &custom_path.to_string_lossy(),
+            )
+            .map_err(anyhow::Error::msg)?;
+            metrics_settings.output_path = Some(validated.to_string_lossy().into_owned());
+        }
+        if !inst.print_only {
+            store.set_prometheus_metrics_settings(&metrics_settings)?;
+        }
+    }
+    let effective_metrics_path = if metrics_settings.enabled {
+        metrics_settings.output_path.as_deref().map(PathBuf::from)
+    } else {
+        None
+    };
     let spec = SystemdServiceSpec {
         exec_path,
         state_root: ctx.paths.root().to_path_buf(),
@@ -165,6 +193,7 @@ fn run_service_install(
         max_download_kbps: eff_down,
         enable_watchdog: inst.with_watchdog,
         watchdog_interval_secs: inst.watchdog_interval_secs,
+        prometheus_metrics_path: effective_metrics_path,
     };
 
     if inst.print_only {

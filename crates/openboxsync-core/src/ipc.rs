@@ -1495,10 +1495,24 @@ pub struct HydrationStatusDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsSettingsDto {
+    pub enabled: bool,
+    pub effective_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_output_path: Option<String>,
+    pub file_exists: bool,
+    pub heartbeat_interval_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BadgeIntegrationTargetDto {
     pub id: String,
     pub label: String,
     pub installed: bool,
+    #[serde(default)]
+    pub detected: bool,
+    #[serde(default)]
+    pub ready: bool,
     pub paths: Vec<String>,
     #[serde(default)]
     pub note: Option<String>,
@@ -2433,6 +2447,14 @@ pub enum IpcRequest {
         #[serde(default)]
         refresh: bool,
     },
+    GetMetricsSettings,
+    SetMetricsSettings {
+        enabled: bool,
+        #[serde(default)]
+        output_path: Option<String>,
+        #[serde(default)]
+        clear_output_path: bool,
+    },
     ExportConfigSnapshot,
     ImportConfigSnapshot {
         snapshot: Box<AppConfigSnapshot>,
@@ -2489,6 +2511,7 @@ impl IpcRequest {
                 | Self::ListAlertIncidents { .. }
                 | Self::GetBackupReport
                 | Self::GetDiskHealth { .. }
+                | Self::GetMetricsSettings
                 | Self::ExportConfigSnapshot
                 | Self::QueryActivityHistory { .. }
         )
@@ -2665,6 +2688,7 @@ pub enum IpcPayload {
     BoxWebUrlsResolved(BoxWebUrlsResultDto),
     ShareSettings(ShareSettingsDto),
     DiskHealth(DiskHealthSnapshotDto),
+    MetricsSettings(MetricsSettingsDto),
 }
 
 /// Async client talking over `.AppImage.home/run.sock` using newline-delimited JSON.

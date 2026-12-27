@@ -341,6 +341,29 @@ impl DaemonHandle {
         {
             tracing::warn!("stopping while a Box sign-in renewal is still running");
         }
+        if self.controller.system_mode {
+            if let Ok(metrics_cfg) = self.controller.store.prometheus_metrics_settings() {
+                if metrics_cfg.enabled {
+                    let target_path = resolve_prometheus_metrics_path(
+                        &self.controller.paths,
+                        metrics_cfg.output_path.as_deref(),
+                    );
+                    if let Some(pub_status) = SystemBackupPublicStatus::load_from_path(
+                        &self.controller.paths.public_status_path(),
+                    ) {
+                        let stopped_metrics = render_prometheus_metrics(
+                            &pub_status,
+                            PrometheusMetricsSnapshotOptions {
+                                service_up: false,
+                                started_at_unix_secs: Some(self.controller.started_at_unix_secs),
+                                recorded_at_unix_secs: Utc::now().timestamp().max(0) as u64,
+                            },
+                        );
+                        let _ = write_prometheus_metrics_atomic(&target_path, &stopped_metrics);
+                    }
+                }
+            }
+        }
         if let Err(err) = self
             .controller
             .store

@@ -410,6 +410,15 @@ impl DaemonController {
                 self.ipc_update_weekly_report_schedule(schedule).await
             }
             IpcRequest::GetDiskHealth { refresh } => self.ipc_get_disk_health(refresh).await,
+            IpcRequest::GetMetricsSettings => self.ipc_get_metrics_settings().await,
+            IpcRequest::SetMetricsSettings {
+                enabled,
+                output_path,
+                clear_output_path,
+            } => {
+                self.ipc_set_metrics_settings(enabled, output_path, clear_output_path)
+                    .await
+            }
             IpcRequest::ExportConfigSnapshot => self.handle_export_config_snapshot().await,
             IpcRequest::ImportConfigSnapshot {
                 snapshot,

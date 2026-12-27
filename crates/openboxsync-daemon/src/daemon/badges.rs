@@ -42,6 +42,7 @@ impl DaemonController {
                         &BadgesInstallOptions {
                             refresh_desktop_caches: true,
                             dolphin_plugin_so_override: None,
+                            install_all_targets: false,
                         },
                     )
                     .map_err(|e| ("badges_install_failed", e.to_string()))

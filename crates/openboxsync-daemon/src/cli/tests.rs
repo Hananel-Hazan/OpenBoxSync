@@ -1124,6 +1124,9 @@ fn test_format_public_root_scan_status_distinguishes_active_partial_and_queued_r
         waiting_folders: 0,
         disk_health: None,
         max_upload_size_bytes: None,
+        backed_up_files_total: None,
+        backed_up_bytes_total: None,
+        pending_items_by_state: None,
         last_sync_at: None,
         updated_at: "2026-12-17T17:20:00Z".to_string(),
     };

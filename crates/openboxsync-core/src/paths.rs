@@ -38,6 +38,10 @@ pub const DEFAULT_SYSTEM_STATE_ROOT: &str = "/var/lib/openboxsync";
 /// without accessing `0600` credentials, SQLite, or `run.sock`.
 pub const PUBLIC_SYSTEM_STATUS_FILENAME: &str = "public-status.json";
 
+/// Optional opt-in Prometheus/OpenMetrics textfile snapshot written (`0644`) inside
+/// `<state_root>/public-metrics.prom` when `--system` metrics export is enabled.
+pub const PUBLIC_SYSTEM_METRICS_FILENAME: &str = "public-metrics.prom";
+
 fn parse_env_truthy(raw: Option<&str>) -> Option<bool> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
@@ -441,6 +445,11 @@ impl AppPaths {
     /// Sanitized read-only status snapshot (`0644`) written when `--system` mode is active.
     pub fn public_status_path(&self) -> PathBuf {
         self.root.join(PUBLIC_SYSTEM_STATUS_FILENAME)
+    }
+
+    /// Default path for the opt-in Prometheus/OpenMetrics textfile snapshot (`0644`).
+    pub fn public_metrics_path(&self) -> PathBuf {
+        self.root.join(PUBLIC_SYSTEM_METRICS_FILENAME)
     }
 
     /// Default zero-at-rest hydration cache directory (`<state_root>/hydration-cache`).

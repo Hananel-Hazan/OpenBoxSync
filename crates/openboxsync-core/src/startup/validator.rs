@@ -496,6 +496,8 @@ pub struct StartupReport {
     pub deep_integrity_check_ran: bool,
     pub autostart: AutostartAction,
     pub desktop_shortcut: AutostartAction,
+    #[serde(default)]
+    pub badges_healed: bool,
     pub auth_health: AuthHealth,
     pub healthy_roots: Vec<i64>,
     /// See [`RootValidationResult::waiting_folders`].
@@ -809,6 +811,7 @@ impl StartupValidator {
                 deep_integrity_check_ran,
                 autostart: AutostartAction::DisabledNoOp,
                 desktop_shortcut: AutostartAction::DisabledNoOp,
+                badges_healed: false,
                 auth_health: AuthHealth::NotChecked,
                 healthy_roots: Vec::new(),
                 waiting_folders: Vec::new(),
@@ -824,6 +827,7 @@ impl StartupValidator {
                 deep_integrity_check_ran,
                 autostart: AutostartAction::DisabledNoOp,
                 desktop_shortcut: AutostartAction::DisabledNoOp,
+                badges_healed: false,
                 auth_health: AuthHealth::NotChecked,
                 healthy_roots: Vec::new(),
                 waiting_folders: Vec::new(),
@@ -860,13 +864,19 @@ impl StartupValidator {
             env.current_exec.as_deref(),
             Some(env.app_paths.root()),
         ));
-        let _ = crate::badges::heal_file_manager_badges(
+        let badges_healed = match crate::badges::heal_file_manager_badges(
             Some(store),
             &env.app_paths,
             &env.real_user_home,
             store.file_manager_badges_enabled()?,
             env.current_exec.as_deref(),
-        );
+        ) {
+            Ok(healed) => healed,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not heal opt-in file manager badges on startup");
+                false
+            }
+        };
         if let Some(ref exec_path) = env.current_exec {
             let _ = crate::service::heal_systemd_user_service_if_enabled(
                 store,
@@ -1001,6 +1011,7 @@ impl StartupValidator {
             deep_integrity_check_ran,
             autostart,
             desktop_shortcut,
+            badges_healed,
             auth_health,
             healthy_roots,
             waiting_folders,

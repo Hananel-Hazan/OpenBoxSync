@@ -132,6 +132,9 @@ impl DaemonController {
         };
 
         let last_public_fp = Arc::clone(&self.last_public_status_fingerprint);
+        let public_metrics_cache = Arc::clone(&self.public_metrics_cache);
+        let started_at_unix_secs = self.started_at_unix_secs;
+        let metrics_heartbeat_interval = self.metrics_heartbeat_interval;
         if let Ok(status) = tokio::task::spawn_blocking(move || {
             let roots = store.list_sync_roots().unwrap_or_default();
             let autostart_enabled = store.autostart_enabled().unwrap_or(false);
@@ -334,11 +337,47 @@ impl DaemonController {
                         }
                     }
                 }
+                let metrics_settings = store.prometheus_metrics_settings().unwrap_or_default();
+                let pending_items_by_state = store
+                    .count_non_synced_tracked_items_by_state()
+                    .unwrap_or_default();
+                let tracked_items_sum: u64 = pub_status
+                    .roots
+                    .iter()
+                    .map(|r| r.tracked_items.max(0) as u64)
+                    .sum();
+                let upload_bytes_now = pub_status.upload_bytes_total.unwrap_or(0);
+                let totals_cache_key = (tracked_items_sum, upload_bytes_now);
+                let (backed_up_files, backed_up_bytes) = {
+                    let cached = public_metrics_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .backed_up_totals_cache
+                        .filter(|(k, _)| *k == totals_cache_key)
+                        .map(|(_, v)| v);
+                    if let Some(hit) = cached {
+                        hit
+                    } else {
+                        let fresh = store
+                            .summarize_backed_up_file_totals()
+                            .unwrap_or((0, 0));
+                        public_metrics_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .backed_up_totals_cache = Some((totals_cache_key, fresh));
+                        fresh
+                    }
+                };
                 pub_status = pub_status
                     .with_backup_telemetry(None, rejected_by_reason)
                     .with_active_unit_progress(active_ckpt_progress)
                     .with_public_observability(upload_bytes_per_sec, open_incidents_by_kind)
-                    .with_unsnoozed_alert_incidents(unsnoozed_alert_incidents);
+                    .with_unsnoozed_alert_incidents(unsnoozed_alert_incidents)
+                    .with_backed_up_totals(
+                        Some(backed_up_files),
+                        Some(backed_up_bytes),
+                        pending_items_by_state,
+                    );
                 // Write `public-status.json` ONLY when its semantic content changed (ignoring
                 // ticking `uptime_secs` / `updated_at`) or the file does not exist yet so idle
                 // `--system` daemons make zero periodic disk writes.
@@ -355,8 +394,75 @@ impl DaemonController {
                     None => true,
                 };
                 if needs_write && pub_status.write_to_app_paths(&paths).is_ok() {
-                    if let Some(fp) = fp_opt {
-                        *last_public_fp.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
+                    if let Some(ref fp) = fp_opt {
+                        *last_public_fp.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp.clone());
+                    }
+                }
+
+                // Opt-in Prometheus/OpenMetrics textfile export (`public-metrics.prom`):
+                // write immediately on semantic change or target path change, plus refresh on the
+                // configured heartbeat interval (5m default) so freshness alerts stay accurate.
+                if metrics_settings.enabled {
+                    let target_path = resolve_prometheus_metrics_path(
+                        &paths,
+                        metrics_settings.output_path.as_deref(),
+                    );
+                    let now_inst = Instant::now();
+                    let (should_write_metrics, prev_path_to_clean) = {
+                        let guard = public_metrics_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let path_changed = guard.last_written_path.as_deref()
+                            != Some(target_path.as_path());
+                        let fp_changed = match &fp_opt {
+                            Some(fp) => {
+                                guard.last_written_fingerprint.as_deref() != Some(fp.as_str())
+                            }
+                            None => true,
+                        };
+                        let heartbeat_due = guard
+                            .last_written_at
+                            .is_none_or(|ts| now_inst.saturating_duration_since(ts) >= metrics_heartbeat_interval);
+                        let stale_prev = if path_changed {
+                            guard.last_written_path.clone()
+                        } else {
+                            None
+                        };
+                        (
+                            path_changed || fp_changed || heartbeat_due || !target_path.exists(),
+                            stale_prev,
+                        )
+                    };
+                    if should_write_metrics {
+                        let rendered = render_prometheus_metrics(
+                            &pub_status,
+                            PrometheusMetricsSnapshotOptions::running_now(Some(
+                                started_at_unix_secs,
+                            )),
+                        );
+                        if write_prometheus_metrics_atomic(&target_path, &rendered).is_ok() {
+                            if let Some(old_path) = prev_path_to_clean {
+                                let _ = remove_prometheus_metrics_file(&old_path);
+                            }
+                            let mut guard = public_metrics_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard.last_written_at = Some(now_inst);
+                            guard.last_written_path = Some(target_path);
+                            guard.last_written_fingerprint = fp_opt;
+                        }
+                    }
+                } else {
+                    let prev_path = {
+                        let mut guard = public_metrics_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.last_written_at = None;
+                        guard.last_written_fingerprint = None;
+                        guard.last_written_path.take()
+                    };
+                    if let Some(old_path) = prev_path {
+                        let _ = remove_prometheus_metrics_file(&old_path);
                     }
                 }
             }

@@ -4,7 +4,8 @@
 # Unofficial — not affiliated with Box, Inc. Provided AS IS without warranty.
 
 """Stdlib-only OpenBoxSync Unix-socket badge client, GIO emblem helper, and
-GObject extension for GNOME Files (Nautilus), Cinnamon (Nemo), and MATE (Caja).
+GObject extension for GNOME Files (Nautilus 3 & 4), Cinnamon (Nemo), MATE (Caja),
+and XFCE (Thunar GIO emblems).
 """
 
 from __future__ import annotations
@@ -21,16 +22,29 @@ import threading
 import time
 import urllib.parse
 import weakref
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 MAX_IPC_BYTES = 1024 * 1024
 MAX_BADGE_QUERY_PATHS = 512
+MAX_TRACKED_FILE_REFS = 512
 XATTR_STATUS = "user.openboxsync.status"
 EMBLEM_PREFIX = "emblem-openboxsync-"
 STEADY_CACHE_TTL_SECS = 15.0
 SYNCING_CACHE_TTL_SECS = 2.0
-CONFIG_RECHECK_INTERVAL_SECS = 5.0
+OFFLINE_BACKOFF_1_SECS = 5.0
+OFFLINE_BACKOFF_2_SECS = 15.0
+CONFIG_RECHECK_INTERVAL_SECS = 0.5
 ASYNC_COALESCE_DELAY_SECS = 0.03
+CLI_ACTION_TIMEOUT_SECS = 120.0
+
+# Cross-desktop icon names verified against Adwaita, Yaru, Mint-Y, MATE, Elementary-Xfce, and Breeze.
+ICON_APP = "openboxsync"
+ICON_COPY_LINK = "insert-link"
+ICON_OPEN_WEB = "go-jump"
+ICON_KEEP_OFFLINE = "emblem-openboxsync-offline"
+ICON_ONLINE_ONLY = "emblem-openboxsync-online-only"
+ICON_UNSYNC = "list-remove"
+ICON_REFRESH = "emblem-openboxsync-syncing"
 
 STATUS_TO_EMBLEM: Dict[str, str] = {
     "online_only": "emblem-openboxsync-online-only",
@@ -68,8 +82,9 @@ def sanitized_host_env(real_home: Optional[str] = None) -> Dict[str, str]:
 def resolve_runtime_config(
     real_home: Optional[str] = None,
     env: Optional[Dict[str, str]] = None,
+    force_reload: bool = False,
 ) -> Dict[str, str]:
-    use_cache = env is None
+    use_cache = env is None and not force_reload
     environ = env if env is not None else os.environ
     home = resolve_real_user_home(real_home)
     cfg_path = os.path.join(home, ".config", "openboxsync", "badges.json")
@@ -105,7 +120,7 @@ def resolve_runtime_config(
                 for k, v in loaded.items():
                     if isinstance(v, str) and v.strip():
                         file_cfg[k] = v
-                    elif isinstance(v, int):
+                    elif isinstance(v, int) and not isinstance(v, bool):
                         file_cfg[k] = str(v)
         except Exception:
             file_cfg = {}
@@ -134,7 +149,7 @@ def resolve_runtime_config(
         "state_root": file_cfg.get("state_root", "").strip(),
         "badge_epoch": file_cfg.get("badge_epoch", "0").strip() or "0",
     }
-    if use_cache:
+    if env is None:
         with _RUNTIME_CFG_LOCK:
             _RUNTIME_CFG_CACHE[home] = (now_mono, cur_mtime, dict(resolved))
     return resolved
@@ -316,7 +331,7 @@ def _notify_desktop(title: str, body: str, is_error: bool = False) -> None:
                 "-a",
                 "OpenBoxSync",
                 "-i",
-                "folder-cloud",
+                ICON_APP,
                 "-u",
                 "normal" if is_error else "low",
                 title,
@@ -391,6 +406,21 @@ class BadgeCache:
             while len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
 
+    def clear_stale_syncing(self, paths: Sequence[str]) -> List[str]:
+        """Clears cached `'syncing'` entries when the daemon is offline so spinning icons never freeze."""
+        cleared: List[str] = []
+        with self._lock:
+            for raw_path in paths:
+                norm = os.path.normpath(raw_path)
+                hit = self._entries.get(norm)
+                if hit is None:
+                    continue
+                _, data = hit
+                if str(data.get("status", "")).strip().lower() == "syncing":
+                    self._entries.pop(norm, None)
+                    cleared.append(norm)
+        return cleared
+
     def invalidate(self, path: Optional[str] = None) -> None:
         with self._lock:
             if path is None:
@@ -409,6 +439,78 @@ class BadgeCache:
                     if nxt == parent:
                         break
                     parent = nxt
+
+
+def _should_use_inprocess_gio(gio_bin: str, env: Dict[str, str]) -> bool:
+    if gio_bin != "gio":
+        return False
+    # If a custom/mock `gio` executable is shadowed ahead of standard system dirs in PATH,
+    # honor it rather than bypassing it with in-process `gi.repository.Gio`.
+    for entry in env.get("PATH", "").split(os.pathsep):
+        if not entry:
+            continue
+        candidate = os.path.join(entry, "gio")
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return os.path.normpath(entry) in ("/usr/bin", "/bin", "/usr/local/bin")
+    return True
+
+
+def _load_inprocess_gio():
+    """Returns `gi.repository.Gio` when available for zero-fork GVFS emblem updates."""
+    try:
+        import gi  # type: ignore
+
+        try:
+            gi.require_version("Gio", "2.0")
+        except Exception:
+            pass
+        from gi.repository import Gio  # type: ignore
+
+        return Gio
+    except Exception:
+        return None
+
+
+def _read_existing_gio_emblems_inprocess(gio_mod: object, path: str) -> Optional[List[str]]:
+    try:
+        gfile = gio_mod.File.new_for_path(path)  # type: ignore[attr-defined]
+        info = gfile.query_info(
+            "metadata::emblems",
+            gio_mod.FileQueryInfoFlags.NONE,  # type: ignore[attr-defined]
+            None,
+        )
+        raw = info.get_attribute_stringv("metadata::emblems")
+        return [str(e) for e in raw] if raw else []
+    except Exception:
+        return None
+
+
+def _write_gio_emblems_inprocess(
+    gio_mod: object,
+    path: str,
+    desired: List[str],
+) -> Optional[bool]:
+    try:
+        gfile = gio_mod.File.new_for_path(path)  # type: ignore[attr-defined]
+        if desired:
+            info = gio_mod.FileInfo.new()  # type: ignore[attr-defined]
+            info.set_attribute_stringv("metadata::emblems", desired)
+            gfile.set_attributes_from_info(
+                info,
+                gio_mod.FileQueryInfoFlags.NONE,  # type: ignore[attr-defined]
+                None,
+            )
+        else:
+            gfile.set_attribute(
+                "metadata::emblems",
+                gio_mod.FileAttributeType.INVALID,  # type: ignore[attr-defined]
+                None,
+                gio_mod.FileQueryInfoFlags.NONE,  # type: ignore[attr-defined]
+                None,
+            )
+        return True
+    except Exception:
+        return None
 
 
 def _read_existing_gio_emblems(
@@ -448,6 +550,52 @@ def _read_existing_gio_emblems(
     return []
 
 
+def _collect_gio_target_paths(
+    paths: Sequence[str],
+    recursive: bool = False,
+    max_paths: int = MAX_BADGE_QUERY_PATHS,
+) -> List[str]:
+    target_paths: List[str] = []
+    seen = set()
+
+    def _add(p: str) -> bool:
+        if len(target_paths) >= max_paths:
+            return False
+        norm = os.path.normpath(p)
+        if norm in seen or not os.path.exists(norm):
+            return True
+        seen.add(norm)
+        target_paths.append(norm)
+        return True
+
+    for raw in paths:
+        norm = os.path.normpath(raw)
+        if not os.path.exists(norm):
+            continue
+        if not _add(norm):
+            break
+        if os.path.isdir(norm):
+            if recursive:
+                for dirpath, dirnames, filenames in os.walk(norm):
+                    dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+                    for d in dirnames:
+                        if not _add(os.path.join(dirpath, d)):
+                            return target_paths
+                    for f in filenames:
+                        if not f.startswith("."):
+                            if not _add(os.path.join(dirpath, f)):
+                                return target_paths
+            else:
+                try:
+                    for child in os.listdir(norm):
+                        if not child.startswith("."):
+                            if not _add(os.path.join(norm, child)):
+                                return target_paths
+                except OSError:
+                    pass
+    return target_paths
+
+
 def apply_gio_emblems(
     paths: Sequence[str],
     socket_path: Optional[str] = None,
@@ -456,23 +604,13 @@ def apply_gio_emblems(
 ) -> int:
     cfg = resolve_runtime_config(real_home=real_home)
     sock = socket_path or cfg["socket_path"]
-    target_paths: List[str] = []
-    for p in paths:
-        norm = os.path.normpath(p)
-        if os.path.exists(norm):
-            target_paths.append(norm)
-            if os.path.isdir(norm):
-                try:
-                    for child in os.listdir(norm):
-                        if not child.startswith("."):
-                            target_paths.append(os.path.join(norm, child))
-                except OSError:
-                    pass
+    target_paths = _collect_gio_target_paths(paths, recursive=False, max_paths=MAX_BADGE_QUERY_PATHS)
     if not target_paths:
         return 0
 
     badges, ipc_ok = query_path_badges_with_status(sock, target_paths, timeout=1.0)
     env = sanitized_host_env(cfg["real_home"])
+    gio_mod = _load_inprocess_gio() if _should_use_inprocess_gio(gio_bin, env) else None
     updated = 0
     for p in target_paths:
         norm_p = os.path.normpath(p)
@@ -481,11 +619,24 @@ def apply_gio_emblems(
             # Daemon is offline/busy and path has no xattr fallback: preserve existing GIO emblems intact.
             continue
         emblem = status_to_emblem(str(info.get("status", "")) if info else None)
-        existing = _read_existing_gio_emblems(p, gio_bin, env)
+        existing = (
+            _read_existing_gio_emblems_inprocess(gio_mod, p)
+            if gio_mod is not None
+            else None
+        )
+        if existing is None:
+            existing = _read_existing_gio_emblems(p, gio_bin, env)
         user_emblems = [e for e in existing if not e.startswith(EMBLEM_PREFIX)]
         desired = ([emblem] if emblem else []) + user_emblems
-        if existing and desired == existing:
+        if desired == existing:
             continue
+
+        if gio_mod is not None:
+            inproc_ok = _write_gio_emblems_inprocess(gio_mod, p, desired)
+            if inproc_ok is True:
+                updated += 1
+                continue
+
         try:
             if desired:
                 res = subprocess.run(
@@ -516,15 +667,37 @@ def clear_gio_emblems(
     paths: Sequence[str],
     gio_bin: str = "gio",
     real_home: Optional[str] = None,
+    recursive: bool = False,
 ) -> int:
     env = sanitized_host_env(real_home)
+    gio_mod = _load_inprocess_gio() if _should_use_inprocess_gio(gio_bin, env) else None
+    target_paths = (
+        _collect_gio_target_paths(paths, recursive=True, max_paths=2048)
+        if recursive
+        else [os.path.normpath(p) for p in paths if p and os.path.exists(os.path.normpath(p))]
+    )
     cleared = 0
-    for p in paths:
-        norm = os.path.normpath(p)
-        if not os.path.exists(norm):
+    for norm in target_paths:
+        existing = (
+            _read_existing_gio_emblems_inprocess(gio_mod, norm)
+            if gio_mod is not None
+            else None
+        )
+        if existing is None:
+            existing = _read_existing_gio_emblems(norm, gio_bin, env)
+        has_obs = any(e.startswith(EMBLEM_PREFIX) for e in existing)
+        if recursive and not has_obs:
             continue
-        existing = _read_existing_gio_emblems(norm, gio_bin, env)
         user_emblems = [e for e in existing if not e.startswith(EMBLEM_PREFIX)]
+        if not has_obs and user_emblems:
+            continue
+
+        if gio_mod is not None:
+            inproc_ok = _write_gio_emblems_inprocess(gio_mod, norm, user_emblems)
+            if inproc_ok is True:
+                cleared += 1
+                continue
+
         try:
             if user_emblems:
                 res = subprocess.run(
@@ -574,15 +747,27 @@ def _build_cli_base_argv(cfg: Dict[str, str]) -> List[str]:
     return argv
 
 
+def _has_native_nemo_actions(real_home: Optional[str] = None) -> bool:
+    home = resolve_real_user_home(real_home)
+    actions_dir = os.path.join(home, ".local", "share", "nemo", "actions")
+    try:
+        for name in os.listdir(actions_dir):
+            if name.startswith("openboxsync-") and name.endswith(".nemo_action"):
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def _detect_gi_filemanager_module():
     if __name__ == "__main__":
-        return None, None
+        return None, None, ""
 
     try:
         import gi  # type: ignore
         from gi.repository import GObject  # type: ignore
     except Exception:
-        return None, None
+        return None, None, ""
 
     mod_path = (__file__ or "").lower()
     if "nemo-python" in mod_path:
@@ -594,25 +779,33 @@ def _detect_gi_filemanager_module():
     else:
         order = ("Nautilus", "Nemo", "Caja")
 
+    # Prefer a GI file-manager module already loaded by the host extension loader (`nautilus-python`
+    # / `nemo-python` / `caja-python`) to avoid version mismatch errors across Nautilus 3 & 4.
+    for name in order:
+        preloaded = sys.modules.get(f"gi.repository.{name}")
+        if preloaded is not None:
+            return GObject, preloaded, name
+
     for name in order:
         for ver in ("4.0", "3.0", "2.0", None):
             try:
                 if ver is not None:
                     gi.require_version(name, ver)
                 fm_mod = getattr(__import__("gi.repository", fromlist=[name]), name)
-                return GObject, fm_mod
+                return GObject, fm_mod, name
             except Exception:
                 continue
-    return None, None
+    return None, None, ""
 
 
-_GOBJECT, _FM = _detect_gi_filemanager_module()
+_GOBJECT, _FM, _FM_NAME = _detect_gi_filemanager_module()
 
 if _GOBJECT is not None and _FM is not None:
     try:
         from gi.repository import GLib as _GLIB  # type: ignore
     except Exception:
         _GLIB = None
+    _GIO = _load_inprocess_gio()
 
     _CACHE = BadgeCache()
     _INVOKE_UPDATE_COMPLETE = getattr(
@@ -624,16 +817,106 @@ if _GOBJECT is not None and _FM is not None:
         and callable(_INVOKE_UPDATE_COMPLETE)
     )
     _SYNCING_REFS: Dict[str, Tuple[object, int]] = {}
+    _VISIBLE_ROOT_REFS: "OrderedDict[str, object]" = OrderedDict()
     _SYNCING_TIMER_ACTIVE = False
+    _SYNCING_OFFLINE_STREAK = 0
     _LAST_BADGE_EPOCH = "0"
+    _EPOCH_DEBOUNCE_ID: Optional[int] = None
+    _BADGES_CFG_MONITOR = None
 
-    def _sync_cache_epoch(cfg: Dict[str, str]) -> None:
+    def _make_file_ref(file_info: object) -> object:
+        try:
+            return weakref.ref(file_info)
+        except TypeError:
+            return lambda: file_info
+
+    def _is_file_info_alive(fobj: Optional[object]) -> bool:
+        if fobj is None:
+            return False
+        if hasattr(fobj, "is_gone"):
+            try:
+                if bool(fobj.is_gone()):  # type: ignore[attr-defined]
+                    return False
+            except Exception:
+                pass
+        return True
+
+    def _remember_visible_root_ref(norm_path: str, file_info: object) -> None:
+        _VISIBLE_ROOT_REFS[norm_path] = _make_file_ref(file_info)
+        _VISIBLE_ROOT_REFS.move_to_end(norm_path)
+        while len(_VISIBLE_ROOT_REFS) > MAX_TRACKED_FILE_REFS:
+            _VISIBLE_ROOT_REFS.popitem(last=False)
+
+    def _invalidate_tracked_visible_refs() -> None:
+        dead: List[str] = []
+        to_refresh: List[object] = []
+        for norm_path, ref in list(_VISIBLE_ROOT_REFS.items()):
+            fobj = ref() if callable(ref) else None
+            if not _is_file_info_alive(fobj) or not os.path.exists(norm_path):
+                dead.append(norm_path)
+                continue
+            to_refresh.append(fobj)
+        for k in dead:
+            _VISIBLE_ROOT_REFS.pop(k, None)
+        for fobj in to_refresh:
+            try:
+                fobj.invalidate_extension_info()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+    def _handle_badge_epoch_change(cfg: Dict[str, str], invalidate_visible: bool = False) -> bool:
         global _LAST_BADGE_EPOCH
         ep = cfg.get("badge_epoch", "0")
         if ep != _LAST_BADGE_EPOCH:
-            if _LAST_BADGE_EPOCH != "0":
-                _CACHE.invalidate(None)
+            changed = _LAST_BADGE_EPOCH != "0"
             _LAST_BADGE_EPOCH = ep
+            if changed:
+                _CACHE.invalidate(None)
+                if invalidate_visible:
+                    _invalidate_tracked_visible_refs()
+                return True
+        return False
+
+    def _sync_cache_epoch(cfg: Dict[str, str]) -> None:
+        _handle_badge_epoch_change(cfg, invalidate_visible=False)
+
+    def _on_badges_config_changed(*_args) -> None:
+        global _EPOCH_DEBOUNCE_ID
+        if _GLIB is None:
+            cfg = resolve_runtime_config(force_reload=True)
+            _handle_badge_epoch_change(cfg, invalidate_visible=True)
+            return
+
+        def _flush_epoch() -> bool:
+            global _EPOCH_DEBOUNCE_ID
+            _EPOCH_DEBOUNCE_ID = None
+            cfg = resolve_runtime_config(force_reload=True)
+            _handle_badge_epoch_change(cfg, invalidate_visible=True)
+            return False
+
+        if _EPOCH_DEBOUNCE_ID is not None:
+            try:
+                _GLIB.source_remove(_EPOCH_DEBOUNCE_ID)
+            except Exception:
+                pass
+        _EPOCH_DEBOUNCE_ID = _GLIB.timeout_add(50, _flush_epoch)
+
+    def _start_badges_config_monitor() -> None:
+        """Watches `~/.config/openboxsync/badges.json` via GLib's event-driven Gio.FileMonitor
+        so pin/unpin/sync/CLI/UI updates refresh visible emblems instantly with 0% idle CPU.
+        """
+        global _BADGES_CFG_MONITOR
+        if _BADGES_CFG_MONITOR is not None or _GIO is None:
+            return
+        try:
+            home = resolve_real_user_home()
+            cfg_path = os.path.join(home, ".config", "openboxsync", "badges.json")
+            gfile = _GIO.File.new_for_path(cfg_path)
+            monitor = gfile.monitor_file(_GIO.FileMonitorFlags.NONE, None)
+            monitor.connect("changed", _on_badges_config_changed)
+            _BADGES_CFG_MONITOR = monitor
+        except Exception:
+            _BADGES_CFG_MONITOR = None
 
     def _invalidate_file_info_on_main_loop(fobj: object) -> None:
         def _do_invalidate(target: object) -> bool:
@@ -648,38 +931,39 @@ if _GOBJECT is not None and _FM is not None:
         else:
             _do_invalidate(fobj)
 
-    def _track_syncing_file_info(norm_path: str, file_info: object) -> None:
+    def _schedule_syncing_poll_timer() -> None:
         global _SYNCING_TIMER_ACTIVE
+        if _GLIB is None or _SYNCING_TIMER_ACTIVE or not _SYNCING_REFS:
+            return
+        if _SYNCING_OFFLINE_STREAK >= 3:
+            delay_secs = int(OFFLINE_BACKOFF_2_SECS)
+        elif _SYNCING_OFFLINE_STREAK >= 1:
+            delay_secs = int(OFFLINE_BACKOFF_1_SECS)
+        else:
+            delay_secs = max(1, int(SYNCING_CACHE_TTL_SECS))
+        _SYNCING_TIMER_ACTIVE = True
+        _GLIB.timeout_add_seconds(delay_secs, _poll_syncing_refs)
+
+    def _track_syncing_file_info(norm_path: str, file_info: object) -> None:
         if _GLIB is None:
             return
-        try:
-            ref_obj: object = weakref.ref(file_info)
-        except TypeError:
-            ref_obj = lambda: file_info
+        ref_obj = _make_file_ref(file_info)
         existing = _SYNCING_REFS.get(norm_path)
         prev_polls = existing[1] if existing is not None else 0
         _SYNCING_REFS[norm_path] = (ref_obj, prev_polls)
-        if not _SYNCING_TIMER_ACTIVE:
-            _SYNCING_TIMER_ACTIVE = True
-            _GLIB.timeout_add_seconds(max(1, int(SYNCING_CACHE_TTL_SECS)), _poll_syncing_refs)
+        _schedule_syncing_poll_timer()
 
     def _poll_syncing_refs() -> bool:
         global _SYNCING_TIMER_ACTIVE
+        _SYNCING_TIMER_ACTIVE = False
         if not _SYNCING_REFS:
-            _SYNCING_TIMER_ACTIVE = False
             return False
 
         dead_or_settled: List[str] = []
         to_recheck: List[object] = []
         for norm_path, (ref, polls) in list(_SYNCING_REFS.items()):
             fobj = ref() if callable(ref) else None
-            is_gone = False
-            if fobj is not None and hasattr(fobj, "is_gone"):
-                try:
-                    is_gone = bool(fobj.is_gone())  # type: ignore[attr-defined]
-                except Exception:
-                    is_gone = False
-            if fobj is None or is_gone or polls >= 180 or not os.path.exists(norm_path):
+            if not _is_file_info_alive(fobj) or polls >= 180 or not os.path.exists(norm_path):
                 dead_or_settled.append(norm_path)
                 continue
             cached = _CACHE.get(norm_path)
@@ -699,10 +983,9 @@ if _GOBJECT is not None and _FM is not None:
             except Exception:
                 pass
 
-        if not _SYNCING_REFS:
-            _SYNCING_TIMER_ACTIVE = False
-            return False
-        return True
+        if _SYNCING_REFS:
+            _schedule_syncing_poll_timer()
+        return False
 
     class _AsyncBadgeBatcher:
         """Coalesces GTK file-manager badge misses onto a single background worker thread."""
@@ -728,7 +1011,9 @@ if _GOBJECT is not None and _FM is not None:
         ) -> None:
             with self._cond:
                 self._cancelled.pop(id(handle), None)
-                self._pending.append((os.path.normpath(local_path), provider, handle, closure, file_info))
+                self._pending.append(
+                    (os.path.normpath(local_path), provider, handle, closure, file_info)
+                )
                 self._cond.notify()
 
         def cancel(self, handle: object) -> None:
@@ -744,8 +1029,10 @@ if _GOBJECT is not None and _FM is not None:
                 return id(handle) in self._cancelled
 
         def _run_loop(self) -> None:
+            global _SYNCING_OFFLINE_STREAK
             while True:
                 batch: List[Tuple[str, object, object, object, object]] = []
+                ipc_ok = False
                 try:
                     with self._cond:
                         while not self._pending:
@@ -765,6 +1052,12 @@ if _GOBJECT is not None and _FM is not None:
                     fetched, ipc_ok = query_path_badges_with_status(
                         cfg["socket_path"], unique_paths, timeout=0.5
                     )
+                    if ipc_ok:
+                        _SYNCING_OFFLINE_STREAK = 0
+                    else:
+                        _SYNCING_OFFLINE_STREAK = min(_SYNCING_OFFLINE_STREAK + 1, 10)
+                        missing_offline = [p for p in unique_paths if p not in fetched]
+                        _CACHE.clear_stale_syncing(missing_offline)
                     _CACHE.put_many(
                         fetched,
                         requested_paths=unique_paths if ipc_ok else None,
@@ -774,26 +1067,29 @@ if _GOBJECT is not None and _FM is not None:
                 finally:
                     if batch and _GLIB is not None:
                         try:
-                            _GLIB.idle_add(self._complete_on_main_loop, batch)
+                            _GLIB.idle_add(self._complete_on_main_loop, batch, ipc_ok)
                         except Exception:
                             pass
 
         def _complete_on_main_loop(
             self,
             batch: List[Tuple[str, object, object, object, object]],
+            ipc_ok: bool,
         ) -> bool:
             for norm_path, provider, handle, closure, file_info in batch:
                 if self.is_cancelled(handle):
                     continue
                 entry = _CACHE.get(norm_path)
                 status_str = str(entry.get("status", "")).strip().lower() if entry else ""
+                if entry and entry.get("sync_root_id") is not None:
+                    _remember_visible_root_ref(norm_path, file_info)
                 emblem = status_to_emblem(status_str if status_str else None)
                 if emblem:
                     try:
                         file_info.add_emblem(emblem)  # type: ignore[attr-defined]
                     except Exception:
                         pass
-                if status_str == "syncing":
+                if status_str == "syncing" and ipc_ok:
                     _track_syncing_file_info(norm_path, file_info)
                 else:
                     _SYNCING_REFS.pop(norm_path, None)
@@ -810,6 +1106,7 @@ if _GOBJECT is not None and _FM is not None:
             return False
 
     _BATCHER: Optional[_AsyncBadgeBatcher] = _AsyncBadgeBatcher() if _SUPPORTS_ASYNC_INFO else None
+    _start_badges_config_monitor()
 
     class OpenBoxSyncExtension(  # type: ignore[misc]
         _GOBJECT.GObject,
@@ -818,6 +1115,7 @@ if _GOBJECT is not None and _FM is not None:
     ):
         def __init__(self) -> None:
             super().__init__()
+            _start_badges_config_monitor()
 
         if _SUPPORTS_ASYNC_INFO:
 
@@ -834,12 +1132,15 @@ if _GOBJECT is not None and _FM is not None:
                 _sync_cache_epoch(resolve_runtime_config())
                 entry = _CACHE.get(local_path)
                 if entry is not None:
+                    norm_path = os.path.normpath(local_path)
+                    if entry.get("sync_root_id") is not None:
+                        _remember_visible_root_ref(norm_path, file_info)
                     status_str = str(entry.get("status", "")).strip().lower()
                     emblem = status_to_emblem(status_str)
                     if emblem:
                         file_info.add_emblem(emblem)
                     if status_str == "syncing":
-                        _track_syncing_file_info(os.path.normpath(local_path), file_info)
+                        _track_syncing_file_info(norm_path, file_info)
                     return _FM.OperationResult.COMPLETE
                 if _BATCHER is not None:
                     _BATCHER.enqueue(local_path, provider, handle, closure, file_info)
@@ -863,6 +1164,8 @@ if _GOBJECT is not None and _FM is not None:
                     fetched, ipc_ok = query_path_badges_with_status(
                         cfg["socket_path"], [local_path], timeout=0.25
                     )
+                    if not ipc_ok and os.path.normpath(local_path) not in fetched:
+                        _CACHE.clear_stale_syncing([local_path])
                     _CACHE.put_many(
                         fetched,
                         requested_paths=[local_path] if ipc_ok else None,
@@ -870,6 +1173,8 @@ if _GOBJECT is not None and _FM is not None:
                     entry = _CACHE.get(local_path)
                 if not entry:
                     return
+                if entry.get("sync_root_id") is not None:
+                    _remember_visible_root_ref(os.path.normpath(local_path), file_info)
                 emblem = status_to_emblem(str(entry.get("status", "")))
                 if emblem:
                     file_info.add_emblem(emblem)
@@ -883,7 +1188,7 @@ if _GOBJECT is not None and _FM is not None:
                         name=f"OpenBoxSync::{prefix}Root",
                         label="OpenBoxSync",
                         tip="OpenBoxSync cloud sync actions",
-                        icon="folder-cloud",
+                        icon=ICON_APP,
                     )
                     sub = _FM.Menu()
                     root_item.set_submenu(sub)
@@ -908,14 +1213,22 @@ if _GOBJECT is not None and _FM is not None:
                 env = sanitized_host_env(cfg.get("real_home"))
                 try:
                     if wait_and_invalidate:
-                        subprocess.run(
+                        res = subprocess.run(
                             cmd,
                             env=env,
                             stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            timeout=CLI_ACTION_TIMEOUT_SECS,
                             check=False,
                         )
+                        if res.returncode == 2 and res.stderr:
+                            _notify_desktop(
+                                "OpenBoxSync Error",
+                                res.stderr.strip().splitlines()[0][:200],
+                                is_error=True,
+                            )
                     else:
                         subprocess.Popen(
                             cmd,
@@ -925,6 +1238,12 @@ if _GOBJECT is not None and _FM is not None:
                             stderr=subprocess.DEVNULL,
                             start_new_session=True,
                         )
+                except subprocess.TimeoutExpired:
+                    _notify_desktop(
+                        "OpenBoxSync",
+                        "Action is still running in the background; check the OpenBoxSync tray icon.",
+                        is_error=False,
+                    )
                 except Exception as exc:
                     _notify_desktop("OpenBoxSync Error", str(exc), is_error=True)
                 finally:
@@ -941,6 +1260,10 @@ if _GOBJECT is not None and _FM is not None:
             if not files:
                 return []
 
+            cfg = resolve_runtime_config()
+            if _FM_NAME == "Nemo" and _has_native_nemo_actions(cfg.get("real_home")):
+                return []
+
             selected_paths: List[Tuple[str, object]] = []
             for f in files:
                 p = _uri_to_local_path(f.get_uri())
@@ -949,7 +1272,6 @@ if _GOBJECT is not None and _FM is not None:
             if not selected_paths:
                 return []
 
-            cfg = resolve_runtime_config()
             _sync_cache_epoch(cfg)
             missing = [p for p, _ in selected_paths if _CACHE.get(p) is None]
             if missing:
@@ -972,7 +1294,9 @@ if _GOBJECT is not None and _FM is not None:
             paths_only = [p for p, _, _ in in_root_items]
             fobjs_only = [fobj for _, fobj, _ in in_root_items]
             first_path, _, first_info = in_root_items[0]
-            first_dir = first_path if bool(first_info.get("is_dir")) else os.path.dirname(first_path)
+            first_dir = (
+                first_path if bool(first_info.get("is_dir")) else os.path.dirname(first_path)
+            )
             any_non_backup = any(
                 i.get("sync_mode") != "backup_upload_only" for _, _, i in in_root_items
             )
@@ -985,7 +1309,7 @@ if _GOBJECT is not None and _FM is not None:
                 name="OpenBoxSync::CopyBoxLink",
                 label=f"{pfx}Copy Box Link",
                 tip="Copy (or create) the Box shared link, uploading unsynced edits first",
-                icon="link",
+                icon=ICON_COPY_LINK,
             )
             item_copy_link.connect(
                 "activate",
@@ -1001,7 +1325,7 @@ if _GOBJECT is not None and _FM is not None:
                 name="OpenBoxSync::OpenOnBoxWeb",
                 label=f"{pfx}Open on Box Website",
                 tip="Open the selected synced item(s) directly in your browser on Box",
-                icon="internet-web-browser",
+                icon=ICON_OPEN_WEB,
             )
             item_open_web.connect(
                 "activate",
@@ -1018,7 +1342,7 @@ if _GOBJECT is not None and _FM is not None:
                     name="OpenBoxSync::KeepOffline",
                     label=f"{pfx}Keep on This PC (Offline)",
                     tip="Download and keep full local copy on this PC",
-                    icon="emblem-openboxsync-offline",
+                    icon=ICON_KEEP_OFFLINE,
                 )
                 item_pin.connect(
                     "activate",
@@ -1034,7 +1358,7 @@ if _GOBJECT is not None and _FM is not None:
                     name="OpenBoxSync::MakeOnlineOnly",
                     label=f"{pfx}Keep Online-Only (0 B Here)",
                     tip="Free local disk space while keeping item visible on demand at 0 B",
-                    icon="emblem-openboxsync-online-only",
+                    icon=ICON_ONLINE_ONLY,
                 )
                 item_unpin.connect(
                     "activate",
@@ -1050,7 +1374,7 @@ if _GOBJECT is not None and _FM is not None:
                     name="OpenBoxSync::UnsyncFromPc",
                     label=f"{pfx}Unsync from This PC (Keep on Box)",
                     tip="Remove clean local copy from this PC and exclude locally while keeping safe on Box",
-                    icon="list-remove",
+                    icon=ICON_UNSYNC,
                 )
                 item_unsync.connect(
                     "activate",
@@ -1067,7 +1391,7 @@ if _GOBJECT is not None and _FM is not None:
                     name="OpenBoxSync::ShowUnsyncedHere",
                     label=f"{pfx}Show Unsynced Box Folders Here...",
                     tip="List Box cloud folders at this location that are not currently synced to this PC",
-                    icon="folder-cloud",
+                    icon=ICON_APP,
                 )
                 item_cloud_here.connect(
                     "activate",
@@ -1083,7 +1407,7 @@ if _GOBJECT is not None and _FM is not None:
                 name="OpenBoxSync::RefreshFromBox",
                 label=f"{pfx}Refresh from Box",
                 tip="Refresh only the selected folder or item against Box",
-                icon="emblem-openboxsync-syncing",
+                icon=ICON_REFRESH,
             )
             item_refresh.connect(
                 "activate",
@@ -1099,7 +1423,7 @@ if _GOBJECT is not None and _FM is not None:
                 name="OpenBoxSync::OpenFoldersUi",
                 label=f"{pfx}Open OpenBoxSync Folders & Cache...",
                 tip="Open My Folders focused on this folder",
-                icon="folder-cloud",
+                icon=ICON_APP,
             )
             item_folders.connect(
                 "activate",
@@ -1117,12 +1441,15 @@ if _GOBJECT is not None and _FM is not None:
             current_folder = args[-1] if args else None
             if current_folder is None:
                 return []
+            cfg = resolve_runtime_config()
+            if _FM_NAME == "Nemo" and _has_native_nemo_actions(cfg.get("real_home")):
+                return []
+
             folder_path = _uri_to_local_path(current_folder.get_uri())
             if not folder_path:
                 return []
             norm_dir = os.path.normpath(folder_path)
 
-            cfg = resolve_runtime_config()
             _sync_cache_epoch(cfg)
             info = _CACHE.get(norm_dir)
             if info is None:
@@ -1145,7 +1472,7 @@ if _GOBJECT is not None and _FM is not None:
                 name="OpenBoxSync::BgCopyBoxLink",
                 label=f"{pfx}Copy Box Link",
                 tip="Copy (or create) the Box shared link for this folder",
-                icon="link",
+                icon=ICON_COPY_LINK,
             )
             item_bg_copy_link.connect(
                 "activate",
@@ -1161,7 +1488,7 @@ if _GOBJECT is not None and _FM is not None:
                 name="OpenBoxSync::BgOpenOnBoxWeb",
                 label=f"{pfx}Open on Box Website",
                 tip="Open this folder directly in your browser on Box",
-                icon="internet-web-browser",
+                icon=ICON_OPEN_WEB,
             )
             item_bg_open_web.connect(
                 "activate",
@@ -1174,11 +1501,43 @@ if _GOBJECT is not None and _FM is not None:
             bg_items.append(item_bg_open_web)
 
             if info.get("sync_mode") != "backup_upload_only":
+                item_bg_pin = _FM.MenuItem(
+                    name="OpenBoxSync::BgKeepOffline",
+                    label=f"{pfx}Keep on This PC (Offline)",
+                    tip="Download and keep full local copy of this folder on this PC",
+                    icon=ICON_KEEP_OFFLINE,
+                )
+                item_bg_pin.connect(
+                    "activate",
+                    self._spawn_cli_action,
+                    ["pin", "--notify"],
+                    [norm_dir],
+                    [current_folder],
+                    True,
+                )
+                bg_items.append(item_bg_pin)
+
+                item_bg_unpin = _FM.MenuItem(
+                    name="OpenBoxSync::BgMakeOnlineOnly",
+                    label=f"{pfx}Keep Online-Only (0 B Here)",
+                    tip="Free local disk space while keeping this folder visible on demand at 0 B",
+                    icon=ICON_ONLINE_ONLY,
+                )
+                item_bg_unpin.connect(
+                    "activate",
+                    self._spawn_cli_action,
+                    ["unpin", "--notify"],
+                    [norm_dir],
+                    [current_folder],
+                    True,
+                )
+                bg_items.append(item_bg_unpin)
+
                 item_cloud_here = _FM.MenuItem(
                     name="OpenBoxSync::BgShowUnsyncedHere",
                     label=f"{pfx}Show Unsynced Box Folders Here...",
                     tip="List Box cloud folders inside this directory that are not synced to this PC",
-                    icon="folder-cloud",
+                    icon=ICON_APP,
                 )
                 item_cloud_here.connect(
                     "activate",
@@ -1194,7 +1553,7 @@ if _GOBJECT is not None and _FM is not None:
                 name="OpenBoxSync::BgRefreshFromBox",
                 label=f"{pfx}Refresh from Box",
                 tip="Refresh this folder against Box",
-                icon="emblem-openboxsync-syncing",
+                icon=ICON_REFRESH,
             )
             item_refresh.connect(
                 "activate",
@@ -1210,7 +1569,7 @@ if _GOBJECT is not None and _FM is not None:
                 name="OpenBoxSync::BgOpenFoldersUi",
                 label=f"{pfx}Open OpenBoxSync Folders & Cache...",
                 tip="Open My Folders focused on this folder",
-                icon="folder-cloud",
+                icon=ICON_APP,
             )
             item_folders.connect(
                 "activate",
@@ -1245,6 +1604,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         nargs="+",
         metavar="PATH",
         help="Clear GIO metadata::emblems on path(s)",
+    )
+    parser.add_argument(
+        "--recursive",
+        action="store_true",
+        help="Recursively walk directory paths when clearing GIO emblems",
     )
     args = parser.parse_args(argv)
 
@@ -1288,7 +1652,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.clear_gio_emblems:
-        clear_gio_emblems(args.clear_gio_emblems)
+        clear_gio_emblems(args.clear_gio_emblems, recursive=args.recursive)
         return 0
 
     parser.print_help()

@@ -83,6 +83,11 @@ fn publish_system_boot_status(config: &DaemonConfig) {
         unsnoozed_alert_incidents: prev_pub.as_ref().and_then(|p| p.unsnoozed_alert_incidents),
         disk_health: prev_pub.as_ref().and_then(|p| p.disk_health.clone()),
         max_upload_size_bytes: prev_pub.as_ref().and_then(|p| p.max_upload_size_bytes),
+        backed_up_files_total: prev_pub.as_ref().and_then(|p| p.backed_up_files_total),
+        backed_up_bytes_total: prev_pub.as_ref().and_then(|p| p.backed_up_bytes_total),
+        pending_items_by_state: prev_pub
+            .as_ref()
+            .and_then(|p| p.pending_items_by_state.clone()),
         last_sync_at: prev_pub.and_then(|p| p.last_sync_at),
         updated_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     };
@@ -531,14 +536,34 @@ async fn start_with_records(
         config.mount_config.hydration_notify_min_elapsed = DEFAULT_DESKTOP_HYDRATION_NOTIFY_DELAY;
     }
     if config.enable_tray || config.enable_notifications {
-        let _ = heal_file_manager_badges_with_cache_refresh(
-            Some(&store),
-            &config.paths,
-            &config.startup_env.real_user_home,
-            store.file_manager_badges_enabled().unwrap_or(false),
-            config.startup_env.current_exec.as_deref(),
-            true,
-        );
+        if report.badges_healed {
+            tracing::info!(
+                "healed opt-in file manager badges on startup; refreshing desktop icon and menu caches"
+            );
+            refresh_file_manager_badge_caches(
+                Some(&store),
+                &config.paths,
+                &config.startup_env.real_user_home,
+            );
+        } else {
+            match heal_file_manager_badges_with_cache_refresh(
+                Some(&store),
+                &config.paths,
+                &config.startup_env.real_user_home,
+                store.file_manager_badges_enabled().unwrap_or(false),
+                config.startup_env.current_exec.as_deref(),
+                true,
+            ) {
+                Ok(true) => tracing::info!(
+                    "healed opt-in file manager badges during desktop boot and refreshed caches"
+                ),
+                Ok(false) => {}
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "failed healing opt-in file manager badges during desktop boot"
+                ),
+            }
+        }
     }
 
     let (trigger_tx, trigger_rx) = mpsc::unbounded_channel::<WatchTrigger>();
@@ -626,6 +651,7 @@ async fn start_with_records(
         shutdown_tx: shutdown_tx.clone(),
         shutdown_cancel,
         started_at: Instant::now(),
+        started_at_unix_secs: Utc::now().timestamp().max(0) as u64,
         reconcile_policy: config.reconcile_policy.clone(),
         hydration_config: config.hydration_config.clone(),
         updater_config: config.updater_config.clone(),
@@ -652,6 +678,8 @@ async fn start_with_records(
         events_wake: Arc::new(Notify::new()),
         hydration_wake: Arc::new(Notify::new()),
         last_public_status_fingerprint: Arc::new(StdMutex::new(None)),
+        public_metrics_cache: Arc::new(StdMutex::new(PublicMetricsRuntimeCache::default())),
+        metrics_heartbeat_interval: config.metrics_heartbeat_interval,
         last_disks_below_snapshot: StdMutex::new(None),
         next_weekly_report_check_epoch: AtomicI64::new(0),
         alert_transport_override: config.alert_transport_override.clone(),
