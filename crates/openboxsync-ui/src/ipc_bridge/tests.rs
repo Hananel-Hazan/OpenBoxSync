@@ -976,3 +976,472 @@ fn test_ipc_bridge_ignore_rules_offline_fallback_and_restart_retry() {
         live_res.message
     );
 }
+
+fn minimal_test_daemon_status(state_root: &std::path::Path) -> DaemonStatus {
+    use openboxsync_core::ipc::{DaemonPhase, QueueMetricsDto};
+    use openboxsync_core::startup::AuthHealth;
+
+    DaemonStatus {
+        pid: 1,
+        version: Some(openboxsync_core::APP_VERSION.to_string()),
+        uptime_secs: 1,
+        state_root: state_root.display().to_string(),
+        phase: DaemonPhase::Idle,
+        paused: false,
+        headless_mode: false,
+        system_mode: false,
+        autostart_enabled: false,
+        desktop_shortcut_enabled: false,
+        badges_enabled: false,
+        notification_mode: NotificationMode::default(),
+        default_shared_link_access: SharedLinkAccess::default(),
+        allowed_shared_link_access_levels: Vec::new(),
+        auth_configured: true,
+        auth_health: AuthHealth::Healthy,
+        watched_roots_count: 1,
+        roots: Vec::new(),
+        queue: QueueMetricsDto::default(),
+        active_transfers: Vec::new(),
+        recent_transfers: Vec::new(),
+        active_operation: None,
+        queued_operations: Vec::new(),
+        queued_operations_total: 0,
+        pending_conflicts: 0,
+        rejected_uploads_count: 0,
+        warnings: Vec::new(),
+        recovery_issues: Vec::new(),
+        circuit_breaker: None,
+        waiting_folders: Vec::new(),
+        circuit_breakers: Vec::new(),
+        move_rejections: Vec::new(),
+        update_status: None,
+        transfer_settings: None,
+        api_telemetry: None,
+        alert_email: None,
+        disk_health: None,
+        max_upload_size_bytes: None,
+        last_sync_at: None,
+        last_error: None,
+    }
+}
+
+#[test]
+fn test_include_unsynced_remote_folder_keep_online_only_uses_make_subtree_online_only_atomically() {
+    use openboxsync_core::ipc::UnsyncedRemoteFolderEntryDto;
+    use openboxsync_core::platform::{split_ipc_server_stream, IpcServerListener};
+    use std::time::Instant;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let state_root = tmp.path().join("state");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let paths = AppPaths::from_root(&state_root);
+    let sock_for_srv = paths.socket_path();
+
+    let seen_requests = Arc::new(StdMutex::new(Vec::<IpcRequest>::new()));
+    let seen_srv = Arc::clone(&seen_requests);
+    let status_template = minimal_test_daemon_status(&state_root);
+
+    let srv_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let srv_handle = srv_rt.spawn(async move {
+        let listener = IpcServerListener::bind(&sock_for_srv).await.unwrap();
+        let _ = ready_tx.send(());
+        let mut make_calls = 0usize;
+        for _ in 0..5 {
+            let Ok(stream) = listener.accept().await else {
+                break;
+            };
+            let (r, mut w) = split_ipc_server_stream(stream);
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let req: IpcRequest = serde_json::from_str(&line).unwrap();
+            seen_srv.lock().unwrap().push(req.clone());
+
+            let resp = match req {
+                IpcRequest::MakeSubtreeOnlineOnly { path } => {
+                    make_calls += 1;
+                    match make_calls {
+                        1 => IpcResponse::Ok(IpcPayload::RootUpdated {
+                            root: RootStatusSummary {
+                                id: 9,
+                                box_folder_id: "200".to_string(),
+                                name: "Archive".to_string(),
+                                sync_mode: SyncMode::OnlineOnly,
+                                effective_path: path,
+                                enabled: true,
+                                watched_by_inotify: false,
+                                tracked_items: 0,
+                                last_full_scan_at: None,
+                                scan_priority: openboxsync_core::db::RootScanPriority::default(),
+                                backup_delete_policy: None,
+                                oversized_file_policy: None,
+                                incompatible_name_policy: None,
+                                backup_progress: None,
+                                excluded_rel_paths: Vec::new(),
+                                excluded_box_ids: Vec::new(),
+                            },
+                            status: status_template.clone(),
+                        }),
+                        2 => IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
+                            rel_path_prefix: "Archive".to_string(),
+                            dirty_paths: vec!["Archive/unsynced.txt".to_string()],
+                        }),
+                        _ => IpcResponse::Error {
+                            code: "fuse_unavailable".to_string(),
+                            message: "FUSE is unavailable".to_string(),
+                        },
+                    }
+                }
+                IpcRequest::IncludeSubtree { .. } => IpcResponse::Ok(IpcPayload::Ack {
+                    message: "included".to_string(),
+                    status: status_template.clone(),
+                }),
+                other => panic!("unexpected IPC request sent by UI flow: {other:?}"),
+            };
+
+            let mut bytes = serde_json::to_vec(&resp).unwrap();
+            bytes.push(b'\n');
+            w.write_all(&bytes).await.unwrap();
+            w.flush().await.unwrap();
+        }
+    });
+    ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    let bridge = IpcBridge::new(paths, "http://127.0.0.1:1".to_string()).unwrap();
+    let parent_dir = tmp.path().join("Box");
+    let entry = UnsyncedRemoteFolderEntryDto {
+        box_id: "200".to_string(),
+        name: "Archive".to_string(),
+        rel_path_in_root: "Archive".to_string(),
+        modified_at: None,
+        web_url: "https://app.box.com/folder/200".to_string(),
+    };
+    let expected_child = parent_dir.join("Archive").display().to_string();
+
+    let recv_included = || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Some(UiEvent::UnsyncedFolderIncluded { result, .. }) = bridge.try_recv() {
+                return result;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for UiEvent::UnsyncedFolderIncluded");
+    };
+
+    // 1. Keep Online-Only (0 B) inside local disk root -> succeeds via single MakeSubtreeOnlineOnly.
+    bridge.include_unsynced_remote_folder(
+        parent_dir.display().to_string(),
+        1,
+        SyncMode::ActiveTwoWay,
+        entry.clone(),
+        false,
+    );
+    let (summary, status_opt) = recv_included().expect("Keep Online-Only should succeed");
+    assert!(summary.contains("Online-Only (0 B)"));
+    assert!(status_opt.is_some());
+
+    // 2. DirtyFilesBlocked from MakeSubtreeOnlineOnly -> surfaced as Err (never falsely Ok!).
+    bridge.include_unsynced_remote_folder(
+        parent_dir.display().to_string(),
+        1,
+        SyncMode::ActiveTwoWay,
+        entry.clone(),
+        false,
+    );
+    let dirty_err = recv_included().expect_err("DirtyFilesBlocked must fail");
+    assert!(
+        dirty_err.contains("dirty_local_edits") && dirty_err.contains("Archive/unsynced.txt"),
+        "unexpected dirty error: {dirty_err}"
+    );
+
+    // 3. Daemon error from MakeSubtreeOnlineOnly -> surfaced cleanly without touching exclusions.
+    bridge.include_unsynced_remote_folder(
+        parent_dir.display().to_string(),
+        1,
+        SyncMode::ActiveTwoWay,
+        entry.clone(),
+        false,
+    );
+    let fuse_err = recv_included().expect_err("fuse_unavailable must fail");
+    assert!(
+        fuse_err.contains("[fuse_unavailable]"),
+        "unexpected fuse error: {fuse_err}"
+    );
+
+    // 4. Keep Offline inside local disk root -> IncludeSubtree { hydrate: true }.
+    bridge.include_unsynced_remote_folder(
+        parent_dir.display().to_string(),
+        1,
+        SyncMode::ActiveTwoWay,
+        entry.clone(),
+        true,
+    );
+    let (off_summary, _) = recv_included().expect("Keep Offline should succeed");
+    assert!(off_summary.contains("Offline"));
+
+    // 5. Keep Online-Only inside OnlineOnly parent -> IncludeSubtree { hydrate: false }.
+    bridge.include_unsynced_remote_folder(
+        parent_dir.display().to_string(),
+        1,
+        SyncMode::OnlineOnly,
+        entry,
+        false,
+    );
+    let (onl_summary, _) = recv_included().expect("OnlineOnly parent include should succeed");
+    assert!(onl_summary.contains("Online-Only (0 B)"));
+
+    srv_rt.block_on(srv_handle).unwrap();
+    let recorded = seen_requests.lock().unwrap();
+    assert_eq!(recorded.len(), 5);
+    assert!(matches!(
+        &recorded[0],
+        IpcRequest::MakeSubtreeOnlineOnly { path } if path == &expected_child
+    ));
+    assert!(matches!(
+        &recorded[1],
+        IpcRequest::MakeSubtreeOnlineOnly { path } if path == &expected_child
+    ));
+    assert!(matches!(
+        &recorded[2],
+        IpcRequest::MakeSubtreeOnlineOnly { path } if path == &expected_child
+    ));
+    assert!(matches!(
+        &recorded[3],
+        IpcRequest::IncludeSubtree { hydrate: true, .. }
+    ));
+    assert!(matches!(
+        &recorded[4],
+        IpcRequest::IncludeSubtree { hydrate: false, .. }
+    ));
+}
+
+#[test]
+fn test_tools_ipc_direct_sqlite_fallback_strictly_gated_on_socket_down_not_timeout() {
+    use openboxsync_core::db::{ActivityLevel, NewActivityEntry};
+    use openboxsync_core::ipc::ActivityHistoryFilter;
+    use openboxsync_core::platform::IpcServerListener;
+    use std::time::Instant;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("ui-tools-fallback.home"));
+    paths.ensure_dirs().unwrap();
+    {
+        let store = StateStore::open_in_app_paths(&paths).unwrap();
+        store
+            .set_notification_mode_meta(NotificationMode::ImportantOnly)
+            .unwrap();
+        store
+            .log_activity(&NewActivityEntry {
+                level: ActivityLevel::Info,
+                category: "test_seed".to_string(),
+                sync_root_id: None,
+                box_id: None,
+                rel_path: None,
+                message: "seeded-activity-entry".to_string(),
+                details_json: None,
+            })
+            .unwrap();
+    }
+
+    let bridge = IpcBridge::new(paths.clone(), "http://127.0.0.1:1".to_string()).unwrap();
+    let offline_profile = tmp.path().join("offline-profile.json");
+    let offline_zip = tmp.path().join("offline-diag.zip");
+
+    let wait_event = |predicate: &dyn Fn(&UiEvent) -> bool| -> UiEvent {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(ev) = bridge.try_recv() {
+                if predicate(&ev) {
+                    return ev;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for expected UiEvent");
+    };
+
+    // 1. Daemon socket DOWN: all 6 tools endpoints fall back cleanly to SQLite.
+    bridge.refresh_alert_email_status();
+    assert!(matches!(
+        wait_event(&|e| matches!(e, UiEvent::AlertEmailStatusLoaded(_))),
+        UiEvent::AlertEmailStatusLoaded(Ok(_))
+    ));
+
+    bridge.export_config_profile(offline_profile.clone());
+    assert!(matches!(
+        wait_event(&|e| matches!(e, UiEvent::ConfigProfileExported(_))),
+        UiEvent::ConfigProfileExported(Ok(_))
+    ));
+    assert!(offline_profile.is_file());
+
+    bridge.dry_run_import_config_profile(offline_profile.clone(), false);
+    let exported_snap = match wait_event(&|e| matches!(e, UiEvent::ConfigProfileDryRunReady { .. }))
+    {
+        UiEvent::ConfigProfileDryRunReady {
+            result: Ok((snap, _rep)),
+            ..
+        } => *snap,
+        other => panic!("expected offline ConfigProfileDryRunReady Ok, got {other:?}"),
+    };
+
+    bridge.apply_imported_config_profile(exported_snap.clone(), false);
+    assert!(matches!(
+        wait_event(&|e| matches!(e, UiEvent::ConfigProfileImported(_))),
+        UiEvent::ConfigProfileImported(Ok(_))
+    ));
+
+    bridge.export_diagnostic_bundle(offline_zip.clone(), false);
+    assert!(matches!(
+        wait_event(&|e| matches!(e, UiEvent::DiagnosticBundleExported(_))),
+        UiEvent::DiagnosticBundleExported(Ok(_))
+    ));
+    assert!(offline_zip.is_file());
+
+    bridge.query_activity_history(ActivityHistoryFilter::All, None, 20);
+    match wait_event(&|e| matches!(e, UiEvent::ActivityHistoryLoaded(_))) {
+        UiEvent::ActivityHistoryLoaded(Ok(hist)) => {
+            assert!(hist
+                .items
+                .iter()
+                .any(|e| e.message == "seeded-activity-entry"));
+        }
+        other => panic!("expected offline ActivityHistoryLoaded Ok, got {other:?}"),
+    }
+
+    // 2. Daemon socket ALIVE but stalling without replying (IPC timeout / StillWorking):
+    //    NONE of the 6 tools endpoints may fall back to direct SQLite access!
+    let sock_for_srv = paths.socket_path();
+    let srv_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let srv_handle = srv_rt.spawn(async move {
+        let listener = IpcServerListener::bind(&sock_for_srv).await.unwrap();
+        let _ = ready_tx.send(());
+        let mut held_streams = Vec::new();
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                accepted = listener.accept() => {
+                    if let Ok(stream) = accepted {
+                        // Hold accepted sockets open without answering so the client hits timeout.
+                        held_streams.push(stream);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(held_streams);
+    });
+    ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    let short_timeout = Duration::from_millis(80);
+    let timeout_profile = tmp.path().join("timeout-profile.json");
+    let timeout_zip = tmp.path().join("timeout-diag.zip");
+    let mut mutated_snap = exported_snap;
+    mutated_snap.notification_mode = NotificationMode::QuietTrayOnly;
+
+    bridge.refresh_alert_email_status_with_timeout(short_timeout);
+    match wait_event(&|e| matches!(e, UiEvent::AlertEmailStatusLoaded(_))) {
+        UiEvent::AlertEmailStatusLoaded(Err(msg)) => {
+            assert!(
+                crate::state::is_daemon_timeout_error(&msg)
+                    && !crate::state::is_daemon_socket_down_error(&msg),
+                "expected timeout error without SQLite fallback, got: {msg}"
+            );
+        }
+        other => panic!("must NOT fall back to SQLite on alert email timeout, got {other:?}"),
+    }
+
+    bridge.export_config_profile_with_timeout(timeout_profile.clone(), short_timeout);
+    match wait_event(&|e| matches!(e, UiEvent::ConfigProfileExported(_))) {
+        UiEvent::ConfigProfileExported(Err(msg)) => {
+            assert!(
+                crate::state::is_daemon_timeout_error(&msg),
+                "expected timeout error, got: {msg}"
+            );
+        }
+        other => panic!("must NOT fall back to SQLite on config export timeout, got {other:?}"),
+    }
+    assert!(
+        !timeout_profile.exists(),
+        "timed-out export_config_profile must not write fallback profile file"
+    );
+
+    bridge.dry_run_import_config_profile_with_timeout(
+        offline_profile.clone(),
+        false,
+        short_timeout,
+    );
+    match wait_event(&|e| matches!(e, UiEvent::ConfigProfileDryRunReady { .. })) {
+        UiEvent::ConfigProfileDryRunReady {
+            result: Err(msg), ..
+        } => {
+            assert!(
+                crate::state::is_daemon_still_working_error(&msg)
+                    && !crate::state::is_daemon_socket_down_error(&msg),
+                "expected still-working error without SQLite fallback, got: {msg}"
+            );
+        }
+        other => panic!("must NOT fall back to SQLite on dry-run import timeout, got {other:?}"),
+    }
+
+    bridge.apply_imported_config_profile_with_timeout(mutated_snap, false, short_timeout);
+    match wait_event(&|e| matches!(e, UiEvent::ConfigProfileImported(_))) {
+        UiEvent::ConfigProfileImported(Err(msg)) => {
+            assert!(
+                crate::state::is_daemon_still_working_error(&msg),
+                "expected still-working error without SQLite write fallback, got: {msg}"
+            );
+        }
+        other => panic!("must NOT fall back to SQLite write on import timeout, got {other:?}"),
+    }
+    {
+        let store = StateStore::open_in_app_paths(&paths).unwrap();
+        assert_eq!(
+            store.notification_mode().unwrap(),
+            NotificationMode::ImportantOnly,
+            "timed-out apply_imported_config_profile must NEVER mutate SQLite directly"
+        );
+    }
+
+    bridge.export_diagnostic_bundle_with_timeout(timeout_zip.clone(), false, short_timeout);
+    match wait_event(&|e| matches!(e, UiEvent::DiagnosticBundleExported(_))) {
+        UiEvent::DiagnosticBundleExported(Err(msg)) => {
+            assert!(
+                crate::state::is_daemon_still_working_error(&msg),
+                "expected still-working error without SQLite fallback, got: {msg}"
+            );
+        }
+        other => panic!("must NOT fall back to SQLite on diagnostic export timeout, got {other:?}"),
+    }
+    assert!(
+        !timeout_zip.exists(),
+        "timed-out export_diagnostic_bundle must not write fallback zip"
+    );
+
+    bridge.query_activity_history_with_timeout(ActivityHistoryFilter::All, None, 20, short_timeout);
+    match wait_event(&|e| matches!(e, UiEvent::ActivityHistoryLoaded(_))) {
+        UiEvent::ActivityHistoryLoaded(Err(msg)) => {
+            assert!(
+                crate::state::is_daemon_timeout_error(&msg),
+                "expected timeout error without SQLite fallback, got: {msg}"
+            );
+        }
+        other => panic!("must NOT fall back to SQLite on activity history timeout, got {other:?}"),
+    }
+
+    let _ = stop_tx.send(true);
+    srv_rt.block_on(srv_handle).unwrap();
+}

@@ -247,9 +247,21 @@ pub fn read_zip_entries(
                 format!("ZIP entry `{name}` exceeds max size ({max_entry_bytes} bytes)"),
             ));
         }
+        if method == ZIP_METHOD_STORED && (comp_size != uncomp_size || comp_size > max_entry_bytes)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "stored ZIP entry `{name}` has mismatched or oversized length (compressed={comp_size}, uncompressed={uncomp_size}, max={max_entry_bytes})"
+                ),
+            ));
+        }
 
         // Parse corresponding local header.
-        if local_offset + 30 > zip_bytes.len()
+        let lf_header_end = local_offset.checked_add(30).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "ZIP local header overflow")
+        })?;
+        if lf_header_end > zip_bytes.len()
             || read_u32_le(zip_bytes, local_offset) != Some(ZIP_LOCAL_FILE_HEADER_SIG)
         {
             return Err(io::Error::new(
@@ -259,7 +271,12 @@ pub fn read_zip_entries(
         }
         let lf_name_len = read_u16_le(zip_bytes, local_offset + 26).unwrap_or(0) as usize;
         let lf_extra_len = read_u16_le(zip_bytes, local_offset + 28).unwrap_or(0) as usize;
-        let data_start = local_offset + 30 + lf_name_len + lf_extra_len;
+        let data_start = lf_header_end
+            .checked_add(lf_name_len)
+            .and_then(|v| v.checked_add(lf_extra_len))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "ZIP payload offset overflow")
+            })?;
         let data_end = data_start.checked_add(comp_size).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "ZIP compressed data overflow")
         })?;
@@ -276,7 +293,8 @@ pub fn read_zip_entries(
                 raw.extend_from_slice(comp_slice);
             }
             ZIP_METHOD_DEFLATE => {
-                let mut dec = DeflateDecoder::new(comp_slice).take((max_entry_bytes + 1) as u64);
+                let mut dec = DeflateDecoder::new(comp_slice)
+                    .take((max_entry_bytes.saturating_add(1)) as u64);
                 dec.read_to_end(&mut raw)?;
                 if raw.len() > max_entry_bytes {
                     return Err(io::Error::new(
@@ -537,5 +555,43 @@ mod tests {
         let extracted = extract_file_from_tar_gz(&tgz, "openboxsync", 1024 * 1024).unwrap();
         assert_eq!(extracted, bin);
         assert!(extract_file_from_tar_gz(&tgz, "missing", 1024).is_err());
+    }
+
+    #[test]
+    fn test_stored_zip_entry_rejects_mismatched_and_oversized_comp_size() {
+        // Short incompressible payload so `build_zip_bytes` stores it with method 0 (STORED).
+        let payload = b"0123456789abcdef";
+        let valid_zip = build_zip_bytes(&[("small.bin", payload)]).unwrap();
+        let eocd_pos = valid_zip.len() - 22;
+        let cd_offset = read_u32_le(&valid_zip, eocd_pos + 16).unwrap() as usize;
+        assert_eq!(
+            read_u16_le(&valid_zip, cd_offset + 10),
+            Some(ZIP_METHOD_STORED)
+        );
+        assert_eq!(
+            read_u32_le(&valid_zip, cd_offset + 20),
+            Some(payload.len() as u32)
+        );
+        assert_eq!(
+            read_u32_le(&valid_zip, cd_offset + 24),
+            Some(payload.len() as u32)
+        );
+
+        // Tamper central directory `uncomp_size` to claim 4 bytes while `comp_size` stays 16 bytes
+        // (and CRC-32 still matches the 16-byte stored payload).
+        let mut forged = valid_zip.clone();
+        forged[cd_offset + 24..cd_offset + 28].copy_from_slice(&4u32.to_le_bytes());
+
+        // 1. Must reject when `comp_size` (16) > `max_entry_bytes` (8) even though `uncomp_size` (4) <= 8.
+        let err_oversized = read_zip_entries(&forged, 8).unwrap_err();
+        assert_eq!(err_oversized.kind(), io::ErrorKind::InvalidData);
+
+        // 2. Must also reject `comp_size != uncomp_size` on STORED even when `max_entry_bytes` is large.
+        let err_mismatch = read_zip_entries(&forged, 1024).unwrap_err();
+        assert_eq!(err_mismatch.kind(), io::ErrorKind::InvalidData);
+
+        // 3. Valid STORED entry still round-trips cleanly.
+        let ok = read_zip_entries(&valid_zip, payload.len()).unwrap();
+        assert_eq!(ok, vec![("small.bin".to_string(), payload.to_vec())]);
     }
 }

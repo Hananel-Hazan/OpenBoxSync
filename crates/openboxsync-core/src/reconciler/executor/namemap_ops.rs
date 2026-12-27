@@ -504,6 +504,48 @@ impl DirtyNameMapTracker {
         }
     }
 
+    pub(in crate::reconciler) fn absorb_persisted(&mut self, store: &StateStore) {
+        if let Ok(pending) = load_pending_namemap_parents(store, self.root_id) {
+            for (pid, rel) in pending {
+                self.persisted.insert(pid.clone());
+                self.dirty.entry(pid).or_insert(rel);
+            }
+        }
+    }
+
+    pub(in crate::reconciler) fn take_matching_ids(
+        &mut self,
+        folder_ids: &HashSet<&str>,
+    ) -> BTreeMap<String, String> {
+        if self.dirty.is_empty() || folder_ids.is_empty() {
+            return BTreeMap::new();
+        }
+        let matching_keys: Vec<String> = self
+            .dirty
+            .keys()
+            .filter(|pid| folder_ids.contains(pid.as_str()))
+            .cloned()
+            .collect();
+        let mut out = BTreeMap::new();
+        for key in matching_keys {
+            self.persisted.remove(&key);
+            if let Some(rel) = self.dirty.remove(&key) {
+                out.insert(key, rel);
+            }
+        }
+        out
+    }
+
+    pub(in crate::reconciler) fn take_one(
+        &mut self,
+        folder_box_id: &str,
+    ) -> Option<(String, String)> {
+        self.persisted.remove(folder_box_id);
+        self.dirty
+            .remove(folder_box_id)
+            .map(|rel| (folder_box_id.to_string(), rel))
+    }
+
     pub(in crate::reconciler) fn take_all(&mut self) -> BTreeMap<String, String> {
         self.persisted.clear();
         std::mem::take(&mut self.dirty)

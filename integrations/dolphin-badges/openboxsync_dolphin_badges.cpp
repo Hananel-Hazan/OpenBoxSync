@@ -13,7 +13,9 @@
 #include <QJsonObject>
 #include <QMetaObject>
 
+#include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
@@ -23,15 +25,18 @@
 #include <sys/un.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#include <utility>
 
 namespace {
 constexpr int kMaxCacheEntries = 8192;
+constexpr int kCacheEvictTargetEntries = (kMaxCacheEntries * 3) / 4;
 constexpr int kMaxBatchPaths = 512;
 constexpr int kMaxLiveWatchPaths = 512;
 constexpr qint64 kSteadyCacheTtlMs = 15000;
 constexpr qint64 kSyncingCacheTtlMs = 2000;
 constexpr qint64 kConfigRecheckIntervalMs = 500;
 constexpr qint64 kIconRecheckIntervalMs = 30000;
+constexpr int kConfigWatchDebounceMs = 50;
 constexpr int kCoalesceDelayMs = 30;
 constexpr int kLiveRefreshIntervalMs = 2000;
 constexpr int kOfflineRefreshBackoff1Ms = 5000;
@@ -42,13 +47,43 @@ constexpr const char *kStatusXattr = "user.openboxsync.status";
 } // namespace
 
 OpenBoxSyncOverlayPlugin::OpenBoxSyncOverlayPlugin(QObject *parent)
+    : OpenBoxSyncOverlayPlugin(parent, QString())
+{
+}
+
+OpenBoxSyncOverlayPlugin::OpenBoxSyncOverlayPlugin(
+    QObject *parent,
+    const QString &realHomeOverride)
     : KOverlayIconPlugin(parent)
-    , m_realHome(resolveRealUserHome())
+    , m_realHome(realHomeOverride.isEmpty() ? resolveRealUserHome() : realHomeOverride)
+    , m_configParentDirPath(m_realHome + QStringLiteral("/.config"))
+    , m_configDirPath(m_realHome + QStringLiteral("/.config/openboxsync"))
+    , m_configFilePath(m_realHome + QStringLiteral("/.config/openboxsync/badges.json"))
 {
     if (::pipe2(m_wakePipe, O_CLOEXEC | O_NONBLOCK) != 0) {
         m_wakePipe[0] = -1;
         m_wakePipe[1] = -1;
     }
+
+    m_configDebounceTimer.setSingleShot(true);
+    m_configDebounceTimer.setInterval(kConfigWatchDebounceMs);
+    connect(
+        &m_configDebounceTimer,
+        &QTimer::timeout,
+        this,
+        &OpenBoxSyncOverlayPlugin::handleConfigWatchTriggered);
+
+    connect(
+        &m_configWatcher,
+        &QFileSystemWatcher::fileChanged,
+        this,
+        &OpenBoxSyncOverlayPlugin::onConfigWatcherSignal);
+    connect(
+        &m_configWatcher,
+        &QFileSystemWatcher::directoryChanged,
+        this,
+        &OpenBoxSyncOverlayPlugin::onConfigWatcherSignal);
+    ensureConfigWatchPaths();
 
     m_coalesceTimer.setSingleShot(true);
     m_coalesceTimer.setInterval(kCoalesceDelayMs);
@@ -63,9 +98,22 @@ OpenBoxSyncOverlayPlugin::OpenBoxSyncOverlayPlugin(QObject *parent)
 
 OpenBoxSyncOverlayPlugin::~OpenBoxSyncOverlayPlugin()
 {
+    m_configDebounceTimer.stop();
+    m_configWatcher.disconnect(this);
+    const QStringList watchedFiles = m_configWatcher.files();
+    if (!watchedFiles.isEmpty()) {
+        m_configWatcher.removePaths(watchedFiles);
+    }
+    const QStringList watchedDirs = m_configWatcher.directories();
+    if (!watchedDirs.isEmpty()) {
+        m_configWatcher.removePaths(watchedDirs);
+    }
     m_coalesceTimer.stop();
     m_refreshTimer.stop();
-    m_shuttingDown.store(true);
+    {
+        std::lock_guard<std::mutex> lk(m_workerMutex);
+        m_shuttingDown.store(true);
+    }
     if (m_wakePipe[1] >= 0) {
         const char wakeByte = 1;
         const ssize_t wrote = ::write(m_wakePipe[1], &wakeByte, 1);
@@ -80,6 +128,116 @@ OpenBoxSyncOverlayPlugin::~OpenBoxSyncOverlayPlugin()
     }
     if (m_wakePipe[1] >= 0) {
         ::close(m_wakePipe[1]);
+    }
+}
+
+void OpenBoxSyncOverlayPlugin::ensureConfigWatchPaths()
+{
+    const QStringList watchedDirs = m_configWatcher.directories();
+    const QStringList watchedFiles = m_configWatcher.files();
+
+    if (QFileInfo::exists(m_configDirPath)) {
+        if (!watchedDirs.contains(m_configDirPath)) {
+            m_configWatcher.addPath(m_configDirPath);
+        }
+        if (watchedDirs.contains(m_configParentDirPath)) {
+            m_configWatcher.removePath(m_configParentDirPath);
+        }
+        if (watchedDirs.contains(m_realHome)) {
+            m_configWatcher.removePath(m_realHome);
+        }
+    } else if (QFileInfo::exists(m_configParentDirPath)) {
+        if (!watchedDirs.contains(m_configParentDirPath)) {
+            m_configWatcher.addPath(m_configParentDirPath);
+        }
+        if (watchedDirs.contains(m_realHome)) {
+            m_configWatcher.removePath(m_realHome);
+        }
+    } else if (QFileInfo::exists(m_realHome)) {
+        if (!watchedDirs.contains(m_realHome)) {
+            m_configWatcher.addPath(m_realHome);
+        }
+    }
+
+    if (QFileInfo::exists(m_configFilePath)) {
+        if (!watchedFiles.contains(m_configFilePath)) {
+            m_configWatcher.addPath(m_configFilePath);
+        }
+    }
+}
+
+void OpenBoxSyncOverlayPlugin::onConfigWatcherSignal()
+{
+    ensureConfigWatchPaths();
+    m_configDebounceTimer.start();
+}
+
+void OpenBoxSyncOverlayPlugin::handleConfigWatchTriggered()
+{
+    ensureConfigWatchPaths();
+    {
+        std::lock_guard<std::mutex> lk(m_workerMutex);
+        m_configWatchPending.store(true);
+    }
+    m_workerCv.notify_one();
+}
+
+void OpenBoxSyncOverlayPlugin::evictCacheEntriesLocked(qint64 nowMs, qsizetype incomingCount)
+{
+    if (m_cache.size() + incomingCount <= kMaxCacheEntries) {
+        return;
+    }
+
+    const qsizetype targetSize = qMax<qsizetype>(
+        0,
+        qMin<qsizetype>(kCacheEvictTargetEntries, kMaxCacheEntries - incomingCount));
+
+    // Pass 1: drop already-expired non-syncing entries before touching warm items.
+    for (auto it = m_cache.begin(); it != m_cache.end();) {
+        const bool activeSyncing = it->inSyncRoot && it->isSyncing && !it->urls.isEmpty();
+        if (!activeSyncing && it->expiresAtMs <= nowMs) {
+            it = m_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (m_cache.size() <= targetSize) {
+        return;
+    }
+
+    // Pass 2: evict the oldest (least-recently-accessed) non-protected entries down to
+    // `targetSize` so hot entries in the active folder stay cached across large scans.
+    std::vector<std::pair<quint64, QString>> evictable;
+    evictable.reserve(static_cast<size_t>(m_cache.size()));
+    int protectedSyncing = 0;
+    for (auto it = m_cache.cbegin(); it != m_cache.cend(); ++it) {
+        const bool activeSyncing = it->inSyncRoot && it->isSyncing && !it->urls.isEmpty();
+        if (activeSyncing && protectedSyncing < kMaxLiveWatchPaths) {
+            ++protectedSyncing;
+            continue;
+        }
+        evictable.emplace_back(it->lastAccessSeq, it.key());
+    }
+
+    const qsizetype needToEvict = m_cache.size() - targetSize;
+    if (needToEvict <= 0 || evictable.empty()) {
+        return;
+    }
+
+    const size_t evictCount = qMin<size_t>(
+        static_cast<size_t>(needToEvict),
+        evictable.size());
+    if (evictCount < evictable.size()) {
+        auto cutoff = evictable.begin() + static_cast<std::ptrdiff_t>(evictCount);
+        std::nth_element(
+            evictable.begin(),
+            cutoff,
+            evictable.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+    }
+    for (size_t i = 0; i < evictCount; ++i) {
+        m_cache.remove(evictable[i].second);
     }
 }
 
@@ -99,22 +257,10 @@ QStringList OpenBoxSyncOverlayPlugin::getOverlays(const QUrl &item)
 
     {
         QMutexLocker locker(&m_cacheMutex);
-        if ((nowMs - m_uiEpochCheckedAtMs) >= 250) {
-            m_uiEpochCheckedAtMs = nowMs;
-            const QFileInfo cfgInfo(m_realHome + QStringLiteral("/.config/openboxsync/badges.json"));
-            const qint64 curMtime = cfgInfo.exists() ? cfgInfo.lastModified().toMSecsSinceEpoch() : -1;
-            if (m_uiSeenConfigMtimeMs != -2 && curMtime != m_uiSeenConfigMtimeMs) {
-                for (auto cit = m_cache.begin(); cit != m_cache.end(); ++cit) {
-                    if (cit->inSyncRoot) {
-                        cit->expiresAtMs = 0;
-                    }
-                }
-            }
-            m_uiSeenConfigMtimeMs = curMtime;
-        }
         auto it = m_cache.find(localPath);
         if (it != m_cache.end()) {
             it->urls.insert(item);
+            it->lastAccessSeq = ++m_cacheAccessSeq;
             cachedOverlays = it->overlays;
             needRefresh = (nowMs >= it->expiresAtMs);
         }
@@ -197,15 +343,19 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
 {
     while (!m_shuttingDown.load()) {
         std::vector<QPair<QString, QList<QUrl>>> pending;
+        bool configWatchFired = false;
         {
             std::unique_lock<std::mutex> lk(m_workerMutex);
             m_workerCv.wait(lk, [this] {
-                return m_shuttingDown.load() || !m_workQueue.empty();
+                return m_shuttingDown.load()
+                    || !m_workQueue.empty()
+                    || m_configWatchPending.load();
             });
             if (m_shuttingDown.load()) {
                 return;
             }
             pending.swap(m_workQueue);
+            configWatchFired = m_configWatchPending.exchange(false);
         }
 
         QStringList uniquePaths;
@@ -219,31 +369,44 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
                 urlSet.insert(u);
             }
         }
+
+        const qint64 preBatchMs = QDateTime::currentMSecsSinceEpoch();
+        bool epochChanged = false;
+        const QString socketPath =
+            resolveSocketPathAndEpochCached(preBatchMs, configWatchFired, &epochChanged);
+
+        if (epochChanged) {
+            QMutexLocker locker(&m_cacheMutex);
+            std::vector<std::pair<quint64, QString>> inSyncCandidates;
+            for (auto it = m_cache.begin(); it != m_cache.end(); ++it) {
+                it->expiresAtMs = 0;
+                if (it->inSyncRoot && !it->urls.isEmpty() && !urlsByPath.contains(it.key())) {
+                    inSyncCandidates.emplace_back(it->lastAccessSeq, it.key());
+                }
+            }
+            if (static_cast<int>(inSyncCandidates.size()) > kMaxLiveWatchPaths) {
+                auto cutoff = inSyncCandidates.begin() + kMaxLiveWatchPaths;
+                std::nth_element(
+                    inSyncCandidates.begin(),
+                    cutoff,
+                    inSyncCandidates.end(),
+                    [](const auto &a, const auto &b) { return a.first > b.first; });
+                inSyncCandidates.resize(static_cast<size_t>(kMaxLiveWatchPaths));
+            }
+            for (const auto &cand : inSyncCandidates) {
+                auto it = m_cache.constFind(cand.second);
+                if (it != m_cache.cend()) {
+                    uniquePaths.append(it.key());
+                    urlsByPath.insert(it.key(), it->urls);
+                }
+            }
+        }
+
         if (uniquePaths.isEmpty()) {
             continue;
         }
 
-        const qint64 preBatchMs = QDateTime::currentMSecsSinceEpoch();
-        bool epochChanged = false;
-        const QString socketPath = resolveSocketPathAndEpochCached(preBatchMs, &epochChanged);
         refreshOverlayMapIfNeeded(preBatchMs);
-
-        if (epochChanged) {
-            QMutexLocker locker(&m_cacheMutex);
-            int eagerAdded = 0;
-            for (auto it = m_cache.begin(); it != m_cache.end(); ++it) {
-                if (it->inSyncRoot) {
-                    it->expiresAtMs = 0;
-                    if (eagerAdded < kMaxLiveWatchPaths
-                        && !it->urls.isEmpty()
-                        && !urlsByPath.contains(it.key())) {
-                        uniquePaths.append(it.key());
-                        urlsByPath.insert(it.key(), it->urls);
-                        ++eagerAdded;
-                    }
-                }
-            }
-        }
 
         bool ipcOk = false;
         QHash<QString, BatchItemResult> statuses =
@@ -273,16 +436,7 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
 
         {
             QMutexLocker locker(&m_cacheMutex);
-            if (m_cache.size() + uniquePaths.size() > kMaxCacheEntries) {
-                QHash<QString, CacheEntry> preserved;
-                for (auto it = m_cache.cbegin(); it != m_cache.cend(); ++it) {
-                    if (it->inSyncRoot && it->isSyncing && !it->urls.isEmpty()
-                        && preserved.size() < kMaxLiveWatchPaths) {
-                        preserved.insert(it.key(), it.value());
-                    }
-                }
-                m_cache.swap(preserved);
-            }
+            evictCacheEntriesLocked(nowMs, uniquePaths.size());
             for (const QString &p : uniquePaths) {
                 if (!ipcOk && !statuses.contains(p)) {
                     // When the daemon stops while an item was cached as `"syncing"`, clear the
@@ -292,11 +446,15 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
                         staleIt->isSyncing = false;
                         staleIt->overlays.clear();
                         staleIt->expiresAtMs = nowMs + kOfflineRefreshBackoff1Ms;
+                        staleIt->lastAccessSeq = ++m_cacheAccessSeq;
                         for (const QUrl &u : staleIt->urls) {
                             changedSignals.append(qMakePair(u, QStringList{}));
                         }
                     }
                     continue;
+                }
+                if (m_cache.size() >= kMaxCacheEntries && !m_cache.contains(p)) {
+                    evictCacheEntriesLocked(nowMs, 1);
                 }
                 const BatchItemResult itemRes = statuses.value(p);
                 const bool itemSyncing = (itemRes.status == QLatin1String("syncing"));
@@ -315,6 +473,7 @@ void OpenBoxSyncOverlayPlugin::workerLoop()
                     CacheEntry{
                         nextOverlays,
                         expiresAt,
+                        ++m_cacheAccessSeq,
                         itemRes.inSyncRoot,
                         itemSyncing,
                         itemRes.inSyncRoot ? mergedUrls : QSet<QUrl>{},
@@ -390,30 +549,35 @@ QString OpenBoxSyncOverlayPlugin::resolveRealUserHome()
 
 QString OpenBoxSyncOverlayPlugin::resolveSocketPathAndEpochCached(
     qint64 nowMs,
+    bool forceReload,
     bool *epochChanged)
 {
     if (epochChanged != nullptr) {
         *epochChanged = false;
     }
-    if (!m_cachedSocketPath.isEmpty()
+    if (!forceReload
+        && !m_cachedSocketPath.isEmpty()
         && (nowMs - m_socketConfigCheckedAtMs) < kConfigRecheckIntervalMs) {
         return m_cachedSocketPath;
     }
     m_socketConfigCheckedAtMs = nowMs;
 
-    const QString cfgPath = m_realHome + QStringLiteral("/.config/openboxsync/badges.json");
-    const QFileInfo cfgInfo(cfgPath);
+    const QFileInfo cfgInfo(m_configFilePath);
     const qint64 curMtimeMs = cfgInfo.exists() ? cfgInfo.lastModified().toMSecsSinceEpoch() : -1;
-    if (!m_cachedSocketPath.isEmpty() && curMtimeMs == m_socketConfigMtimeMs) {
+    if (!forceReload && !m_cachedSocketPath.isEmpty() && curMtimeMs == m_socketConfigMtimeMs) {
         return m_cachedSocketPath;
     }
 
     const qint64 prevMtimeMs = m_socketConfigMtimeMs;
+    const QString prevSocketPath = m_cachedSocketPath;
+    const quint64 prevEpoch = m_lastBadgeEpoch;
     m_socketConfigMtimeMs = curMtimeMs;
     quint64 parsedEpoch = 0;
     m_cachedSocketPath = resolveSocketPathAndEpoch(m_realHome, &parsedEpoch);
     if (m_badgeEpochInitialized) {
-        if (parsedEpoch != m_lastBadgeEpoch || (prevMtimeMs >= 0 && curMtimeMs != prevMtimeMs)) {
+        if (parsedEpoch != prevEpoch
+            || m_cachedSocketPath != prevSocketPath
+            || (prevMtimeMs >= 0 && curMtimeMs != prevMtimeMs)) {
             if (epochChanged != nullptr) {
                 *epochChanged = true;
             }

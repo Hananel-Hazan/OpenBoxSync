@@ -1959,3 +1959,175 @@ async fn test_hydration_rescue_missing_stg_rejected_preservation_and_block0_etag
         "4 slices of block 0 after same-size ETag switch must trigger only 1 HTTP fetch, not 4"
     );
 }
+
+#[tokio::test]
+async fn test_pinned_edit_flush_failed_move_never_marks_stale_v1_hydrated_or_serves_stale_bytes() {
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let (app_paths, store, root, _mount_dir) = setup_env(&tmp);
+
+    let v1_bytes = b"stale-pinned-version-1-bytes".to_vec();
+    let v1_sha1 = sha1_hex(&v1_bytes);
+    let v2_bytes = b"fresh-uploaded-version-2-bytes-updated".to_vec();
+    let v2_sha1 = sha1_hex(&v2_bytes);
+    let v3_bytes = b"fresh-uploaded-version-3-final".to_vec();
+    let v3_sha1 = sha1_hex(&v3_bytes);
+
+    let active_content = Arc::new(std::sync::Mutex::new((v1_bytes.clone(), "1".to_string())));
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let content_for_get = Arc::clone(&active_content);
+    let get_hits_ref = Arc::clone(&get_hits);
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/f-pin-stale/content"))
+        .respond_with(move |_req: &Request| {
+            get_hits_ref.fetch_add(1, Ordering::SeqCst);
+            let (bytes, etag) = content_for_get.lock().unwrap().clone();
+            ResponseTemplate::new(200)
+                .insert_header("ETag", format!("\"{etag}\""))
+                .set_body_bytes(bytes)
+        })
+        .mount(&server)
+        .await;
+
+    let upload_seq = Arc::new(AtomicUsize::new(0));
+    let upload_seq_ref = Arc::clone(&upload_seq);
+    let content_for_post = Arc::clone(&active_content);
+    let v2_for_post = v2_bytes.clone();
+    let v2_sha1_for_post = v2_sha1.clone();
+    let v3_for_post = v3_bytes.clone();
+    let v3_sha1_for_post = v3_sha1.clone();
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/f-pin-stale/content"))
+        .respond_with(move |_req: &Request| {
+            let n = upload_seq_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            let (bytes, sha1, etag) = if n == 1 {
+                (v2_for_post.clone(), v2_sha1_for_post.clone(), "2")
+            } else {
+                (v3_for_post.clone(), v3_sha1_for_post.clone(), "3")
+            };
+            *content_for_post.lock().unwrap() = (bytes.clone(), etag.to_string());
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "entries": [{
+                    "id": "f-pin-stale",
+                    "type": "file",
+                    "name": "report.txt",
+                    "etag": etag,
+                    "size": bytes.len(),
+                    "sha1": sha1,
+                    "parent": { "id": "1000", "type": "folder" }
+                }]
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let mgr = HydrationCacheManager::open(
+        app_paths.clone(),
+        Arc::clone(&store),
+        make_client(&server),
+        test_hydration_config(),
+    )
+    .unwrap();
+
+    let spec_v1 = RemoteFileSpec {
+        sync_root_id: root.id,
+        box_file_id: "f-pin-stale".to_string(),
+        parent_box_id: root.box_folder_id.clone(),
+        rel_path: "report.txt".to_string(),
+        size: v1_bytes.len() as u64,
+        sha1: Some(v1_sha1),
+        etag: Some("1".to_string()),
+        content_modified_at: None,
+    };
+
+    // Pin v1 offline so an older pinned file sits on disk at `pin_path`.
+    let pinned_v1 = mgr.pin_file_offline(&spec_v1).await.unwrap();
+    assert!(pinned_v1.hydrated);
+    let pin_path = PathBuf::from(pinned_v1.pinned_path.expect("pinned_path populated"));
+    assert_eq!(fs::read(&pin_path).unwrap(), v1_bytes);
+    assert_eq!(get_hits.load(Ordering::SeqCst), 1);
+
+    // Edit the pinned file locally (writes v2 into staging).
+    let w = mgr.open_writable_existing(&spec_v1, true).await.unwrap();
+    w.write_at(0, &v2_bytes).unwrap();
+    w.sync_and_close().unwrap();
+
+    // Force `move_file_with_fallback(&stg_path, &pin_path, ...)` to fail on Unix (non-root) by
+    // removing write permission on the `staging/` directory right before flush (so `rename` fails
+    // with EACCES while the older stale v1 file STILL exists at `pin_path`).
+    #[cfg(unix)]
+    let forced_move_failure = {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestorePermGuard(PathBuf);
+        impl Drop for RestorePermGuard {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let stg_dir = app_paths.default_hydration_cache_dir().join("staging");
+        let _guard = RestorePermGuard(stg_dir.clone());
+        fs::set_permissions(&stg_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let probe = stg_dir.join(".perm-probe");
+        let perm_enforced = fs::write(&probe, b"x").is_err();
+        let _ = fs::remove_file(&probe);
+
+        let flush_res = mgr.flush_dirty_file(root.id, "report.txt").await.unwrap();
+        assert!(matches!(flush_res, DirtyFlushOutcome::Uploaded { .. }));
+        drop(_guard);
+        perm_enforced
+    };
+    #[cfg(not(unix))]
+    let forced_move_failure = {
+        let flush_res = mgr.flush_dirty_file(root.id, "report.txt").await.unwrap();
+        assert!(matches!(flush_res, DirtyFlushOutcome::Uploaded { .. }));
+        false
+    };
+
+    let pin_after_v2 = store
+        .get_pinned_item_by_box_id(root.id, "f-pin-stale")
+        .unwrap()
+        .unwrap();
+    let spec_v2 = RemoteFileSpec {
+        size: v2_bytes.len() as u64,
+        sha1: Some(v2_sha1),
+        etag: Some("2".to_string()),
+        ..spec_v1.clone()
+    };
+
+    if forced_move_failure {
+        assert!(
+            pin_path.is_file(),
+            "older pinned v1 file still sits at pin_path after failed rename"
+        );
+        assert_eq!(fs::read(&pin_path).unwrap(), v1_bytes);
+        assert!(
+            !pin_after_v2.hydrated,
+            "failed MoveToPin with older pin_path on disk must NEVER mark hydrated=true"
+        );
+        // Reading v2 must fetch fresh v2 bytes from Box, never serve stale v1 bytes!
+        let mut buf = vec![0u8; v2_bytes.len()];
+        let n = mgr.read_at(&spec_v2, 0, &mut buf).await.unwrap();
+        assert_eq!(&buf[..n], v2_bytes.as_slice());
+        assert_eq!(
+            get_hits.load(Ordering::SeqCst),
+            2,
+            "unhydrated stale pin must refetch v2 from Box"
+        );
+    } else {
+        assert!(pin_after_v2.hydrated);
+        assert_eq!(fs::read(&pin_path).unwrap(), v2_bytes);
+    }
+
+    // Subsequent edit + flush with writable cache succeeds and updates `pin_path` to v3.
+    let w3 = mgr.open_writable_existing(&spec_v2, true).await.unwrap();
+    w3.write_at(0, &v3_bytes).unwrap();
+    w3.sync_and_close().unwrap();
+    let flush_v3 = mgr.flush_dirty_file(root.id, "report.txt").await.unwrap();
+    assert!(matches!(flush_v3, DirtyFlushOutcome::Uploaded { .. }));
+    let pin_after_v3 = store
+        .get_pinned_item_by_box_id(root.id, "f-pin-stale")
+        .unwrap()
+        .unwrap();
+    assert!(pin_after_v3.hydrated);
+    assert_eq!(fs::read(&pin_path).unwrap(), v3_bytes);
+}

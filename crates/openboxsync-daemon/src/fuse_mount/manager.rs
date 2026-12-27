@@ -233,6 +233,9 @@ impl OnlineOnlyMountHandle {
                                     let fs_task = Arc::clone(&fs_for_loop);
                                     let fd_keepalive = Arc::clone(&fd_for_loop);
                                     tokio::spawn(async move {
+                                        // `dispatch_packet` guards every reply-expecting request
+                                        // with `FuseReplyGuard` + `CatchUnwindFuture`, while
+                                        // `fd_keepalive` keeps `/dev/fuse` open until it finishes.
                                         let fd = fd_keepalive.get_ref().as_raw_fd();
                                         fs_task.dispatch_packet(fd, packet).await;
                                     });
@@ -388,6 +391,9 @@ impl OnlineOnlyMountHandle {
         while device.strong_count() > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        // Drain remaining open handles whose kernel `FUSE_RELEASE` will never arrive after
+        // unmount so `CloudReaderGuard` releases `open_cloud_readers` counts cleanly.
+        fs.drain_open_handles_on_unmount().await;
         unmount_res
     }
 }
@@ -1073,5 +1079,133 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(request.join().unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_drain_and_drop_release_open_cloud_readers_without_fuse_release() {
+        use super::super::test_support::{mock_box, unmounted_folder};
+
+        let (server, on_box) = mock_box().await;
+        on_box
+            .lock()
+            .unwrap()
+            .seed_file("1", "data.bin", b"cached-cloud-content".to_vec());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let hydration = Arc::clone(&parts.hydration);
+        let (folder, running) = unmounted_folder(parts);
+
+        let ino = folder
+            .op_lookup(FUSE_ROOT_ID, "data.bin")
+            .await
+            .unwrap()
+            .nodeid;
+
+        // 1. Open read-only and read to populate the clean block pool; never call `op_release`.
+        let fh = folder
+            .op_open(ino, libc::O_RDONLY as u32, 0)
+            .await
+            .unwrap()
+            .fh;
+        let (_keep, cancel) = watch::channel(false);
+        assert_eq!(
+            folder.op_read(fh, 0, 64, 0, cancel).await.unwrap(),
+            b"cached-cloud-content"
+        );
+        assert!(hydration.clean_pool_bytes() > 0);
+        // While open, clean cache eviction must protect the open cloud reader's blocks.
+        hydration.empty_clean_cache().await.unwrap();
+        assert!(
+            hydration.clean_pool_bytes() > 0,
+            "open_cloud_readers must pin clean blocks while handle is open"
+        );
+
+        // Draining handles on unmount releases `CloudReaderGuard`, allowing clean cache to hit 0.
+        folder.drain_open_handles_on_unmount().await;
+        hydration.empty_clean_cache().await.unwrap();
+        assert_eq!(
+            hydration.clean_pool_bytes(),
+            0,
+            "drain_open_handles_on_unmount must release open_cloud_readers"
+        );
+
+        // 2. Open `LazyReadWriteCloud` (`O_RDWR` without `O_TRUNC`), hydrate, then drop `folder`
+        //    directly without calling `op_release` or `drain`: Drop must still release reader count.
+        let fh2 = folder
+            .op_open(ino, libc::O_RDWR as u32, 0)
+            .await
+            .unwrap()
+            .fh;
+        let (_keep2, cancel2) = watch::channel(false);
+        assert_eq!(
+            folder.op_read(fh2, 0, 64, 0, cancel2).await.unwrap(),
+            b"cached-cloud-content"
+        );
+        assert!(hydration.clean_pool_bytes() > 0);
+        hydration.empty_clean_cache().await.unwrap();
+        assert!(hydration.clean_pool_bytes() > 0);
+
+        drop((folder, running));
+        hydration.empty_clean_cache().await.unwrap();
+        assert_eq!(
+            hydration.clean_pool_bytes(),
+            0,
+            "dropping OnlineOnlyFs must release remaining CloudReaderGuard counts"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_live_unmount_with_open_cloud_file_releases_open_cloud_readers() {
+        use super::super::test_support::mock_box;
+        if !require_or_probe_fuse_for_tests() {
+            return;
+        }
+        let (server, on_box) = mock_box().await;
+        on_box
+            .lock()
+            .unwrap()
+            .seed_file("1", "held.bin", b"held-open-across-unmount".to_vec());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("Online");
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let hydration = Arc::clone(&parts.hydration);
+        let handle = OnlineOnlyMountHandle::mount(
+            parts.root,
+            parts.paths,
+            parts.store,
+            parts.client,
+            parts.hydration,
+            Arc::new(NoopNotifier),
+            OnlineOnlyMountConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        let file_path = dir.join("held.bin");
+        let open_fd = tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut f = fs::File::open(&file_path).unwrap();
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, b"held-open-across-unmount");
+            f
+        })
+        .await
+        .unwrap();
+
+        assert!(hydration.clean_pool_bytes() > 0);
+        hydration.empty_clean_cache().await.unwrap();
+        assert!(hydration.clean_pool_bytes() > 0);
+
+        // Unmount while `open_fd` is STILL held open so Linux does not send FUSE_RELEASE first.
+        handle.unmount().await.unwrap();
+        hydration.empty_clean_cache().await.unwrap();
+        assert_eq!(
+            hydration.clean_pool_bytes(),
+            0,
+            "unmount must drain open handles and release open_cloud_readers"
+        );
+        drop(open_fd);
     }
 }

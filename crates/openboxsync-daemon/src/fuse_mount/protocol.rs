@@ -741,18 +741,21 @@ pub(crate) fn box_api_err_to_errno(err: BoxApiError) -> i32 {
     }
 }
 
+pub(crate) fn transfer_err_to_errno(err: openboxsync_core::transfers::TransferError) -> i32 {
+    match err {
+        openboxsync_core::transfers::TransferError::Api(api_err) => box_api_err_to_errno(api_err),
+        openboxsync_core::transfers::TransferError::Io(io_err) => io_err_to_errno(io_err),
+        _ => libc::EIO,
+    }
+}
+
 pub(crate) fn hydration_err_to_errno(err: HydrationError) -> i32 {
     match err {
         HydrationError::ThumbnailerBlocked { .. } => libc::EACCES,
         HydrationError::Api(api_err) => box_api_err_to_errno(api_err),
         HydrationError::Io(io_err) => io_err_to_errno(io_err),
-        HydrationError::Transfer(openboxsync_core::transfers::TransferError::Api(api_err)) => {
-            box_api_err_to_errno(api_err)
-        }
-        HydrationError::Transfer(openboxsync_core::transfers::TransferError::Io(io_err)) => {
-            io_err_to_errno(io_err)
-        }
+        HydrationError::Transfer(t_err) => transfer_err_to_errno(t_err),
         HydrationError::InvalidCachePath(_) => libc::EINVAL,
-        HydrationError::Transfer(_) | HydrationError::Db(_) => libc::EIO,
+        HydrationError::Db(_) => libc::EIO,
     }
 }

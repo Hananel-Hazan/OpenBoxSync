@@ -40,7 +40,7 @@ enum PostFinalizeIo {
     MoveToPin {
         sync_root_id: i64,
         box_file_id: String,
-        stg_path: PathBuf,
+        staging_path: String,
         pin_path: PathBuf,
         strict_perms: bool,
         size: u64,
@@ -48,6 +48,62 @@ enum PostFinalizeIo {
         etag: Option<String>,
     },
     UnlinkIfUnreferenced(String),
+}
+
+struct MoveToPinPlan<'a> {
+    sync_root_id: i64,
+    box_file_id: &'a str,
+    staging_path: &'a str,
+    pin_path: &'a Path,
+    strict_perms: bool,
+    size: u64,
+    sha1: &'a str,
+    etag: Option<&'a str>,
+}
+
+fn finalize_move_to_pin_with<F>(
+    store: &crate::db::StateStore,
+    plan: MoveToPinPlan<'_>,
+    move_fn: F,
+) -> bool
+where
+    F: FnOnce(&Path, &Path, bool) -> io::Result<()>,
+{
+    let stg_path = Path::new(plan.staging_path);
+    let moved = match move_fn(stg_path, plan.pin_path, plan.strict_perms) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(
+                sync_root_id = plan.sync_root_id,
+                box_file_id = %plan.box_file_id,
+                src = %stg_path.display(),
+                dst = %plan.pin_path.display(),
+                error = %err,
+                "failed to move uploaded staging file into pinned cache; leaving pinned item unhydrated"
+            );
+            if !store
+                .has_dirty_staging_with_path(plan.staging_path)
+                .unwrap_or(true)
+                && stg_path.exists()
+            {
+                let _ = fs::remove_file(stg_path);
+            }
+            false
+        }
+    };
+    let update_res = store.update_pinned_item_hydration(
+        plan.sync_root_id,
+        plan.box_file_id,
+        Some(&plan.pin_path.to_string_lossy()),
+        Some(plan.size),
+        Some(plan.sha1),
+        plan.etag,
+        moved,
+    );
+    if moved && matches!(update_res, Err(DbError::NotFound(_))) {
+        let _ = fs::remove_file(plan.pin_path);
+    }
+    moved
 }
 
 /// Unified transactional lifecycle for uploading a closed dirty staging file (`OnlineOnly` on
@@ -615,11 +671,29 @@ impl HydrationCacheManager {
         let del_id = row.id;
         let pin_root_id = row.sync_root_id;
         let pin_box_id = up.entry.id.clone();
+        let pin_size = disk_size;
+        let pin_sha1 = up.file_sha1_hex.clone();
+        let pin_etag = up.entry.etag.clone();
         let is_pinned = self
             .run_store(move |s| {
                 s.delete_dirty_staging_file(del_id)?;
-                Ok(s.get_pinned_item_by_box_id(pin_root_id, &pin_box_id)?
-                    .is_some())
+                if let Some(pin) = s.get_pinned_item_by_box_id(pin_root_id, &pin_box_id)? {
+                    // Mark unhydrated atomically while holding `write_staging_lock` so no reader
+                    // can observe an older pinned copy as valid for the newly uploaded version
+                    // before `MoveToPin` completes (or if the process exits mid-finalize).
+                    let _ = s.update_pinned_item_hydration(
+                        pin_root_id,
+                        &pin_box_id,
+                        pin.pinned_path.as_deref(),
+                        Some(pin_size),
+                        Some(&pin_sha1),
+                        pin_etag.as_deref(),
+                        false,
+                    );
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
             })
             .await?;
         let post_io = if is_pinned {
@@ -631,7 +705,7 @@ impl HydrationCacheManager {
             PostFinalizeIo::MoveToPin {
                 sync_root_id: row.sync_root_id,
                 box_file_id: up.entry.id.clone(),
-                stg_path: stg_path.to_path_buf(),
+                staging_path: row.staging_path,
                 pin_path,
                 strict_perms,
                 size: disk_size,
@@ -807,7 +881,7 @@ impl HydrationCacheManager {
             PostFinalizeIo::MoveToPin {
                 sync_root_id,
                 box_file_id,
-                stg_path,
+                staging_path,
                 pin_path,
                 strict_perms,
                 size,
@@ -816,16 +890,19 @@ impl HydrationCacheManager {
             } => {
                 let store = Arc::clone(&self.store);
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = move_file_with_fallback(&stg_path, &pin_path, strict_perms);
-                    let pin_exists = pin_path.is_file();
-                    let _ = store.update_pinned_item_hydration(
-                        sync_root_id,
-                        &box_file_id,
-                        Some(&pin_path.to_string_lossy()),
-                        Some(size),
-                        Some(&sha1),
-                        etag.as_deref(),
-                        pin_exists,
+                    finalize_move_to_pin_with(
+                        &store,
+                        MoveToPinPlan {
+                            sync_root_id,
+                            box_file_id: &box_file_id,
+                            staging_path: &staging_path,
+                            pin_path: &pin_path,
+                            strict_perms,
+                            size,
+                            sha1: &sha1,
+                            etag: etag.as_deref(),
+                        },
+                        move_file_with_fallback,
                     );
                 })
                 .await;
@@ -1500,5 +1577,184 @@ impl HydrationCacheManager {
             Some(p) => format!("{p}/{base_conf}"),
             None => base_conf,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{NewPinnedItem, NewSyncRoot, StateStore, SyncMode};
+    use tempfile::TempDir;
+
+    fn seed_pinned_root(tmp: &TempDir) -> (StateStore, i64) {
+        let store = StateStore::open(&tmp.path().join("state.sqlite")).unwrap();
+        let root = store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "1000".to_string(),
+                name: "CloudBox".to_string(),
+                sync_mode: SyncMode::OnlineOnly,
+                local_path: tmp.path().join("mount").to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-pin-flush-test".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+        (store, root.id)
+    }
+
+    #[test]
+    fn test_finalize_move_to_pin_failed_overwrite_does_not_mark_stale_pin_hydrated_and_cleans_unreferenced_stg(
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let (store, root_id) = seed_pinned_root(&tmp);
+        let pin_dir = tmp.path().join("pinned");
+        let stg_dir = tmp.path().join("staging");
+        fs::create_dir_all(&pin_dir).unwrap();
+        fs::create_dir_all(&stg_dir).unwrap();
+
+        let pin_path = pin_dir.join(format!("{root_id}_f-pin-1.pin"));
+        let stale_v1 = b"stale-v1-pinned-bytes";
+        fs::write(&pin_path, stale_v1).unwrap();
+        store
+            .upsert_pinned_item(&NewPinnedItem {
+                sync_root_id: root_id,
+                box_id: "f-pin-1".to_string(),
+                item_type: ItemType::File,
+                rel_path: "doc.txt".to_string(),
+                pinned_path: Some(pin_path.to_string_lossy().into_owned()),
+                expected_size: Some(stale_v1.len() as u64),
+                expected_sha1: Some("1111111111111111111111111111111111111111".to_string()),
+                expected_etag: Some("1".to_string()),
+                hydrated: true,
+            })
+            .unwrap();
+
+        // 1. Older pinned file ALREADY exists at `pin_path` (`pin_path.is_file() == true`), and
+        //    `move_file_with_fallback` fails: must NOT falsely mark hydrated with stale v1 bytes,
+        //    and MUST unlink the unreferenced staging file.
+        let stg_unref = stg_dir.join("unref.stg");
+        let fresh_v2 = b"fresh-v2-uploaded-bytes-longer";
+        fs::write(&stg_unref, fresh_v2).unwrap();
+        let stg_unref_str = stg_unref.to_string_lossy().into_owned();
+        let moved = finalize_move_to_pin_with(
+            &store,
+            MoveToPinPlan {
+                sync_root_id: root_id,
+                box_file_id: "f-pin-1",
+                staging_path: &stg_unref_str,
+                pin_path: &pin_path,
+                strict_perms: false,
+                size: fresh_v2.len() as u64,
+                sha1: "2222222222222222222222222222222222222222",
+                etag: Some("2"),
+            },
+            |_src, _dst, _strict| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated overwrite failure",
+                ))
+            },
+        );
+        assert!(!moved);
+        assert!(
+            pin_path.is_file(),
+            "older stale pin file still exists on disk"
+        );
+        assert_eq!(fs::read(&pin_path).unwrap(), stale_v1);
+        assert!(
+            !stg_unref.exists(),
+            "unreferenced staging file must be unlinked when MoveToPin fails"
+        );
+        let pin_row = store
+            .get_pinned_item_by_box_id(root_id, "f-pin-1")
+            .unwrap()
+            .unwrap();
+        assert!(
+            !pin_row.hydrated,
+            "failed MoveToPin must NEVER mark stale older pin file as hydrated"
+        );
+        assert_eq!(pin_row.expected_etag.as_deref(), Some("2"));
+        assert_eq!(pin_row.expected_size, Some(fresh_v2.len() as i64));
+
+        // 2. When the staging path IS still referenced in `dirty_staging_files`, a failed move
+        //    must still mark unhydrated AND must NOT unlink the referenced staging file.
+        let stg_ref = stg_dir.join("referenced.stg");
+        fs::write(&stg_ref, fresh_v2).unwrap();
+        let stg_ref_str = stg_ref.to_string_lossy().into_owned();
+        store
+            .upsert_dirty_staging_file(&NewDirtyStagingFile {
+                sync_root_id: root_id,
+                rel_path: "doc.txt".to_string(),
+                parent_box_id: "1000".to_string(),
+                box_file_id: Some("f-pin-1".to_string()),
+                base_etag: Some("2".to_string()),
+                base_sha1: None,
+                content_modified_at: None,
+                staging_path: stg_ref_str.clone(),
+                size: fresh_v2.len() as u64,
+                local_mtime_ns: 100,
+                dirty_state: DirtyStagingState::PendingUpload,
+                rejection_reason: None,
+                last_error: None,
+            })
+            .unwrap();
+        let moved_ref = finalize_move_to_pin_with(
+            &store,
+            MoveToPinPlan {
+                sync_root_id: root_id,
+                box_file_id: "f-pin-1",
+                staging_path: &stg_ref_str,
+                pin_path: &pin_path,
+                strict_perms: false,
+                size: fresh_v2.len() as u64,
+                sha1: "2222222222222222222222222222222222222222",
+                etag: Some("2"),
+            },
+            |_src, _dst, _strict| Err(io::Error::other("simulated move failure")),
+        );
+        assert!(!moved_ref);
+        assert!(
+            stg_ref.exists(),
+            "referenced staging file must NOT be unlinked when MoveToPin fails"
+        );
+        assert!(
+            !store
+                .get_pinned_item_by_box_id(root_id, "f-pin-1")
+                .unwrap()
+                .unwrap()
+                .hydrated
+        );
+
+        // 3. When `move_file_with_fallback` succeeds, `hydrated` becomes `true` and `pin_path`
+        //    holds the fresh v2 bytes.
+        let stg_ok = stg_dir.join("ok.stg");
+        fs::write(&stg_ok, fresh_v2).unwrap();
+        let stg_ok_str = stg_ok.to_string_lossy().into_owned();
+        let moved_ok = finalize_move_to_pin_with(
+            &store,
+            MoveToPinPlan {
+                sync_root_id: root_id,
+                box_file_id: "f-pin-1",
+                staging_path: &stg_ok_str,
+                pin_path: &pin_path,
+                strict_perms: false,
+                size: fresh_v2.len() as u64,
+                sha1: "2222222222222222222222222222222222222222",
+                etag: Some("2"),
+            },
+            move_file_with_fallback,
+        );
+        assert!(moved_ok);
+        assert!(!stg_ok.exists());
+        assert_eq!(fs::read(&pin_path).unwrap(), fresh_v2);
+        assert!(
+            store
+                .get_pinned_item_by_box_id(root_id, "f-pin-1")
+                .unwrap()
+                .unwrap()
+                .hydrated
+        );
     }
 }

@@ -424,3 +424,37 @@ fn test_qt_plugin_path_prepend_and_remove_preserves_other_entries() {
         Some("/opt/custom/plugins".to_string())
     );
 }
+
+#[test]
+fn test_render_nemo_action_files_escapes_percent_in_paths_while_preserving_token() {
+    let real_home = RealUserHome::from_path("/home/alice");
+    let app_paths = AppPaths::from_root("/opt/state%P/home");
+    let actions = render_nemo_action_files(
+        Path::new("/opt/100%F/OpenBoxSync%p.AppImage"),
+        &app_paths,
+        &real_home,
+    );
+    assert_eq!(actions.len(), NEMO_NATIVE_ACTION_FILENAMES.len());
+    for (name, content) in actions {
+        let exec_line = content
+            .lines()
+            .find(|l| l.starts_with("Exec="))
+            .unwrap_or_else(|| panic!("missing Exec= in {name}"));
+        assert!(
+            exec_line.contains("100%%F/OpenBoxSync%%p.AppImage"),
+            "{name}: expected escaped %% in AppImage path, got: {exec_line}"
+        );
+        assert!(
+            exec_line.contains("state%%P/home"),
+            "{name}: expected escaped %% in state path, got: {exec_line}"
+        );
+        assert!(
+            !exec_line.contains("100%F") && !exec_line.contains("state%P"),
+            "{name}: unescaped % token in Exec= path: {exec_line}"
+        );
+        assert!(
+            exec_line.ends_with(" sh %F"),
+            "{name}: trailing Nemo placeholder %F must remain unescaped: {exec_line}"
+        );
+    }
+}

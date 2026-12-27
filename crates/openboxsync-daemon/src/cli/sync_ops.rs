@@ -1159,49 +1159,51 @@ pub async fn run_cloud_here_command(paths: &AppPaths, args: CloudHereArgs) -> Re
         .join(&matched.name)
         .display()
         .to_string();
-    let hydrate_in_parent = keep_offline && dto.sync_mode != SyncMode::OnlineOnly;
-    let inc_resp = IpcClient::send(
-        &sock,
-        &IpcRequest::IncludeSubtree {
-            root_id: dto.sync_root_id,
-            rel_path_prefix: matched.rel_path_in_root.clone(),
-            box_item_id: Some(matched.box_id.clone()),
-            hydrate: hydrate_in_parent,
-        },
-    )
-    .await?;
-    if let IpcResponse::Error { code, message } = inc_resp {
-        bail!("daemon error [{code}]: {message}");
-    }
-
-    let final_resp = if dto.sync_mode == SyncMode::OnlineOnly && keep_offline {
-        IpcClient::send(
+    let final_resp = if dto.sync_mode != SyncMode::OnlineOnly && !keep_offline {
+        IpcClient::send_with_timeout(
             &sock,
-            &IpcRequest::SetPathPinned {
+            &IpcRequest::MakeSubtreeOnlineOnly {
                 path: child_local_path.clone(),
-                pinned: true,
             },
-        )
-        .await?
-    } else if dto.sync_mode != SyncMode::OnlineOnly && !keep_offline {
-        IpcClient::send(
-            &sock,
-            &IpcRequest::UpsertSyncRoot {
-                box_folder_id: matched.box_id.clone(),
-                name: matched.name.clone(),
-                sync_mode: SyncMode::OnlineOnly,
-                local_path: child_local_path.clone(),
-                local_override_path: None,
-            },
+            LONG_IPC_TIMEOUT,
         )
         .await?
     } else {
-        inc_resp
+        let hydrate_in_parent = keep_offline && dto.sync_mode != SyncMode::OnlineOnly;
+        let inc_resp = IpcClient::send_with_timeout(
+            &sock,
+            &IpcRequest::IncludeSubtree {
+                root_id: dto.sync_root_id,
+                rel_path_prefix: matched.rel_path_in_root.clone(),
+                box_item_id: Some(matched.box_id.clone()),
+                hydrate: hydrate_in_parent,
+            },
+            LONG_IPC_TIMEOUT,
+        )
+        .await?;
+        if matches!(inc_resp, IpcResponse::Error { .. }) {
+            inc_resp
+        } else if dto.sync_mode == SyncMode::OnlineOnly && keep_offline {
+            IpcClient::send_with_timeout(
+                &sock,
+                &IpcRequest::SetPathPinned {
+                    path: child_local_path.clone(),
+                    pinned: true,
+                },
+                LONG_IPC_TIMEOUT,
+            )
+            .await?
+        } else {
+            inc_resp
+        }
     };
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&final_resp)?);
-        if matches!(final_resp, IpcResponse::Error { .. }) {
+        if matches!(
+            final_resp,
+            IpcResponse::Error { .. } | IpcResponse::Ok(IpcPayload::DirtyFilesBlocked { .. })
+        ) {
             bail!("daemon returned an error");
         }
         return Ok(());
@@ -1209,7 +1211,22 @@ pub async fn run_cloud_here_command(paths: &AppPaths, args: CloudHereArgs) -> Re
 
     match final_resp {
         IpcResponse::Error { code, message } => bail!("daemon error [{code}]: {message}"),
-        _ => {
+        IpcResponse::Ok(IpcPayload::DirtyFilesBlocked {
+            rel_path_prefix,
+            dirty_paths,
+        }) => {
+            bail!(
+                "Cannot make '{}' Online-Only while {} unsynced local file(s) exist:\n  - {}",
+                rel_path_prefix,
+                dirty_paths.len(),
+                dirty_paths.join("\n  - ")
+            );
+        }
+        IpcResponse::Ok(
+            IpcPayload::RootUpdated { .. }
+            | IpcPayload::Ack { .. }
+            | IpcPayload::PathPinUpdated { .. },
+        ) => {
             if keep_offline {
                 println!(
                     "Added '{}' on this PC (kept offline at '{}').",
@@ -1223,6 +1240,7 @@ pub async fn run_cloud_here_command(paths: &AppPaths, args: CloudHereArgs) -> Re
             }
             Ok(())
         }
+        IpcResponse::Ok(other) => bail!("unexpected response payload: {other:?}"),
     }
 }
 

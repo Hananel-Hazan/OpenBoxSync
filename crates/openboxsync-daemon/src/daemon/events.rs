@@ -1066,13 +1066,37 @@ impl DaemonController {
                 effective_candidates.extend(directly_healed_ids);
             }
             if !effective_candidates.is_empty() {
-                for online_root in all_roots.iter().filter(|r| {
-                    r.enabled
-                        && r.sync_mode == SyncMode::OnlineOnly
-                        && r.box_folder_id != "0"
-                        && effective_candidates.contains(&r.id)
-                }) {
-                    let old_dir = effective_sync_root_path(online_root).to_path_buf();
+                // Start the second pass from fresh DB roots and iterate by root ID so every
+                // deletion or relocation inside this pass refreshes `all_roots` immediately for
+                // subsequent candidates.
+                if let Ok(refreshed) = self.store.list_sync_roots() {
+                    all_roots = refreshed;
+                }
+                let candidate_ids: Vec<i64> = all_roots
+                    .iter()
+                    .filter(|r| {
+                        r.enabled
+                            && r.sync_mode == SyncMode::OnlineOnly
+                            && r.box_folder_id != "0"
+                            && effective_candidates.contains(&r.id)
+                    })
+                    .map(|r| r.id)
+                    .collect();
+
+                for candidate_id in candidate_ids {
+                    let Some(online_root) = all_roots
+                        .iter()
+                        .find(|r| {
+                            r.id == candidate_id
+                                && r.enabled
+                                && r.sync_mode == SyncMode::OnlineOnly
+                                && r.box_folder_id != "0"
+                        })
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let old_dir = effective_sync_root_path(&online_root).to_path_buf();
                     let Some(old_parent_root) = find_enclosing_disk_root(&all_roots, &old_dir)
                     else {
                         continue;
@@ -1086,12 +1110,15 @@ impl DaemonController {
                         Err(openboxsync_core::box_api::BoxApiError::NotFound(_)) => {
                             if self
                                 .handle_remotely_deleted_online_only_root(
-                                    online_root,
+                                    &online_root,
                                     Some(&old_parent_root),
                                 )
                                 .await
                             {
                                 healed += 1;
+                                if let Ok(refreshed) = self.store.list_sync_roots() {
+                                    all_roots = refreshed;
+                                }
                             }
                             continue;
                         }
@@ -1101,12 +1128,15 @@ impl DaemonController {
                     if matches!(info.item_status.as_deref(), Some("trashed" | "deleted")) {
                         if self
                             .handle_remotely_deleted_online_only_root(
-                                online_root,
+                                &online_root,
                                 Some(&old_parent_root),
                             )
                             .await
                         {
                             healed += 1;
+                            if let Ok(refreshed) = self.store.list_sync_roots() {
+                                all_roots = refreshed;
+                            }
                         }
                         continue;
                     }
@@ -1167,7 +1197,7 @@ impl DaemonController {
                     }
                     if let Err((_, msg)) = self.validate_online_only_rename_destination(
                         &all_roots,
-                        online_root,
+                        &online_root,
                         &old_dir,
                         &desired_dir,
                     ) {
@@ -1202,7 +1232,7 @@ impl DaemonController {
                     .await;
                     if self
                         .relocate_unmounted_online_only_root(
-                            online_root,
+                            &online_root,
                             &clean_name,
                             &desired_dir,
                             Some(&old_parent_root),
@@ -1213,6 +1243,9 @@ impl DaemonController {
                         .is_ok()
                     {
                         healed += 1;
+                        if let Ok(refreshed) = self.store.list_sync_roots() {
+                            all_roots = refreshed;
+                        }
                     } else {
                         let _ = self.sync_online_only_mounts().await;
                     }
@@ -1614,5 +1647,232 @@ mod remote_event_coalesce_tests {
             Some("Projects"),
             &excluded,
         ));
+    }
+
+    struct DummyEventAuth;
+
+    #[async_trait::async_trait]
+    impl openboxsync_core::auth::AuthProvider for DummyEventAuth {
+        fn provider_name(&self) -> &'static str {
+            "dummy-events"
+        }
+        async fn access_token(&self) -> Result<String, openboxsync_core::auth::AuthError> {
+            Ok("test-token".to_string())
+        }
+        async fn force_refresh(&self) -> Result<String, openboxsync_core::auth::AuthError> {
+            Ok("test-token".to_string())
+        }
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_ancestor_healing_second_pass_refreshes_all_roots_between_candidates() {
+        use openboxsync_core::db::{ItemType, StateStore, SyncState, TrackedItem};
+        use openboxsync_core::startup::{initialize_sync_root, MountTable, StartupEnvironment};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("OPTIONS"))
+            .and(path("/2.0/events"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/events"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "chunk_size": 0,
+                "next_stream_position": "1",
+                "entries": []
+            })))
+            .mount(&server)
+            .await;
+        // Candidate A ("201") was deleted on Box, vacating `Box/Parent/SlotA`.
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/201"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "type": "error",
+                "status": 404,
+                "code": "not_found",
+                "message": "Not Found"
+            })))
+            .mount(&server)
+            .await;
+        // Candidate B ("202") moved into `Box/Parent/SlotA` (the exact path A vacated).
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/202"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "type": "folder",
+                "id": "202",
+                "name": "SlotA",
+                "item_status": "active",
+                "parent": { "type": "folder", "id": "100", "name": "Parent" },
+                "path_collection": {
+                    "total_count": 2,
+                    "entries": [
+                        { "type": "folder", "id": "0", "name": "All Files" },
+                        { "type": "folder", "id": "100", "name": "Parent" }
+                    ]
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/folders/202/items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 0,
+                "entries": []
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = openboxsync_core::paths::AppPaths::from_root(dir.path().join("state"));
+        paths.ensure_dirs().unwrap();
+        let mounts = MountTable::from_mount_points(["/"]);
+        let box_dir = dir.path().join("Box");
+        let slot_a_dir = box_dir.join("Parent/SlotA");
+        let slot_b_dir = box_dir.join("Parent/SlotB");
+
+        let (root_a, root_b) = {
+            let store = StateStore::open_in_app_paths(&paths).unwrap();
+            store.set_initialized(true).unwrap();
+            store.set_machine_id("ancestor-heal-refresh-test").unwrap();
+            let parent_root = initialize_sync_root(
+                &store,
+                &mounts,
+                "0",
+                "Box",
+                SyncMode::ActiveTwoWay,
+                &box_dir,
+                None,
+            )
+            .unwrap();
+            let now_s = openboxsync_core::db::format_utc(Utc::now());
+            store
+                .upsert_tracked_item(&TrackedItem {
+                    box_id: "100".to_string(),
+                    sync_root_id: parent_root.id,
+                    parent_box_id: Some("0".to_string()),
+                    item_type: ItemType::Folder,
+                    rel_path: "Parent".to_string(),
+                    name: "Parent".to_string(),
+                    size: 0,
+                    sha1: None,
+                    etag: Some("1".to_string()),
+                    remote_modified_at: None,
+                    local_mtime_ns: None,
+                    local_dev: None,
+                    local_ino: None,
+                    sync_state: SyncState::Synced,
+                    last_synced_at: Some(now_s.clone()),
+                    updated_at: now_s,
+                    remote_name: None,
+                })
+                .unwrap();
+
+            let root_a = initialize_sync_root(
+                &store,
+                &mounts,
+                "201",
+                "SlotA",
+                SyncMode::OnlineOnly,
+                &slot_a_dir,
+                None,
+            )
+            .unwrap();
+            let root_b = initialize_sync_root(
+                &store,
+                &mounts,
+                "202",
+                "SlotB",
+                SyncMode::OnlineOnly,
+                &slot_b_dir,
+                None,
+            )
+            .unwrap();
+            for (bid, rel) in [("201", "Parent/SlotA"), ("202", "Parent/SlotB")] {
+                store
+                    .add_exclusion_rule(parent_root.id, ExclusionRuleType::BoxItemId, bid)
+                    .unwrap();
+                store
+                    .add_exclusion_rule(parent_root.id, ExclusionRuleType::RelPath, rel)
+                    .unwrap();
+            }
+            (root_a, root_b)
+        };
+
+        let mut env = StartupEnvironment::from_host(paths.clone()).unwrap();
+        env.mount_table = mounts;
+        env.machine_id = "ancestor-heal-refresh-test".to_string();
+        let mut cfg = DaemonConfig::new(paths.clone(), env);
+        cfg.enable_tray = false;
+        cfg.enable_notifications = false;
+        cfg.enable_background_update_checks = false;
+        cfg.use_live_mount_table = false;
+        cfg.low_freq_check_interval = Duration::from_secs(3600);
+        cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+        cfg.api_base_url = server.uri();
+        cfg.upload_base_url = server.uri();
+        cfg.auth_override = Some(Arc::new(DummyEventAuth));
+
+        let handle = start_daemon(cfg).await.unwrap();
+        let ctrl = Arc::clone(&handle.controller);
+        let engine = ctrl.current_engine().await.expect("engine initialized");
+
+        let events = vec![BoxEvent {
+            event_id: "ev-ancestor".to_string(),
+            event_type: "ITEM_MOVE".to_string(),
+            created_at: None,
+            source: Some(BoxEntry {
+                id: "100".to_string(),
+                item_type: "folder".to_string(),
+                name: "Parent".to_string(),
+                size: None,
+                sha1: None,
+                etag: None,
+                modified_at: None,
+                content_modified_at: None,
+                parent: Some(BoxMiniRef {
+                    id: "0".to_string(),
+                    item_type: "folder".to_string(),
+                    name: Some("All Files".to_string()),
+                }),
+                path_collection: None,
+                item_status: Some("active".to_string()),
+            }),
+        }];
+        let candidates: std::collections::HashSet<i64> = [root_a.id, root_b.id].into();
+
+        // Both candidates must heal in one pass: deleting A refreshes `all_roots` so B does NOT
+        // hit a phantom path conflict against A's deleted `Parent/SlotA` entry.
+        let healed = ctrl
+            .heal_remote_renamed_online_only_roots(&engine, &events, &candidates, None)
+            .await;
+        assert_eq!(
+            healed, 2,
+            "both deleted root A and relocated root B must heal in a single ancestor pass"
+        );
+
+        let store = StateStore::open_in_app_paths(&paths).unwrap();
+        assert!(
+            store.get_sync_root(root_a.id).unwrap().is_none(),
+            "deleted Online-Only child A must be deselected"
+        );
+        let updated_b = store
+            .get_sync_root(root_b.id)
+            .unwrap()
+            .expect("relocated Online-Only child B must still exist");
+        assert_eq!(updated_b.name, "SlotA");
+        assert_eq!(
+            normalize_lexical_path(effective_sync_root_path(&updated_b)),
+            normalize_lexical_path(&slot_a_dir),
+            "root B must relocate cleanly into A's vacated path"
+        );
+
+        handle.shutdown();
+        handle.wait().await;
     }
 }

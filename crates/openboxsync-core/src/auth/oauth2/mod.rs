@@ -791,7 +791,7 @@ impl AuthProvider for NativeOAuth2Provider {
         if let Some(newest) = self.unsaved_tokens_async(false, false).await {
             guard.token = Some(newest);
         } else if guard.token.is_none() {
-            guard.token = StoredOAuth2Tokens::load(&self.tokens_path)?;
+            guard.token = load_tokens_tolerating_corrupt(&self.tokens_path)?;
         }
 
         let mut still_valid_fallback: Option<String> = None;

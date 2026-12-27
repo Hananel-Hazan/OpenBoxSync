@@ -700,11 +700,7 @@ pub fn sweep_stale_appimage_update_artifacts(target_appimage_path: &Path) {
 pub fn is_pid_currently_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        if pid == 0 {
-            return false;
-        }
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        crate::platform::is_process_pid_alive(pid)
     }
     #[cfg(not(unix))]
     {
@@ -1821,5 +1817,14 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  OpenBoxSync-aa
             err.to_string().contains("missing shared lib"),
             "expected captured stderr in SmokeCheckFailed, got: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_is_pid_currently_alive_delegates_and_rejects_invalid_or_overflowing_pids() {
+        assert!(!is_pid_currently_alive(0));
+        assert!(!is_pid_currently_alive(u32::MAX));
+        assert!(!is_pid_currently_alive((i32::MAX as u32) + 1));
+        assert!(is_pid_currently_alive(std::process::id()));
     }
 }

@@ -274,11 +274,23 @@ pub fn configure_detached_command(cmd: &mut Command) {
     }
 }
 
+fn child_process_group_kill_target(pid: u32) -> Option<libc::pid_t> {
+    let signed = libc::pid_t::try_from(pid).ok()?;
+    // Reject `0` (caller's own process group), `1` (`-1` broadcasts to every user process), and
+    // any `pid > pid_t::MAX` (wraps negative, turning `-pid` into an unintended positive PID or
+    // overflowing `i32::MIN`).
+    if signed <= 1 {
+        return None;
+    }
+    signed.checked_neg()
+}
+
 pub fn terminate_child_process_tree(pid: u32) {
-    if pid > 0 {
-        // SAFETY: sending `SIGKILL` to the child's dedicated process group created via `setsid`.
+    if let Some(target_pgid) = child_process_group_kill_target(pid) {
+        // SAFETY: `target_pgid` is strictly `<= -2`, sending `SIGKILL` solely to the child's
+        // dedicated process group created via `setsid`.
         unsafe {
-            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            let _ = libc::kill(target_pgid, libc::SIGKILL);
         }
     }
 }
@@ -564,5 +576,41 @@ mod tests {
         // Process name containing parentheses parses via `rsplit_once(") ")`.
         let paren_comm = "1234 (box (fuse) ) D 1 1234 1234 0 -1 4194308 0 0";
         assert!(proc_stat_indicates_dead(paren_comm, None));
+    }
+
+    #[test]
+    fn test_terminate_child_process_tree_guards_invalid_and_overflowing_pids() {
+        let max_valid = libc::pid_t::MAX as u32;
+        assert_eq!(child_process_group_kill_target(0), None);
+        assert_eq!(child_process_group_kill_target(1), None);
+        assert_eq!(child_process_group_kill_target(2), Some(-2));
+        assert_eq!(
+            child_process_group_kill_target(max_valid),
+            Some(-libc::pid_t::MAX)
+        );
+        assert_eq!(child_process_group_kill_target(max_valid + 1), None);
+        assert_eq!(child_process_group_kill_target(u32::MAX), None);
+
+        let wrapping_self = 0u32.wrapping_sub(std::process::id());
+        assert_eq!(child_process_group_kill_target(wrapping_self), None);
+
+        // Must be strict no-ops (must never signal 0, -1, overflow i32::MIN, or kill self).
+        terminate_child_process_tree(0);
+        terminate_child_process_tree(1);
+        terminate_child_process_tree(max_valid + 1);
+        terminate_child_process_tree(u32::MAX);
+        terminate_child_process_tree(wrapping_self);
+
+        // Valid detached child process group still terminates cleanly.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_detached_command(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        terminate_child_process_tree(child.id());
+        let status = child.wait().expect("reap terminated child");
+        assert!(!status.success());
     }
 }

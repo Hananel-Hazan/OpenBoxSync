@@ -640,7 +640,7 @@ impl MountTable {
     }
 }
 
-pub(super) fn unescape_mountinfo_field(raw: &str) -> PathBuf {
+pub(crate) fn unescape_mountinfo_field(raw: &str) -> PathBuf {
     let bytes = raw.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -905,4 +905,33 @@ pub fn normalize_lexical_path(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod mountinfo_unescape_tests {
+    use super::*;
+
+    #[test]
+    fn test_unescape_mountinfo_field_octal_utf8_and_overflow_safety() {
+        assert_eq!(
+            unescape_mountinfo_field("/mnt/My\\040Drive\\011Tab\\134Back"),
+            PathBuf::from("/mnt/My Drive\tTab\\Back")
+        );
+        // Multi-byte UTF-8 sequence (`é` = 0xC3 0xA9 = \303\251).
+        assert_eq!(
+            unescape_mountinfo_field("/mnt/caf\\303\\251"),
+            PathBuf::from("/mnt/café")
+        );
+        // Out-of-range octal (> 0o377) must stay literal instead of overflowing `u8` to NUL/junk.
+        assert_eq!(
+            unescape_mountinfo_field("/mnt/bad\\400dir\\777end"),
+            PathBuf::from("/mnt/bad\\400dir\\777end")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = unescape_mountinfo_field("/mnt/raw\\377byte");
+            assert_eq!(raw.as_os_str().as_bytes(), b"/mnt/raw\xffbyte");
+        }
+    }
 }

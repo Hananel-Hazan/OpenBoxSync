@@ -26,7 +26,118 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
+/// Safely decodes Linux FUSE `SETATTR` `(mtime, mtimensec)` wire fields (`time64_t` signed
+/// seconds + sub-second nanoseconds) into `(SystemTime, unix_ns)` without panicking on
+/// pre-1970 negative timestamps, invalid `mtimensec >= 1_000_000_000`, or post-2262 `i64`
+/// nanosecond wrap/overflow.
+pub(super) fn decode_fuse_setattr_mtime(mtime: u64, mtimensec: u32) -> (SystemTime, i64) {
+    const MAX_NSEC: u32 = 999_999_999;
+    const NS_PER_SEC: i128 = 1_000_000_000;
+    let sec = mtime as i64;
+    let nsec = mtimensec.min(MAX_NSEC);
+    let target_time = if sec >= 0 {
+        UNIX_EPOCH
+            .checked_add(Duration::new(sec as u64, nsec))
+            .unwrap_or_else(|| {
+                UNIX_EPOCH
+                    .checked_add(Duration::new((i64::MAX / 1_000_000_000) as u64, MAX_NSEC))
+                    .unwrap_or(UNIX_EPOCH)
+            })
+    } else {
+        let abs_sec = sec.unsigned_abs();
+        let (sub_sec, sub_nsec) = if nsec == 0 {
+            (abs_sec, 0)
+        } else {
+            (abs_sec - 1, 1_000_000_000 - nsec)
+        };
+        UNIX_EPOCH
+            .checked_sub(Duration::new(sub_sec, sub_nsec))
+            .unwrap_or(UNIX_EPOCH)
+    };
+    let target_ns = (sec as i128)
+        .saturating_mul(NS_PER_SEC)
+        .saturating_add(nsec as i128)
+        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    (target_time, target_ns)
+}
+
+pub(super) fn system_time_to_unix_ns_clamped(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos().min(i64::MAX as u128) as i64,
+        Err(err) => {
+            let before = err.duration().as_nanos();
+            if before > i64::MAX as u128 {
+                i64::MIN
+            } else {
+                -(before as i64)
+            }
+        }
+    }
+}
+
 impl OnlineOnlyFs {
+    async fn write_to_local_scratch_fd(
+        &self,
+        ino: u64,
+        file: Arc<StdMutex<fs::File>>,
+        writable: bool,
+        flushed: Arc<AtomicBool>,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<FuseWriteOut, i32> {
+        if !writable {
+            return Err(libc::EBADF);
+        }
+        flushed.store(false, Ordering::SeqCst);
+        let write_len = data.len();
+        let owned_data = data.to_vec();
+        let new_len = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+            let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+            f.seek(SeekFrom::Start(offset))?;
+            f.write_all(&owned_data)?;
+            Ok(f.metadata()
+                .map(|m| m.len())
+                .unwrap_or(offset + write_len as u64))
+        })
+        .await
+        .map_err(|_| libc::EIO)?
+        .map_err(io_err_to_errno)?;
+        let mut meta = self.meta.lock().await;
+        if let Some(rec) = meta.get_mut(ino) {
+            if let NodeBacking::LocalScratchFile {
+                ref mut size,
+                ref mut modified_ns,
+                ..
+            } = rec.backing
+            {
+                *size = new_len;
+                *modified_ns = current_unix_ns();
+            }
+        }
+        Ok(FuseWriteOut {
+            size: write_len as u32,
+            padding: 0,
+        })
+    }
+
+    async fn truncate_local_scratch_fd(
+        file: Arc<StdMutex<fs::File>>,
+        writable: bool,
+        flushed: Arc<AtomicBool>,
+        new_size: u64,
+    ) -> Result<(), i32> {
+        if !writable {
+            return Err(libc::EBADF);
+        }
+        flushed.store(false, Ordering::SeqCst);
+        tokio::task::spawn_blocking(move || {
+            let f = file.lock().unwrap_or_else(|e| e.into_inner());
+            f.set_len(new_size)
+        })
+        .await
+        .map_err(|_| libc::EIO)?
+        .map_err(io_err_to_errno)
+    }
     pub(in crate::fuse_mount) async fn op_create(
         self: &Arc<Self>,
         parent_ino: u64,
@@ -306,6 +417,14 @@ impl OnlineOnlyFs {
             OpenFileHandle::WritableStaging { ino, writer, .. } => {
                 let mut guard = writer.lock().await;
                 if guard.is_none() {
+                    if let Some((s_ino, file, writable, flushed)) =
+                        self.get_demoted_local_scratch(fh).await
+                    {
+                        drop(guard);
+                        return self
+                            .write_to_local_scratch_fd(s_ino, file, writable, flushed, offset, data)
+                            .await;
+                    }
                     let reopened = self.reopen_writable_staging_for_ino(ino).await?;
                     *guard = Some(reopened);
                 }
@@ -330,6 +449,14 @@ impl OnlineOnlyFs {
             } => {
                 let mut guard = promoted_writer.lock().await;
                 if guard.is_none() {
+                    if let Some((s_ino, file, writable, flushed)) =
+                        self.get_demoted_local_scratch(fh).await
+                    {
+                        drop(guard);
+                        return self
+                            .write_to_local_scratch_fd(s_ino, file, writable, flushed, offset, data)
+                            .await;
+                    }
                     let live_spec = {
                         let meta = self.meta.lock().await;
                         meta.get(ino)
@@ -402,36 +529,8 @@ impl OnlineOnlyFs {
                         padding: 0,
                     });
                 }
-                flushed.store(false, Ordering::SeqCst);
-                let write_len = data.len();
-                let owned_data = data.to_vec();
-                let new_len = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
-                    let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
-                    f.seek(SeekFrom::Start(offset))?;
-                    f.write_all(&owned_data)?;
-                    Ok(f.metadata()
-                        .map(|m| m.len())
-                        .unwrap_or(offset + write_len as u64))
-                })
-                .await
-                .map_err(|_| libc::EIO)?
-                .map_err(io_err_to_errno)?;
-                let mut meta = self.meta.lock().await;
-                if let Some(rec) = meta.get_mut(ino) {
-                    if let NodeBacking::LocalScratchFile {
-                        ref mut size,
-                        ref mut modified_ns,
-                        ..
-                    } = rec.backing
-                    {
-                        *size = new_len;
-                        *modified_ns = current_unix_ns();
-                    }
-                }
-                Ok(FuseWriteOut {
-                    size: write_len as u32,
-                    padding: 0,
-                })
+                self.write_to_local_scratch_fd(ino, file, writable, flushed, offset, data)
+                    .await
             }
             _ => Err(libc::EBADF),
         }
@@ -460,12 +559,27 @@ impl OnlineOnlyFs {
                     }) => {
                         let mut guard = writer.lock().await;
                         if guard.is_none() {
-                            if let Ok(reopened) = self.reopen_writable_staging_for_ino(h_ino).await
+                            if let Some((_, file, writable, flushed)) =
+                                self.get_demoted_local_scratch(setattr.fh).await
                             {
-                                *guard = Some(reopened);
+                                drop(guard);
+                                Self::truncate_local_scratch_fd(file, writable, flushed, new_size)
+                                    .await?;
+                                handled_via_fh = true;
+                            } else {
+                                if let Ok(reopened) =
+                                    self.reopen_writable_staging_for_ino(h_ino).await
+                                {
+                                    *guard = Some(reopened);
+                                }
+                                if let Some(ref w) = *guard {
+                                    w.set_len_async(new_size)
+                                        .await
+                                        .map_err(hydration_err_to_errno)?;
+                                    handled_via_fh = true;
+                                }
                             }
-                        }
-                        if let Some(ref w) = *guard {
+                        } else if let Some(ref w) = *guard {
                             w.set_len_async(new_size)
                                 .await
                                 .map_err(hydration_err_to_errno)?;
@@ -480,21 +594,35 @@ impl OnlineOnlyFs {
                     }) => {
                         let mut guard = promoted_writer.lock().await;
                         if guard.is_none() {
-                            let live_spec = {
-                                let meta = self.meta.lock().await;
-                                meta.get(h_ino)
-                                    .and_then(|r| r.remote_file_spec(self.root.id))
-                                    .unwrap_or(spec)
-                            };
-                            let opened = self
-                                .hydration
-                                .open_writable_existing(&live_spec, new_size == 0)
-                                .await
-                                .map_err(hydration_err_to_errno)?;
-                            self.refresh_overlay_async().await;
-                            *guard = Some(opened);
-                        }
-                        if let Some(ref w) = *guard {
+                            if let Some((_, file, writable, flushed)) =
+                                self.get_demoted_local_scratch(setattr.fh).await
+                            {
+                                drop(guard);
+                                Self::truncate_local_scratch_fd(file, writable, flushed, new_size)
+                                    .await?;
+                                handled_via_fh = true;
+                            } else {
+                                let live_spec = {
+                                    let meta = self.meta.lock().await;
+                                    meta.get(h_ino)
+                                        .and_then(|r| r.remote_file_spec(self.root.id))
+                                        .unwrap_or(spec)
+                                };
+                                let opened = self
+                                    .hydration
+                                    .open_writable_existing(&live_spec, new_size == 0)
+                                    .await
+                                    .map_err(hydration_err_to_errno)?;
+                                self.refresh_overlay_async().await;
+                                *guard = Some(opened);
+                                if let Some(ref w) = *guard {
+                                    w.set_len_async(new_size)
+                                        .await
+                                        .map_err(hydration_err_to_errno)?;
+                                    handled_via_fh = true;
+                                }
+                            }
+                        } else if let Some(ref w) = *guard {
                             w.set_len_async(new_size)
                                 .await
                                 .map_err(hydration_err_to_errno)?;
@@ -603,15 +731,12 @@ impl OnlineOnlyFs {
         }
 
         if (setattr.valid & (FATTR_MTIME | FATTR_MTIME_NOW)) != 0 {
-            let target_time = if (setattr.valid & FATTR_MTIME_NOW) != 0 {
-                SystemTime::now()
+            let (target_time, target_ns) = if (setattr.valid & FATTR_MTIME_NOW) != 0 {
+                let now = SystemTime::now();
+                (now, system_time_to_unix_ns_clamped(now))
             } else {
-                UNIX_EPOCH + Duration::new(setattr.mtime, setattr.mtimensec)
+                decode_fuse_setattr_mtime(setattr.mtime, setattr.mtimensec)
             };
-            let target_ns = target_time
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or(0);
             let rec = {
                 let mut meta = self.meta.lock().await;
                 if let Some(r) = meta.get_mut(ino) {
@@ -683,6 +808,15 @@ impl OnlineOnlyFs {
                 let guard = writer.lock().await;
                 if let Some(ref w) = *guard {
                     w.sync_data_async().await.map_err(hydration_err_to_errno)?;
+                } else if let Some((_, file, _, _)) = self.get_demoted_local_scratch(fh).await {
+                    drop(guard);
+                    tokio::task::spawn_blocking(move || {
+                        let f = file.lock().unwrap_or_else(|e| e.into_inner());
+                        f.sync_all()
+                    })
+                    .await
+                    .map_err(|_| libc::EIO)?
+                    .map_err(io_err_to_errno)?;
                 }
             }
             OpenFileHandle::LazyReadWriteCloud {
@@ -691,6 +825,15 @@ impl OnlineOnlyFs {
                 let guard = promoted_writer.lock().await;
                 if let Some(ref w) = *guard {
                     w.sync_data_async().await.map_err(hydration_err_to_errno)?;
+                } else if let Some((_, file, _, _)) = self.get_demoted_local_scratch(fh).await {
+                    drop(guard);
+                    tokio::task::spawn_blocking(move || {
+                        let f = file.lock().unwrap_or_else(|e| e.into_inner());
+                        f.sync_all()
+                    })
+                    .await
+                    .map_err(|_| libc::EIO)?
+                    .map_err(io_err_to_errno)?;
                 }
             }
             OpenFileHandle::LocalScratch { file, .. } => {
@@ -736,6 +879,18 @@ impl OnlineOnlyFs {
                     let guard = writer.lock().await;
                     if let Some(ref w) = *guard {
                         w.sync_data_async().await.map_err(hydration_err_to_errno)?;
+                    } else if let Some((_, file, writable, flushed)) =
+                        self.get_demoted_local_scratch(fh).await
+                    {
+                        drop(guard);
+                        if writable {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let f = file.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = f.sync_data();
+                            })
+                            .await;
+                            flushed.store(true, Ordering::SeqCst);
+                        }
                     }
                 } else {
                     let closed_rel = {
@@ -747,6 +902,19 @@ impl OnlineOnlyFs {
                                     .map_err(hydration_err_to_errno)?
                                     .rel_path,
                             )
+                        } else if let Some((_, file, writable, flushed)) =
+                            self.get_demoted_local_scratch(fh).await
+                        {
+                            drop(guard);
+                            if writable {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let f = file.lock().unwrap_or_else(|e| e.into_inner());
+                                    let _ = f.sync_data();
+                                })
+                                .await;
+                                flushed.store(true, Ordering::SeqCst);
+                            }
+                            None
                         } else {
                             None
                         }
@@ -778,6 +946,18 @@ impl OnlineOnlyFs {
                     let guard = promoted_writer.lock().await;
                     if let Some(ref w) = *guard {
                         w.sync_data_async().await.map_err(hydration_err_to_errno)?;
+                    } else if let Some((_, file, writable, flushed)) =
+                        self.get_demoted_local_scratch(fh).await
+                    {
+                        drop(guard);
+                        if writable {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let f = file.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = f.sync_data();
+                            })
+                            .await;
+                            flushed.store(true, Ordering::SeqCst);
+                        }
                     }
                 } else {
                     let closed_rel = {
@@ -789,6 +969,19 @@ impl OnlineOnlyFs {
                                     .map_err(hydration_err_to_errno)?
                                     .rel_path,
                             )
+                        } else if let Some((_, file, writable, flushed)) =
+                            self.get_demoted_local_scratch(fh).await
+                        {
+                            drop(guard);
+                            if writable {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let f = file.lock().unwrap_or_else(|e| e.into_inner());
+                                    let _ = f.sync_data();
+                                })
+                                .await;
+                                flushed.store(true, Ordering::SeqCst);
+                            }
+                            None
                         } else {
                             None
                         }
@@ -910,9 +1103,13 @@ impl OnlineOnlyFs {
 
         match handle {
             OpenFileHandle::ReadOnlyVirtual { .. } => {}
-            OpenFileHandle::ReadOnlyCloud { ino, spec, .. } => {
-                self.hydration
-                    .unregister_open_cloud_reader(&spec.box_file_id);
+            OpenFileHandle::ReadOnlyCloud {
+                ino,
+                spec,
+                _reader_guard,
+                ..
+            } => {
+                drop(_reader_guard);
                 let remaining_open = self.finalize_closed_inode_if_unlinked(ino).await;
                 if remaining_open == 0 {
                     self.hydration_progress.remove(&spec.box_file_id);
@@ -922,10 +1119,10 @@ impl OnlineOnlyFs {
                 ino,
                 spec,
                 promoted_writer,
+                _reader_guard,
                 ..
             } => {
-                self.hydration
-                    .unregister_open_cloud_reader(&spec.box_file_id);
+                drop(_reader_guard);
                 let is_unlinked = {
                     let meta = self.meta.lock().await;
                     meta.get(ino).is_some_and(|r| r.unlinked)
@@ -1083,8 +1280,7 @@ impl OnlineOnlyFs {
         let mod_ns = created
             .effective_modified_at()
             .and_then(parse_rfc3339_to_system_time)
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i64)
+            .map(system_time_to_unix_ns_clamped)
             .unwrap_or_else(current_unix_ns);
 
         let (snap, ev_invals) = {
@@ -1703,5 +1899,92 @@ mod tests {
                 .contains_key("f-no-parent"),
             "parent: None entry must not be recorded as deleted in listings_in_flight"
         );
+    }
+
+    #[test]
+    fn test_decode_fuse_setattr_mtime_handles_pre_1970_overflow_and_invalid_nsec() {
+        // Pre-1970 whole second (-1s = 1969-12-31T23:59:59Z)
+        let (t, ns) = decode_fuse_setattr_mtime((-1i64) as u64, 0);
+        assert_eq!(t, UNIX_EPOCH - Duration::from_secs(1));
+        assert_eq!(ns, -1_000_000_000);
+
+        // Pre-1970 with sub-second nanoseconds (-1s + 0.25s = -0.75s)
+        let (t, ns) = decode_fuse_setattr_mtime((-1i64) as u64, 250_000_000);
+        assert_eq!(t, UNIX_EPOCH - Duration::new(0, 750_000_000));
+        assert_eq!(ns, -750_000_000);
+
+        // Deep pre-1970 and extreme i64::MIN never panic or overflow
+        let (t, ns) = decode_fuse_setattr_mtime((-86_400i64) as u64, 500_000_000);
+        assert_eq!(t, UNIX_EPOCH - Duration::new(86_399, 500_000_000));
+        assert_eq!(ns, -86_399_500_000_000);
+
+        let (_, ns_min) = decode_fuse_setattr_mtime(i64::MIN as u64, 0);
+        assert_eq!(ns_min, i64::MIN);
+        let (_, ns_min_bad_nsec) = decode_fuse_setattr_mtime(i64::MIN as u64, u32::MAX);
+        assert_eq!(ns_min_bad_nsec, i64::MIN);
+
+        // Invalid mtimensec >= 1_000_000_000 clamps to 999_999_999 without panicking
+        let (t_clamped, ns_clamped) = decode_fuse_setattr_mtime(1_700_000_000, 1_000_000_000);
+        assert_eq!(
+            t_clamped,
+            UNIX_EPOCH + Duration::new(1_700_000_000, 999_999_999)
+        );
+        assert_eq!(ns_clamped, 1_700_000_000_999_999_999);
+        let (t_max_nsec, ns_max_nsec) = decode_fuse_setattr_mtime(1_700_000_000, u32::MAX);
+        assert_eq!(
+            t_max_nsec,
+            UNIX_EPOCH + Duration::new(1_700_000_000, 999_999_999)
+        );
+        assert_eq!(ns_max_nsec, 1_700_000_000_999_999_999);
+
+        // Huge post-2262 timestamps saturate cleanly to i64::MAX instead of wrapping negative
+        let (_, ns_2286) = decode_fuse_setattr_mtime(10_000_000_000u64, 123_456_789);
+        assert_eq!(ns_2286, i64::MAX);
+        let (_, ns_max) = decode_fuse_setattr_mtime(i64::MAX as u64, u32::MAX);
+        assert_eq!(ns_max, i64::MAX);
+    }
+
+    #[tokio::test]
+    async fn test_op_setattr_pre_1970_huge_2262_and_invalid_nsec_never_panics() {
+        let (server, _on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (store, root_id) = (Arc::clone(&parts.store), parts.root.id);
+        let (folder, _running) = unmounted_folder(parts);
+
+        save_new(&folder, "dirty.txt", b"hello").await;
+        save_new(&folder, ".scratch.swp", b"temp").await;
+        let dirty_ino = folder.meta.lock().await.by_rel_path["dirty.txt"];
+        let scratch_ino = folder.meta.lock().await.by_rel_path[".scratch.swp"];
+
+        let cases = [
+            ((-3600i64) as u64, 500_000_000u32),
+            (1_700_000_000u64, 2_000_000_000u32),
+            (10_000_000_000u64, 0u32),
+            (i64::MAX as u64, u32::MAX),
+        ];
+        for ino in [dirty_ino, scratch_ino] {
+            for (mtime, mtimensec) in cases {
+                let req = FuseSetattrIn {
+                    valid: FATTR_MTIME,
+                    mtime,
+                    mtimensec,
+                    ..FuseSetattrIn::default()
+                };
+                let attr_out = folder.op_setattr(ino, &req).await.unwrap();
+                if mtime == 10_000_000_000u64 {
+                    assert_eq!(
+                        attr_out.attr.mtime,
+                        (i64::MAX / 1_000_000_000) as u64,
+                        "post-2262 timestamp must clamp to i64::MAX seconds instead of wrapping"
+                    );
+                }
+            }
+        }
+        let dirty_row = store
+            .get_dirty_staging_by_rel_path(root_id, "dirty.txt")
+            .unwrap()
+            .unwrap();
+        assert!(dirty_row.local_mtime_ns > 0);
     }
 }

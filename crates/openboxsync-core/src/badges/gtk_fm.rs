@@ -79,7 +79,7 @@ pub fn render_nemo_action_files(
 ) -> Vec<(&'static str, String)> {
     let cli = build_shell_cli_prefix(exec_path, app_paths, real_home);
     let make_sh_exec = |subcmd: &str, token: &str| {
-        let inner = format!("exec {cli} {subcmd} -- \"$@\"");
+        let inner = format!("exec {cli} {subcmd} -- \"$@\"").replace('%', "%%");
         let sh_arg = crate::desktop_args::shell_quote_arg(&inner);
         escape_desktop_keyfile_string(&format!("/bin/sh -c {sh_arg} sh {token}"))
     };

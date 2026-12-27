@@ -2723,3 +2723,76 @@ async fn test_repeated_clean_remote_rename_to_existing_ignored_backup_does_not_l
     assert_eq!(folder.read("doc.txt").await.1, "version-4");
     folder.handle.unmount().await.unwrap();
 }
+
+/// Real Linux kernel `/dev/fuse` `utimensat` with pre-1970 negative `time64_t` and post-2262
+/// timestamps must never panic or wedge the mount, and renaming an ignored local scratch folder
+/// to a synced folder through the mounted filesystem must promote its nested tree to Box.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_fuse_pre_1970_and_post_2262_utimensat_and_ignored_folder_promotion() {
+    if !require_or_probe_fuse_for_tests() {
+        return;
+    }
+    let folder = OnlineFolder::mount(Duration::from_secs(60)).await;
+    folder.save("dated.txt", "dated-content").await;
+
+    let dir_c = folder.dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let c_path = CString::new(dir_c.join("dated.txt").as_os_str().as_bytes()).unwrap();
+        // Pre-1970 negative mtime (1969-12-31T00:00:00.500Z)
+        let pre_1970 = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: -86_400,
+                tv_nsec: 500_000_000,
+            },
+        ];
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), pre_1970.as_ptr(), 0) },
+            0,
+            "pre-1970 utimensat must succeed cleanly without panicking: {}",
+            io::Error::last_os_error()
+        );
+
+        // Post-2262 huge mtime (year 2286)
+        let post_2262 = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: 10_000_000_000,
+                tv_nsec: 0,
+            },
+        ];
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), post_2262.as_ptr(), 0) },
+            0,
+            "post-2262 utimensat must succeed cleanly without wrapping: {}",
+            io::Error::last_os_error()
+        );
+        let meta = fs::metadata(dir_c.join("dated.txt")).unwrap();
+        assert_eq!(meta.mtime(), i64::MAX / 1_000_000_000);
+        assert_eq!(fs::read(dir_c.join("dated.txt")).unwrap(), b"dated-content");
+
+        // Create ignored folder (`draft_dir~`) with nested subfolder + file, then rename to a synced name.
+        fs::create_dir_all(dir_c.join("draft_dir~/sub")).unwrap();
+        fs::write(dir_c.join("draft_dir~/sub/note.txt"), b"promoted-via-vfs").unwrap();
+        fs::rename(dir_c.join("draft_dir~"), dir_c.join("synced_project")).unwrap();
+    })
+    .await
+    .unwrap();
+
+    folder.upload_what_is_left().await;
+    let on_box_map = folder.on_box.lock().unwrap().collect_rel_files("3000");
+    assert_eq!(
+        on_box_map
+            .get("synced_project/sub/note.txt")
+            .map(|(_, bytes)| bytes.as_slice()),
+        Some(b"promoted-via-vfs".as_slice()),
+        "promoted ignored folder child must upload to Box: {on_box_map:?}"
+    );
+    folder.handle.unmount().await.unwrap();
+}

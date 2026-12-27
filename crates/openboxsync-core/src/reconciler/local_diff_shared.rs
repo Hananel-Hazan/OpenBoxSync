@@ -259,8 +259,14 @@ impl SyncEngine {
         let topmost_missing_folder_rels: Vec<String> =
             coalesce_rel_prefixes(&unmatched_missing_folder_rels).unwrap_or_default();
         let mut covered_folder_prefixes: Vec<String> = Vec::new();
-        let remap_backup_entries =
-            root.sync_mode == SyncMode::BackupUploadOnly && !name_cfg.is_zero_overhead_skip();
+        let root_has_wrapped = root.sync_mode == SyncMode::BackupUploadOnly
+            && self
+                .store
+                .has_wrapped_backups_for_root(root.id)
+                .unwrap_or(false);
+        let remap_backup_entries = (root.sync_mode == SyncMode::BackupUploadOnly
+            && !name_cfg.is_zero_overhead_skip())
+            || root_has_wrapped;
 
         for (idx, rel) in topmost_missing_folder_rels.iter().enumerate() {
             check_cancelled(cancel)?;
@@ -334,6 +340,20 @@ impl SyncEngine {
                                     if sub.rel_path != b.rel_path {
                                         sub.rel_path = b.rel_path.clone();
                                         sub.name = b.name.clone();
+                                    }
+                                    if root_has_wrapped
+                                        && sub.item_type == ItemType::File
+                                        && self
+                                            .store
+                                            .get_wrapped_backup_by_box_id(&b.box_id)?
+                                            .is_some()
+                                    {
+                                        // Box stores the gzip-wrapped payload while SQLite tracks
+                                        // uncompressed size/sha1; normalize so deleted folders
+                                        // emit `DeleteRemote` rather than a false remote edit.
+                                        sub.name = b.name.clone();
+                                        sub.size = b.size.max(0) as u64;
+                                        sub.sha1 = b.sha1.clone();
                                     }
                                 }
                             }

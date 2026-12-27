@@ -494,7 +494,7 @@ fn test_badge_extensions_poll_cap_dead_code_and_dolphin_epoch_cap() {
 
     let cpp_src = openboxsync_core::badges::EMBEDDED_DOLPHIN_CPP;
     assert!(
-        cpp_src.contains("eagerAdded < kMaxLiveWatchPaths"),
+        cpp_src.contains("inSyncCandidates.resize(static_cast<size_t>(kMaxLiveWatchPaths))"),
         "Dolphin epochChanged handler must cap eager re-queries at kMaxLiveWatchPaths"
     );
 }

@@ -88,31 +88,6 @@ pub fn is_virtual_block_device(dev_name: &str) -> bool {
         || d.starts_with("nbd")
 }
 
-fn unescape_mountinfo_field(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            let o1 = bytes[i + 1];
-            let o2 = bytes[i + 2];
-            let o3 = bytes[i + 3];
-            if (b'0'..=b'7').contains(&o1)
-                && (b'0'..=b'7').contains(&o2)
-                && (b'0'..=b'7').contains(&o3)
-            {
-                let val = ((o1 - b'0') << 6) | ((o2 - b'0') << 3) | (o3 - b'0');
-                out.push(val);
-                i += 4;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Parses `/proc/self/mountinfo` into detailed mount records, preserving later stacked mounts.
 pub fn parse_detailed_mountinfo(content: &str) -> Vec<DetailedMountEntry> {
     let mut out = Vec::new();
@@ -137,12 +112,23 @@ pub fn parse_detailed_mountinfo(content: &str) -> Vec<DetailedMountEntry> {
         let Some(sep_idx) = tokens.iter().position(|&t| t == "-") else {
             continue;
         };
-        let fstype = tokens.get(sep_idx + 1).copied().unwrap_or("").to_string();
+        let fstype = tokens
+            .get(sep_idx + 1)
+            .map(|s| {
+                crate::startup::mounts::unescape_mountinfo_field(s)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_default();
         let mount_source = tokens
             .get(sep_idx + 2)
-            .map(|s| unescape_mountinfo_field(s))
+            .map(|s| {
+                crate::startup::mounts::unescape_mountinfo_field(s)
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .unwrap_or_default();
-        let mount_point = PathBuf::from(unescape_mountinfo_field(raw_mp));
+        let mount_point = crate::startup::mounts::unescape_mountinfo_field(raw_mp);
         out.push(DetailedMountEntry {
             major,
             minor,

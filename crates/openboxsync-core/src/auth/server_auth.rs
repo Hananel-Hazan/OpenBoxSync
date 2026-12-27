@@ -378,7 +378,7 @@ impl AuthProvider for CcgAuthProvider {
     async fn access_token(&self) -> Result<String, AuthError> {
         let mut guard = self.state.lock().await;
         if guard.token.is_none() {
-            guard.token = StoredServerToken::load(&self.tokens_path)?;
+            guard.token = load_server_token_tolerating_corrupt(&self.tokens_path)?;
         }
         let mut still_valid_fallback: Option<String> = None;
         if let Some(ref cur) = guard.token {
@@ -437,7 +437,7 @@ impl AuthProvider for CcgAuthProvider {
     async fn force_refresh_if_matches(&self, failed_token: &str) -> Result<String, AuthError> {
         let mut guard = self.state.lock().await;
         if guard.token.is_none() {
-            guard.token = StoredServerToken::load(&self.tokens_path)?;
+            guard.token = load_server_token_tolerating_corrupt(&self.tokens_path)?;
         }
         if let Some(ref cur) = guard.token {
             if cur.access_token != failed_token
@@ -889,7 +889,7 @@ impl AuthProvider for JwtAuthProvider {
     async fn access_token(&self) -> Result<String, AuthError> {
         let mut guard = self.state.lock().await;
         if guard.token.is_none() {
-            guard.token = StoredServerToken::load(&self.tokens_path)?;
+            guard.token = load_server_token_tolerating_corrupt(&self.tokens_path)?;
         }
         let mut still_valid_fallback: Option<String> = None;
         if let Some(ref cur) = guard.token {
@@ -948,7 +948,7 @@ impl AuthProvider for JwtAuthProvider {
     async fn force_refresh_if_matches(&self, failed_token: &str) -> Result<String, AuthError> {
         let mut guard = self.state.lock().await;
         if guard.token.is_none() {
-            guard.token = StoredServerToken::load(&self.tokens_path)?;
+            guard.token = load_server_token_tolerating_corrupt(&self.tokens_path)?;
         }
         if let Some(ref cur) = guard.token {
             if cur.access_token != failed_token
@@ -1653,5 +1653,121 @@ mod tests {
 
         let tok = provider.access_token().await.unwrap();
         assert_eq!(tok, "jwt-access-ok");
+    }
+
+    #[tokio::test]
+    async fn test_ccg_and_jwt_lazy_reload_recovers_from_corrupt_token_cache() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .and(body_string_contains("grant_type=client_credentials"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ccg-recovered-tok",
+                "expires_in": 3600,
+                "token_type": "bearer"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .and(body_string_contains(
+                "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "jwt-recovered-tok",
+                "expires_in": 3600,
+                "token_type": "bearer"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let tmp = TempDir::new().unwrap();
+        let auth_dir = tmp.path().join("auth");
+        std::fs::create_dir_all(&auth_dir).unwrap();
+        let eps = BoxCloudEndpoints {
+            authorize_url: format!("{}/authorize", server.uri()),
+            token_url: format!("{}/oauth2/token", server.uri()),
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+        };
+
+        // 1. CCG: corrupt cache on disk before `new()` -> lazy reload in both `access_token()`
+        //    and `force_refresh_if_matches()` must tolerate corruption and mint fresh tokens.
+        let ccg_cfg = CcgConfig::with_endpoints(
+            "ccg-cid",
+            "ccg-sec",
+            BoxSubjectType::Enterprise,
+            "12345",
+            None,
+            BoxCloudPreset::Custom,
+            eps.clone(),
+        );
+        let ccg_tok_a = auth_dir.join("ccg_corrupt_access.json");
+        std::fs::write(&ccg_tok_a, b"{truncated-json").unwrap();
+        let ccg_a = CcgAuthProvider::new(ccg_cfg.clone(), ccg_tok_a.clone()).unwrap();
+        assert_eq!(ccg_a.access_token().await.unwrap(), "ccg-recovered-tok");
+        assert_eq!(
+            StoredServerToken::load(&ccg_tok_a)
+                .unwrap()
+                .unwrap()
+                .access_token,
+            "ccg-recovered-tok"
+        );
+
+        let ccg_tok_b = auth_dir.join("ccg_corrupt_force.json");
+        std::fs::write(&ccg_tok_b, b"not-json-at-all").unwrap();
+        let ccg_b = CcgAuthProvider::new(ccg_cfg, ccg_tok_b).unwrap();
+        assert_eq!(
+            ccg_b.force_refresh_if_matches("stale-tok").await.unwrap(),
+            "ccg-recovered-tok"
+        );
+
+        // 2. JWT: corrupt cache on disk before `new()` -> lazy reload in both `access_token()`
+        //    and `force_refresh_if_matches()` must tolerate corruption and mint fresh tokens.
+        let rng = SystemRandom::new();
+        let pkcs8_doc =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            BASE64_STD.encode(pkcs8_doc.as_ref())
+        );
+        let jwt_cfg = JwtServerConfig {
+            client_id: "jwt-cid".to_string(),
+            client_secret: "jwt-csec".to_string(),
+            public_key_id: "kid-1".to_string(),
+            private_key_pem: pem,
+            passphrase: None,
+            algorithm: JwtAlgorithm::Es256,
+            subject_type: BoxSubjectType::Enterprise,
+            subject_id: "777888".to_string(),
+            as_user_id: None,
+            cloud_preset: BoxCloudPreset::Custom,
+            token_url: eps.token_url,
+            api_base_url: eps.api_base_url,
+            upload_base_url: eps.upload_base_url,
+        };
+
+        let jwt_tok_a = auth_dir.join("jwt_corrupt_access.json");
+        std::fs::write(&jwt_tok_a, b"{corrupt-jwt-cache").unwrap();
+        let jwt_a = JwtAuthProvider::new(jwt_cfg.clone(), jwt_tok_a.clone()).unwrap();
+        assert_eq!(jwt_a.access_token().await.unwrap(), "jwt-recovered-tok");
+        assert_eq!(
+            StoredServerToken::load(&jwt_tok_a)
+                .unwrap()
+                .unwrap()
+                .access_token,
+            "jwt-recovered-tok"
+        );
+
+        let jwt_tok_b = auth_dir.join("jwt_corrupt_force.json");
+        std::fs::write(&jwt_tok_b, b"corrupt-bytes").unwrap();
+        let jwt_b = JwtAuthProvider::new(jwt_cfg, jwt_tok_b).unwrap();
+        assert_eq!(
+            jwt_b.force_refresh_if_matches("stale-tok").await.unwrap(),
+            "jwt-recovered-tok"
+        );
     }
 }

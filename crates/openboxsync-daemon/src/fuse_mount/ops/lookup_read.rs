@@ -15,7 +15,7 @@ use super::{
 use openboxsync_core::box_api::BoxEntry;
 use openboxsync_core::db::{DirtyStagingFile, PinnedItem};
 use openboxsync_core::startup::{LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME};
-use openboxsync_core::transfers::parse_rfc3339_to_system_time;
+use openboxsync_core::transfers::{metadata_mtime_ns, parse_rfc3339_to_system_time};
 use openboxsync_core::virtual_fs::{
     current_unix_ns, is_freedesktop_trash_probe_name, join_rel, normalize_rel, split_ns,
     split_parent_and_name, InodeRecord, MetadataTable, NodeBacking, NodePinGuard,
@@ -160,14 +160,9 @@ impl OnlineOnlyFs {
     pub(super) async fn finish_attr_snapshot(&self, snap: AttrSnapshot) -> FuseAttr {
         let disk_stat = match snap.disk_stat_path {
             Some(path) => tokio::task::spawn_blocking(move || {
-                fs::metadata(&path).ok().map(|m| {
-                    let m_ns = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos() as i64);
-                    (m.len(), m_ns)
-                })
+                fs::metadata(&path)
+                    .ok()
+                    .map(|m| (m.len(), metadata_mtime_ns(&m)))
             })
             .await
             .ok()
@@ -380,12 +375,7 @@ impl OnlineOnlyFs {
                     None => fs::metadata(scratch_path)
                         .ok()
                         .map(|m| {
-                            let ns = m
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                .map(|d| d.as_nanos() as i64)
-                                .unwrap_or(*modified_ns);
+                            let ns = metadata_mtime_ns(&m).unwrap_or(*modified_ns);
                             (m.len(), ns)
                         })
                         .unwrap_or((*size, *modified_ns)),
@@ -755,7 +745,7 @@ impl OnlineOnlyFs {
                                 .effective_modified_at()
                                 .and_then(parse_rfc3339_to_system_time)
                                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                .map(|d| d.as_nanos() as i64)
+                                .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
                                 .unwrap_or_else(current_unix_ns);
 
                             let backing = match entry.item_type.as_str() {
@@ -1423,14 +1413,9 @@ impl OnlineOnlyFs {
             let fetched = tokio::task::spawn_blocking(move || {
                 let mut out_map = HashMap::with_capacity(paths_to_stat.len());
                 for p in paths_to_stat {
-                    let stat_opt = fs::metadata(&p).ok().map(|m| {
-                        let m_ns = m
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map(|d| d.as_nanos() as i64);
-                        (m.len(), m_ns)
-                    });
+                    let stat_opt = fs::metadata(&p)
+                        .ok()
+                        .map(|m| (m.len(), metadata_mtime_ns(&m)));
                     out_map.insert(p, stat_opt);
                 }
                 out_map

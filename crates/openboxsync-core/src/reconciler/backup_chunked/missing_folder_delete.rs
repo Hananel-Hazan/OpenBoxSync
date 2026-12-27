@@ -1,7 +1,8 @@
 use super::context::{BackupPassContext, BackupSliceRequest};
 use crate::reconciler::executor::{
-    is_folder_not_empty_error, FolderMapScope, ProtectedDeleteRules, RejectedScope,
-    REMOTE_DELETE_WAVE_SIZE, UPLOAD_HEARTBEAT_LOG_INTERVAL, UPLOAD_HEARTBEAT_LOG_ITEMS,
+    is_folder_not_empty_error, DirtyNameMapTracker, FolderMapScope, ProtectedDeleteRules,
+    RejectedScope, REMOTE_DELETE_WAVE_SIZE, UPLOAD_HEARTBEAT_LOG_INTERVAL,
+    UPLOAD_HEARTBEAT_LOG_ITEMS,
 };
 use crate::reconciler::local_diff_shared::keep_deleted_on_box_for_root;
 use crate::reconciler::planner::{
@@ -18,6 +19,9 @@ const LEAF_RECURSIVE_MIN_FILES: usize = 4;
 const LEAF_RECURSIVE_MAX_FILES: usize = 10_000;
 /// Bounded wave size for concurrent leaf-folder probe + recursive delete operations.
 const LEAF_PROBE_WAVE_SIZE: usize = 16;
+/// Upper bounds for bounded Box subtree verification before single-call top-level recursive delete.
+const TOP_LEVEL_VERIFY_MAX_FOLDERS: usize = 64;
+const TOP_LEVEL_VERIFY_MAX_PAGES: usize = 64;
 
 struct MissingFolderRecursiveDelete<'a> {
     pass: BackupPassContext<'a>,
@@ -140,6 +144,52 @@ impl ProtectedDeleteTotals {
 }
 
 impl SyncEngine {
+    fn resolve_mapped_parent_for_tracked_item(
+        &self,
+        root: &SyncRoot,
+        item: &TrackedItem,
+    ) -> (String, String) {
+        let parent_rel = parent_rel_of(&item.rel_path).to_string();
+        let parent_box_id = item
+            .parent_box_id
+            .clone()
+            .or_else(|| {
+                if parent_rel.is_empty() {
+                    Some(root.box_folder_id.clone())
+                } else {
+                    self.store
+                        .get_tracked_item_by_rel_path(root.id, &parent_rel)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.box_id)
+                }
+            })
+            .unwrap_or_else(|| root.box_folder_id.clone());
+        (parent_box_id, parent_rel)
+    }
+
+    fn persist_deleted_folder_namemap_parent_before_untrack(
+        &self,
+        root: &SyncRoot,
+        tracked_folder: &TrackedItem,
+        dir_rel: &str,
+    ) {
+        if root.sync_mode != SyncMode::BackupUploadOnly {
+            return;
+        }
+        let _ = crate::safe_namemap::clear_pending_namemap_parents(
+            &self.store,
+            root.id,
+            std::slice::from_ref(&tracked_folder.box_id),
+        );
+        if tracked_folder.remote_name.is_some() {
+            let (parent_id, _) = self.resolve_mapped_parent_for_tracked_item(root, tracked_folder);
+            let parent_rel = parent_rel_of(dir_rel).to_string();
+            let mut tracker = DirtyNameMapTracker::new(root.id);
+            tracker.mark(&self.store, parent_id, parent_rel);
+        }
+    }
+
     async fn flush_deleted_folder_namemap_if_mapped(
         &self,
         pass: BackupPassContext<'_>,
@@ -148,15 +198,15 @@ impl SyncEngine {
     ) -> Result<usize, ReconcileError> {
         if pass.root.sync_mode == SyncMode::BackupUploadOnly && tracked_folder.remote_name.is_some()
         {
-            let parent_id = tracked_folder
-                .parent_box_id
-                .clone()
-                .unwrap_or_else(|| pass.root.box_folder_id.clone());
+            let mut tracker = DirtyNameMapTracker::new(pass.root.id);
+            let (parent_id, _) =
+                self.resolve_mapped_parent_for_tracked_item(pass.root, tracked_folder);
             let parent_rel = parent_rel_of(dir_rel).to_string();
+            tracker.mark(&self.store, parent_id, parent_rel);
             self.flush_dirty_namemap_parents(
                 pass.root.id,
                 pass.root_dir,
-                BTreeMap::from([(parent_id, parent_rel)]),
+                tracker.take_all(),
                 pass.cancel,
             )
             .await
@@ -307,7 +357,9 @@ impl SyncEngine {
         &self,
         root: &SyncRoot,
         tracked_items: Vec<TrackedItem>,
+        effective_ignore: &IgnoreFilter,
         protected_delete_rules: &ProtectedDeleteRules,
+        protected_ancestor_rels: &HashSet<String>,
         has_split_backups: bool,
     ) -> (
         Vec<LeafCandidate>,
@@ -345,7 +397,23 @@ impl SyncEngine {
             let folder = folders_by_rel.remove(&rel).unwrap();
             let direct_files = files_by_parent_rel.remove(&rel).unwrap_or_default();
             let can_probe_leaf = !has_tracked_subfolder.contains(&rel)
-                && !protected_delete_rules.encloses_or_matches(&folder.rel_path, &folder.box_id)
+                && !protected_ancestor_rels.contains(&rel)
+                && !Self::is_item_protected_from_remote_delete(
+                    &folder.rel_path,
+                    &folder.box_id,
+                    ItemType::Folder,
+                    effective_ignore,
+                    protected_delete_rules,
+                )
+                && !direct_files.iter().any(|f| {
+                    Self::is_item_protected_from_remote_delete(
+                        &f.rel_path,
+                        &f.box_id,
+                        ItemType::File,
+                        effective_ignore,
+                        protected_delete_rules,
+                    )
+                })
                 && direct_files.len() >= LEAF_RECURSIVE_MIN_FILES
                 && direct_files.len() <= LEAF_RECURSIVE_MAX_FILES
                 && (!has_split_backups
@@ -386,32 +454,78 @@ impl SyncEngine {
         pass: BackupPassContext<'_>,
         dir_rel: &str,
         protected_delete_rules: &ProtectedDeleteRules,
+        preloaded_tracked_items: Option<Vec<TrackedItem>>,
         remaining_delete_budget: &mut StreamingDeleteBudget,
     ) -> Result<SyncRunReport, ReconcileError> {
         let root = pass.root;
-        let tracked_items = self.store.list_tracked_items_by_prefix(root.id, dir_rel)?;
+        let tracked_items = match preloaded_tracked_items {
+            Some(items) => items,
+            None => self.store.list_tracked_items_by_prefix(root.id, dir_rel)?,
+        };
         if tracked_items.is_empty() {
             return Ok(SyncRunReport::empty_completed());
         }
 
+        let effective_ignore =
+            Self::layer_ancestor_boxignores(pass.base_ignore, pass.root_dir, dir_rel);
         let mut totals = ProtectedDeleteTotals::new(tracked_items.len());
-        let mut dirty_namemaps: BTreeMap<String, String> = BTreeMap::new();
-        let has_mapped_names = root.sync_mode == SyncMode::BackupUploadOnly
-            && self
-                .store
-                .has_mapped_names_for_root(root.id)
-                .unwrap_or(false);
+        let mut dirty_namemaps = DirtyNameMapTracker::new(root.id);
+        if root.sync_mode == SyncMode::BackupUploadOnly {
+            dirty_namemaps.absorb_persisted(&self.store);
+        }
         let has_split_backups = root.sync_mode == SyncMode::BackupUploadOnly
             && self
                 .store
                 .has_split_backups_for_root(root.id)
                 .unwrap_or(false);
 
+        // Filter tracked items against `base_ignore` (plus ancestor `.boxignore`s) and exclusion
+        // rules BEFORE partitioning so ignored/excluded tracked items are never included in a
+        // verified leaf recursive delete or sent to Box `DELETE`.
+        let mut deletable_items: Vec<TrackedItem> = Vec::with_capacity(tracked_items.len());
+        let mut pre_protected_untrack_ids: Vec<String> = Vec::new();
+        let mut protected_ancestor_rels: HashSet<String> = HashSet::new();
+        for item in tracked_items {
+            if Self::is_item_protected_from_remote_delete(
+                &item.rel_path,
+                &item.box_id,
+                item.item_type,
+                effective_ignore.as_ref(),
+                protected_delete_rules,
+            ) {
+                let mut anc = parent_rel_of(&item.rel_path);
+                while !anc.is_empty() {
+                    if !protected_ancestor_rels.insert(anc.to_string()) {
+                        break;
+                    }
+                    anc = parent_rel_of(anc);
+                }
+                tracing::info!(
+                    root = %root.name,
+                    rel_path = %item.rel_path,
+                    box_id = %item.box_id,
+                    item_type = ?item.item_type,
+                    "preserved ignored/excluded Box item before missing folder cleanup; untracked locally"
+                );
+                pre_protected_untrack_ids.push(item.box_id);
+                totals.actions_executed += 1;
+                totals.processed_items += 1;
+            } else {
+                deletable_items.push(item);
+            }
+        }
+        if !pre_protected_untrack_ids.is_empty() {
+            self.store
+                .bulk_delete_tracked_items(&pre_protected_untrack_ids)?;
+        }
+
         let (mut leaf_candidates, mut remaining_files, mut remaining_folders_by_depth) = self
             .partition_protected_missing_items(
                 root,
-                tracked_items,
+                deletable_items,
+                effective_ignore.as_ref(),
                 protected_delete_rules,
+                &protected_ancestor_rels,
                 has_split_backups,
             );
 
@@ -438,7 +552,7 @@ impl SyncEngine {
                     self.flush_dirty_namemap_parents(
                         root.id,
                         pass.root_dir,
-                        dirty_namemaps,
+                        dirty_namemaps.take_all(),
                         pass.cancel,
                     )
                     .await?
@@ -474,14 +588,14 @@ impl SyncEngine {
                         box_deletes,
                     } => {
                         last_sample_rel = Some(folder.rel_path.clone());
-                        if has_mapped_names && folder.remote_name.is_some() {
-                            let pid = folder
-                                .parent_box_id
-                                .clone()
-                                .unwrap_or_else(|| root.box_folder_id.clone());
-                            dirty_namemaps.insert(pid, parent_rel_of(&folder.rel_path).to_string());
+                        if root.sync_mode == SyncMode::BackupUploadOnly
+                            && folder.remote_name.is_some()
+                        {
+                            let (pid, prel) =
+                                self.resolve_mapped_parent_for_tracked_item(root, &folder);
+                            dirty_namemaps.mark(&self.store, pid, prel);
                         }
-                        dirty_namemaps.remove(&folder.box_id);
+                        dirty_namemaps.remove_deleted_folder(&self.store, &folder.box_id);
                         let item_count = children.len() + 1;
                         for child in children {
                             wave_deleted_budget.push((child.rel_path, child.size.max(0) as u64));
@@ -569,6 +683,9 @@ impl SyncEngine {
         }
 
         for mut level_items in ordered_levels {
+            let is_folder_level = level_items
+                .first()
+                .is_some_and(|i| i.item_type == ItemType::Folder);
             while !level_items.is_empty() {
                 check_cancelled(pass.cancel)?;
                 if !self.executor.wait_if_paused_cancellable(pass.cancel).await {
@@ -589,7 +706,7 @@ impl SyncEngine {
                         self.flush_dirty_namemap_parents(
                             root.id,
                             pass.root_dir,
-                            dirty_namemaps,
+                            dirty_namemaps.take_all(),
                             pass.cancel,
                         )
                         .await?
@@ -607,15 +724,22 @@ impl SyncEngine {
 
                 for item in wave {
                     last_sample_rel = Some(item.rel_path.clone());
-                    if item.item_type == ItemType::Folder
-                        && protected_delete_rules.encloses_or_matches(&item.rel_path, &item.box_id)
-                    {
+                    let is_protected = Self::is_item_protected_from_remote_delete(
+                        &item.rel_path,
+                        &item.box_id,
+                        item.item_type,
+                        effective_ignore.as_ref(),
+                        protected_delete_rules,
+                    ) || (item.item_type == ItemType::Folder
+                        && protected_ancestor_rels.contains(&item.rel_path));
+                    if is_protected {
                         protected_untrack_ids.push(item.box_id.clone());
                         tracing::info!(
                             root = %root.name,
                             rel_path = %item.rel_path,
                             box_id = %item.box_id,
-                            "preserved Box folder enclosing excluded or Online-Only items; untracked locally"
+                            item_type = ?item.item_type,
+                            "preserved protected/ignored Box item; untracked locally"
                         );
                         totals.actions_executed += 1;
                         totals.processed_items += 1;
@@ -626,6 +750,22 @@ impl SyncEngine {
                 if !protected_untrack_ids.is_empty() {
                     self.store
                         .bulk_delete_tracked_items(&protected_untrack_ids)?;
+                }
+
+                if is_folder_level && !api_wave.is_empty() && !dirty_namemaps.is_empty() {
+                    let wave_folder_ids: HashSet<&str> =
+                        api_wave.iter().map(|i| i.box_id.as_str()).collect();
+                    let to_flush = dirty_namemaps.take_matching_ids(&wave_folder_ids);
+                    if !to_flush.is_empty() {
+                        totals.uploads_rejected += self
+                            .flush_dirty_namemap_parents(
+                                root.id,
+                                pass.root_dir,
+                                to_flush,
+                                pass.cancel,
+                            )
+                            .await?;
+                    }
                 }
 
                 if !api_wave.is_empty() {
@@ -661,16 +801,15 @@ impl SyncEngine {
                                 }
                             }
                             Ok(Ok(())) | Ok(Err(BoxApiError::NotFound(_))) => {
-                                if has_mapped_names && item.remote_name.is_some() {
-                                    let pid = item
-                                        .parent_box_id
-                                        .clone()
-                                        .unwrap_or_else(|| root.box_folder_id.clone());
-                                    dirty_namemaps
-                                        .insert(pid, parent_rel_of(&item.rel_path).to_string());
+                                if root.sync_mode == SyncMode::BackupUploadOnly
+                                    && item.remote_name.is_some()
+                                {
+                                    let (pid, prel) =
+                                        self.resolve_mapped_parent_for_tracked_item(root, &item);
+                                    dirty_namemaps.mark(&self.store, pid, prel);
                                 }
                                 if item.item_type == ItemType::Folder {
-                                    dirty_namemaps.remove(&item.box_id);
+                                    dirty_namemaps.remove_deleted_folder(&self.store, &item.box_id);
                                 } else {
                                     wave_deleted_budget
                                         .push((item.rel_path.clone(), item.size.max(0) as u64));
@@ -737,8 +876,13 @@ impl SyncEngine {
         }
 
         let namemap_rejections = if !dirty_namemaps.is_empty() {
-            self.flush_dirty_namemap_parents(root.id, pass.root_dir, dirty_namemaps, pass.cancel)
-                .await?
+            self.flush_dirty_namemap_parents(
+                root.id,
+                pass.root_dir,
+                dirty_namemaps.take_all(),
+                pass.cancel,
+            )
+            .await?
         } else {
             0
         };
@@ -766,6 +910,11 @@ impl SyncEngine {
         .await
         {
             Ok(()) | Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {
+                self.persist_deleted_folder_namemap_parent_before_untrack(
+                    root,
+                    &tracked_folder,
+                    dir_rel,
+                );
                 let _ = self
                     .store
                     .delete_tracked_items_by_prefix(root.id, dir_rel)?;
@@ -930,6 +1079,11 @@ impl SyncEngine {
             Ok(entry) => {
                 let is_active = entry.item_status.as_deref().is_none_or(|s| s == "active");
                 if !is_active {
+                    self.persist_deleted_folder_namemap_parent_before_untrack(
+                        root,
+                        &tracked_folder,
+                        dir_rel,
+                    );
                     let removed = self
                         .store
                         .delete_tracked_items_by_prefix(root.id, dir_rel)?;
@@ -979,26 +1133,174 @@ impl SyncEngine {
                     });
                 }
                 self.verify_sync_root_marker(root, pass.root_dir)?;
-                // Verify protected exclusions (`RelPath`, `BoxItemId`, `Glob`, nested Online-Only)
-                // BEFORE allowing recursive deletion of the missing folder.
+                // Verify protected exclusions (`RelPath`, `BoxItemId`, `Glob`, global ignore rules
+                // & presets, Linux `/etc` secret guards, root & ancestor `.boxignore`, and nested
+                // `OnlineOnly` carve-outs) BEFORE allowing recursive deletion of the missing folder.
                 let protected_delete_rules =
-                    self.collect_protected_delete_rules(root, pass.root_dir)?;
-                if protected_delete_rules
+                    self.collect_protected_delete_rules_for_prefix(root, pass.root_dir, dir_rel)?;
+                let effective_ignore =
+                    Self::layer_ancestor_boxignores(pass.base_ignore, pass.root_dir, dir_rel);
+                let blocked_by_rules = protected_delete_rules
                     .blocks_recursive_delete_for(dir_rel, &tracked_folder.box_id)
-                {
+                    || Self::is_item_protected_from_remote_delete(
+                        dir_rel,
+                        &tracked_folder.box_id,
+                        ItemType::Folder,
+                        effective_ignore.as_ref(),
+                        &protected_delete_rules,
+                    );
+                if blocked_by_rules || file_count > LEAF_RECURSIVE_MAX_FILES {
                     return self
                         .delete_protected_missing_backup_folder_items(
                             pass,
                             dir_rel,
                             &protected_delete_rules,
+                            None,
                             remaining_delete_budget,
                         )
                         .await;
                 }
 
+                // Even with no overlapping ignore/exclusion rules, verify live Box contents inside
+                // bounded folder/page caps before issuing `recursive = true` so untracked remote
+                // items (`.boxnote`, `web_link`, remote-only files, `.openboxsync-namemap.json`,
+                // or previously ignored items) are never silently wiped.
+                let tracked_items = self.store.list_tracked_items_by_prefix(root.id, dir_rel)?;
+                let has_split_backups = root.sync_mode == SyncMode::BackupUploadOnly
+                    && self
+                        .store
+                        .has_split_backups_for_root(root.id)
+                        .unwrap_or(false);
+                let has_local_blocker = tracked_items.iter().any(|t| {
+                    t.name == BOXIGNORE_FILENAME
+                        || Self::is_item_protected_from_remote_delete(
+                            &t.rel_path,
+                            &t.box_id,
+                            t.item_type,
+                            effective_ignore.as_ref(),
+                            &protected_delete_rules,
+                        )
+                        || (has_split_backups
+                            && t.item_type == ItemType::File
+                            && self
+                                .store
+                                .get_split_backup_by_folder_id(&t.box_id)
+                                .ok()
+                                .flatten()
+                                .is_some())
+                });
+                if has_local_blocker {
+                    return self
+                        .delete_protected_missing_backup_folder_items(
+                            pass,
+                            dir_rel,
+                            &protected_delete_rules,
+                            Some(tracked_items),
+                            remaining_delete_budget,
+                        )
+                        .await;
+                }
+                let expected_file_ids: HashSet<&str> = tracked_items
+                    .iter()
+                    .filter(|t| t.item_type == ItemType::File)
+                    .map(|t| t.box_id.as_str())
+                    .collect();
+                let expected_folder_ids: HashSet<&str> = tracked_items
+                    .iter()
+                    .filter(|t| {
+                        t.item_type == ItemType::Folder && t.box_id != tracked_folder.box_id
+                    })
+                    .map(|t| t.box_id.as_str())
+                    .collect();
+                match self
+                    .verify_box_subtree_deletable_recursively(
+                        &tracked_folder.box_id,
+                        &expected_file_ids,
+                        &expected_folder_ids,
+                        &protected_delete_rules.box_item_ids,
+                        pass.cancel,
+                        TOP_LEVEL_VERIFY_MAX_FOLDERS,
+                        TOP_LEVEL_VERIFY_MAX_PAGES,
+                    )
+                    .await
+                {
+                    Ok(Some(true)) => {}
+                    Ok(None) => {
+                        self.persist_deleted_folder_namemap_parent_before_untrack(
+                            root,
+                            &tracked_folder,
+                            dir_rel,
+                        );
+                        let removed = self
+                            .store
+                            .delete_tracked_items_by_prefix(root.id, dir_rel)?;
+                        let namemap_rejections = self
+                            .flush_deleted_folder_namemap_if_mapped(pass, &tracked_folder, dir_rel)
+                            .await?;
+                        return Ok(SyncRunReport::Completed {
+                            actions_executed: removed,
+                            uploads: 0,
+                            downloads: 0,
+                            remote_moves: 0,
+                            local_moves: 0,
+                            remote_deletes: 0,
+                            local_deletes: 0,
+                            small_conflicts_resolved: 0,
+                            large_conflicts_flagged: 0,
+                            read_only_preserved: 0,
+                            read_only_restored: 0,
+                            uploads_rejected: namemap_rejections,
+                            case_collisions_skipped: 0,
+                        });
+                    }
+                    Ok(Some(false)) => {
+                        return self
+                            .delete_protected_missing_backup_folder_items(
+                                pass,
+                                dir_rel,
+                                &protected_delete_rules,
+                                Some(tracked_items),
+                                remaining_delete_budget,
+                            )
+                            .await;
+                    }
+                    Err(ReconcileError::Api(BoxApiError::Forbidden { message, .. })) => {
+                        let _ = self
+                            .store
+                            .delete_tracked_items_by_prefix(root.id, dir_rel)?;
+                        let _ = self.store.log_activity(&NewActivityEntry {
+                            level: ActivityLevel::Warn,
+                            category: "upload_rejected".to_string(),
+                            sync_root_id: Some(root.id),
+                            box_id: Some(tracked_folder.box_id),
+                            rel_path: Some(dir_rel.to_string()),
+                            message: format!(
+                                "Cannot delete '{dir_rel}' in read-only Box folder (HTTP 403: {message}); local backup directory left untouched"
+                            ),
+                            details_json: None,
+                        });
+                        return Ok(SyncRunReport::Completed {
+                            actions_executed: 0,
+                            uploads: 0,
+                            downloads: 0,
+                            remote_moves: 0,
+                            local_moves: 0,
+                            remote_deletes: 0,
+                            local_deletes: 0,
+                            small_conflicts_resolved: 0,
+                            large_conflicts_flagged: 0,
+                            read_only_preserved: 0,
+                            read_only_restored: 0,
+                            uploads_rejected: 1,
+                            case_collisions_skipped: 0,
+                        });
+                    }
+                    Err(err) => return Err(err),
+                }
+
                 // Within delete budget (or user explicitly confirmed bulk delete) with zero
-                // exclusions overlapping this subtree: recursively trash the single Box folder
-                // and clean SQLite in one indexed transaction.
+                // exclusions overlapping this subtree and verified Box contents: recursively trash
+                // the single Box folder and clean SQLite in one indexed transaction.
                 self.delete_unprotected_missing_backup_folder_recursive(
                     MissingFolderRecursiveDelete {
                         pass,
@@ -1012,6 +1314,11 @@ impl SyncEngine {
                 .await
             }
             Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {
+                self.persist_deleted_folder_namemap_parent_before_untrack(
+                    root,
+                    &tracked_folder,
+                    dir_rel,
+                );
                 let removed = self
                     .store
                     .delete_tracked_items_by_prefix(root.id, dir_rel)?;

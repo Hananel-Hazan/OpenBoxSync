@@ -663,7 +663,7 @@ impl OnlineOnlyFs {
                                 .effective_modified_at()
                                 .and_then(parse_rfc3339_to_system_time)
                                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                .map(|d| d.as_nanos() as i64)
+                                .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
                                 .unwrap_or_else(current_unix_ns);
                             entry_invals.push((parent_ino, rem.name.clone()));
                             let (_, ev_invals) = meta.upsert_node_with_invals(
@@ -806,7 +806,7 @@ impl OnlineOnlyFs {
                 .effective_modified_at()
                 .and_then(parse_rfc3339_to_system_time)
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos() as i64)
+                .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
                 .unwrap_or_else(current_unix_ns);
 
             if let Some(&existing_ino) = meta.by_box_id.get(&entry.id) {

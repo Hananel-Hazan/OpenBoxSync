@@ -22,8 +22,8 @@ use openboxsync_core::restore::{
 };
 use openboxsync_core::safe_namemap::{
     encode_safe_box_name, encode_safe_waf_gzip_box_name, is_reserved_namemap_filename,
-    sha256_name_tag, BackupNameMapEntry, BackupNameMapFolderDecoder, BackupNameMapManifest,
-    IncompatibleNamePolicy, NameMapReason, BACKUP_NAMEMAP_FILENAME,
+    load_pending_namemap_parents, sha256_name_tag, BackupNameMapEntry, BackupNameMapFolderDecoder,
+    BackupNameMapManifest, IncompatibleNamePolicy, NameMapReason, BACKUP_NAMEMAP_FILENAME,
 };
 use openboxsync_core::split_backup::{
     is_split_backup_folder_name, split_folder_name_for, SplitBackupManifest, SplitBackupPartEntry,
@@ -46,7 +46,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 #[cfg(not(windows))]
 use openboxsync_core::db::SplitBackupState;
 #[cfg(not(windows))]
-use openboxsync_core::safe_namemap::{load_pending_namemap_parents, BackupContentEncoding};
+use openboxsync_core::safe_namemap::BackupContentEncoding;
 #[cfg(not(windows))]
 use openboxsync_core::split_backup::{
     OversizedFilePolicy, SPLIT_BACKUP_FOLDER_SUFFIX, SPLIT_BACKUP_RESTORE_README_NAME,
@@ -376,6 +376,14 @@ impl SafeNameMapBoxState {
         })
     }
 
+    fn folder_has_any_children(&self, folder_id: &str) -> bool {
+        self.files.values().any(|f| f.parent_id == folder_id)
+            || self
+                .folders
+                .values()
+                .any(|d| d.parent_id.as_deref() == Some(folder_id))
+    }
+
     fn delete_folder_recursive(&mut self, root_fid: &str) -> bool {
         if !self.folders.contains_key(root_fid) {
             return false;
@@ -691,6 +699,20 @@ impl Respond for SafeNameMapBoxResponder {
                         .url
                         .query_pairs()
                         .any(|(k, v)| k == "recursive" && v == "true");
+                    if !st.folders.contains_key(fid) {
+                        return ResponseTemplate::new(404).set_body_json(json!({
+                            "type": "error", "status": 404, "code": "not_found", "message": "Not Found"
+                        }));
+                    }
+                    if !recursive && st.folder_has_any_children(fid) {
+                        st.op_log.push(format!("DELETE_FOLDER_400_NOT_EMPTY:{fid}"));
+                        return ResponseTemplate::new(400).set_body_json(json!({
+                            "type": "error",
+                            "status": 400,
+                            "code": "folder_not_empty",
+                            "message": "Folder is not empty"
+                        }));
+                    }
                     let name = st
                         .folders
                         .get(fid)
@@ -5146,4 +5168,177 @@ async fn test_non_bmp_emoji_proactive_and_reactive_400_safemap_fallback_and_rest
         fs::read(restore_dir.join(" leading_dir").join("ok.txt")).unwrap(),
         nested_payload
     );
+}
+
+/// 17 (Cross-Platform). SafeMap + WAF Non-Recursive Folder Delete Sidecar Ordering (No Zombies):
+///    Proves both the small-folder executor path (`delete_ops.rs`) AND the large missing-folder
+///    chunked path (`missing_folder_delete.rs`) flush `.openboxsync-namemap.json` sidecars BEFORE
+///    deleting parent folders (`recursive=false`), leaving zero `400 folder_not_empty` zombie
+///    folders and zero orphaned sidecars on Box.
+#[tokio::test]
+async fn test_safemap_and_waf_non_recursive_folder_delete_flushes_sidecar_before_parent_delete_no_zombies(
+) {
+    use openboxsync_core::db::ExclusionRuleType;
+
+    let tmp = TempDir::new().unwrap();
+    let h = setup_namemap_harness(&tmp, Some(5 * GIB), Some(5 * GIB), 20 * MIB).await;
+    h.store
+        .set_root_incompatible_name_policy(h.root.id, IncompatibleNamePolicy::SafeMap)
+        .unwrap();
+    h.store
+        .set_root_backup_delete_policy(h.root.id, BackupDeletePolicy::MirrorUnlimited)
+        .unwrap();
+    // Unanchored exclusion rule forces non-recursive per-item / verified-leaf folder deletes.
+    h.store
+        .add_exclusion_rule(h.root.id, ExclusionRuleType::Glob, "*.keep")
+        .unwrap();
+
+    // Trigger WAF gzip wrapping on `<?php` payloads as well as SafeMap emoji renaming.
+    {
+        let mut st = h.state.lock().unwrap();
+        st.waf_blocked_payload_substrings.push(b"<?php".to_vec());
+    }
+
+    // 1. Small nested mapped folder (`<= window_size`, exercises `delete_ops.rs`):
+    //    `small_outer/lab_🧪` holds a mapped emoji file AND a WAF-wrapped file so BOTH
+    //    `small_outer` and `small_outer/lab_🧪` carry `.openboxsync-namemap.json` sidecars.
+    let small_outer = h.sync_dir.join("small_outer");
+    let small_inner = small_outer.join("lab_\u{1F9EA}");
+    fs::create_dir_all(&small_inner).unwrap();
+    fs::write(small_inner.join("report_\u{1F9EA}.pdf"), b"emoji-small").unwrap();
+    fs::write(small_inner.join("payload.php"), b"<?php echo 1; ?>").unwrap();
+
+    // 2. Large nested mapped folder (`> window_size=2`, exercises `missing_folder_delete.rs`):
+    //    `large_outer/sub_🧪` holds 5 files (emoji + WAF + 3 normal) so Phase A sees the sidecar,
+    //    falls back to Phase B/C, and MUST flush sidecars before deleting `sub_🧪` and `large_outer`.
+    let large_outer = h.sync_dir.join("large_outer");
+    let large_inner = large_outer.join("sub_\u{1F9EA}");
+    fs::create_dir_all(&large_inner).unwrap();
+    fs::write(large_inner.join("data_\u{1F9EA}.csv"), b"emoji-large").unwrap();
+    fs::write(large_inner.join("script.php"), b"<?php echo 2; ?>").unwrap();
+    for i in 1..=3usize {
+        fs::write(large_inner.join(format!("n{i}.txt")), format!("plain-{i}")).unwrap();
+    }
+
+    let rep_up = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rep_up,
+            SyncRunReport::Completed {
+                uploads: 7,
+                uploads_rejected: 0,
+                ..
+            }
+        ),
+        "expected all 7 mapped/WAF/normal files uploaded, got {rep_up:?}"
+    );
+
+    let small_outer_id = h
+        .store
+        .get_tracked_item_by_rel_path(h.root.id, "small_outer")
+        .unwrap()
+        .unwrap()
+        .box_id;
+    let small_inner_id = h
+        .store
+        .get_tracked_item_by_rel_path(h.root.id, "small_outer/lab_\u{1F9EA}")
+        .unwrap()
+        .unwrap()
+        .box_id;
+    let large_outer_id = h
+        .store
+        .get_tracked_item_by_rel_path(h.root.id, "large_outer")
+        .unwrap()
+        .unwrap()
+        .box_id;
+    let large_inner_id = h
+        .store
+        .get_tracked_item_by_rel_path(h.root.id, "large_outer/sub_\u{1F9EA}")
+        .unwrap()
+        .unwrap()
+        .box_id;
+    {
+        let st = h.state.lock().unwrap();
+        assert!(st.read_namemap_in_folder(&small_outer_id).is_some());
+        assert!(st.read_namemap_in_folder(&small_inner_id).is_some());
+        assert!(st.read_namemap_in_folder(&large_outer_id).is_some());
+        assert!(st.read_namemap_in_folder(&large_inner_id).is_some());
+    }
+
+    // Delete `small_outer` via standard executor window (`delete_ops.rs`) first!
+    h.state.lock().unwrap().reset_counters();
+    fs::remove_dir_all(&small_outer).unwrap();
+    let rep_del_small = h
+        .engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .unwrap();
+    assert!(matches!(rep_del_small, SyncRunReport::Completed { .. }));
+    {
+        let st = h.state.lock().unwrap();
+        assert!(
+            !st.folders.contains_key(&small_inner_id) && !st.folders.contains_key(&small_outer_id),
+            "small mapped folders must be completely deleted (no 400 zombie); op_log={:?}",
+            st.op_log
+        );
+        assert!(
+            !st.op_log
+                .iter()
+                .any(|e| e.starts_with("DELETE_FOLDER_400_NOT_EMPTY:")),
+            "delete_ops must flush sidecar before non-recursive parent delete; op_log={:?}",
+            st.op_log
+        );
+    }
+
+    // Now delete `large_outer` with `window_size = 2` so `missing_folder_delete.rs` handles it!
+    h.state.lock().unwrap().reset_counters();
+    fs::remove_dir_all(&large_outer).unwrap();
+    let chunked_engine = SyncEngine::new(
+        h.engine.client.clone(),
+        Arc::clone(&h.store),
+        h.engine.executor.clone(),
+        h.engine.transfer_config.clone(),
+        h.engine.policy().clone(),
+    )
+    .with_backup_streaming_window_size(2)
+    .with_backup_subtree_checkpoint_threshold(2);
+    let rep_del_large = chunked_engine
+        .reconcile_local_full_disk_diff(&h.root)
+        .await
+        .unwrap();
+    assert!(matches!(rep_del_large, SyncRunReport::Completed { .. }));
+    {
+        let st = h.state.lock().unwrap();
+        assert_eq!(
+            st.folders.len(),
+            1,
+            "only Box root folder '0' should remain after deleting both subtrees (zero zombies); remaining={:?}; op_log={:?}",
+            st.folders.keys().collect::<Vec<_>>(),
+            st.op_log
+        );
+        assert!(
+            st.files.is_empty(),
+            "zero files or orphaned sidecars should remain on Box; remaining={:?}",
+            st.files.values().map(|f| &f.name).collect::<Vec<_>>()
+        );
+        assert!(
+            !st.op_log
+                .iter()
+                .any(|e| e.starts_with("DELETE_FOLDER_400_NOT_EMPTY:")),
+            "missing_folder_delete must flush sidecar before non-recursive parent delete; op_log={:?}",
+            st.op_log
+        );
+    }
+    assert!(h
+        .store
+        .list_tracked_items_for_root(h.root.id)
+        .unwrap()
+        .is_empty());
+    assert!(load_pending_namemap_parents(&h.store, h.root.id)
+        .unwrap()
+        .is_empty());
 }

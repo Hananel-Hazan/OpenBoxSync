@@ -665,7 +665,10 @@ impl DaemonController {
         /// Another account may own the folder, and ours cannot tell whether that one has room.
         const LONGEST_WAIT_HOURS: u32 = 23;
 
-        let mut wait = *self.refusal_retry_wait.lock().unwrap();
+        let mut wait = *self
+            .refusal_retry_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !self.store.has_refusals_by_account_limits().unwrap_or(false) {
             wait = RefusalRetryWait::default();
         } else if wait.hours_left > 0 {
@@ -687,7 +690,10 @@ impl DaemonController {
                     .await;
             }
         }
-        *self.refusal_retry_wait.lock().unwrap() = wait;
+        *self
+            .refusal_retry_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = wait;
     }
 
     pub(in crate::daemon) async fn current_engine(&self) -> Option<Arc<SyncEngine>> {
@@ -1332,5 +1338,83 @@ impl DaemonController {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod refusal_retry_lock_tests {
+    use super::*;
+    use openboxsync_core::startup::{MountTable, StartupEnvironment};
+
+    struct DummyWorkerAuth;
+
+    #[async_trait::async_trait]
+    impl openboxsync_core::auth::AuthProvider for DummyWorkerAuth {
+        fn provider_name(&self) -> &'static str {
+            "dummy-worker"
+        }
+        async fn access_token(&self) -> Result<String, openboxsync_core::auth::AuthError> {
+            Ok("test-token".to_string())
+        }
+        async fn force_refresh(&self) -> Result<String, openboxsync_core::auth::AuthError> {
+            Ok("test-token".to_string())
+        }
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn test_retry_refusals_that_fit_recovers_from_poisoned_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = openboxsync_core::paths::AppPaths::from_root(dir.path().join("state"));
+        paths.ensure_dirs().unwrap();
+        {
+            let store = StateStore::open_in_app_paths(&paths).unwrap();
+            store.set_initialized(true).unwrap();
+            store.set_machine_id("poison-mutex-test").unwrap();
+        }
+        let mut env = StartupEnvironment::from_host(paths.clone()).unwrap();
+        env.mount_table = MountTable::from_mount_points(["/"]);
+        env.machine_id = "poison-mutex-test".to_string();
+        let mut cfg = DaemonConfig::new(paths, env);
+        cfg.enable_tray = false;
+        cfg.enable_notifications = false;
+        cfg.enable_background_update_checks = false;
+        cfg.use_live_mount_table = false;
+        cfg.low_freq_check_interval = Duration::from_secs(3600);
+        cfg.event_poll_fallback_interval = Duration::from_secs(3600);
+        cfg.auth_override = Some(Arc::new(DummyWorkerAuth));
+
+        let handle = start_daemon(cfg).await.unwrap();
+        let ctrl = Arc::clone(&handle.controller);
+        let engine = ctrl.current_engine().await.expect("engine initialized");
+
+        // Poison `refusal_retry_wait` by panicking on a worker thread while holding the mutex.
+        let ctrl_poison = Arc::clone(&ctrl);
+        let _ = std::thread::spawn(move || {
+            let mut guard = ctrl_poison.refusal_retry_wait.lock().unwrap();
+            guard.hours = 7;
+            guard.hours_left = 4;
+            panic!("intentional mutex poison for regression test");
+        })
+        .join();
+        assert!(
+            ctrl.refusal_retry_wait.is_poisoned(),
+            "expected refusal_retry_wait mutex to be poisoned"
+        );
+
+        // Must recover cleanly instead of panicking on `.lock().unwrap()`.
+        ctrl.retry_refusals_that_fit(&engine).await;
+
+        let recovered = *ctrl
+            .refusal_retry_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(recovered.hours, 0);
+        assert_eq!(recovered.hours_left, 0);
+
+        handle.shutdown();
+        handle.wait().await;
     }
 }

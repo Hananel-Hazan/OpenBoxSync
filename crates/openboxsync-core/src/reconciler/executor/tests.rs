@@ -1609,3 +1609,511 @@ fn test_protected_delete_rules_distinguishes_disjoint_anchored_globs_from_overla
     assert!(rules_unanchored.has_unanchored_glob_exclusions);
     assert!(rules_unanchored.blocks_recursive_delete_for("alice/project_alpha", "fld-1"));
 }
+
+#[test]
+fn test_protected_delete_rules_includes_global_rules_presets_and_boxignore() {
+    use crate::ignore::IgnorePresetId;
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    let sync_dir = tmp.path().join("BackupRoot");
+    fs::create_dir_all(sync_dir.join("projects")).unwrap();
+    let root = crate::startup::initialize_sync_root(
+        &store,
+        &MountTable::from_mount_points(["/"]),
+        "0",
+        "BackupRoot",
+        SyncMode::BackupUploadOnly,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+    let engine = make_engine("http://127.0.0.1:9".to_string(), Arc::clone(&store));
+
+    // 1. Anchored global ignore rule blocks overlapping folders only; disabled global rule is ignored.
+    let g_anchored = store.add_global_ignore_rule("/archive/keep/").unwrap();
+    let g_disabled = store.add_global_ignore_rule("*.disabled").unwrap();
+    store
+        .set_global_ignore_rule_enabled(g_disabled.id, false)
+        .unwrap();
+    let rules = engine
+        .collect_protected_delete_rules(&root, &sync_dir)
+        .unwrap();
+    assert!(!rules.has_unanchored_glob_exclusions);
+    assert!(rules.blocks_recursive_delete_for("archive", "fld-1"));
+    assert!(rules.blocks_recursive_delete_for("archive/keep", "fld-2"));
+    assert!(rules.blocks_recursive_delete_for("archive/keep/sub", "fld-3"));
+    assert!(!rules.blocks_recursive_delete_for("other/dir", "fld-4"));
+    store.remove_global_ignore_rule(g_anchored.id).unwrap();
+    store.remove_global_ignore_rule(g_disabled.id).unwrap();
+
+    // 2. Unanchored global ignore rule protects all folders.
+    let g_unanchored = store.add_global_ignore_rule("*.secret").unwrap();
+    let rules = engine
+        .collect_protected_delete_rules(&root, &sync_dir)
+        .unwrap();
+    assert!(rules.has_unanchored_glob_exclusions);
+    assert!(rules.blocks_recursive_delete_for("other/dir", "fld-4"));
+    store.remove_global_ignore_rule(g_unanchored.id).unwrap();
+
+    // 3. Enabled global preset protects all folders.
+    store
+        .set_ignore_preset_enabled(IgnorePresetId::PythonMlCaches, true)
+        .unwrap();
+    let rules = engine
+        .collect_protected_delete_rules(&root, &sync_dir)
+        .unwrap();
+    assert!(rules.has_unanchored_glob_exclusions);
+    assert!(rules.blocks_recursive_delete_for("other/dir", "fld-4"));
+    store
+        .set_ignore_preset_enabled(IgnorePresetId::PythonMlCaches, false)
+        .unwrap();
+
+    // 4. Root `.boxignore` anchored vs unanchored patterns.
+    fs::write(
+        sync_dir.join(BOXIGNORE_FILENAME),
+        "# comment\n/docs/private/\n!docs/private/ok.txt\n",
+    )
+    .unwrap();
+    let rules = engine
+        .collect_protected_delete_rules(&root, &sync_dir)
+        .unwrap();
+    assert!(!rules.has_unanchored_glob_exclusions);
+    assert!(rules.blocks_recursive_delete_for("docs", "fld-5"));
+    assert!(rules.blocks_recursive_delete_for("docs/private", "fld-6"));
+    assert!(!rules.blocks_recursive_delete_for("other/dir", "fld-7"));
+
+    fs::write(sync_dir.join(BOXIGNORE_FILENAME), "*.bak\n").unwrap();
+    let rules = engine
+        .collect_protected_delete_rules(&root, &sync_dir)
+        .unwrap();
+    assert!(rules.has_unanchored_glob_exclusions);
+    assert!(rules.blocks_recursive_delete_for("other/dir", "fld-7"));
+    fs::remove_file(sync_dir.join(BOXIGNORE_FILENAME)).unwrap();
+
+    // 5. Subdirectory ancestor `.boxignore` protects descendants of `projects/` while keeping
+    //    disjoint folders outside `projects/` unblocked.
+    fs::write(
+        sync_dir.join("projects").join(BOXIGNORE_FILENAME),
+        "*.keep\n",
+    )
+    .unwrap();
+    let rules_proj = engine
+        .collect_protected_delete_rules_for_prefix(&root, &sync_dir, "projects/sub")
+        .unwrap();
+    assert!(rules_proj.blocks_recursive_delete_for("projects/sub", "fld-8"));
+    let rules_other = engine
+        .collect_protected_delete_rules_for_prefix(&root, &sync_dir, "other/sub")
+        .unwrap();
+    assert!(!rules_other.blocks_recursive_delete_for("other/sub", "fld-9"));
+}
+
+#[tokio::test]
+async fn test_execute_remote_deletes_protects_global_preset_boxignore_files_and_folders_and_checks_box_contents(
+) {
+    use crate::ignore::IgnorePresetId;
+    use std::sync::Mutex;
+
+    struct DeleteGuardMockState {
+        folders: HashMap<String, (String, String)>, // id -> (parent_id, name)
+        files: HashMap<String, (String, String)>,   // id -> (parent_id, name)
+        recursive_folder_deletes: Vec<String>,
+        deleted_file_ids: Vec<String>,
+    }
+
+    impl DeleteGuardMockState {
+        fn has_children(&self, fid: &str) -> bool {
+            self.files.values().any(|(p, _)| p == fid)
+                || self.folders.values().any(|(p, _)| p == fid)
+        }
+
+        fn remove_subtree(&mut self, root_fid: &str) {
+            let mut dirs = HashSet::new();
+            let mut q = VecDeque::from([root_fid.to_string()]);
+            while let Some(cur) = q.pop_front() {
+                if !dirs.insert(cur.clone()) {
+                    continue;
+                }
+                for (cid, (pid, _)) in &self.folders {
+                    if pid == &cur {
+                        q.push_back(cid.clone());
+                    }
+                }
+            }
+            self.folders.retain(|id, _| !dirs.contains(id));
+            self.files.retain(|_, (pid, _)| !dirs.contains(pid));
+        }
+    }
+
+    struct DeleteGuardResponder {
+        state: Arc<Mutex<DeleteGuardMockState>>,
+    }
+
+    impl wiremock::Respond for DeleteGuardResponder {
+        fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let method = req.method.as_str();
+            let path = req.url.path();
+            let mut st = self.state.lock().unwrap();
+            if method == "GET" && path.starts_with("/2.0/folders/") && path.ends_with("/items") {
+                let fid = path
+                    .trim_start_matches("/2.0/folders/")
+                    .trim_end_matches("/items");
+                if fid != "0" && !st.folders.contains_key(fid) {
+                    return wiremock::ResponseTemplate::new(404);
+                }
+                let mut entries = Vec::new();
+                for (id, (pid, name)) in &st.folders {
+                    if pid == fid {
+                        entries.push(serde_json::json!({
+                            "id": id, "type": "folder", "name": name, "etag": "1",
+                            "item_status": "active", "parent": { "id": pid }
+                        }));
+                    }
+                }
+                for (id, (pid, name)) in &st.files {
+                    if pid == fid {
+                        entries.push(serde_json::json!({
+                            "id": id, "type": "file", "name": name, "size": 10, "etag": "1",
+                            "item_status": "active", "parent": { "id": pid }
+                        }));
+                    }
+                }
+                return wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total_count": entries.len(),
+                    "offset": 0,
+                    "entries": entries
+                }));
+            }
+            if method == "DELETE" && path.starts_with("/2.0/folders/") {
+                let fid = path.trim_start_matches("/2.0/folders/");
+                let recursive = req
+                    .url
+                    .query_pairs()
+                    .any(|(k, v)| k == "recursive" && v == "true");
+                if !st.folders.contains_key(fid) {
+                    return wiremock::ResponseTemplate::new(404);
+                }
+                if !recursive && st.has_children(fid) {
+                    return wiremock::ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                        "type": "error", "status": 400, "code": "folder_not_empty",
+                        "message": "Folder is not empty"
+                    }));
+                }
+                if recursive {
+                    st.recursive_folder_deletes.push(fid.to_string());
+                }
+                st.remove_subtree(fid);
+                return wiremock::ResponseTemplate::new(204);
+            }
+            if method == "DELETE" && path.starts_with("/2.0/files/") {
+                let fid = path.trim_start_matches("/2.0/files/");
+                if st.files.remove(fid).is_some() {
+                    st.deleted_file_ids.push(fid.to_string());
+                    return wiremock::ResponseTemplate::new(204);
+                }
+                return wiremock::ResponseTemplate::new(404);
+            }
+            wiremock::ResponseTemplate::new(404)
+        }
+    }
+
+    let server = wiremock::MockServer::start().await;
+    let state = Arc::new(Mutex::new(DeleteGuardMockState {
+        folders: HashMap::from([
+            (
+                "fld-proj".to_string(),
+                ("0".to_string(), "projects".to_string()),
+            ),
+            (
+                "fld-work".to_string(),
+                ("fld-proj".to_string(), "work".to_string()),
+            ),
+            (
+                "fld-pyc".to_string(),
+                ("fld-work".to_string(), "__pycache__".to_string()),
+            ),
+            (
+                "fld-clean".to_string(),
+                ("0".to_string(), "clean_dir".to_string()),
+            ),
+        ]),
+        files: HashMap::from([
+            (
+                "f-a".to_string(),
+                ("fld-work".to_string(), "a.txt".to_string()),
+            ),
+            (
+                "f-b".to_string(),
+                ("fld-work".to_string(), "b.txt".to_string()),
+            ),
+            (
+                "f-c".to_string(),
+                ("fld-work".to_string(), "c.txt".to_string()),
+            ),
+            (
+                "f-pyc".to_string(),
+                ("fld-work".to_string(), "mod.pyc".to_string()),
+            ),
+            (
+                "f-sec".to_string(),
+                ("fld-work".to_string(), "cred.secret".to_string()),
+            ),
+            (
+                "f-keep".to_string(),
+                ("fld-work".to_string(), "local.keep".to_string()),
+            ),
+            (
+                "f-in-pyc".to_string(),
+                ("fld-pyc".to_string(), "x.bin".to_string()),
+            ),
+            (
+                "f-c1".to_string(),
+                ("fld-clean".to_string(), "c1.txt".to_string()),
+            ),
+            (
+                "f-c2".to_string(),
+                ("fld-clean".to_string(), "c2.txt".to_string()),
+            ),
+            (
+                "f-c3".to_string(),
+                ("fld-clean".to_string(), "c3.txt".to_string()),
+            ),
+            // Untracked remote-only `.boxnote` inside `clean_dir` (even with 0 user rules!).
+            (
+                "f-note".to_string(),
+                ("fld-clean".to_string(), "notes.boxnote".to_string()),
+            ),
+        ]),
+        recursive_folder_deletes: Vec::new(),
+        deleted_file_ids: Vec::new(),
+    }));
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(DeleteGuardResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    let sync_dir = tmp.path().join("SyncRoot");
+    fs::create_dir_all(sync_dir.join("projects")).unwrap();
+    fs::write(
+        sync_dir.join("projects").join(BOXIGNORE_FILENAME),
+        "*.keep\n",
+    )
+    .unwrap();
+    let root = crate::startup::initialize_sync_root(
+        &store,
+        &MountTable::from_mount_points(["/"]),
+        "0",
+        "SyncRoot",
+        SyncMode::BackupUploadOnly,
+        &sync_dir,
+        None,
+    )
+    .unwrap();
+    store
+        .set_ignore_preset_enabled(IgnorePresetId::PythonMlCaches, true)
+        .unwrap();
+    store.add_global_ignore_rule("*.secret").unwrap();
+
+    let now = format_utc(Utc::now());
+    let seed_tracked = [
+        ("fld-work", "fld-proj", ItemType::Folder, "projects/work"),
+        (
+            "fld-pyc",
+            "fld-work",
+            ItemType::Folder,
+            "projects/work/__pycache__",
+        ),
+        ("f-a", "fld-work", ItemType::File, "projects/work/a.txt"),
+        ("f-b", "fld-work", ItemType::File, "projects/work/b.txt"),
+        ("f-c", "fld-work", ItemType::File, "projects/work/c.txt"),
+        ("f-pyc", "fld-work", ItemType::File, "projects/work/mod.pyc"),
+        (
+            "f-sec",
+            "fld-work",
+            ItemType::File,
+            "projects/work/cred.secret",
+        ),
+        (
+            "f-keep",
+            "fld-work",
+            ItemType::File,
+            "projects/work/local.keep",
+        ),
+        (
+            "f-in-pyc",
+            "fld-pyc",
+            ItemType::File,
+            "projects/work/__pycache__/x.bin",
+        ),
+    ];
+    let mut actions = Vec::new();
+    for (id, pid, itype, rel) in seed_tracked {
+        let name = rel.rsplit('/').next().unwrap().to_string();
+        store
+            .upsert_tracked_item(&TrackedItem {
+                box_id: id.to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some(pid.to_string()),
+                item_type: itype,
+                rel_path: rel.to_string(),
+                name,
+                size: 10,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(100),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+                remote_name: None,
+            })
+            .unwrap();
+        actions.push(SyncAction::DeleteRemote {
+            box_id: id.to_string(),
+            rel_path: rel.to_string(),
+            item_type: itype,
+            etag: Some("1".to_string()),
+        });
+    }
+
+    let engine = make_engine(server.uri(), Arc::clone(&store));
+    let rep1 = engine
+        .execute_plan(&root, &sync_dir, true, 0, actions)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep1,
+        SyncRunReport::Completed {
+            remote_deletes: 3,
+            ..
+        }
+    ));
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.recursive_folder_deletes.is_empty(),
+            "recursive delete must never run when global/preset/.boxignore rules protect subtree"
+        );
+        // Normal files deleted; ignored files & folders preserved on Box!
+        assert!(!st.files.contains_key("f-a"));
+        assert!(!st.files.contains_key("f-b"));
+        assert!(!st.files.contains_key("f-c"));
+        assert!(
+            st.files.contains_key("f-pyc"),
+            "preset-ignored file must survive on Box"
+        );
+        assert!(
+            st.files.contains_key("f-sec"),
+            "global-ignored file must survive on Box"
+        );
+        assert!(
+            st.files.contains_key("f-keep"),
+            "ancestor .boxignore file must survive on Box"
+        );
+        assert!(
+            st.files.contains_key("f-in-pyc"),
+            "file inside preset-ignored folder must survive"
+        );
+        assert!(
+            st.folders.contains_key("fld-pyc"),
+            "preset-ignored folder must survive on Box"
+        );
+        assert!(
+            st.folders.contains_key("fld-work"),
+            "enclosing parent folder must survive on Box"
+        );
+    }
+    assert!(store
+        .list_tracked_items_for_root(root.id)
+        .unwrap()
+        .is_empty());
+
+    // Part 2: Remove ALL global rules, presets, and `.boxignore`. Even with zero user rules,
+    // Box content verification before recursive fast path must detect untracked `notes.boxnote`
+    // inside `clean_dir` and fall back to per-item deletes so `notes.boxnote` and `clean_dir` survive!
+    store
+        .set_ignore_preset_enabled(IgnorePresetId::PythonMlCaches, false)
+        .unwrap();
+    store
+        .remove_global_ignore_rule_by_pattern("*.secret")
+        .unwrap();
+    fs::remove_file(sync_dir.join("projects").join(BOXIGNORE_FILENAME)).unwrap();
+
+    let clean_seed = [
+        ("fld-clean", "0", ItemType::Folder, "clean_dir"),
+        ("f-c1", "fld-clean", ItemType::File, "clean_dir/c1.txt"),
+        ("f-c2", "fld-clean", ItemType::File, "clean_dir/c2.txt"),
+        ("f-c3", "fld-clean", ItemType::File, "clean_dir/c3.txt"),
+    ];
+    let mut clean_actions = Vec::new();
+    for (id, pid, itype, rel) in clean_seed {
+        let name = rel.rsplit('/').next().unwrap().to_string();
+        store
+            .upsert_tracked_item(&TrackedItem {
+                box_id: id.to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some(pid.to_string()),
+                item_type: itype,
+                rel_path: rel.to_string(),
+                name,
+                size: 10,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(100),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+                remote_name: None,
+            })
+            .unwrap();
+        clean_actions.push(SyncAction::DeleteRemote {
+            box_id: id.to_string(),
+            rel_path: rel.to_string(),
+            item_type: itype,
+            etag: Some("1".to_string()),
+        });
+    }
+
+    let rep2 = engine
+        .execute_plan(&root, &sync_dir, true, 0, clean_actions)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rep2,
+        SyncRunReport::Completed {
+            remote_deletes: 3,
+            ..
+        }
+    ));
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.recursive_folder_deletes.is_empty(),
+            "Box content check must refuse recursive=true when untracked .boxnote exists on Box"
+        );
+        assert!(!st.files.contains_key("f-c1"));
+        assert!(!st.files.contains_key("f-c2"));
+        assert!(!st.files.contains_key("f-c3"));
+        assert!(
+            st.files.contains_key("f-note"),
+            "untracked .boxnote must survive on Box"
+        );
+        assert!(
+            st.folders.contains_key("fld-clean"),
+            "non-empty clean_dir must survive on Box"
+        );
+    }
+    assert!(store
+        .list_tracked_items_for_root(root.id)
+        .unwrap()
+        .is_empty());
+}

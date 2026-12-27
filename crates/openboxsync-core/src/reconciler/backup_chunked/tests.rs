@@ -792,3 +792,1136 @@ async fn test_backup_heavy_pipeline_background_drop_cancels_cleanly() {
     drop(pipeline);
     tokio::time::sleep(Duration::from_millis(20)).await;
 }
+
+#[tokio::test]
+async fn test_missing_backup_folder_protects_global_preset_glob_boxignore_tracked_files_and_folders_and_remote_only_items(
+) {
+    use crate::auth::{AuthError, AuthProvider};
+    use crate::box_api::BoxApiConfig;
+    use crate::ignore::IgnorePresetId;
+    use crate::queue::QueueConfig;
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    struct NoopAuth;
+    #[async_trait]
+    impl AuthProvider for NoopAuth {
+        fn provider_name(&self) -> &'static str {
+            "Noop"
+        }
+        async fn access_token(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+        async fn force_refresh(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    struct MockBoxTree {
+        folders: HashMap<String, (String, String)>,
+        files: HashMap<String, (String, String)>,
+        recursive_deletes: Vec<String>,
+        file_deletes: Vec<String>,
+    }
+
+    impl MockBoxTree {
+        fn has_children(&self, fid: &str) -> bool {
+            self.files.values().any(|(p, _)| p == fid)
+                || self.folders.values().any(|(p, _)| p == fid)
+        }
+        fn remove_subtree(&mut self, root_fid: &str) {
+            let mut dirs = HashSet::new();
+            let mut q = VecDeque::from([root_fid.to_string()]);
+            while let Some(cur) = q.pop_front() {
+                if !dirs.insert(cur.clone()) {
+                    continue;
+                }
+                for (cid, (pid, _)) in &self.folders {
+                    if pid == &cur {
+                        q.push_back(cid.clone());
+                    }
+                }
+            }
+            self.folders.retain(|id, _| !dirs.contains(id));
+            self.files.retain(|_, (pid, _)| !dirs.contains(pid));
+        }
+    }
+
+    struct MockBoxTreeResponder(Arc<Mutex<MockBoxTree>>);
+    impl Respond for MockBoxTreeResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let method = req.method.as_str();
+            let path = req.url.path();
+            let mut st = self.0.lock().unwrap();
+            if method == "GET" && path.starts_with("/2.0/folders/") && path.ends_with("/items") {
+                let fid = path
+                    .trim_start_matches("/2.0/folders/")
+                    .trim_end_matches("/items");
+                if fid != "0" && !st.folders.contains_key(fid) {
+                    return ResponseTemplate::new(404);
+                }
+                let mut entries = Vec::new();
+                for (id, (pid, name)) in &st.folders {
+                    if pid == fid {
+                        entries.push(serde_json::json!({
+                            "id": id, "type": "folder", "name": name, "etag": "1",
+                            "item_status": "active", "parent": { "id": pid }
+                        }));
+                    }
+                }
+                for (id, (pid, name)) in &st.files {
+                    if pid == fid {
+                        entries.push(serde_json::json!({
+                            "id": id, "type": "file", "name": name, "size": 10, "etag": "1",
+                            "item_status": "active", "parent": { "id": pid }
+                        }));
+                    }
+                }
+                return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total_count": entries.len(),
+                    "offset": 0,
+                    "entries": entries
+                }));
+            }
+            if method == "GET" && path.starts_with("/2.0/folders/") {
+                let fid = path.trim_start_matches("/2.0/folders/");
+                let Some((pid, name)) = st.folders.get(fid).cloned() else {
+                    return ResponseTemplate::new(404);
+                };
+                return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": fid, "type": "folder", "name": name, "etag": "1",
+                    "item_status": "active", "parent": { "id": pid }
+                }));
+            }
+            if method == "DELETE" && path.starts_with("/2.0/folders/") {
+                let fid = path.trim_start_matches("/2.0/folders/");
+                let recursive = req
+                    .url
+                    .query_pairs()
+                    .any(|(k, v)| k == "recursive" && v == "true");
+                if !st.folders.contains_key(fid) {
+                    return ResponseTemplate::new(404);
+                }
+                if !recursive && st.has_children(fid) {
+                    return ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                        "type": "error", "status": 400, "code": "folder_not_empty",
+                        "message": "Folder is not empty"
+                    }));
+                }
+                if recursive {
+                    st.recursive_deletes.push(fid.to_string());
+                }
+                st.remove_subtree(fid);
+                return ResponseTemplate::new(204);
+            }
+            if method == "DELETE" && path.starts_with("/2.0/files/") {
+                let fid = path.trim_start_matches("/2.0/files/");
+                if st.files.remove(fid).is_some() {
+                    st.file_deletes.push(fid.to_string());
+                    return ResponseTemplate::new(204);
+                }
+                return ResponseTemplate::new(404);
+            }
+            ResponseTemplate::new(404)
+        }
+    }
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(MockBoxTree {
+        folders: HashMap::from([
+            (
+                "fld-work".to_string(),
+                ("0".to_string(), "work".to_string()),
+            ),
+            (
+                "fld-leaf-ign".to_string(),
+                (
+                    "fld-work".to_string(),
+                    "leaf_with_tracked_ignored".to_string(),
+                ),
+            ),
+            (
+                "fld-leaf-clean".to_string(),
+                ("fld-work".to_string(), "clean_leaf".to_string()),
+            ),
+            (
+                "fld-pycache".to_string(),
+                ("fld-work".to_string(), "__pycache__".to_string()),
+            ),
+            (
+                "fld-unprot".to_string(),
+                ("0".to_string(), "unprotected_with_remote_only".to_string()),
+            ),
+        ]),
+        files: HashMap::from([
+            // Leaf with 5 tracked files where 2 are now ignored (`keep.secret` via .boxignore, `mod.pyc` via preset).
+            (
+                "f-l1".to_string(),
+                ("fld-leaf-ign".to_string(), "n1.txt".to_string()),
+            ),
+            (
+                "f-l2".to_string(),
+                ("fld-leaf-ign".to_string(), "n2.txt".to_string()),
+            ),
+            (
+                "f-l3".to_string(),
+                ("fld-leaf-ign".to_string(), "n3.txt".to_string()),
+            ),
+            (
+                "f-lsec".to_string(),
+                ("fld-leaf-ign".to_string(), "keep.secret".to_string()),
+            ),
+            (
+                "f-lpyc".to_string(),
+                ("fld-leaf-ign".to_string(), "mod.pyc".to_string()),
+            ),
+            // Clean leaf with 5 normal tracked files.
+            (
+                "f-c1".to_string(),
+                ("fld-leaf-clean".to_string(), "c1.txt".to_string()),
+            ),
+            (
+                "f-c2".to_string(),
+                ("fld-leaf-clean".to_string(), "c2.txt".to_string()),
+            ),
+            (
+                "f-c3".to_string(),
+                ("fld-leaf-clean".to_string(), "c3.txt".to_string()),
+            ),
+            (
+                "f-c4".to_string(),
+                ("fld-leaf-clean".to_string(), "c4.txt".to_string()),
+            ),
+            (
+                "f-c5".to_string(),
+                ("fld-leaf-clean".to_string(), "c5.txt".to_string()),
+            ),
+            // Preset-ignored folder child.
+            (
+                "f-pychild".to_string(),
+                ("fld-pycache".to_string(), "a.cpython.pyc".to_string()),
+            ),
+            // Unprotected folder (Part 2) with 4 tracked files + 1 untracked remote `.boxnote`.
+            (
+                "f-u1".to_string(),
+                ("fld-unprot".to_string(), "u1.txt".to_string()),
+            ),
+            (
+                "f-u2".to_string(),
+                ("fld-unprot".to_string(), "u2.txt".to_string()),
+            ),
+            (
+                "f-u3".to_string(),
+                ("fld-unprot".to_string(), "u3.txt".to_string()),
+            ),
+            (
+                "f-u4".to_string(),
+                ("fld-unprot".to_string(), "u4.txt".to_string()),
+            ),
+            (
+                "f-unote".to_string(),
+                ("fld-unprot".to_string(), "memo.boxnote".to_string()),
+            ),
+        ]),
+        recursive_deletes: Vec::new(),
+        file_deletes: Vec::new(),
+    }));
+    Mock::given(any())
+        .respond_with(MockBoxTreeResponder(Arc::clone(&state)))
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    let root_dir = tmp.path().join("BackupRoot");
+    fs::create_dir_all(&root_dir).unwrap();
+    let root = crate::startup::initialize_sync_root(
+        &store,
+        &MountTable::from_mount_points(["/"]),
+        "0",
+        "BackupRoot",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+    store
+        .set_root_backup_delete_policy(root.id, BackupDeletePolicy::MirrorUnlimited)
+        .unwrap();
+
+    // Enable preset + root `.boxignore` WITHOUT untracking existing SQLite rows first!
+    store
+        .set_ignore_preset_enabled(IgnorePresetId::PythonMlCaches, true)
+        .unwrap();
+    fs::write(root_dir.join(BOXIGNORE_FILENAME), "*.secret\n").unwrap();
+
+    let now = format_utc(Utc::now());
+    let seed = [
+        ("fld-work", "0", ItemType::Folder, "work"),
+        (
+            "fld-leaf-ign",
+            "fld-work",
+            ItemType::Folder,
+            "work/leaf_with_tracked_ignored",
+        ),
+        (
+            "fld-leaf-clean",
+            "fld-work",
+            ItemType::Folder,
+            "work/clean_leaf",
+        ),
+        (
+            "fld-pycache",
+            "fld-work",
+            ItemType::Folder,
+            "work/__pycache__",
+        ),
+        (
+            "f-l1",
+            "fld-leaf-ign",
+            ItemType::File,
+            "work/leaf_with_tracked_ignored/n1.txt",
+        ),
+        (
+            "f-l2",
+            "fld-leaf-ign",
+            ItemType::File,
+            "work/leaf_with_tracked_ignored/n2.txt",
+        ),
+        (
+            "f-l3",
+            "fld-leaf-ign",
+            ItemType::File,
+            "work/leaf_with_tracked_ignored/n3.txt",
+        ),
+        (
+            "f-lsec",
+            "fld-leaf-ign",
+            ItemType::File,
+            "work/leaf_with_tracked_ignored/keep.secret",
+        ),
+        (
+            "f-lpyc",
+            "fld-leaf-ign",
+            ItemType::File,
+            "work/leaf_with_tracked_ignored/mod.pyc",
+        ),
+        (
+            "f-c1",
+            "fld-leaf-clean",
+            ItemType::File,
+            "work/clean_leaf/c1.txt",
+        ),
+        (
+            "f-c2",
+            "fld-leaf-clean",
+            ItemType::File,
+            "work/clean_leaf/c2.txt",
+        ),
+        (
+            "f-c3",
+            "fld-leaf-clean",
+            ItemType::File,
+            "work/clean_leaf/c3.txt",
+        ),
+        (
+            "f-c4",
+            "fld-leaf-clean",
+            ItemType::File,
+            "work/clean_leaf/c4.txt",
+        ),
+        (
+            "f-c5",
+            "fld-leaf-clean",
+            ItemType::File,
+            "work/clean_leaf/c5.txt",
+        ),
+        (
+            "f-pychild",
+            "fld-pycache",
+            ItemType::File,
+            "work/__pycache__/a.cpython.pyc",
+        ),
+    ];
+    for (id, pid, itype, rel) in seed {
+        store
+            .upsert_tracked_item(&TrackedItem {
+                box_id: id.to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some(pid.to_string()),
+                item_type: itype,
+                rel_path: rel.to_string(),
+                name: rel.rsplit('/').next().unwrap().to_string(),
+                size: 10,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(100),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+                remote_name: None,
+            })
+            .unwrap();
+    }
+
+    let client = BoxApiClient::new(
+        Arc::new(NoopAuth),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 0,
+            ..BoxApiConfig::default()
+        },
+    )
+    .unwrap();
+    let engine = SyncEngine::new(
+        client,
+        Arc::clone(&store),
+        TwoLaneExecutor::new(QueueConfig::default()),
+        TransferConfig::default(),
+        ReconcilePolicy::default(),
+    )
+    .with_backup_streaming_window_size(2);
+
+    let base_ignore = store.load_root_ignore_filter(root.id, &root_dir).unwrap();
+    let mut budget = StreamingDeleteBudget::new(usize::MAX);
+    let pass = BackupPassContext {
+        root: &root,
+        root_dir: &root_dir,
+        trust_inodes: true,
+        base_ignore: &base_ignore,
+        missing_disks: &[],
+        mapped_rel_names: None,
+        yield_probe: None,
+        cancel: None,
+        progress: None,
+    };
+    let rep1 = engine
+        .reconcile_missing_backup_folder(pass, "work", &mut budget)
+        .await
+        .unwrap();
+    assert!(matches!(rep1, SyncRunReport::Completed { .. }));
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.recursive_deletes.contains(&"fld-leaf-clean".to_string()),
+            "clean leaf with zero ignored items should still use verified leaf recursive delete"
+        );
+        assert!(
+            !st.recursive_deletes.contains(&"fld-leaf-ign".to_string()),
+            "leaf containing tracked ignored files must NEVER be recursively deleted"
+        );
+        assert!(!st.recursive_deletes.contains(&"fld-work".to_string()));
+        assert!(!st.files.contains_key("f-l1"));
+        assert!(!st.files.contains_key("f-l2"));
+        assert!(!st.files.contains_key("f-l3"));
+        assert!(
+            st.files.contains_key("f-lsec"),
+            ".boxignore file must survive on Box"
+        );
+        assert!(
+            st.files.contains_key("f-lpyc"),
+            "preset-ignored file must survive on Box"
+        );
+        assert!(
+            st.files.contains_key("f-pychild"),
+            "preset-ignored subfolder child must survive"
+        );
+        assert!(
+            st.folders.contains_key("fld-pycache"),
+            "preset-ignored folder must survive"
+        );
+        assert!(
+            st.folders.contains_key("fld-leaf-ign"),
+            "enclosing leaf must survive"
+        );
+        assert!(
+            st.folders.contains_key("fld-work"),
+            "enclosing root dir must survive"
+        );
+        assert!(!st.folders.contains_key("fld-leaf-clean"));
+    }
+    assert!(store
+        .list_tracked_items_by_prefix(root.id, "work")
+        .unwrap()
+        .is_empty());
+
+    // Part 2: Clear ALL presets and `.boxignore`. Even with zero user rules, Box content check
+    // before `delete_unprotected_missing_backup_folder_recursive` must detect untracked
+    // `memo.boxnote` on Box and fall back to per-item deletes so `memo.boxnote` and its folder survive!
+    store
+        .set_ignore_preset_enabled(IgnorePresetId::PythonMlCaches, false)
+        .unwrap();
+    fs::remove_file(root_dir.join(BOXIGNORE_FILENAME)).unwrap();
+    {
+        let mut st = state.lock().unwrap();
+        st.recursive_deletes.clear();
+        st.file_deletes.clear();
+    }
+    for (id, pid, itype, rel) in [
+        (
+            "fld-unprot",
+            "0",
+            ItemType::Folder,
+            "unprotected_with_remote_only",
+        ),
+        (
+            "f-u1",
+            "fld-unprot",
+            ItemType::File,
+            "unprotected_with_remote_only/u1.txt",
+        ),
+        (
+            "f-u2",
+            "fld-unprot",
+            ItemType::File,
+            "unprotected_with_remote_only/u2.txt",
+        ),
+        (
+            "f-u3",
+            "fld-unprot",
+            ItemType::File,
+            "unprotected_with_remote_only/u3.txt",
+        ),
+        (
+            "f-u4",
+            "fld-unprot",
+            ItemType::File,
+            "unprotected_with_remote_only/u4.txt",
+        ),
+    ] {
+        store
+            .upsert_tracked_item(&TrackedItem {
+                box_id: id.to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some(pid.to_string()),
+                item_type: itype,
+                rel_path: rel.to_string(),
+                name: rel.rsplit('/').next().unwrap().to_string(),
+                size: 10,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(100),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+                remote_name: None,
+            })
+            .unwrap();
+    }
+    let clean_ignore = store.load_root_ignore_filter(root.id, &root_dir).unwrap();
+    let pass2 = BackupPassContext {
+        base_ignore: &clean_ignore,
+        ..pass
+    };
+    let rep2 = engine
+        .reconcile_missing_backup_folder(pass2, "unprotected_with_remote_only", &mut budget)
+        .await
+        .unwrap();
+    assert!(matches!(rep2, SyncRunReport::Completed { .. }));
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            st.recursive_deletes.is_empty(),
+            "Box content check must block recursive=true when untracked .boxnote sits on Box"
+        );
+        assert_eq!(st.file_deletes.len(), 4);
+        assert!(
+            st.files.contains_key("f-unote"),
+            "untracked .boxnote must survive on Box"
+        );
+        assert!(
+            st.folders.contains_key("fld-unprot"),
+            "non-empty folder must survive on Box"
+        );
+    }
+    assert!(store
+        .list_tracked_items_by_prefix(root.id, "unprotected_with_remote_only")
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn test_missing_backup_folder_persists_dirty_namemaps_across_wave_error_and_cancel_recovery()
+{
+    use crate::auth::{AuthError, AuthProvider};
+    use crate::box_api::BoxApiConfig;
+    use crate::queue::QueueConfig;
+    use crate::safe_namemap::{
+        load_pending_namemap_parents, sha256_name_tag, BackupNameMapEntry, BackupNameMapManifest,
+        NameMapReason, BACKUP_NAMEMAP_FILENAME,
+    };
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    struct NoopAuth;
+    #[async_trait]
+    impl AuthProvider for NoopAuth {
+        fn provider_name(&self) -> &'static str {
+            "Noop"
+        }
+        async fn access_token(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+        async fn force_refresh(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    struct CrashNamemapMock {
+        folders: HashMap<String, (String, String)>,
+        files: HashMap<String, (String, String, Vec<u8>)>,
+        fail_delete_ids: HashSet<String>,
+        op_log: Vec<String>,
+    }
+
+    impl CrashNamemapMock {
+        fn has_children(&self, fid: &str) -> bool {
+            self.files.values().any(|(p, _, _)| p == fid)
+                || self.folders.values().any(|(p, _)| p == fid)
+        }
+        fn remove_subtree(&mut self, root_fid: &str) {
+            let mut dirs = HashSet::new();
+            let mut q = VecDeque::from([root_fid.to_string()]);
+            while let Some(cur) = q.pop_front() {
+                if !dirs.insert(cur.clone()) {
+                    continue;
+                }
+                for (cid, (pid, _)) in &self.folders {
+                    if pid == &cur {
+                        q.push_back(cid.clone());
+                    }
+                }
+            }
+            self.folders.retain(|id, _| !dirs.contains(id));
+            self.files.retain(|_, (pid, _, _)| !dirs.contains(pid));
+        }
+    }
+
+    struct CrashNamemapResponder(Arc<Mutex<CrashNamemapMock>>);
+    impl Respond for CrashNamemapResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let method = req.method.as_str();
+            let path = req.url.path();
+            let mut st = self.0.lock().unwrap();
+            if method == "GET" && path.starts_with("/2.0/folders/") && path.ends_with("/items") {
+                let fid = path
+                    .trim_start_matches("/2.0/folders/")
+                    .trim_end_matches("/items");
+                if fid != "0" && !st.folders.contains_key(fid) {
+                    return ResponseTemplate::new(404);
+                }
+                let mut entries = Vec::new();
+                for (id, (pid, name)) in &st.folders {
+                    if pid == fid {
+                        entries.push(serde_json::json!({
+                            "id": id, "type": "folder", "name": name, "etag": "1",
+                            "item_status": "active", "parent": { "id": pid }
+                        }));
+                    }
+                }
+                for (id, (pid, name, body)) in &st.files {
+                    if pid == fid {
+                        entries.push(serde_json::json!({
+                            "id": id, "type": "file", "name": name, "size": body.len(), "etag": "1",
+                            "item_status": "active", "parent": { "id": pid }
+                        }));
+                    }
+                }
+                return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "total_count": entries.len(),
+                    "offset": 0,
+                    "entries": entries
+                }));
+            }
+            if method == "GET" && path.starts_with("/2.0/folders/") {
+                let fid = path.trim_start_matches("/2.0/folders/");
+                let Some((pid, name)) = st.folders.get(fid).cloned() else {
+                    return ResponseTemplate::new(404);
+                };
+                return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": fid, "type": "folder", "name": name, "etag": "1",
+                    "item_status": "active", "parent": { "id": pid }
+                }));
+            }
+            if method == "GET" && path.starts_with("/2.0/files/") && path.ends_with("/content") {
+                let fid = path
+                    .trim_start_matches("/2.0/files/")
+                    .trim_end_matches("/content");
+                let Some((_, _, body)) = st.files.get(fid).cloned() else {
+                    return ResponseTemplate::new(404);
+                };
+                return ResponseTemplate::new(200).set_body_bytes(body);
+            }
+            if method == "DELETE" && path.starts_with("/2.0/folders/") {
+                let fid = path.trim_start_matches("/2.0/folders/");
+                if st.fail_delete_ids.contains(fid) {
+                    return ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                        "type": "error", "status": 500, "code": "internal_server_error",
+                        "message": "Simulated transient Box failure"
+                    }));
+                }
+                let recursive = req
+                    .url
+                    .query_pairs()
+                    .any(|(k, v)| k == "recursive" && v == "true");
+                if !st.folders.contains_key(fid) {
+                    return ResponseTemplate::new(404);
+                }
+                if !recursive && st.has_children(fid) {
+                    st.op_log.push(format!("400_NOT_EMPTY:{fid}"));
+                    return ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                        "type": "error", "status": 400, "code": "folder_not_empty",
+                        "message": "Folder is not empty"
+                    }));
+                }
+                st.op_log
+                    .push(format!("DELETE_FOLDER:{fid}:recursive={recursive}"));
+                st.remove_subtree(fid);
+                return ResponseTemplate::new(204);
+            }
+            if method == "DELETE" && path.starts_with("/2.0/files/") {
+                let fid = path.trim_start_matches("/2.0/files/");
+                if st.fail_delete_ids.contains(fid) {
+                    return ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                        "type": "error", "status": 500, "code": "internal_server_error",
+                        "message": "Simulated transient Box failure"
+                    }));
+                }
+                if let Some((pid, name, _)) = st.files.remove(fid) {
+                    st.op_log
+                        .push(format!("DELETE_FILE:{fid}:parent={pid}:name={name}"));
+                    return ResponseTemplate::new(204);
+                }
+                return ResponseTemplate::new(404);
+            }
+            ResponseTemplate::new(404)
+        }
+    }
+
+    let make_sidecar_bytes = |box_name: &str, orig_name: &str, item_type: ItemType| -> Vec<u8> {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            box_name.to_string(),
+            BackupNameMapEntry {
+                original_name: orig_name.to_string(),
+                item_type,
+                reason: NameMapReason::InvalidName,
+                sha256_tag: sha256_name_tag(orig_name),
+                content_encoding: None,
+                original_size: None,
+                original_sha256: None,
+                original_sha1: None,
+            },
+        );
+        serde_json::to_vec(&BackupNameMapManifest::new(entries)).unwrap()
+    };
+
+    let sidecar_batch_a = make_sidecar_bytes(
+        "leaf_mapped.obs-name-11111111",
+        "leaf_mapped_\u{1F9EA}",
+        ItemType::Folder,
+    );
+    let sidecar_batch_b = make_sidecar_bytes(
+        "doc.obs-name-22222222.pdf",
+        "doc_\u{1F9EA}.pdf",
+        ItemType::File,
+    );
+
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(CrashNamemapMock {
+        folders: HashMap::from([
+            // Case 1 (Phase A wave error): `batch_a` has a mapped clean leaf + a failing leaf.
+            (
+                "fld-ba".to_string(),
+                ("0".to_string(), "batch_a".to_string()),
+            ),
+            (
+                "fld-ba-leaf-ok".to_string(),
+                (
+                    "fld-ba".to_string(),
+                    "leaf_mapped.obs-name-11111111".to_string(),
+                ),
+            ),
+            (
+                "fld-ba-leaf-fail".to_string(),
+                ("fld-ba".to_string(), "leaf_fail".to_string()),
+            ),
+            // Case 2 (Phase B wave error -> recovery): `batch_b` has a mapped file + failing file + sidecar.
+            (
+                "fld-bb".to_string(),
+                ("0".to_string(), "batch_b".to_string()),
+            ),
+        ]),
+        files: HashMap::from([
+            (
+                "f-a1".to_string(),
+                (
+                    "fld-ba-leaf-ok".to_string(),
+                    "a1.txt".to_string(),
+                    b"1".to_vec(),
+                ),
+            ),
+            (
+                "f-a2".to_string(),
+                (
+                    "fld-ba-leaf-ok".to_string(),
+                    "a2.txt".to_string(),
+                    b"2".to_vec(),
+                ),
+            ),
+            (
+                "f-a3".to_string(),
+                (
+                    "fld-ba-leaf-ok".to_string(),
+                    "a3.txt".to_string(),
+                    b"3".to_vec(),
+                ),
+            ),
+            (
+                "f-a4".to_string(),
+                (
+                    "fld-ba-leaf-ok".to_string(),
+                    "a4.txt".to_string(),
+                    b"4".to_vec(),
+                ),
+            ),
+            (
+                "f-af1".to_string(),
+                (
+                    "fld-ba-leaf-fail".to_string(),
+                    "f1.txt".to_string(),
+                    b"1".to_vec(),
+                ),
+            ),
+            (
+                "f-af2".to_string(),
+                (
+                    "fld-ba-leaf-fail".to_string(),
+                    "f2.txt".to_string(),
+                    b"2".to_vec(),
+                ),
+            ),
+            (
+                "f-af3".to_string(),
+                (
+                    "fld-ba-leaf-fail".to_string(),
+                    "f3.txt".to_string(),
+                    b"3".to_vec(),
+                ),
+            ),
+            (
+                "f-af4".to_string(),
+                (
+                    "fld-ba-leaf-fail".to_string(),
+                    "f4.txt".to_string(),
+                    b"4".to_vec(),
+                ),
+            ),
+            (
+                "f-ba-nm".to_string(),
+                (
+                    "fld-ba".to_string(),
+                    BACKUP_NAMEMAP_FILENAME.to_string(),
+                    sidecar_batch_a,
+                ),
+            ),
+            (
+                "f-b-map".to_string(),
+                (
+                    "fld-bb".to_string(),
+                    "doc.obs-name-22222222.pdf".to_string(),
+                    b"m".to_vec(),
+                ),
+            ),
+            (
+                "f-b-ok".to_string(),
+                ("fld-bb".to_string(), "ok.txt".to_string(), b"o".to_vec()),
+            ),
+            (
+                "f-b-fail".to_string(),
+                ("fld-bb".to_string(), "fail.txt".to_string(), b"f".to_vec()),
+            ),
+            (
+                "f-bb-nm".to_string(),
+                (
+                    "fld-bb".to_string(),
+                    BACKUP_NAMEMAP_FILENAME.to_string(),
+                    sidecar_batch_b,
+                ),
+            ),
+        ]),
+        fail_delete_ids: HashSet::from(["fld-ba-leaf-fail".to_string(), "f-b-fail".to_string()]),
+        op_log: Vec::new(),
+    }));
+    Mock::given(any())
+        .respond_with(CrashNamemapResponder(Arc::clone(&state)))
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    let root_dir = tmp.path().join("BackupRoot");
+    fs::create_dir_all(&root_dir).unwrap();
+    let root = crate::startup::initialize_sync_root(
+        &store,
+        &MountTable::from_mount_points(["/"]),
+        "0",
+        "BackupRoot",
+        SyncMode::BackupUploadOnly,
+        &root_dir,
+        None,
+    )
+    .unwrap();
+    store
+        .set_root_backup_delete_policy(root.id, BackupDeletePolicy::MirrorUnlimited)
+        .unwrap();
+    // Unanchored exclusion rule forces `delete_protected_missing_backup_folder_items`.
+    store
+        .add_exclusion_rule(root.id, ExclusionRuleType::Glob, "*.keep")
+        .unwrap();
+
+    let now = format_utc(Utc::now());
+    let seed = [
+        ("fld-ba", "0", ItemType::Folder, "batch_a", None),
+        (
+            "fld-ba-leaf-ok",
+            "fld-ba",
+            ItemType::Folder,
+            "batch_a/leaf_mapped_\u{1F9EA}",
+            Some("leaf_mapped.obs-name-11111111"),
+        ),
+        (
+            "fld-ba-leaf-fail",
+            "fld-ba",
+            ItemType::Folder,
+            "batch_a/leaf_fail",
+            None,
+        ),
+        (
+            "f-a1",
+            "fld-ba-leaf-ok",
+            ItemType::File,
+            "batch_a/leaf_mapped_\u{1F9EA}/a1.txt",
+            None,
+        ),
+        (
+            "f-a2",
+            "fld-ba-leaf-ok",
+            ItemType::File,
+            "batch_a/leaf_mapped_\u{1F9EA}/a2.txt",
+            None,
+        ),
+        (
+            "f-a3",
+            "fld-ba-leaf-ok",
+            ItemType::File,
+            "batch_a/leaf_mapped_\u{1F9EA}/a3.txt",
+            None,
+        ),
+        (
+            "f-a4",
+            "fld-ba-leaf-ok",
+            ItemType::File,
+            "batch_a/leaf_mapped_\u{1F9EA}/a4.txt",
+            None,
+        ),
+        (
+            "f-af1",
+            "fld-ba-leaf-fail",
+            ItemType::File,
+            "batch_a/leaf_fail/f1.txt",
+            None,
+        ),
+        (
+            "f-af2",
+            "fld-ba-leaf-fail",
+            ItemType::File,
+            "batch_a/leaf_fail/f2.txt",
+            None,
+        ),
+        (
+            "f-af3",
+            "fld-ba-leaf-fail",
+            ItemType::File,
+            "batch_a/leaf_fail/f3.txt",
+            None,
+        ),
+        (
+            "f-af4",
+            "fld-ba-leaf-fail",
+            ItemType::File,
+            "batch_a/leaf_fail/f4.txt",
+            None,
+        ),
+        ("fld-bb", "0", ItemType::Folder, "batch_b", None),
+        (
+            "f-b-map",
+            "fld-bb",
+            ItemType::File,
+            "batch_b/doc_\u{1F9EA}.pdf",
+            Some("doc.obs-name-22222222.pdf"),
+        ),
+        ("f-b-ok", "fld-bb", ItemType::File, "batch_b/ok.txt", None),
+        (
+            "f-b-fail",
+            "fld-bb",
+            ItemType::File,
+            "batch_b/fail.txt",
+            None,
+        ),
+    ];
+    for (id, pid, itype, rel, rname) in seed {
+        store
+            .upsert_tracked_item(&TrackedItem {
+                box_id: id.to_string(),
+                sync_root_id: root.id,
+                parent_box_id: Some(pid.to_string()),
+                item_type: itype,
+                rel_path: rel.to_string(),
+                name: rel.rsplit('/').next().unwrap().to_string(),
+                size: 1,
+                sha1: None,
+                etag: Some("1".to_string()),
+                remote_modified_at: None,
+                local_mtime_ns: Some(100),
+                local_dev: None,
+                local_ino: None,
+                sync_state: SyncState::Synced,
+                last_synced_at: Some(now.clone()),
+                updated_at: now.clone(),
+                remote_name: rname.map(str::to_string),
+            })
+            .unwrap();
+    }
+
+    let client = BoxApiClient::new(
+        Arc::new(NoopAuth),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            max_retries: 0,
+            ..BoxApiConfig::default()
+        },
+    )
+    .unwrap();
+    let engine = SyncEngine::new(
+        client,
+        Arc::clone(&store),
+        TwoLaneExecutor::new(QueueConfig::default()),
+        TransferConfig::default(),
+        ReconcilePolicy::default(),
+    )
+    .with_backup_streaming_window_size(2);
+
+    let base_ignore = store.load_root_ignore_filter(root.id, &root_dir).unwrap();
+    let mut budget = StreamingDeleteBudget::new(usize::MAX);
+    let pass = BackupPassContext {
+        root: &root,
+        root_dir: &root_dir,
+        trust_inodes: true,
+        base_ignore: &base_ignore,
+        missing_disks: &[],
+        mapped_rel_names: None,
+        yield_probe: None,
+        cancel: None,
+        progress: None,
+    };
+
+    // 1. Phase A wave error: `fld-ba-leaf-ok` succeeds while `fld-ba-leaf-fail` returns HTTP 500.
+    //    `fld-ba` MUST already be durably persisted in `pending_namemap_parents:<root_id>`!
+    let err_a = engine
+        .reconcile_missing_backup_folder(pass, "batch_a", &mut budget)
+        .await
+        .expect_err("expected Phase A wave error from simulated HTTP 500");
+    assert!(matches!(err_a, ReconcileError::Api(_)));
+    let pending_a: HashMap<String, String> = load_pending_namemap_parents(&store, root.id)
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        pending_a.get("fld-ba").map(String::as_str),
+        Some("batch_a"),
+        "Phase A wave error must persist dirty namemap parent `fld-ba` in SQLite"
+    );
+
+    // 2. Phase B wave error: `f-b-map` succeeds while `f-b-fail` returns HTTP 500.
+    //    `fld-bb` MUST already be durably persisted in `pending_namemap_parents:<root_id>`!
+    let err_b = engine
+        .reconcile_missing_backup_folder(pass, "batch_b", &mut budget)
+        .await
+        .expect_err("expected Phase B wave error from simulated HTTP 500");
+    assert!(matches!(err_b, ReconcileError::Api(_)));
+    let pending_b: HashMap<String, String> = load_pending_namemap_parents(&store, root.id)
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        pending_b.get("fld-bb").map(String::as_str),
+        Some("batch_b"),
+        "Phase B wave error must persist dirty namemap parent `fld-bb` in SQLite"
+    );
+
+    // 3. Recovery: clear injected errors and retry both folders. Persisted pending namemaps MUST
+    //    be absorbed & flushed BEFORE non-recursive parent folder deletion so ZERO zombie folders
+    //    remain on Box and `pending_namemap_parents` returns empty!
+    state.lock().unwrap().fail_delete_ids.clear();
+    let rep_a = engine
+        .reconcile_missing_backup_folder(pass, "batch_a", &mut budget)
+        .await
+        .unwrap();
+    assert!(matches!(rep_a, SyncRunReport::Completed { .. }));
+    let rep_b = engine
+        .reconcile_missing_backup_folder(pass, "batch_b", &mut budget)
+        .await
+        .unwrap();
+    assert!(matches!(rep_b, SyncRunReport::Completed { .. }));
+
+    {
+        let st = state.lock().unwrap();
+        assert!(
+            !st.folders.contains_key("fld-ba"),
+            "batch_a must be cleanly deleted after sidecar cleanup (no zombie); op_log={:?}",
+            st.op_log
+        );
+        assert!(
+            !st.folders.contains_key("fld-bb"),
+            "batch_b must be cleanly deleted after sidecar cleanup (no zombie); op_log={:?}",
+            st.op_log
+        );
+        assert!(
+            st.files.is_empty(),
+            "all files and sidecars must be deleted on Box, remaining: {:?}",
+            st.files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !st.op_log.iter().any(|e| e.starts_with("400_NOT_EMPTY:")),
+            "sidecar cleanup must happen BEFORE non-recursive folder delete: {:?}",
+            st.op_log
+        );
+    }
+    assert!(
+        load_pending_namemap_parents(&store, root.id)
+            .unwrap()
+            .is_empty(),
+        "pending_namemap_parents must be empty after recovery"
+    );
+}

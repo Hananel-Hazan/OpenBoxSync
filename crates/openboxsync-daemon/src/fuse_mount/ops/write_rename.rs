@@ -1,12 +1,12 @@
 //! `RENAME` / `RENAME2` orchestration and open-handle retargeting across scratch, dirty, and remote backings.
 
 use super::super::protocol::{
-    box_api_err_to_errno, hydration_err_to_errno, io_err_to_errno, FUSE_ROOT_ID, RENAME_EXCHANGE,
-    RENAME_NOREPLACE,
+    box_api_err_to_errno, hydration_err_to_errno, io_err_to_errno, transfer_err_to_errno,
+    FUSE_ROOT_ID, RENAME_EXCHANGE, RENAME_NOREPLACE,
 };
 use super::super::VIRTUAL_NOINDEX_FILENAME;
 use super::{OnlineOnlyFs, OpenFileHandle, EVICTED_NODE_ERRNO, FAST_INLINE_FLUSH_BUDGET};
-use openboxsync_core::box_api::BoxApiError;
+use openboxsync_core::box_api::{BoxApiError, BoxEntry};
 use openboxsync_core::db::{DbError, DirtyStagingFile};
 use openboxsync_core::hydration::{HydrationError, RemoteFileSpec};
 use openboxsync_core::startup::{LEGACY_ROOT_MARKER_FILENAME, ROOT_MARKER_FILENAME};
@@ -15,13 +15,18 @@ use openboxsync_core::virtual_fs::{
     current_unix_ns, join_rel, normalize_rel, DisplacedCloudFile, DisplacedRemoteState,
     InodeRecord, NodeBacking,
 };
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::UNIX_EPOCH;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+
+type WriterHandleSlot = Arc<Mutex<Option<openboxsync_core::hydration::WritableStagingHandle>>>;
+type WriterHandleGuard =
+    OwnedMutexGuard<Option<openboxsync_core::hydration::WritableStagingHandle>>;
 
 enum RenameError {
     Errno(i32),
@@ -258,7 +263,7 @@ impl OnlineOnlyFs {
     }
 
     async fn rename_local_scratch_folder(
-        &self,
+        self: &Arc<Self>,
         ctx: &RenameCtx,
         modified_ns: i64,
     ) -> Result<(), i32> {
@@ -294,20 +299,260 @@ impl OnlineOnlyFs {
             .create_folder(&ctx.dst_parent_box_id, &ctx.new_name)
             .await
             .map_err(box_api_err_to_errno)?;
+
+        // Promote non-ignored descendant folders on Box BEFORE mutating `self.meta` so any remote
+        // folder-creation failure rolls back cleanly without desyncing kernel dcache and `meta`.
+        struct PendingFolderPromotion {
+            ino: u64,
+            parent_ino: u64,
+            rel_path: String,
+            entry: BoxEntry,
+        }
+        struct PendingFilePromotion {
+            ino: u64,
+            parent_ino: u64,
+            name: String,
+            rel_path: String,
+            parent_box_id: String,
+        }
+
+        let ignore = self.current_ignore_filter();
+        let old_prefix = normalize_rel(&ctx.src_rec.rel_path);
+        let new_prefix = normalize_rel(&ctx.dst_rel);
+        let old_slash = format!("{old_prefix}/");
+
+        let mut queue: VecDeque<(u64, String)> =
+            VecDeque::from([(ctx.src_rec.ino, created.id.clone())]);
+        let mut promoted_folders: Vec<PendingFolderPromotion> = Vec::new();
+        let mut promoted_files: Vec<PendingFilePromotion> = Vec::new();
+
+        while let Some((parent_ino, parent_box_id)) = queue.pop_front() {
+            let mut children: Vec<(u64, String, String, NodeBacking)> = {
+                let meta = self.meta.lock().await;
+                meta.children_by_parent
+                    .get(&parent_ino)
+                    .into_iter()
+                    .flat_map(|set| set.iter().copied())
+                    .filter(|&c_ino| c_ino != parent_ino)
+                    .filter_map(|c_ino| {
+                        let rec = meta.get(c_ino)?;
+                        if rec.unlinked {
+                            return None;
+                        }
+                        Some((
+                            rec.ino,
+                            rec.name.clone(),
+                            rec.rel_path.clone(),
+                            rec.backing.clone(),
+                        ))
+                    })
+                    .collect()
+            };
+            children.sort_by(|a, b| a.1.cmp(&b.1));
+
+            for (c_ino, c_name, c_old_rel, c_backing) in children {
+                let c_new_rel = if let Some(tail) = c_old_rel.strip_prefix(&old_slash) {
+                    if new_prefix.is_empty() {
+                        tail.to_string()
+                    } else {
+                        format!("{new_prefix}/{tail}")
+                    }
+                } else {
+                    join_rel(&new_prefix, &c_name)
+                };
+                match c_backing {
+                    NodeBacking::LocalScratchFolder { .. } => {
+                        if ignore.should_ignore_local(&c_new_rel, true) {
+                            continue;
+                        }
+                        match self.client.create_folder(&parent_box_id, &c_name).await {
+                            Ok(sub_created) => {
+                                let sub_id = sub_created.id.clone();
+                                promoted_folders.push(PendingFolderPromotion {
+                                    ino: c_ino,
+                                    parent_ino,
+                                    rel_path: c_new_rel,
+                                    entry: sub_created,
+                                });
+                                queue.push_back((c_ino, sub_id));
+                            }
+                            Err(err) => {
+                                let _ = self.client.delete_folder(&created.id, true, None).await;
+                                return Err(box_api_err_to_errno(err));
+                            }
+                        }
+                    }
+                    NodeBacking::LocalScratchFile { .. } => {
+                        if ignore.should_ignore_local(&c_new_rel, false) {
+                            continue;
+                        }
+                        promoted_files.push(PendingFilePromotion {
+                            ino: c_ino,
+                            parent_ino,
+                            name: c_name,
+                            rel_path: c_new_rel,
+                            parent_box_id: parent_box_id.clone(),
+                        });
+                    }
+                    NodeBacking::RemoteFolder { box_id, .. } => {
+                        queue.push_back((c_ino, box_id));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         self.tell_listings_in_flight(&created.id, Some(&created));
-        let mut meta = self.meta.lock().await;
-        meta.rebind_inode_on_rename(
-            ctx.src_rec.ino,
-            ctx.new_parent_ino,
-            created.name,
-            ctx.dst_rel.clone(),
-            NodeBacking::RemoteFolder {
-                box_id: created.id,
-                etag: created.etag,
-                modified_ns: current_unix_ns(),
-            },
-        );
-        meta.rewrite_descendant_paths(&ctx.src_rec.rel_path, &ctx.dst_rel);
+        for pf in &promoted_folders {
+            self.tell_listings_in_flight(&pf.entry.id, Some(&pf.entry));
+        }
+
+        {
+            let mut meta = self.meta.lock().await;
+            meta.rebind_inode_on_rename(
+                ctx.src_rec.ino,
+                ctx.new_parent_ino,
+                created.name,
+                ctx.dst_rel.clone(),
+                NodeBacking::RemoteFolder {
+                    box_id: created.id,
+                    etag: created.etag,
+                    modified_ns: current_unix_ns(),
+                },
+            );
+            meta.rewrite_descendant_paths(&ctx.src_rec.rel_path, &ctx.dst_rel);
+            for pf in promoted_folders {
+                if meta.get(pf.ino).is_some_and(|r| !r.unlinked) {
+                    meta.rebind_inode_on_rename(
+                        pf.ino,
+                        pf.parent_ino,
+                        pf.entry.name,
+                        pf.rel_path,
+                        NodeBacking::RemoteFolder {
+                            box_id: pf.entry.id,
+                            etag: pf.entry.etag,
+                            modified_ns: current_unix_ns(),
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut any_file_promoted = false;
+        for pf in promoted_files {
+            let live_scratch_path = {
+                let meta = self.meta.lock().await;
+                match meta.get(pf.ino) {
+                    Some(r) if !r.unlinked => match &r.backing {
+                        NodeBacking::LocalScratchFile { scratch_path, .. } => {
+                            Some(scratch_path.clone())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            let Some(scratch_path) = live_scratch_path else {
+                continue;
+            };
+            let has_active_open_scratch = self.has_unflushed_open_scratch_handle(pf.ino).await;
+            let adopt_src_path = if has_active_open_scratch {
+                let copy_path = match self.hydration.create_scratch_file(self.root.id).await {
+                    Ok(p) => p,
+                    Err(err) => {
+                        tracing::warn!(
+                            rel_path = %pf.rel_path,
+                            error = %err,
+                            "failed allocating scratch copy while promoting folder child; keeping local scratch"
+                        );
+                        continue;
+                    }
+                };
+                let src_for_copy = scratch_path.clone();
+                let dst_for_copy = copy_path.clone();
+                let copy_res =
+                    tokio::task::spawn_blocking(move || fs::copy(&src_for_copy, &dst_for_copy))
+                        .await
+                        .map_err(|e| io::Error::other(e.to_string()))
+                        .and_then(|r| r);
+                if let Err(err) = copy_res {
+                    self.hydration.remove_scratch_file(&copy_path).await;
+                    tracing::warn!(
+                        rel_path = %pf.rel_path,
+                        error = %err,
+                        "failed copying open scratch child while promoting folder; keeping local scratch"
+                    );
+                    continue;
+                }
+                copy_path
+            } else {
+                scratch_path.clone()
+            };
+
+            if let Err(err) = self
+                .hydration
+                .adopt_scratch_into_dirty_staging(
+                    self.root.id,
+                    &pf.parent_box_id,
+                    &pf.rel_path,
+                    &adopt_src_path,
+                    None,
+                )
+                .await
+            {
+                if has_active_open_scratch {
+                    self.hydration.remove_scratch_file(&adopt_src_path).await;
+                }
+                tracing::warn!(
+                    rel_path = %pf.rel_path,
+                    error = %err,
+                    "failed adopting scratch child into dirty staging during folder promotion"
+                );
+                continue;
+            }
+            any_file_promoted = true;
+
+            let (new_ino, prev_open) = {
+                let mut meta = self.meta.lock().await;
+                let prev_open = meta.get(pf.ino).map(|r| r.open_handles).unwrap_or(0);
+                let up_ino = meta.rebind_inode_on_rename(
+                    pf.ino,
+                    pf.parent_ino,
+                    pf.name.clone(),
+                    pf.rel_path.clone(),
+                    NodeBacking::LocalDirtyOnlyFile {
+                        parent_box_id: pf.parent_box_id.clone(),
+                    },
+                );
+                (up_ino, prev_open)
+            };
+
+            if has_active_open_scratch {
+                self.hydration.remove_scratch_file(&scratch_path).await;
+                self.promote_open_scratch_handles_to_staging(
+                    pf.ino,
+                    new_ino,
+                    &pf.rel_path,
+                    &pf.parent_box_id,
+                    None,
+                )
+                .await;
+            } else {
+                if prev_open > 0 {
+                    self.retarget_open_handle_inos_and_paths(
+                        pf.ino,
+                        new_ino,
+                        &pf.rel_path,
+                        &pf.rel_path,
+                    )
+                    .await;
+                }
+                self.schedule_coalesced_new_file_flush(pf.rel_path);
+            }
+        }
+        if any_file_promoted {
+            self.refresh_overlay_async().await;
+        }
         Ok(())
     }
 
@@ -319,28 +564,37 @@ impl OnlineOnlyFs {
         modified_ns: i64,
     ) -> Result<(), i32> {
         if ctx.dst_is_ignored {
-            let mut meta = self.meta.lock().await;
-            if let Some(ref dst) = ctx.dst_rec_opt {
-                if let NodeBacking::LocalScratchFile {
-                    scratch_path: ref old_scr,
-                    ..
-                } = dst.backing
-                {
-                    let _ = fs::remove_file(old_scr);
-                }
+            let (new_ino, displaced_scratch) = {
+                let mut meta = self.meta.lock().await;
+                let displaced = ctx.dst_rec_opt.as_ref().and_then(|dst| {
+                    let live = meta.get(dst.ino)?;
+                    if live.ino != ctx.src_rec.ino && live.open_handles == 0 {
+                        if let NodeBacking::LocalScratchFile {
+                            scratch_path: ref old_scr,
+                            ..
+                        } = live.backing
+                        {
+                            return Some(old_scr.clone());
+                        }
+                    }
+                    None
+                });
+                let new_ino = meta.rebind_inode_on_rename(
+                    ctx.src_rec.ino,
+                    ctx.new_parent_ino,
+                    ctx.new_name.clone(),
+                    ctx.dst_rel.clone(),
+                    NodeBacking::LocalScratchFile {
+                        scratch_path: scratch_path.to_path_buf(),
+                        size,
+                        modified_ns,
+                    },
+                );
+                (new_ino, displaced)
+            };
+            if let Some(old_scr) = displaced_scratch {
+                self.hydration.remove_scratch_file(&old_scr).await;
             }
-            let new_ino = meta.rebind_inode_on_rename(
-                ctx.src_rec.ino,
-                ctx.new_parent_ino,
-                ctx.new_name.clone(),
-                ctx.dst_rel.clone(),
-                NodeBacking::LocalScratchFile {
-                    scratch_path: scratch_path.to_path_buf(),
-                    size,
-                    modified_ns,
-                },
-            );
-            drop(meta);
             self.retarget_open_handle_inos_and_paths(
                 ctx.src_rec.ino,
                 new_ino,
@@ -402,8 +656,21 @@ impl OnlineOnlyFs {
         };
         self.refresh_overlay_async().await;
 
-        let (new_ino, prev_open) = {
+        let (new_ino, prev_open, displaced_scratch) = {
             let mut meta = self.meta.lock().await;
+            let displaced = ctx.dst_rec_opt.as_ref().and_then(|dst| {
+                let live = meta.get(dst.ino)?;
+                if live.ino != ctx.src_rec.ino && live.open_handles == 0 {
+                    if let NodeBacking::LocalScratchFile {
+                        scratch_path: ref old_scr,
+                        ..
+                    } = live.backing
+                    {
+                        return Some(old_scr.clone());
+                    }
+                }
+                None
+            });
             let prev_open = meta
                 .get(ctx.src_rec.ino)
                 .map(|r| r.open_handles)
@@ -430,8 +697,11 @@ impl OnlineOnlyFs {
                 ctx.dst_rel.clone(),
                 backing,
             );
-            (up_ino, prev_open)
+            (up_ino, prev_open, displaced)
         };
+        if let Some(old_scr) = displaced_scratch {
+            self.hydration.remove_scratch_file(&old_scr).await;
+        }
 
         if has_active_open_scratch {
             let rm_path = scratch_path.to_path_buf();
@@ -466,67 +736,67 @@ impl OnlineOnlyFs {
         ctx: &RenameCtx,
     ) -> Result<(), RenameError> {
         if ctx.dst_is_ignored {
-            let scr_path = self
-                .hydration
-                .create_scratch_file(self.root.id)
-                .await
-                .map_err(hydration_err_to_errno)?;
-            let src_d = self
-                .overlay
-                .get_dirty_by_rel(&ctx.src_rec.rel_path)
-                .or_else(|| {
-                    self.store
-                        .get_dirty_staging_by_rel_path(self.root.id, &ctx.src_rec.rel_path)
-                        .ok()
-                        .flatten()
-                });
+            let src_d = match self.overlay.get_dirty_by_rel(&ctx.src_rec.rel_path) {
+                Some(d) => Some(d),
+                None => {
+                    let store = Arc::clone(&self.store);
+                    let root_id = self.root.id;
+                    let rel = ctx.src_rec.rel_path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        store
+                            .get_dirty_staging_by_rel_path(root_id, &rel)
+                            .ok()
+                            .flatten()
+                    })
+                    .await
+                    .unwrap_or(None)
+                }
+            };
             let Some(src_d) = src_d else {
-                let rm_scr = scr_path.clone();
-                let _ = tokio::task::spawn_blocking(move || fs::remove_file(&rm_scr)).await;
                 return Err(RenameError::UploadJustFinished);
             };
-            let src_staging = src_d.staging_path.clone();
-            let dst_scr = scr_path.clone();
-            let copy = move || {
-                fs::copy(&src_staging, &dst_scr)?;
-                fs::File::open(&dst_scr)?.sync_all()
-            };
-            let copy_res = tokio::task::spawn_blocking(copy)
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))
-                .and_then(|r| r);
-            if let Err(err) = copy_res {
-                self.hydration.remove_scratch_file(&scr_path).await;
-                if err.kind() == io::ErrorKind::NotFound {
-                    return Err(RenameError::UploadJustFinished);
+            // Remove from Box first while `src_d` remains safely durable in SQLite dirty staging
+            // and open writers can still write without blocking on remote network latency. If Box
+            // refuses (e.g. read-only 403), we abort cleanly with zero scratch or handle mutation.
+            let (remote_state, spec_opt) = self.take_off_box(ctx, &src_d).await?;
+            let scr_path = match self.hydration.create_scratch_file(self.root.id).await {
+                Ok(p) => p,
+                Err(err) => {
+                    if remote_state == DisplacedRemoteState::InTrash {
+                        if let Some(spec) = &spec_opt {
+                            if let Ok(entry) = self.client.restore_file(&spec.box_file_id).await {
+                                self.tell_listings_in_flight(&entry.id, Some(&entry));
+                            }
+                        }
+                    }
+                    return Err(hydration_err_to_errno(err).into());
                 }
-                return Err(io_err_to_errno(err).into());
-            }
-            // From here on this may be the only copy.
-            self.hydration
-                .note_scratch_origin(&scr_path, &ctx.src_rec.rel_path)
-                .await;
-            let (remote_state, spec_opt) = match self.take_off_box(ctx, &src_d).await {
+            };
+            // Quiesce every open writer on `src_rec.ino` BEFORE copying `src_staging` -> `scr_path`
+            // and keep their mutex guards held across handle demotion + `meta` rebind so no
+            // concurrent `op_write` / `op_setattr` bytes can land in `src_staging` after the copy.
+            let (scr_len, _, held_writer_guards) = match self
+                .snapshot_and_demote_open_handles_to_local_scratch(
+                    ctx.src_rec.ino,
+                    &scr_path,
+                    Some(Path::new(&src_d.staging_path)),
+                    Some(&ctx.src_rec.rel_path),
+                )
+                .await
+            {
                 Ok(res) => res,
                 Err(err) => {
+                    if remote_state == DisplacedRemoteState::InTrash {
+                        if let Some(spec) = &spec_opt {
+                            if let Ok(entry) = self.client.restore_file(&spec.box_file_id).await {
+                                self.tell_listings_in_flight(&entry.id, Some(&entry));
+                            }
+                        }
+                    }
                     self.hydration.remove_scratch_file(&scr_path).await;
                     return Err(err);
                 }
             };
-            if let Err(errno) = self
-                .demote_open_handles_to_local_scratch(ctx.src_rec.ino, &scr_path)
-                .await
-            {
-                if remote_state == DisplacedRemoteState::InTrash {
-                    if let Some(spec) = &spec_opt {
-                        if let Ok(entry) = self.client.restore_file(&spec.box_file_id).await {
-                            self.tell_listings_in_flight(&entry.id, Some(&entry));
-                        }
-                    }
-                }
-                self.hydration.remove_scratch_file(&scr_path).await;
-                return Err(errno.into());
-            }
             let _ = self
                 .hydration
                 .discard_dirty_staging(self.root.id, &ctx.src_rec.rel_path, None)
@@ -553,17 +823,11 @@ impl OnlineOnlyFs {
                 },
             );
             self.refresh_overlay_async().await;
-            let meta_path = scr_path.clone();
-            let scr_len = tokio::task::spawn_blocking(move || {
-                fs::metadata(&meta_path).map(|m| m.len()).unwrap_or(0)
-            })
-            .await
-            .unwrap_or(0);
             let (new_ino, displaced_scratch) = {
                 let mut meta = self.meta.lock().await;
                 let displaced = ctx.dst_rec_opt.as_ref().and_then(|dst| {
                     let live = meta.get(dst.ino)?;
-                    if live.open_handles == 0 {
+                    if live.ino != ctx.src_rec.ino && live.open_handles == 0 {
                         if let NodeBacking::LocalScratchFile {
                             ref scratch_path, ..
                         } = live.backing
@@ -598,6 +862,7 @@ impl OnlineOnlyFs {
                 )
                 .await;
             }
+            drop(held_writer_guards);
             return Ok(());
         }
 
@@ -725,17 +990,35 @@ impl OnlineOnlyFs {
                 return Err(box_api_err_to_errno(err).into());
             }
         };
-        if let Err(errno) = self
-            .demote_open_handles_to_local_scratch(ctx.src_rec.ino, &scr_path)
+        let (scr_len, had_promoted_dirty, held_writer_guards) = match self
+            .snapshot_and_demote_open_handles_to_local_scratch(
+                ctx.src_rec.ino,
+                &scr_path,
+                None,
+                None,
+            )
             .await
         {
-            if remote_state == DisplacedRemoteState::InTrash {
-                if let Ok(entry) = self.client.restore_file(&src_spec.box_file_id).await {
-                    self.tell_listings_in_flight(&entry.id, Some(&entry));
+            Ok((live_len, had_dirty, guards)) => (
+                if had_dirty { live_len } else { scr_len },
+                had_dirty,
+                guards,
+            ),
+            Err(err) => {
+                if remote_state == DisplacedRemoteState::InTrash {
+                    if let Ok(entry) = self.client.restore_file(&src_spec.box_file_id).await {
+                        self.tell_listings_in_flight(&entry.id, Some(&entry));
+                    }
                 }
+                self.hydration.remove_scratch_file(&scr_path).await;
+                return Err(err);
             }
-            self.hydration.remove_scratch_file(&scr_path).await;
-            return Err(errno.into());
+        };
+        if had_promoted_dirty {
+            let _ = self
+                .hydration
+                .discard_dirty_staging(self.root.id, &ctx.src_rec.rel_path, None)
+                .await;
         }
         let _ = self
             .hydration
@@ -762,7 +1045,7 @@ impl OnlineOnlyFs {
             let mut meta = self.meta.lock().await;
             let displaced = ctx.dst_rec_opt.as_ref().and_then(|dst| {
                 let live = meta.get(dst.ino)?;
-                if live.open_handles == 0 {
+                if live.ino != ctx.src_rec.ino && live.open_handles == 0 {
                     if let NodeBacking::LocalScratchFile {
                         ref scratch_path, ..
                     } = live.backing
@@ -797,6 +1080,7 @@ impl OnlineOnlyFs {
             )
             .await;
         }
+        drop(held_writer_guards);
         Ok(())
     }
 
@@ -884,13 +1168,18 @@ impl OnlineOnlyFs {
                 Ok((DisplacedRemoteState::StillOnBox, Some(spec)))
             }
             Err(err) => {
-                let now = self
-                    .store
-                    .get_dirty_staging_by_rel_path(self.root.id, &spec.rel_path);
-                let is_still_unsent = now
-                    .ok()
-                    .flatten()
-                    .is_some_and(|now| now.id == src.id && now.base_etag == src.base_etag);
+                let store = Arc::clone(&self.store);
+                let root_id = self.root.id;
+                let rel = spec.rel_path.clone();
+                let now = tokio::task::spawn_blocking(move || {
+                    store.get_dirty_staging_by_rel_path(root_id, &rel)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+                let is_still_unsent =
+                    now.is_some_and(|now| now.id == src.id && now.base_etag == src.base_etag);
                 if is_still_unsent {
                     Err(box_api_err_to_errno(err).into())
                 } else {
@@ -906,131 +1195,105 @@ impl OnlineOnlyFs {
         src_spec: &RemoteFileSpec,
         target_spec: &RemoteFileSpec,
     ) -> Result<(), i32> {
-        let dst_has_dirty = self.overlay.get_dirty_by_rel(&ctx.dst_rel).is_some()
-            || self
-                .store
-                .get_dirty_staging_by_rel_path(self.root.id, &ctx.dst_rel)
-                .ok()
-                .flatten()
-                .is_some();
+        let dst_has_dirty = self.overlay.get_dirty_by_rel(&ctx.dst_rel).is_some() || {
+            let store = Arc::clone(&self.store);
+            let root_id = self.root.id;
+            let dst_rel = ctx.dst_rel.clone();
+            tokio::task::spawn_blocking(move || {
+                store
+                    .get_dirty_staging_by_rel_path(root_id, &dst_rel)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+            .await
+            .unwrap_or(false)
+        };
 
-        let w = self
+        // Materialize `src_spec` into an isolated scratch file off-Tokio (zero SQLite dirty row
+        // churn on `src_rel` and zero synchronous `sync_and_close` on worker threads), then upload
+        // directly onto `target_spec.box_file_id`. Failing overwrites (403/507/413/offline)
+        // propagate the exact POSIX errno without destroying `dst_rel`'s uncommitted edits or
+        // spawning spurious read-only/conflict side copies.
+        let (scr_path, _) = self
             .hydration
-            .open_writable_existing(src_spec, false)
+            .copy_remote_to_scratch(src_spec)
             .await
             .map_err(hydration_err_to_errno)?;
-        let src_dirty = match w.sync_and_close() {
-            Ok(d) => d,
+
+        let up_res = openboxsync_core::transfers::upload_file_smart(
+            &self.client,
+            &self.store,
+            &openboxsync_core::transfers::UploadRequest {
+                sync_root_id: self.root.id,
+                rel_path: &ctx.dst_rel,
+                parent_folder_id: &ctx.dst_parent_box_id,
+                existing_file_id: Some(&target_spec.box_file_id),
+                if_match_etag: target_spec.etag.as_deref(),
+                local_path: &scr_path,
+                content_modified_at: src_spec.content_modified_at.as_deref(),
+            },
+            &self.hydration.config().transfer_config,
+        )
+        .await;
+        self.hydration.remove_scratch_file(&scr_path).await;
+        let up = match up_res {
+            Ok(up) => up,
             Err(err) => {
-                let _ = self
-                    .hydration
-                    .discard_dirty_staging(
-                        self.root.id,
-                        &ctx.src_rec.rel_path,
-                        Some(&src_spec.box_file_id),
-                    )
-                    .await;
                 self.refresh_overlay_async().await;
-                return Err(hydration_err_to_errno(err));
+                return Err(transfer_err_to_errno(err));
             }
         };
 
         if dst_has_dirty {
-            // Preserve `dst_rel`'s existing uncommitted dirty edits intact unless the
-            // remote overwrite of `target_spec.box_file_id` actually succeeds on Box!
-            let up_res = openboxsync_core::transfers::upload_file_smart(
-                &self.client,
-                &self.store,
-                &openboxsync_core::transfers::UploadRequest {
-                    sync_root_id: self.root.id,
-                    rel_path: &ctx.dst_rel,
-                    parent_folder_id: &ctx.dst_parent_box_id,
-                    existing_file_id: Some(&target_spec.box_file_id),
-                    if_match_etag: target_spec.etag.as_deref(),
-                    local_path: Path::new(&src_dirty.staging_path),
-                    content_modified_at: src_dirty.content_modified_at.as_deref(),
-                },
-                &self.hydration.config().transfer_config,
-            )
-            .await;
-            let _ = self
-                .hydration
-                .discard_dirty_staging(
-                    self.root.id,
-                    &ctx.src_rec.rel_path,
-                    Some(&src_spec.box_file_id),
-                )
-                .await;
-            let up = match up_res {
-                Ok(up) => up,
-                Err(_) => {
-                    self.refresh_overlay_async().await;
-                    return Err(libc::EIO);
-                }
-            };
             let _ = self
                 .hydration
                 .discard_dirty_staging(self.root.id, &ctx.dst_rel, Some(&target_spec.box_file_id))
                 .await;
-            self.hydration
-                .invalidate_file_blocks_except_etag(&up.entry.id, up.entry.etag.as_deref());
-            let _ = self
-                .store
-                .delete_rejected_upload(self.root.id, &ctx.dst_rel);
-            self.tell_listings_in_flight(&up.entry.id, Some(&up.entry));
-            self.update_inode_from_uploaded_entry(&ctx.dst_rel, &up.entry)
+        }
+        self.hydration
+            .invalidate_file_blocks_except_etag(&up.entry.id, up.entry.etag.as_deref());
+        {
+            let store = Arc::clone(&self.store);
+            let root_id = self.root.id;
+            let dst_rel = ctx.dst_rel.clone();
+            let up_id = up.entry.id.clone();
+            let up_size = up.entry.size;
+            let up_sha1 = up.entry.sha1.clone();
+            let up_etag = up.entry.etag.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = store.delete_rejected_upload(root_id, &dst_rel);
+                if let Ok(Some(pin)) = store.get_pinned_item_by_box_id(root_id, &up_id) {
+                    let _ = store.update_pinned_item_hydration(
+                        root_id,
+                        &up_id,
+                        pin.pinned_path.as_deref(),
+                        up_size,
+                        up_sha1.as_deref(),
+                        up_etag.as_deref(),
+                        false,
+                    );
+                }
+            })
+            .await;
+        }
+        self.tell_listings_in_flight(&up.entry.id, Some(&up.entry));
+        self.update_inode_from_uploaded_entry(&ctx.dst_rel, &up.entry)
+            .await;
+
+        if src_spec.box_file_id != target_spec.box_file_id {
+            let deleted = self
+                .client
+                .delete_file(&src_spec.box_file_id, src_spec.etag.as_deref())
                 .await;
-        } else {
-            if let Err(err) = self
+            if deleted.is_ok() || matches!(deleted, Err(BoxApiError::NotFound(_))) {
+                self.tell_listings_in_flight(&src_spec.box_file_id, None);
+            }
+            let _ = self
                 .hydration
-                .rebind_dirty_staging_target(
-                    self.root.id,
-                    &ctx.src_rec.rel_path,
-                    &ctx.dst_rel,
-                    &ctx.dst_parent_box_id,
-                    Some(target_spec),
-                )
-                .await
-            {
-                let _ = self
-                    .hydration
-                    .discard_dirty_staging(
-                        self.root.id,
-                        &ctx.src_rec.rel_path,
-                        Some(&src_spec.box_file_id),
-                    )
-                    .await;
-                self.refresh_overlay_async().await;
-                return Err(hydration_err_to_errno(err));
-            }
-            self.refresh_overlay_async().await;
-            // Upload overwrite to `target_spec.box_file_id` and delete `src_spec` atomically;
-            // if offline, discard temporary staging on `dst` and return EIO instead of leaving
-            // duplicate `src` + `dst` files (`mv` -> `cp` corruption).
-            if !self.flush_and_sync_inode_metadata(&ctx.dst_rel).await {
-                let _ = self
-                    .hydration
-                    .discard_dirty_staging(
-                        self.root.id,
-                        &ctx.dst_rel,
-                        Some(&target_spec.box_file_id),
-                    )
-                    .await;
-                self.refresh_overlay_async().await;
-                return Err(libc::EIO);
-            }
+                .unpin_item(self.root.id, &src_spec.box_file_id)
+                .await;
         }
-        let deleted = self
-            .client
-            .delete_file(&src_spec.box_file_id, src_spec.etag.as_deref())
-            .await;
-        if deleted.is_ok() {
-            self.tell_listings_in_flight(&src_spec.box_file_id, None);
-        }
-        let _ = self
-            .hydration
-            .unpin_item(self.root.id, &src_spec.box_file_id)
-            .await;
         self.refresh_overlay_async().await;
         let mut meta = self.meta.lock().await;
         let target_backing = meta
@@ -1041,10 +1304,14 @@ impl OnlineOnlyFs {
             .unwrap_or(NodeBacking::RemoteFile {
                 box_id: target_spec.box_file_id.clone(),
                 parent_box_id: ctx.dst_parent_box_id.clone(),
-                size: src_spec.size,
-                sha1: src_spec.sha1.clone(),
-                etag: None,
-                content_modified_at: src_spec.content_modified_at.clone(),
+                size: up.entry.size.unwrap_or(src_spec.size),
+                sha1: up.entry.sha1.clone().or_else(|| src_spec.sha1.clone()),
+                etag: up.entry.etag.clone(),
+                content_modified_at: up
+                    .entry
+                    .effective_modified_at()
+                    .map(str::to_string)
+                    .or_else(|| src_spec.content_modified_at.clone()),
                 modified_ns: current_unix_ns(),
             });
         meta.rebind_inode_on_rename(
@@ -1096,7 +1363,7 @@ impl OnlineOnlyFs {
             .effective_modified_at()
             .and_then(parse_rfc3339_to_system_time)
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i64)
+            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
             .unwrap_or_else(current_unix_ns);
 
         let moved_cmod = moved.effective_modified_at().map(str::to_string);
@@ -1169,82 +1436,214 @@ impl OnlineOnlyFs {
         Ok(())
     }
 
-    async fn demote_open_handles_to_local_scratch(
+    /// Quiesces all open writable handles on `target_ino` in deterministic `fh` order, copies the
+    /// authoritative staging file (if `src_staging_override` is provided or a `LazyReadWriteCloud`
+    /// handle was concurrently promoted to a writer) into `scr_path` + `sync_all`, records
+    /// crash-rescue `.origin` when needed, and atomically swaps every open handle on `target_ino`
+    /// to `OpenFileHandle::LocalScratch` pointing to `scr_path`.
+    ///
+    /// Returns `(scr_len, had_dirty_staging, held_writer_guards)` so the caller can finish
+    /// discarding dirty staging and rebinding `self.meta` before releasing the old writer locks.
+    async fn snapshot_and_demote_open_handles_to_local_scratch(
         &self,
         target_ino: u64,
         scr_path: &Path,
-    ) -> Result<(), i32> {
-        let mut handles = self.file_handles.lock().await;
-        let matching: Vec<(u64, bool)> = handles
-            .iter()
-            .filter_map(|(&fh, h)| match h {
-                OpenFileHandle::WritableStaging { ino, .. }
-                | OpenFileHandle::LazyReadWriteCloud { ino, .. }
-                    if *ino == target_ino =>
-                {
-                    Some((fh, true))
+        src_staging_override: Option<&Path>,
+        origin_rel_for_rescue: Option<&str>,
+    ) -> Result<(u64, bool, Vec<WriterHandleGuard>), RenameError> {
+        loop {
+            let (writer_arcs, matching_snapshot) = {
+                let handles = self.file_handles.lock().await;
+                let mut writers: Vec<(u64, WriterHandleSlot)> = Vec::new();
+                let mut matching: Vec<(u64, bool)> = Vec::new();
+                for (&fh, h) in handles.iter() {
+                    match h {
+                        OpenFileHandle::WritableStaging { ino, writer, .. }
+                            if *ino == target_ino =>
+                        {
+                            writers.push((fh, Arc::clone(writer)));
+                            matching.push((fh, true));
+                        }
+                        OpenFileHandle::LazyReadWriteCloud {
+                            ino,
+                            promoted_writer,
+                            ..
+                        } if *ino == target_ino => {
+                            writers.push((fh, Arc::clone(promoted_writer)));
+                            matching.push((fh, true));
+                        }
+                        OpenFileHandle::ReadOnlyLocalDirty { ino, .. }
+                        | OpenFileHandle::ReadOnlyCloud { ino, .. }
+                            if *ino == target_ino =>
+                        {
+                            matching.push((fh, false));
+                        }
+                        _ => {}
+                    }
                 }
-                OpenFileHandle::ReadOnlyLocalDirty { ino, .. }
-                | OpenFileHandle::ReadOnlyCloud { ino, .. }
-                    if *ino == target_ino =>
-                {
-                    Some((fh, false))
+                writers.sort_unstable_by_key(|(fh, _)| *fh);
+                matching.sort_unstable_by_key(|(fh, _)| *fh);
+                (writers, matching)
+            };
+
+            let mut locked_writers = Vec::with_capacity(writer_arcs.len());
+            for (fh, writer_arc) in writer_arcs {
+                locked_writers.push((fh, writer_arc.lock_owned().await));
+            }
+
+            let mut active_writer_staging: Option<PathBuf> = None;
+            for (_, guard) in &locked_writers {
+                if let Some(ref w) = **guard {
+                    w.sync_data_async().await.map_err(hydration_err_to_errno)?;
+                    if active_writer_staging.is_none() {
+                        active_writer_staging = Some(w.staging_path().to_path_buf());
+                    }
                 }
-                _ => None,
-            })
-            .collect();
+            }
+            let live_overlay_staging = if active_writer_staging.is_none() {
+                let rel_opt = origin_rel_for_rescue.map(str::to_string).or_else(|| {
+                    self.meta
+                        .try_lock()
+                        .ok()
+                        .and_then(|m| m.get(target_ino).map(|r| r.rel_path.clone()))
+                });
+                let rel_opt = match rel_opt {
+                    Some(r) => Some(r),
+                    None => self
+                        .meta
+                        .lock()
+                        .await
+                        .get(target_ino)
+                        .map(|r| r.rel_path.clone()),
+                };
+                rel_opt
+                    .and_then(|rel| self.overlay.get_dirty_by_rel(&rel))
+                    .map(|d| PathBuf::from(d.staging_path))
+            } else {
+                None
+            };
+            let had_dirty_staging = src_staging_override.is_some()
+                || active_writer_staging.is_some()
+                || live_overlay_staging.is_some();
+            let copy_src_opt = active_writer_staging
+                .or(live_overlay_staging)
+                .or_else(|| src_staging_override.map(Path::to_path_buf));
 
-        if matching.is_empty() {
-            return Ok(());
-        }
+            let scr_len = if let Some(src_staging) = copy_src_opt {
+                let dst_scr = scr_path.to_path_buf();
+                let copy_res = tokio::task::spawn_blocking(move || -> io::Result<u64> {
+                    fs::copy(&src_staging, &dst_scr)?;
+                    let f = fs::File::open(&dst_scr)?;
+                    f.sync_all()?;
+                    Ok(f.metadata().map(|m| m.len()).unwrap_or(0))
+                })
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))
+                .and_then(|r| r);
+                match copy_res {
+                    Ok(len) => len,
+                    Err(err) => {
+                        if err.kind() == io::ErrorKind::NotFound && src_staging_override.is_some() {
+                            return Err(RenameError::UploadJustFinished);
+                        }
+                        return Err(io_err_to_errno(err).into());
+                    }
+                }
+            } else {
+                let meta_path = scr_path.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    fs::metadata(&meta_path).map(|m| m.len()).unwrap_or(0)
+                })
+                .await
+                .unwrap_or(0)
+            };
 
-        let mut reopened: Vec<(u64, fs::File, bool)> = Vec::with_capacity(matching.len());
-        for (fh, writable) in matching {
-            let mut opts = OpenOptions::new();
-            opts.read(true).write(writable);
-            let f = opts.open(scr_path).map_err(io_err_to_errno)?;
-            reopened.push((fh, f, writable));
-        }
+            if let Some(origin_rel) = origin_rel_for_rescue {
+                self.hydration
+                    .note_scratch_origin(scr_path, origin_rel)
+                    .await;
+            } else if had_dirty_staging {
+                if let Some(origin_rel) = {
+                    let meta = self.meta.lock().await;
+                    meta.get(target_ino).map(|r| r.rel_path.clone())
+                } {
+                    self.hydration
+                        .note_scratch_origin(scr_path, &origin_rel)
+                        .await;
+                }
+            }
 
-        let mut writers = Vec::new();
-        for (fh, file, writable) in reopened {
-            let Some(handle) = handles.get_mut(&fh) else {
+            let reopened = if matching_snapshot.is_empty() {
+                Vec::new()
+            } else {
+                let open_path = scr_path.to_path_buf();
+                let to_open = matching_snapshot.clone();
+                tokio::task::spawn_blocking(move || -> io::Result<Vec<(u64, fs::File, bool)>> {
+                    let mut out = Vec::with_capacity(to_open.len());
+                    for (fh, writable) in to_open {
+                        let mut opts = OpenOptions::new();
+                        opts.read(true).write(writable);
+                        let f = opts.open(&open_path)?;
+                        out.push((fh, f, writable));
+                    }
+                    Ok(out)
+                })
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))
+                .and_then(|r| r)
+                .map_err(io_err_to_errno)?
+            };
+
+            let mut handles = self.file_handles.lock().await;
+            let mut live_matching: Vec<(u64, bool)> = handles
+                .iter()
+                .filter_map(|(&fh, h)| match h {
+                    OpenFileHandle::WritableStaging { ino, .. }
+                    | OpenFileHandle::LazyReadWriteCloud { ino, .. }
+                        if *ino == target_ino =>
+                    {
+                        Some((fh, true))
+                    }
+                    OpenFileHandle::ReadOnlyLocalDirty { ino, .. }
+                    | OpenFileHandle::ReadOnlyCloud { ino, .. }
+                        if *ino == target_ino =>
+                    {
+                        Some((fh, false))
+                    }
+                    _ => None,
+                })
+                .collect();
+            live_matching.sort_unstable_by_key(|(fh, _)| *fh);
+            if live_matching != matching_snapshot {
+                drop(handles);
+                drop(reopened);
+                drop(locked_writers);
                 continue;
-            };
-            match handle {
-                OpenFileHandle::WritableStaging { writer, .. } => {
-                    writers.push(Arc::clone(writer));
-                }
-                OpenFileHandle::LazyReadWriteCloud {
-                    spec,
-                    promoted_writer,
-                    ..
-                } => {
-                    writers.push(Arc::clone(promoted_writer));
-                    self.hydration
-                        .unregister_open_cloud_reader(&spec.box_file_id);
-                }
-                OpenFileHandle::ReadOnlyCloud { spec, .. } => {
-                    self.hydration
-                        .unregister_open_cloud_reader(&spec.box_file_id);
-                }
-                OpenFileHandle::ReadOnlyLocalDirty { .. } => {}
-                _ => continue,
             }
-            *handle = OpenFileHandle::LocalScratch {
-                ino: target_ino,
-                file: Arc::new(StdMutex::new(file)),
-                writable,
-                flushed: Arc::new(AtomicBool::new(!writable)),
-            };
-        }
-        drop(handles);
-        for writer in writers {
-            if let Some(w) = writer.lock().await.take() {
-                w.close_discarded();
+
+            for (fh, file, writable) in reopened {
+                if let Some(handle) = handles.get_mut(&fh) {
+                    // Overwriting `ReadOnlyCloud` / `LazyReadWriteCloud` drops its
+                    // `Arc<CloudReaderGuard>`, unregistering `open_cloud_readers` once.
+                    *handle = OpenFileHandle::LocalScratch {
+                        ino: target_ino,
+                        file: Arc::new(StdMutex::new(file)),
+                        writable,
+                        flushed: Arc::new(AtomicBool::new(!writable)),
+                    };
+                }
             }
+            drop(handles);
+
+            let mut held_guards = Vec::with_capacity(locked_writers.len());
+            for (_, mut guard) in locked_writers {
+                if let Some(w) = guard.take() {
+                    w.close_discarded();
+                }
+                held_guards.push(guard);
+            }
+            return Ok((scr_len, had_dirty_staging, held_guards));
         }
-        Ok(())
     }
 
     async fn has_unflushed_open_scratch_handle(&self, target_ino: u64) -> bool {
@@ -1496,6 +1895,7 @@ mod replaced_file_tests {
         OnlineFolderParts,
     };
     use openboxsync_core::hydration::{HydrationCacheManager, HydrationConfig};
+    use openboxsync_core::virtual_fs::NodeBacking;
     use std::sync::{Arc, Mutex};
 
     /// The ways of Vim and Emacs (backup name first), of GTK editors (temporary file, backup name,
@@ -1766,5 +2166,397 @@ mod replaced_file_tests {
             folder.apply_box_events(&[], true).await;
             assert_eq!(time_of("notes.txt").await, after_save, "{saved_as}: listed");
         }
+    }
+
+    #[tokio::test]
+    async fn test_renaming_ignored_scratch_folder_to_synced_promotes_nested_folders_and_files() {
+        let (server, on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (store, hydration, root_id) = (
+            Arc::clone(&parts.store),
+            Arc::clone(&parts.hydration),
+            parts.root.id,
+        );
+        let (folder, _running) = unmounted_folder(parts);
+
+        // Names matching `*~` are globally ignored by built-in safety ignore rules, so `draft_dir~`
+        // and everything created under it starts as `LocalScratchFolder` / `LocalScratchFile`.
+        let top_dir = folder.op_mkdir(FUSE_ROOT_ID, "draft_dir~").await.unwrap();
+        let sub_dir = folder.op_mkdir(top_dir.nodeid, "sub").await.unwrap();
+        let deep_dir = folder.op_mkdir(sub_dir.nodeid, "deep").await.unwrap();
+        let nested_ign = folder
+            .op_mkdir(sub_dir.nodeid, "ignored_sub~")
+            .await
+            .unwrap();
+
+        let write_closed = async |dir_ino: u64, name: &str, bytes: &[u8]| {
+            let flags = (libc::O_CREAT | libc::O_WRONLY) as u32;
+            let created = folder.op_create(dir_ino, name, flags).await.unwrap();
+            folder.op_write(created.open.fh, 0, bytes).await.unwrap();
+            folder.op_release(created.open.fh).await.unwrap();
+        };
+        write_closed(top_dir.nodeid, "top.txt", b"top-data").await;
+        write_closed(sub_dir.nodeid, "mid.txt", b"mid-data").await;
+        write_closed(deep_dir.nodeid, "leaf.txt", b"leaf-data").await;
+        // Still-ignored children under the renamed tree must remain local scratch.
+        write_closed(sub_dir.nodeid, ".keep.swp", b"swap-data").await;
+        write_closed(nested_ign.nodeid, "pkg.js", b"pkg-data").await;
+
+        // Also hold one scratch file open for writing across the folder rename.
+        let open_child = folder
+            .op_create(
+                sub_dir.nodeid,
+                "open.txt",
+                (libc::O_CREAT | libc::O_RDWR) as u32,
+            )
+            .await
+            .unwrap();
+        folder
+            .op_write(open_child.open.fh, 0, b"before-")
+            .await
+            .unwrap();
+
+        assert!(on_box.lock().unwrap().files.is_empty());
+        assert_eq!(on_box.lock().unwrap().folders.len(), 1);
+
+        // Rename ignored folder -> non-ignored synced folder `project`.
+        folder
+            .op_rename(FUSE_ROOT_ID, "draft_dir~", FUSE_ROOT_ID, "project", 0)
+            .await
+            .unwrap();
+
+        // Finish writing to the promoted open handle and close it.
+        folder
+            .op_write(open_child.open.fh, 7, b"after")
+            .await
+            .unwrap();
+        folder.op_release(open_child.open.fh).await.unwrap();
+
+        {
+            let meta = folder.meta.lock().await;
+            for dir_rel in ["project", "project/sub", "project/sub/deep"] {
+                let ino = meta.by_rel_path[dir_rel];
+                assert!(
+                    matches!(
+                        meta.get(ino).unwrap().backing,
+                        NodeBacking::RemoteFolder { .. }
+                    ),
+                    "{dir_rel} must be promoted to RemoteFolder"
+                );
+            }
+            let nested_ign_ino = meta.by_rel_path["project/sub/ignored_sub~"];
+            assert!(
+                matches!(
+                    meta.get(nested_ign_ino).unwrap().backing,
+                    NodeBacking::LocalScratchFolder { .. }
+                ),
+                "nested ignored folder must remain LocalScratchFolder"
+            );
+            for scr_rel in ["project/sub/.keep.swp", "project/sub/ignored_sub~/pkg.js"] {
+                let ino = meta.by_rel_path[scr_rel];
+                assert!(
+                    matches!(
+                        meta.get(ino).unwrap().backing,
+                        NodeBacking::LocalScratchFile { .. }
+                    ),
+                    "{scr_rel} must remain LocalScratchFile"
+                );
+                assert!(store
+                    .get_dirty_staging_by_rel_path(root_id, scr_rel)
+                    .unwrap()
+                    .is_none());
+            }
+        }
+
+        // Flush promoted dirty files to Box and verify the exact synced tree on Box.
+        for (rel, res) in hydration.flush_all_dirty_files().await.unwrap() {
+            res.unwrap_or_else(|e| panic!("failed flushing promoted {rel}: {e}"));
+        }
+        let on_box_files: Vec<(String, Vec<u8>)> = {
+            let mut v: Vec<_> = on_box
+                .lock()
+                .unwrap()
+                .collect_rel_files("1")
+                .into_iter()
+                .map(|(rel, (_, bytes))| (rel, bytes))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            on_box_files,
+            vec![
+                (
+                    "project/sub/deep/leaf.txt".to_string(),
+                    b"leaf-data".to_vec()
+                ),
+                ("project/sub/mid.txt".to_string(), b"mid-data".to_vec()),
+                ("project/sub/open.txt".to_string(), b"before-after".to_vec()),
+                ("project/top.txt".to_string(), b"top-data".to_vec()),
+            ]
+        );
+
+        // Still-ignored scratch files remain locally readable and were never uploaded.
+        let swp_ino = folder.meta.lock().await.by_rel_path["project/sub/.keep.swp"];
+        let swp_fh = folder
+            .op_open(swp_ino, libc::O_RDONLY as u32, 0)
+            .await
+            .unwrap()
+            .fh;
+        let (_keep, cancel) = tokio::sync::watch::channel(false);
+        assert_eq!(
+            folder.op_read(swp_fh, 0, 64, 0, cancel).await.unwrap(),
+            b"swap-data"
+        );
+        folder.op_release(swp_fh).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_rename_local_scratch_file_guards_open_handles_before_unlinking_displaced_scratch()
+    {
+        let (server, _on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (folder, _running) =
+            unmounted_folder(OnlineFolderParts::new(tmp.path(), &server.uri()));
+
+        save_new(&folder, "target.txt~", b"old-open-bytes").await;
+        let target_ino = folder.meta.lock().await.by_rel_path["target.txt~"];
+        let old_scr_path = match &folder.meta.lock().await.get(target_ino).unwrap().backing {
+            NodeBacking::LocalScratchFile { scratch_path, .. } => scratch_path.clone(),
+            other => panic!("expected LocalScratchFile, got {other:?}"),
+        };
+        let open_reader = folder
+            .op_open(target_ino, libc::O_RDONLY as u32, 0)
+            .await
+            .unwrap();
+
+        // Overwrite `target.txt~` with `replacement.txt~` while `open_reader` is still open.
+        save_new(&folder, "replacement.txt~", b"new-bytes").await;
+        let rep_ino = folder.meta.lock().await.by_rel_path["replacement.txt~"];
+        let rep_scr_path = match &folder.meta.lock().await.get(rep_ino).unwrap().backing {
+            NodeBacking::LocalScratchFile { scratch_path, .. } => scratch_path.clone(),
+            other => panic!("expected LocalScratchFile, got {other:?}"),
+        };
+        folder
+            .op_rename(
+                FUSE_ROOT_ID,
+                "replacement.txt~",
+                FUSE_ROOT_ID,
+                "target.txt~",
+                0,
+            )
+            .await
+            .unwrap();
+
+        // Displaced scratch file must remain on disk while `open_reader` holds it open!
+        assert!(
+            old_scr_path.exists(),
+            "must not unlink displaced LocalScratchFile while open_handles > 0"
+        );
+        let (_keep, cancel) = tokio::sync::watch::channel(false);
+        assert_eq!(
+            folder
+                .op_read(open_reader.fh, 0, 64, 0, cancel)
+                .await
+                .unwrap(),
+            b"old-open-bytes"
+        );
+        assert_eq!(read_all(&folder, "target.txt~").await, b"new-bytes");
+
+        // Final release of the displaced handle cleans up the unlinked scratch file on disk.
+        folder.op_release(open_reader.fh).await.unwrap();
+        assert!(
+            !old_scr_path.exists(),
+            "displaced scratch file must be removed once final open handle closes"
+        );
+
+        // When `open_handles == 0`, overwriting removes the displaced scratch file immediately.
+        save_new(&folder, "third.txt~", b"third-bytes").await;
+        folder
+            .op_rename(FUSE_ROOT_ID, "third.txt~", FUSE_ROOT_ID, "target.txt~", 0)
+            .await
+            .unwrap();
+        assert!(
+            !rep_scr_path.exists(),
+            "closed displaced LocalScratchFile must be removed immediately on overwrite"
+        );
+        assert_eq!(read_all(&folder, "target.txt~").await, b"third-bytes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_rename_dirty_to_ignored_preserves_concurrent_open_writes() {
+        let (server, _on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (folder, _running) =
+            unmounted_folder(OnlineFolderParts::new(tmp.path(), &server.uri()));
+
+        for iter in 0..8usize {
+            let name = format!("race_{iter}.txt");
+            let backup = format!("race_{iter}.txt~");
+            save_new(&folder, &name, b"initial").await;
+            assert!(folder.flush_and_sync_inode_metadata(&name).await);
+
+            let ino = folder.meta.lock().await.by_rel_path[&name];
+            let fh = folder
+                .op_open(ino, (libc::O_RDWR | libc::O_TRUNC) as u32, 0)
+                .await
+                .unwrap()
+                .fh;
+
+            // Write 64 fixed-size 8-byte blocks at disjoint offsets while concurrently renaming
+            // the open dirty file to an ignored backup name across a real HTTP DELETE to Box.
+            let blocks = 64usize;
+            let folder_w = Arc::clone(&folder);
+            let writer_task = tokio::spawn(async move {
+                for b in 0..blocks {
+                    let chunk = format!("BLK{b:04}!");
+                    assert_eq!(chunk.len(), 8);
+                    folder_w
+                        .op_write(fh, (b * 8) as u64, chunk.as_bytes())
+                        .await
+                        .unwrap();
+                    if b % 4 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            });
+            let folder_r = Arc::clone(&folder);
+            let name_c = name.clone();
+            let backup_c = backup.clone();
+            let rename_task = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                folder_r
+                    .op_rename(FUSE_ROOT_ID, &name_c, FUSE_ROOT_ID, &backup_c, 0)
+                    .await
+            });
+
+            writer_task.await.unwrap();
+            rename_task.await.unwrap().unwrap();
+            folder.op_release(fh).await.unwrap();
+
+            let mut expected = Vec::with_capacity(blocks * 8);
+            for b in 0..blocks {
+                expected.extend_from_slice(format!("BLK{b:04}!").as_bytes());
+            }
+            assert_eq!(
+                read_all(&folder, &backup).await,
+                expected,
+                "iter {iter}: concurrent open writes must never be lost across rename-to-ignored"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rename_remote_file_overwrite_propagates_exact_errno_without_side_effects() {
+        let (server, on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (store, root_id) = (Arc::clone(&parts.store), parts.root.id);
+        let (folder, _running) = unmounted_folder(parts);
+
+        save_new(&folder, "src.txt", b"from-src").await;
+        assert!(folder.flush_and_sync_inode_metadata("src.txt").await);
+        save_new(&folder, "dst.txt", b"orig-dst").await;
+        assert!(folder.flush_and_sync_inode_metadata("dst.txt").await);
+
+        let dst_id = {
+            let box_state = on_box.lock().unwrap();
+            box_state
+                .files
+                .values()
+                .find(|f| f.name == "dst.txt")
+                .unwrap()
+                .id
+                .clone()
+        };
+        let upload_key = (
+            "POST".to_string(),
+            format!("/api/2.0/files/{dst_id}/content"),
+        );
+
+        // 1. Clean destination + 403 Forbidden -> EACCES, zero bogus read-only copies or dirty rows.
+        on_box
+            .lock()
+            .unwrap()
+            .refused
+            .insert(upload_key.clone(), 403);
+        assert_eq!(
+            folder
+                .op_rename(FUSE_ROOT_ID, "src.txt", FUSE_ROOT_ID, "dst.txt", 0)
+                .await,
+            Err(libc::EACCES)
+        );
+        assert!(store
+            .list_dirty_staging_for_root(root_id)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .list_rejected_uploads_for_root(root_id)
+            .unwrap()
+            .is_empty());
+        assert_eq!(read_all(&folder, "src.txt").await, b"from-src");
+        assert_eq!(read_all(&folder, "dst.txt").await, b"orig-dst");
+        {
+            let meta = folder.meta.lock().await;
+            assert!(
+                !meta.by_rel_path.keys().any(|k| k.contains("local copy")),
+                "failed 403 overwrite must not fabricate read-only local copy"
+            );
+        }
+
+        // 2. Clean destination + 507 Quota Exceeded -> ENOSPC, zero rejected rows.
+        on_box
+            .lock()
+            .unwrap()
+            .refused
+            .insert(upload_key.clone(), 507);
+        assert_eq!(
+            folder
+                .op_rename(FUSE_ROOT_ID, "src.txt", FUSE_ROOT_ID, "dst.txt", 0)
+                .await,
+            Err(libc::ENOSPC)
+        );
+        assert!(store
+            .list_rejected_uploads_for_root(root_id)
+            .unwrap()
+            .is_empty());
+
+        // 3. Dirty destination + 403 Forbidden -> EACCES AND preserves dst's uncommitted edits.
+        on_box.lock().unwrap().refused.remove(&upload_key);
+        on_box.lock().unwrap().offline = true;
+        let dst_ino = folder.meta.lock().await.by_rel_path["dst.txt"];
+        let fh = folder
+            .op_open(dst_ino, (libc::O_WRONLY | libc::O_TRUNC) as u32, 0)
+            .await
+            .unwrap()
+            .fh;
+        folder.op_write(fh, 0, b"unsent-dst").await.unwrap();
+        folder.op_release(fh).await.unwrap();
+        on_box.lock().unwrap().offline = false;
+        on_box
+            .lock()
+            .unwrap()
+            .refused
+            .insert(upload_key.clone(), 403);
+        assert_eq!(
+            folder
+                .op_rename(FUSE_ROOT_ID, "src.txt", FUSE_ROOT_ID, "dst.txt", 0)
+                .await,
+            Err(libc::EACCES)
+        );
+        assert_eq!(read_all(&folder, "dst.txt").await, b"unsent-dst");
+
+        // 4. Once Box accepts the version upload, overwrite succeeds cleanly and deletes `src.txt`.
+        on_box.lock().unwrap().refused.remove(&upload_key);
+        folder
+            .op_rename(FUSE_ROOT_ID, "src.txt", FUSE_ROOT_ID, "dst.txt", 0)
+            .await
+            .unwrap();
+        assert_eq!(read_all(&folder, "dst.txt").await, b"from-src");
+        assert_eq!(
+            files_on_box(&on_box),
+            vec![("dst.txt".to_string(), dst_id, b"from-src".to_vec())]
+        );
     }
 }

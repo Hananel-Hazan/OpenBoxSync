@@ -735,6 +735,16 @@ def _uri_to_local_path(uri: str) -> Optional[str]:
     return urllib.parse.unquote(parsed.path)
 
 
+def _extract_first_error_line(stderr_text: Optional[str], max_len: int = 200) -> Optional[str]:
+    if not stderr_text:
+        return None
+    for line in stderr_text.splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            return cleaned[:max_len]
+    return None
+
+
 def _build_cli_base_argv(cfg: Dict[str, str]) -> List[str]:
     exe = cfg.get("exec_path", "").strip() or "openboxsync"
     state_root = cfg.get("state_root", "").strip()
@@ -820,9 +830,83 @@ if _GOBJECT is not None and _FM is not None:
     _VISIBLE_ROOT_REFS: "OrderedDict[str, object]" = OrderedDict()
     _SYNCING_TIMER_ACTIVE = False
     _SYNCING_OFFLINE_STREAK = 0
-    _LAST_BADGE_EPOCH = "0"
+    _BADGE_EPOCH_LOCK = threading.Lock()
+    _LAST_BADGE_EPOCH: Optional[str] = None
+    _LAST_VISIBLE_BADGE_EPOCH: Optional[str] = None
     _EPOCH_DEBOUNCE_ID: Optional[int] = None
     _BADGES_CFG_MONITOR = None
+
+    def _safe_path_exists(path: str) -> bool:
+        try:
+            return os.path.exists(path)
+        except OSError:
+            return False
+
+    class _PathExistenceWorker:
+        """Runs blocking `os.path.exists()` probes off the GTK main thread."""
+
+        def __init__(self) -> None:
+            self._cond = threading.Condition()
+            self._queue: List[Tuple[str, List[str], object, object]] = []
+            self._started = False
+
+        def submit(
+            self,
+            kind: str,
+            paths: Sequence[str],
+            glib_mod: object,
+            callback: object,
+        ) -> None:
+            path_list = list(paths)
+            with self._cond:
+                replaced = False
+                for idx, (existing_kind, _, _, _) in enumerate(self._queue):
+                    if existing_kind == kind:
+                        self._queue[idx] = (kind, path_list, glib_mod, callback)
+                        replaced = True
+                        break
+                if not replaced:
+                    self._queue.append((kind, path_list, glib_mod, callback))
+                if not self._started:
+                    self._started = True
+                    threading.Thread(
+                        target=self._run_loop,
+                        name="openboxsync-fm-probe",
+                        daemon=True,
+                    ).start()
+                self._cond.notify()
+
+        def _run_loop(self) -> None:
+            while True:
+                with self._cond:
+                    while not self._queue:
+                        self._cond.wait()
+                    _kind, paths, glib_mod, callback = self._queue.pop(0)
+                existing: set = set()
+                try:
+                    for p in paths:
+                        if _safe_path_exists(p):
+                            existing.add(p)
+                except Exception:
+                    pass
+                try:
+                    glib_mod.idle_add(callback, existing)  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
+    _PATH_PROBE_WORKER = _PathExistenceWorker()
+
+    def _check_paths_exist_async(
+        kind: str,
+        paths: Sequence[str],
+        on_main_thread: object,
+    ) -> None:
+        glib_mod = _GLIB
+        if glib_mod is None:
+            existing = {p for p in paths if _safe_path_exists(p)}
+            on_main_thread(existing)  # type: ignore[operator]
+            return
+        _PATH_PROBE_WORKER.submit(kind, paths, glib_mod, on_main_thread)
 
     def _make_file_ref(file_info: object) -> object:
         try:
@@ -849,36 +933,75 @@ if _GOBJECT is not None and _FM is not None:
 
     def _invalidate_tracked_visible_refs() -> None:
         dead: List[str] = []
-        to_refresh: List[object] = []
+        candidates: List[Tuple[str, object]] = []
         for norm_path, ref in list(_VISIBLE_ROOT_REFS.items()):
             fobj = ref() if callable(ref) else None
-            if not _is_file_info_alive(fobj) or not os.path.exists(norm_path):
+            if not _is_file_info_alive(fobj):
                 dead.append(norm_path)
                 continue
-            to_refresh.append(fobj)
+            candidates.append((norm_path, ref))
         for k in dead:
             _VISIBLE_ROOT_REFS.pop(k, None)
-        for fobj in to_refresh:
-            try:
-                fobj.invalidate_extension_info()  # type: ignore[attr-defined]
-            except Exception:
-                pass
+        if not candidates:
+            return
 
-    def _handle_badge_epoch_change(cfg: Dict[str, str], invalidate_visible: bool = False) -> bool:
-        global _LAST_BADGE_EPOCH
-        ep = cfg.get("badge_epoch", "0")
-        if ep != _LAST_BADGE_EPOCH:
-            changed = _LAST_BADGE_EPOCH != "0"
-            _LAST_BADGE_EPOCH = ep
-            if changed:
-                _CACHE.invalidate(None)
-                if invalidate_visible:
-                    _invalidate_tracked_visible_refs()
-                return True
-        return False
+        def _finish_invalidate(existing_paths: set) -> bool:
+            to_refresh: List[object] = []
+            for norm_path, orig_ref in candidates:
+                cur_ref = _VISIBLE_ROOT_REFS.get(norm_path)
+                if norm_path not in existing_paths:
+                    if cur_ref is orig_ref:
+                        _VISIBLE_ROOT_REFS.pop(norm_path, None)
+                    continue
+                fobj = orig_ref() if callable(orig_ref) else None
+                if not _is_file_info_alive(fobj):
+                    if cur_ref is orig_ref:
+                        _VISIBLE_ROOT_REFS.pop(norm_path, None)
+                    continue
+                to_refresh.append(fobj)
+            for fobj in to_refresh:
+                try:
+                    fobj.invalidate_extension_info()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            return False
 
-    def _sync_cache_epoch(cfg: Dict[str, str]) -> None:
+        _check_paths_exist_async("visible", [p for p, _ in candidates], _finish_invalidate)
+
+    def _handle_badge_epoch_change(
+        cfg: Dict[str, str], invalidate_visible: bool = False
+    ) -> bool:
+        global _LAST_BADGE_EPOCH, _LAST_VISIBLE_BADGE_EPOCH
+        ep = str(cfg.get("badge_epoch", "0") or "0")
+        cache_changed = False
+        visible_changed = False
+        with _BADGE_EPOCH_LOCK:
+            if _LAST_BADGE_EPOCH is None:
+                _LAST_BADGE_EPOCH = ep
+                if _LAST_VISIBLE_BADGE_EPOCH is None:
+                    _LAST_VISIBLE_BADGE_EPOCH = ep
+                return False
+            if ep != _LAST_BADGE_EPOCH:
+                _LAST_BADGE_EPOCH = ep
+                cache_changed = True
+            if invalidate_visible and _LAST_VISIBLE_BADGE_EPOCH != ep:
+                _LAST_VISIBLE_BADGE_EPOCH = ep
+                visible_changed = True
+        if cache_changed or visible_changed:
+            _CACHE.invalidate(None)
+        if visible_changed:
+            _invalidate_tracked_visible_refs()
+        return cache_changed or visible_changed
+
+    def _sync_cache_epoch(cfg: Dict[str, str]) -> str:
         _handle_badge_epoch_change(cfg, invalidate_visible=False)
+        with _BADGE_EPOCH_LOCK:
+            return _LAST_BADGE_EPOCH if _LAST_BADGE_EPOCH is not None else "0"
+
+    def _is_cache_epoch_current(expected_epoch: str) -> bool:
+        with _BADGE_EPOCH_LOCK:
+            current = _LAST_BADGE_EPOCH if _LAST_BADGE_EPOCH is not None else "0"
+            return current == expected_epoch
 
     def _on_badges_config_changed(*_args) -> None:
         global _EPOCH_DEBOUNCE_ID
@@ -955,51 +1078,122 @@ if _GOBJECT is not None and _FM is not None:
 
     def _poll_syncing_refs() -> bool:
         global _SYNCING_TIMER_ACTIVE
-        _SYNCING_TIMER_ACTIVE = False
         if not _SYNCING_REFS:
+            _SYNCING_TIMER_ACTIVE = False
             return False
 
-        dead_or_settled: List[str] = []
-        to_recheck: List[object] = []
+        dead_now: List[str] = []
+        candidates: List[Tuple[str, object]] = []
         for norm_path, (ref, polls) in list(_SYNCING_REFS.items()):
             fobj = ref() if callable(ref) else None
-            if not _is_file_info_alive(fobj) or polls >= 180 or not os.path.exists(norm_path):
-                dead_or_settled.append(norm_path)
+            if not _is_file_info_alive(fobj) or polls >= 180:
+                dead_now.append(norm_path)
                 continue
             cached = _CACHE.get(norm_path)
             if cached is not None and str(cached.get("status", "")).strip().lower() != "syncing":
-                dead_or_settled.append(norm_path)
+                dead_now.append(norm_path)
                 continue
-            _SYNCING_REFS[norm_path] = (ref, polls + 1)
-            _CACHE.invalidate(norm_path)
-            to_recheck.append(fobj)
+            candidates.append((norm_path, ref))
 
-        for k in dead_or_settled:
+        for k in dead_now:
             _SYNCING_REFS.pop(k, None)
 
-        for fobj in to_recheck:
-            try:
-                fobj.invalidate_extension_info()  # type: ignore[attr-defined]
-            except Exception:
-                pass
+        if not candidates:
+            _SYNCING_TIMER_ACTIVE = False
+            if _SYNCING_REFS:
+                _schedule_syncing_poll_timer()
+            return False
 
-        if _SYNCING_REFS:
-            _schedule_syncing_poll_timer()
+        def _finish_poll(existing_paths: set) -> bool:
+            global _SYNCING_TIMER_ACTIVE
+            _SYNCING_TIMER_ACTIVE = False
+            to_recheck: List[object] = []
+            for norm_path, orig_ref in candidates:
+                cur = _SYNCING_REFS.get(norm_path)
+                if cur is None or cur[0] is not orig_ref:
+                    continue
+                cur_ref, cur_polls = cur
+                fobj = cur_ref() if callable(cur_ref) else None
+                if (
+                    not _is_file_info_alive(fobj)
+                    or cur_polls >= 180
+                    or norm_path not in existing_paths
+                ):
+                    _SYNCING_REFS.pop(norm_path, None)
+                    continue
+                cached = _CACHE.get(norm_path)
+                if cached is not None and str(cached.get("status", "")).strip().lower() != "syncing":
+                    _SYNCING_REFS.pop(norm_path, None)
+                    continue
+                _SYNCING_REFS[norm_path] = (cur_ref, cur_polls + 1)
+                _CACHE.invalidate(norm_path)
+                to_recheck.append(fobj)
+
+            for fobj in to_recheck:
+                try:
+                    fobj.invalidate_extension_info()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
+            if _SYNCING_REFS:
+                _schedule_syncing_poll_timer()
+            return False
+
+        _check_paths_exist_async("syncing", [p for p, _ in candidates], _finish_poll)
         return False
 
     class _AsyncBadgeBatcher:
         """Coalesces GTK file-manager badge misses onto a single background worker thread."""
 
+        _MAX_CANCELLED_HANDLES = 1024
+
         def __init__(self) -> None:
             self._cond = threading.Condition()
             self._pending: List[Tuple[str, object, object, object, object]] = []
-            self._cancelled: "OrderedDict[int, bool]" = OrderedDict()
+            self._cancelled: List[object] = []
             self._worker = threading.Thread(
                 target=self._run_loop,
                 name="openboxsync-fm-badges",
                 daemon=True,
             )
             self._worker.start()
+
+        @staticmethod
+        def _handles_equal(a: object, b: object) -> bool:
+            if a is b:
+                return True
+            try:
+                return bool(a == b)
+            except Exception:
+                return False
+
+        def _remove_cancelled_locked(self, handle: object) -> bool:
+            if not self._cancelled:
+                return False
+            removed = False
+            kept: List[object] = []
+            for existing in self._cancelled:
+                if self._handles_equal(existing, handle):
+                    removed = True
+                else:
+                    kept.append(existing)
+            if removed:
+                self._cancelled = kept
+            return removed
+
+        def _add_cancelled_locked(self, handle: object) -> None:
+            self._remove_cancelled_locked(handle)
+            self._cancelled.append(handle)
+            overflow = len(self._cancelled) - self._MAX_CANCELLED_HANDLES
+            if overflow > 0:
+                del self._cancelled[:overflow]
+
+        def _is_cancelled_locked(self, handle: object) -> bool:
+            if not self._cancelled:
+                return False
+            return any(
+                self._handles_equal(existing, handle) for existing in self._cancelled
+            )
 
         def enqueue(
             self,
@@ -1010,29 +1204,35 @@ if _GOBJECT is not None and _FM is not None:
             file_info: object,
         ) -> None:
             with self._cond:
-                self._cancelled.pop(id(handle), None)
+                self._remove_cancelled_locked(handle)
                 self._pending.append(
                     (os.path.normpath(local_path), provider, handle, closure, file_info)
                 )
                 self._cond.notify()
 
         def cancel(self, handle: object) -> None:
-            hid = id(handle)
             with self._cond:
-                self._cancelled[hid] = True
-                while len(self._cancelled) > 4096:
-                    self._cancelled.popitem(last=False)
-                self._pending = [item for item in self._pending if id(item[2]) != hid]
+                self._add_cancelled_locked(handle)
+                self._pending = [
+                    item
+                    for item in self._pending
+                    if not self._handles_equal(item[2], handle)
+                ]
 
         def is_cancelled(self, handle: object) -> bool:
             with self._cond:
-                return id(handle) in self._cancelled
+                return self._is_cancelled_locked(handle)
+
+        def _consume_cancelled(self, handle: object) -> bool:
+            with self._cond:
+                return self._remove_cancelled_locked(handle)
 
         def _run_loop(self) -> None:
             global _SYNCING_OFFLINE_STREAK
             while True:
                 batch: List[Tuple[str, object, object, object, object]] = []
                 ipc_ok = False
+                stale_epoch = False
                 try:
                     with self._cond:
                         while not self._pending:
@@ -1048,26 +1248,30 @@ if _GOBJECT is not None and _FM is not None:
 
                     unique_paths = list(dict.fromkeys(item[0] for item in batch))
                     cfg = resolve_runtime_config()
-                    _sync_cache_epoch(cfg)
+                    batch_epoch = _sync_cache_epoch(cfg)
                     fetched, ipc_ok = query_path_badges_with_status(
                         cfg["socket_path"], unique_paths, timeout=0.5
                     )
+                    stale_epoch = not _is_cache_epoch_current(batch_epoch)
                     if ipc_ok:
                         _SYNCING_OFFLINE_STREAK = 0
                     else:
                         _SYNCING_OFFLINE_STREAK = min(_SYNCING_OFFLINE_STREAK + 1, 10)
                         missing_offline = [p for p in unique_paths if p not in fetched]
                         _CACHE.clear_stale_syncing(missing_offline)
-                    _CACHE.put_many(
-                        fetched,
-                        requested_paths=unique_paths if ipc_ok else None,
-                    )
+                    if not stale_epoch:
+                        _CACHE.put_many(
+                            fetched,
+                            requested_paths=unique_paths if ipc_ok else None,
+                        )
                 except Exception:
                     pass
                 finally:
                     if batch and _GLIB is not None:
                         try:
-                            _GLIB.idle_add(self._complete_on_main_loop, batch, ipc_ok)
+                            _GLIB.idle_add(
+                                self._complete_on_main_loop, batch, ipc_ok, stale_epoch
+                            )
                         except Exception:
                             pass
 
@@ -1075,24 +1279,26 @@ if _GOBJECT is not None and _FM is not None:
             self,
             batch: List[Tuple[str, object, object, object, object]],
             ipc_ok: bool,
+            stale_epoch: bool = False,
         ) -> bool:
             for norm_path, provider, handle, closure, file_info in batch:
-                if self.is_cancelled(handle):
+                if self._consume_cancelled(handle):
                     continue
-                entry = _CACHE.get(norm_path)
-                status_str = str(entry.get("status", "")).strip().lower() if entry else ""
-                if entry and entry.get("sync_root_id") is not None:
-                    _remember_visible_root_ref(norm_path, file_info)
-                emblem = status_to_emblem(status_str if status_str else None)
-                if emblem:
-                    try:
-                        file_info.add_emblem(emblem)  # type: ignore[attr-defined]
-                    except Exception:
-                        pass
-                if status_str == "syncing" and ipc_ok:
-                    _track_syncing_file_info(norm_path, file_info)
-                else:
-                    _SYNCING_REFS.pop(norm_path, None)
+                if not stale_epoch:
+                    entry = _CACHE.get(norm_path)
+                    status_str = str(entry.get("status", "")).strip().lower() if entry else ""
+                    if entry and entry.get("sync_root_id") is not None:
+                        _remember_visible_root_ref(norm_path, file_info)
+                    emblem = status_to_emblem(status_str if status_str else None)
+                    if emblem:
+                        try:
+                            file_info.add_emblem(emblem)  # type: ignore[attr-defined]
+                        except Exception:
+                            pass
+                    if status_str == "syncing" and ipc_ok:
+                        _track_syncing_file_info(norm_path, file_info)
+                    else:
+                        _SYNCING_REFS.pop(norm_path, None)
                 if callable(_INVOKE_UPDATE_COMPLETE):
                     try:
                         _INVOKE_UPDATE_COMPLETE(
@@ -1103,6 +1309,8 @@ if _GOBJECT is not None and _FM is not None:
                         )
                     except Exception:
                         pass
+                if stale_epoch:
+                    _invalidate_file_info_on_main_loop(file_info)
             return False
 
     _BATCHER: Optional[_AsyncBadgeBatcher] = _AsyncBadgeBatcher() if _SUPPORTS_ASYNC_INFO else None
@@ -1223,12 +1431,14 @@ if _GOBJECT is not None and _FM is not None:
                             timeout=CLI_ACTION_TIMEOUT_SECS,
                             check=False,
                         )
-                        if res.returncode == 2 and res.stderr:
-                            _notify_desktop(
-                                "OpenBoxSync Error",
-                                res.stderr.strip().splitlines()[0][:200],
-                                is_error=True,
-                            )
+                        if res.returncode == 2:
+                            err_line = _extract_first_error_line(res.stderr)
+                            if err_line:
+                                _notify_desktop(
+                                    "OpenBoxSync Error",
+                                    err_line,
+                                    is_error=True,
+                                )
                     else:
                         subprocess.Popen(
                             cmd,

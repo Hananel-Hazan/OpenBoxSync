@@ -11,6 +11,23 @@ use super::cache::{
 use super::types::{BlockKey, HydrationError};
 use super::HydrationCacheManager;
 
+const META_CACHE_MIGRATION_TARGET: &str = "hydration_cache_migration_target";
+
+fn dir_has_only_cache_subdirs(dir: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let is_known_subdir = matches!(
+            name.to_str(),
+            Some("blocks" | "pinned" | "staging" | "scratch")
+        );
+        if !is_known_subdir || !entry.file_type()?.is_dir() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl HydrationCacheManager {
     /// Relocates the hydration cache directory live (moving any locked dirty staging files,
     /// pinned offline files, and warm read blocks, with cross-device copy+verify+unlink fallback),
@@ -28,13 +45,23 @@ impl HydrationCacheManager {
 
         let current_settings = self.settings.read().await.clone();
         let old_cache_dir = current_settings.cache_dir.clone();
-        if paths_equal_lex_or_canon(&old_cache_dir, new_cache_dir) {
+        let pending_target = self
+            .store
+            .get_meta(META_CACHE_MIGRATION_TARGET)?
+            .map(PathBuf::from);
+        let is_same_as_old = paths_equal_lex_or_canon(&old_cache_dir, new_cache_dir);
+        let has_pending_other_target = pending_target
+            .as_deref()
+            .is_some_and(|p| !paths_equal_lex_or_canon(p, &old_cache_dir));
+
+        if is_same_as_old && !has_pending_other_target {
             let strict_perms = is_path_inside(new_cache_dir, self.app_paths.root());
             ensure_cache_subdirs(new_cache_dir, strict_perms)?;
+            let _ = self.store.delete_meta(META_CACHE_MIGRATION_TARGET);
             return Ok(current_settings);
         }
 
-        if paths_overlap(&old_cache_dir, new_cache_dir) {
+        if !is_same_as_old && paths_overlap(&old_cache_dir, new_cache_dir) {
             return Err(HydrationError::InvalidCachePath(format!(
                 "new hydration cache path {} cannot be nested inside or enclose current cache directory {}",
                 new_cache_dir.display(),
@@ -49,19 +76,36 @@ impl HydrationCacheManager {
             )));
         }
 
-        if new_cache_dir.exists() {
+        let is_resuming_same_target = pending_target
+            .as_deref()
+            .is_some_and(|p| paths_equal_lex_or_canon(p, new_cache_dir));
+
+        if !is_same_as_old && new_cache_dir.exists() {
             if !new_cache_dir.is_dir() {
                 return Err(HydrationError::InvalidCachePath(format!(
                     "destination path {} is not a directory",
                     new_cache_dir.display()
                 )));
             }
-            if fs::read_dir(new_cache_dir)?.next().is_some() {
+            if fs::read_dir(new_cache_dir)?.next().is_some()
+                && !(is_resuming_same_target && dir_has_only_cache_subdirs(new_cache_dir)?)
+            {
                 return Err(HydrationError::InvalidCachePath(format!(
                     "destination directory {} already exists and is not empty",
                     new_cache_dir.display()
                 )));
             }
+        }
+
+        // Persist the target destination before creating subdirs or moving files so a retry after
+        // any partial failure or crash resumes cleanly instead of failing the non-empty check.
+        // When reverting back to `old_cache_dir`, keep `pending_target` intact until Step 4
+        // completes so even an interrupted revert stays resumable.
+        if !is_same_as_old {
+            self.store.set_meta(
+                META_CACHE_MIGRATION_TARGET,
+                &new_cache_dir.to_string_lossy(),
+            )?;
         }
 
         let strict_new = is_path_inside(new_cache_dir, self.app_paths.root());
@@ -77,6 +121,9 @@ impl HydrationCacheManager {
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("{}_{}.stg", row.sync_root_id, row.id));
             let new_stg = staging_subdir(new_cache_dir).join(file_name);
+            if paths_equal_lex_or_canon(&old_stg, &new_stg) {
+                continue;
+            }
             let old_c = old_stg.clone();
             let new_c = new_stg.clone();
             tokio::task::spawn_blocking(move || -> io::Result<()> {
@@ -107,12 +154,17 @@ impl HydrationCacheManager {
                     format!("{}_{}.pin", pin.sync_root_id, sanitize_id(&pin.box_id))
                 });
             let new_pin = pinned_subdir(new_cache_dir).join(file_name);
+            if paths_equal_lex_or_canon(&old_pin, &new_pin) {
+                continue;
+            }
             let old_c = old_pin.clone();
             let new_c = new_pin.clone();
             let pin_hydrated = pin.hydrated;
             let hydrated = tokio::task::spawn_blocking(move || -> io::Result<bool> {
                 if old_c.exists() {
                     move_file_with_fallback(&old_c, &new_c, strict_new)?;
+                    Ok(pin_hydrated)
+                } else if new_c.is_file() {
                     Ok(pin_hydrated)
                 } else {
                     Ok(false)
@@ -151,13 +203,21 @@ impl HydrationCacheManager {
             let mut moved = Vec::with_capacity(block_moves.len());
             let mut failed = Vec::new();
             for (key, src, dst) in block_moves {
-                if src.exists() {
+                if paths_equal_lex_or_canon(&src, &dst) {
+                    if dst.is_file() {
+                        moved.push((key, dst));
+                    } else {
+                        failed.push(key);
+                    }
+                } else if src.exists() {
                     if move_file_with_fallback(&src, &dst, strict_new).is_ok() {
                         moved.push((key, dst));
                     } else {
                         let _ = fs::remove_file(&src);
                         failed.push(key);
                     }
+                } else if dst.is_file() {
+                    moved.push((key, dst));
                 } else {
                     failed.push(key);
                 }
@@ -178,17 +238,33 @@ impl HydrationCacheManager {
             }
         }
 
-        // 3b. Move any local scratch files preserving their `<root>_<uuid>.scr` basenames.
-        let old_scr_dir = scratch_subdir(&old_cache_dir);
+        // 3b. Move any local scratch files preserving their `<root>_<uuid>.scr` basenames from
+        //     both `old_cache_dir` and any prior interrupted `pending_target`.
+        let mut scratch_src_dirs: Vec<PathBuf> = Vec::new();
+        if !is_same_as_old {
+            scratch_src_dirs.push(scratch_subdir(&old_cache_dir));
+        }
+        if let Some(ref pt) = pending_target {
+            if !paths_equal_lex_or_canon(pt, new_cache_dir)
+                && !paths_equal_lex_or_canon(pt, &old_cache_dir)
+            {
+                scratch_src_dirs.push(scratch_subdir(pt));
+            }
+        }
         let new_scr_dir = scratch_subdir(new_cache_dir);
         tokio::task::spawn_blocking(move || -> io::Result<()> {
-            if old_scr_dir.is_dir() {
-                for entry in fs::read_dir(&old_scr_dir)? {
+            for src_dir in scratch_src_dirs {
+                if !src_dir.is_dir() {
+                    continue;
+                }
+                for entry in fs::read_dir(&src_dir)? {
                     let entry = entry?;
                     let src_p = entry.path();
                     if src_p.is_file() {
                         let dst_p = new_scr_dir.join(entry.file_name());
-                        let _ = move_file_with_fallback(&src_p, &dst_p, strict_new);
+                        if !paths_equal_lex_or_canon(&src_p, &dst_p) {
+                            let _ = move_file_with_fallback(&src_p, &dst_p, strict_new);
+                        }
                     }
                 }
             }
@@ -202,23 +278,400 @@ impl HydrationCacheManager {
         next_settings.cache_dir = new_cache_dir.to_path_buf();
         self.store
             .save_hydration_settings(&self.app_paths, &next_settings)?;
+        if let Err(err) = self.store.delete_meta(META_CACHE_MIGRATION_TARGET) {
+            tracing::warn!(
+                error = %err,
+                "failed to clear pending hydration cache migration target after saving settings"
+            );
+        }
         *self.settings.write().await = next_settings.clone();
 
-        // 5. Remove empty subdirectories from old_cache_dir (and old_cache_dir itself if empty).
-        let old_dir_cleanup = old_cache_dir;
+        // 5. Remove empty subdirectories from `old_cache_dir` (when moving elsewhere) and any
+        //    abandoned partial migration target (on revert or destination switch).
+        let dirs_to_cleanup: Vec<PathBuf> = [
+            (!is_same_as_old).then_some(old_cache_dir),
+            pending_target.filter(|p| !paths_equal_lex_or_canon(p, new_cache_dir)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let _ = tokio::task::spawn_blocking(move || {
-            for sub in [
-                blocks_subdir(&old_dir_cleanup),
-                pinned_subdir(&old_dir_cleanup),
-                staging_subdir(&old_dir_cleanup),
-                scratch_subdir(&old_dir_cleanup),
-            ] {
-                let _ = fs::remove_dir(&sub);
+            for dir in dirs_to_cleanup {
+                for sub in [
+                    blocks_subdir(&dir),
+                    pinned_subdir(&dir),
+                    staging_subdir(&dir),
+                    scratch_subdir(&dir),
+                ] {
+                    let _ = fs::remove_dir(&sub);
+                }
+                let _ = fs::remove_dir(&dir);
             }
-            let _ = fs::remove_dir(&old_dir_cleanup);
         })
         .await;
 
         Ok(next_settings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{AuthError, AuthProvider};
+    use crate::box_api::{BoxApiClient, BoxApiConfig};
+    use crate::db::{StateStore, SyncMode};
+    use crate::hydration::{HydrationConfig, RemoteFileSpec};
+    use crate::paths::AppPaths;
+    use crate::startup::{initialize_sync_root, MountTable};
+    use async_trait::async_trait;
+    use sha1::{Digest as _, Sha1};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct DummyAuth;
+
+    #[async_trait]
+    impl AuthProvider for DummyAuth {
+        fn provider_name(&self) -> &'static str {
+            "TestBearer"
+        }
+
+        async fn access_token(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+
+        async fn force_refresh(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn test_move_cache_dir_retries_cleanly_after_partial_failure_and_rejects_foreign_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+        app_paths.ensure_dirs().unwrap();
+        let store = Arc::new(StateStore::open_in_app_paths(&app_paths).unwrap());
+        let mount_dir = tmp.path().join("BoxMount");
+        let mounts = MountTable::from_mount_points(["/"]);
+        let root = initialize_sync_root(
+            &store,
+            &mounts,
+            "1000",
+            "CloudBox",
+            SyncMode::OnlineOnly,
+            &mount_dir,
+            None,
+        )
+        .unwrap();
+
+        let server = MockServer::start().await;
+        let pin_bytes = b"pinned offline bytes surviving interrupted move".to_vec();
+        let mut h = Sha1::new();
+        h.update(&pin_bytes);
+        let pin_sha1 = hex::encode(h.finalize());
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/f-pin/content"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"etag-pin-1\"")
+                    .set_body_bytes(pin_bytes.clone()),
+            )
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(
+            BoxApiClient::new(
+                Arc::new(DummyAuth),
+                BoxApiConfig {
+                    api_base_url: server.uri(),
+                    upload_base_url: server.uri(),
+                    max_retries: 0,
+                    base_retry_delay: Duration::from_millis(1),
+                    request_timeout: Duration::from_secs(10),
+                },
+            )
+            .unwrap(),
+        );
+        let mgr = HydrationCacheManager::open(
+            app_paths.clone(),
+            Arc::clone(&store),
+            client,
+            HydrationConfig::default(),
+        )
+        .unwrap();
+
+        let pin_spec = RemoteFileSpec {
+            sync_root_id: root.id,
+            box_file_id: "f-pin".to_string(),
+            parent_box_id: root.box_folder_id.clone(),
+            rel_path: "docs/pinned.txt".to_string(),
+            size: pin_bytes.len() as u64,
+            sha1: Some(pin_sha1),
+            etag: Some("etag-pin-1".to_string()),
+            content_modified_at: None,
+        };
+        mgr.pin_file_offline(&pin_spec).await.unwrap();
+
+        let dirty_bytes = b"unsynced edit that must survive partial move retry";
+        let dh = mgr
+            .open_writable_new(root.id, &root.box_folder_id, "docs/dirty.txt", true)
+            .await
+            .unwrap();
+        dh.write_at(0, dirty_bytes).unwrap();
+        dh.sync_and_close().unwrap();
+
+        // 1. A non-empty unrelated user directory must still be rejected.
+        let foreign_dir = tmp.path().join("UserFolder");
+        fs::create_dir_all(&foreign_dir).unwrap();
+        fs::write(foreign_dir.join("keep.txt"), b"user data").unwrap();
+        assert!(matches!(
+            mgr.move_cache_dir(&foreign_dir).await,
+            Err(HydrationError::InvalidCachePath(_))
+        ));
+
+        // 2. Simulate a partial migration failure during Step 2 (AFTER dirty staging has already
+        //    moved and committed its new SQLite path, and AFTER the pinned file has already moved
+        //    on disk to `new_cache/pinned/`, right before `pinned_items` updates).
+        let new_cache_dir = tmp.path().join("TargetCache");
+        let aux_conn = rusqlite::Connection::open(app_paths.db_path()).unwrap();
+        aux_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_pin_mig BEFORE UPDATE ON pinned_items
+                 BEGIN SELECT RAISE(ABORT, 'simulated mid-migration failure'); END;",
+            )
+            .unwrap();
+        assert!(
+            mgr.move_cache_dir(&new_cache_dir).await.is_err(),
+            "first move attempt must fail on simulated DB error"
+        );
+        assert_eq!(
+            mgr.settings().await.cache_dir,
+            app_paths.default_hydration_cache_dir()
+        );
+        assert!(new_cache_dir.is_dir());
+
+        // Drop the trigger and simulate a second failure at Step 4 (`save_hydration_settings`)
+        // to verify retrying after settings persistence fails also preserves all files cleanly.
+        aux_conn
+            .execute_batch(
+                "DROP TRIGGER fail_pin_mig;
+                 CREATE TRIGGER fail_settings_mig BEFORE INSERT ON meta
+                 WHEN NEW.key = 'hydration_cache_dir'
+                 BEGIN SELECT RAISE(ABORT, 'simulated settings failure'); END;",
+            )
+            .unwrap();
+        assert!(
+            mgr.move_cache_dir(&new_cache_dir).await.is_err(),
+            "second attempt should resume past Step 2 and fail at Step 4"
+        );
+
+        // Clear the Step 4 fault and retry -> must complete cleanly!
+        aux_conn
+            .execute_batch("DROP TRIGGER fail_settings_mig;")
+            .unwrap();
+        drop(aux_conn);
+
+        let moved = mgr.move_cache_dir(&new_cache_dir).await.unwrap();
+        assert_eq!(moved.cache_dir, new_cache_dir);
+        assert_eq!(store.get_meta(META_CACHE_MIGRATION_TARGET).unwrap(), None);
+
+        // Both dirty edits and pinned offline file must remain 100% intact and local (server reset).
+        server.reset().await;
+        let mut got_dirty = vec![0u8; dirty_bytes.len()];
+        assert_eq!(
+            mgr.read_local_or_dirty_at(root.id, "docs/dirty.txt", 0, &mut got_dirty)
+                .unwrap(),
+            Some(dirty_bytes.len())
+        );
+        assert_eq!(&got_dirty[..], dirty_bytes);
+
+        let pin_row = store
+            .get_pinned_item_by_box_id(root.id, "f-pin")
+            .unwrap()
+            .unwrap();
+        assert!(
+            pin_row.hydrated,
+            "pinned item must stay hydrated across retry"
+        );
+        let mut got_pin = vec![0u8; pin_bytes.len()];
+        assert_eq!(
+            mgr.read_at(&pin_spec, 0, &mut got_pin).await.unwrap(),
+            pin_bytes.len()
+        );
+        assert_eq!(got_pin, pin_bytes);
+    }
+
+    #[tokio::test]
+    async fn test_move_cache_dir_revert_and_switch_target_recover_scratch_and_moved_files() {
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+        app_paths.ensure_dirs().unwrap();
+        let store = Arc::new(StateStore::open_in_app_paths(&app_paths).unwrap());
+        let mount_dir = tmp.path().join("BoxMount");
+        let mounts = MountTable::from_mount_points(["/"]);
+        let root = initialize_sync_root(
+            &store,
+            &mounts,
+            "1000",
+            "CloudBox",
+            SyncMode::OnlineOnly,
+            &mount_dir,
+            None,
+        )
+        .unwrap();
+
+        let server = MockServer::start().await;
+        let pin_bytes = b"pinned bytes for revert and target switch".to_vec();
+        let mut h = Sha1::new();
+        h.update(&pin_bytes);
+        let pin_sha1 = hex::encode(h.finalize());
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/f-rev/content"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"etag-rev-1\"")
+                    .set_body_bytes(pin_bytes.clone()),
+            )
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(
+            BoxApiClient::new(
+                Arc::new(DummyAuth),
+                BoxApiConfig {
+                    api_base_url: server.uri(),
+                    upload_base_url: server.uri(),
+                    max_retries: 0,
+                    base_retry_delay: Duration::from_millis(1),
+                    request_timeout: Duration::from_secs(10),
+                },
+            )
+            .unwrap(),
+        );
+        let mgr = HydrationCacheManager::open(
+            app_paths.clone(),
+            Arc::clone(&store),
+            client,
+            HydrationConfig::default(),
+        )
+        .unwrap();
+
+        let pin_spec = RemoteFileSpec {
+            sync_root_id: root.id,
+            box_file_id: "f-rev".to_string(),
+            parent_box_id: root.box_folder_id.clone(),
+            rel_path: "pinned.bin".to_string(),
+            size: pin_bytes.len() as u64,
+            sha1: Some(pin_sha1),
+            etag: Some("etag-rev-1".to_string()),
+            content_modified_at: None,
+        };
+        mgr.pin_file_offline(&pin_spec).await.unwrap();
+
+        let dirty_bytes = b"dirty bytes for revert and switch";
+        let dh = mgr
+            .open_writable_new(root.id, &root.box_folder_id, "dirty.bin", true)
+            .await
+            .unwrap();
+        dh.write_at(0, dirty_bytes).unwrap();
+        dh.sync_and_close().unwrap();
+
+        let dir_a = app_paths.default_hydration_cache_dir();
+        let scratch_name = format!("{}_pending.scr", root.id);
+        let scratch_bytes = b"scratch editor payload";
+        fs::write(scratch_subdir(&dir_a).join(&scratch_name), scratch_bytes).unwrap();
+
+        // 1. Fail A -> B at Step 4 after dirty, pinned, and scratch have all moved to B.
+        let dir_b = tmp.path().join("CacheB");
+        let aux_conn = rusqlite::Connection::open(app_paths.db_path()).unwrap();
+        aux_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_settings_step4 BEFORE INSERT ON meta
+                 WHEN NEW.key = 'hydration_cache_dir'
+                 BEGIN SELECT RAISE(ABORT, 'simulated step4 failure'); END;",
+            )
+            .unwrap();
+        assert!(mgr.move_cache_dir(&dir_b).await.is_err());
+        assert!(scratch_subdir(&dir_b).join(&scratch_name).is_file());
+        aux_conn
+            .execute_batch("DROP TRIGGER fail_settings_step4;")
+            .unwrap();
+
+        // 2. Revert back to A: must NOT early-return no-op; must pull dirty, pinned, and scratch
+        //    back from B into A and clean up B!
+        let reverted = mgr.move_cache_dir(&dir_a).await.unwrap();
+        assert_eq!(reverted.cache_dir, dir_a);
+        assert_eq!(store.get_meta(META_CACHE_MIGRATION_TARGET).unwrap(), None);
+        assert!(
+            !dir_b.exists(),
+            "abandoned partial target B should be cleaned"
+        );
+        assert_eq!(
+            fs::read(scratch_subdir(&dir_a).join(&scratch_name)).unwrap(),
+            scratch_bytes
+        );
+        let dirty_row_a = store
+            .get_dirty_staging_by_rel_path(root.id, "dirty.bin")
+            .unwrap()
+            .unwrap();
+        assert!(Path::new(&dirty_row_a.staging_path).starts_with(staging_subdir(&dir_a)));
+        assert_eq!(fs::read(&dirty_row_a.staging_path).unwrap(), dirty_bytes);
+        let pin_row_a = store
+            .get_pinned_item_by_box_id(root.id, "f-rev")
+            .unwrap()
+            .unwrap();
+        assert!(pin_row_a.hydrated);
+        assert!(
+            Path::new(pin_row_a.pinned_path.as_deref().unwrap()).starts_with(pinned_subdir(&dir_a))
+        );
+
+        // 3. Fail A -> B2 at Step 4, then switch target to C: dirty, pinned, and scratch from B2
+        //    must all migrate cleanly to C, and both A and B2 must be cleaned up.
+        let dir_b2 = tmp.path().join("CacheB2");
+        let dir_c = tmp.path().join("CacheC");
+        aux_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_settings_step4 BEFORE INSERT ON meta
+                 WHEN NEW.key = 'hydration_cache_dir'
+                 BEGIN SELECT RAISE(ABORT, 'simulated step4 failure'); END;",
+            )
+            .unwrap();
+        assert!(mgr.move_cache_dir(&dir_b2).await.is_err());
+        assert!(scratch_subdir(&dir_b2).join(&scratch_name).is_file());
+        aux_conn
+            .execute_batch("DROP TRIGGER fail_settings_step4;")
+            .unwrap();
+        drop(aux_conn);
+
+        let switched = mgr.move_cache_dir(&dir_c).await.unwrap();
+        assert_eq!(switched.cache_dir, dir_c);
+        assert_eq!(store.get_meta(META_CACHE_MIGRATION_TARGET).unwrap(), None);
+        assert!(!dir_a.exists());
+        assert!(!dir_b2.exists());
+        assert_eq!(
+            fs::read(scratch_subdir(&dir_c).join(&scratch_name)).unwrap(),
+            scratch_bytes
+        );
+        server.reset().await;
+        let mut got_pin = vec![0u8; pin_bytes.len()];
+        assert_eq!(
+            mgr.read_at(&pin_spec, 0, &mut got_pin).await.unwrap(),
+            pin_bytes.len()
+        );
+        assert_eq!(got_pin, pin_bytes);
+        let mut got_dirty = vec![0u8; dirty_bytes.len()];
+        assert_eq!(
+            mgr.read_local_or_dirty_at(root.id, "dirty.bin", 0, &mut got_dirty)
+                .unwrap(),
+            Some(dirty_bytes.len())
+        );
+        assert_eq!(&got_dirty[..], dirty_bytes);
     }
 }

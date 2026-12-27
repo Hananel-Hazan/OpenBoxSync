@@ -834,11 +834,19 @@ async fn test_corrupt_token_file_tolerated_and_400_non_box_html_is_transient() {
     let tmp = TempDir::new().unwrap();
     let tokens_path = tmp.path().join("auth").join("oauth2_tokens.json");
     std::fs::create_dir_all(tokens_path.parent().unwrap()).unwrap();
-    // Truncated/corrupt JSON must not prevent constructing `NativeOAuth2Provider` for re-login.
+    // Truncated/corrupt JSON must not prevent constructing `NativeOAuth2Provider` for re-login,
+    // and lazy reload inside `access_token()` must report `NotAuthenticated` (not a JSON failure).
     std::fs::write(&tokens_path, b"{truncated-json").unwrap();
     let provider = NativeOAuth2Provider::new(test_config(&server), tokens_path.clone())
         .expect("corrupt token file must not block NativeOAuth2Provider::new");
     assert!(!provider.is_authenticated().await);
+    assert!(
+        matches!(
+            provider.access_token().await,
+            Err(AuthError::NotAuthenticated(_))
+        ),
+        "lazy reload on corrupt OAuth2 token cache must return NotAuthenticated instead of JSON error"
+    );
 
     // Non-Box HTML 400 (e.g. corporate proxy) must be transient (not sign-out refusal).
     expired_tokens("refresh-400").save(&tokens_path).unwrap();

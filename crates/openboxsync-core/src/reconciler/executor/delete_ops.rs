@@ -5,15 +5,154 @@ use super::context::{
 };
 use super::error_policy::{is_folder_not_empty_error, record_upload_rejection};
 use super::folder_ops::{path_depth, resolve_parent_box_id};
+use crate::ignore::{is_linux_system_etc_root, IgnorePresetId, LINUX_ETC_SECRET_PATTERNS};
 use crate::reconciler::planner::{
     is_equal_or_under_any_prefix, normalize_local_rel_path, parent_rel_of,
 };
 use crate::reconciler::*;
 use futures_util::stream::{self, StreamExt};
+use std::borrow::Cow;
 
 /// Bounded wave size for concurrent Box remote deletes (balances concurrency, SQLite batch commits,
 /// progress visibility, and responsive pause/cancel/yield boundaries).
 pub(in crate::reconciler) const REMOTE_DELETE_WAVE_SIZE: usize = 64;
+/// Upper bounds for bounded Box subtree verification before allowing a single recursive folder
+/// delete (`DELETE /2.0/folders/{id}?recursive=true`).
+pub(in crate::reconciler) const RECURSIVE_VERIFY_MAX_FOLDERS: usize = 64;
+pub(in crate::reconciler) const RECURSIVE_VERIFY_MAX_PAGES: usize = 64;
+
+fn register_glob_pattern_in_dir(
+    rules: &mut ProtectedDeleteRules,
+    dir_rel: &str,
+    raw_pattern: &str,
+) {
+    let trimmed = raw_pattern.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+        return;
+    }
+    let has_escaped_leading_special = trimmed.starts_with("\\#")
+        || trimmed.starts_with("\\!")
+        || trimmed.starts_with("/\\#")
+        || trimmed.starts_with("/\\!");
+    let concrete = if has_escaped_leading_special {
+        None
+    } else {
+        crate::ignore::extract_concrete_pattern_prefix(trimmed)
+    };
+    if let Some(prefix) = concrete {
+        let norm = normalize_local_rel_path(&prefix);
+        if !norm.is_empty() {
+            let full = if dir_rel.is_empty() {
+                norm
+            } else {
+                format!("{dir_rel}/{norm}")
+            };
+            rules.glob_prefixes.push(full);
+            return;
+        }
+    }
+    if dir_rel.is_empty() {
+        rules.has_unanchored_glob_exclusions = true;
+    } else {
+        rules.glob_prefixes.push(dir_rel.to_string());
+    }
+}
+
+fn register_boxignore_content_in_dir(
+    rules: &mut ProtectedDeleteRules,
+    dir_rel: &str,
+    content: &str,
+) {
+    for line in content.lines() {
+        register_glob_pattern_in_dir(rules, dir_rel, line);
+    }
+}
+
+fn collect_ancestor_boxignore_protected_rules(
+    rules: &mut ProtectedDeleteRules,
+    root_dir: &Path,
+    rel_path: &str,
+) {
+    let norm = normalize_local_rel_path(rel_path);
+    if norm.is_empty() {
+        return;
+    }
+    let mut accum = String::new();
+    for seg in norm.split('/').filter(|s| !s.is_empty()) {
+        if !accum.is_empty() {
+            accum.push('/');
+        }
+        accum.push_str(seg);
+        let bi_path = rel_path_to_local_path(root_dir, &accum).join(BOXIGNORE_FILENAME);
+        if let Ok(content) = fs::read_to_string(to_os_fs_path(&bi_path)) {
+            register_boxignore_content_in_dir(rules, &accum, &content);
+        }
+    }
+}
+
+/// Caches per-directory ancestor `.boxignore` lookups across remote delete waves so large batches
+/// read each unique ancestor `.boxignore` at most once and allocate zero `IgnoreFilter` clones when
+/// no subdirectory `.boxignore` files exist on disk.
+struct AncestorBoxignoreCache<'a> {
+    root_dir: &'a Path,
+    base_ignore: &'a IgnoreFilter,
+    dir_contents: HashMap<String, Option<String>>,
+    dir_filters: HashMap<String, Option<Arc<IgnoreFilter>>>,
+}
+
+impl<'a> AncestorBoxignoreCache<'a> {
+    fn new(root_dir: &'a Path, base_ignore: &'a IgnoreFilter) -> Self {
+        Self {
+            root_dir,
+            base_ignore,
+            dir_contents: HashMap::new(),
+            dir_filters: HashMap::new(),
+        }
+    }
+
+    fn read_dir_boxignore(&mut self, dir_rel: &str) -> Option<&str> {
+        if !self.dir_contents.contains_key(dir_rel) {
+            let bi_path = rel_path_to_local_path(self.root_dir, dir_rel).join(BOXIGNORE_FILENAME);
+            let content = fs::read_to_string(to_os_fs_path(&bi_path)).ok();
+            self.dir_contents.insert(dir_rel.to_string(), content);
+        }
+        self.dir_contents.get(dir_rel).and_then(|v| v.as_deref())
+    }
+
+    fn filter_for_item(&mut self, rel_path: &str) -> Cow<'_, IgnoreFilter> {
+        let parent = parent_rel_of(rel_path);
+        if parent.is_empty() {
+            return Cow::Borrowed(self.base_ignore);
+        }
+        if !self.dir_filters.contains_key(parent) {
+            let mut accum = String::new();
+            let mut ancestors: Vec<(String, String)> = Vec::new();
+            for seg in parent.split('/').filter(|s| !s.is_empty()) {
+                if !accum.is_empty() {
+                    accum.push('/');
+                }
+                accum.push_str(seg);
+                if let Some(content) = self.read_dir_boxignore(&accum) {
+                    ancestors.push((accum.clone(), content.to_string()));
+                }
+            }
+            let built = if ancestors.is_empty() {
+                None
+            } else {
+                let mut f = self.base_ignore.clone();
+                for (dir, content) in ancestors {
+                    f.add_boxignore_file(&dir, &content);
+                }
+                Some(Arc::new(f))
+            };
+            self.dir_filters.insert(parent.to_string(), built);
+        }
+        match self.dir_filters.get(parent).and_then(|o| o.as_ref()) {
+            Some(arc) => Cow::Borrowed(arc.as_ref()),
+            None => Cow::Borrowed(self.base_ignore),
+        }
+    }
+}
 
 /// Directly unlinks a file or folder from Linux disk (NEVER moves to `$HOME/.local/share/Trash`),
 /// strictly refusing to cross into any active virtual FUSE mountpoint (`fuse`, `fuse.*`, `fusectl`)
@@ -189,27 +328,201 @@ impl SyncEngine {
                     }
                 }
                 ExclusionRuleType::Glob => {
-                    let trimmed = ex.pattern.trim();
-                    if !trimmed.is_empty() && !trimmed.starts_with('!') {
-                        if let Some(prefix) =
-                            crate::ignore::extract_concrete_pattern_prefix(trimmed)
-                        {
-                            let norm = normalize_local_rel_path(&prefix);
-                            if !norm.is_empty() {
-                                rules.glob_prefixes.push(norm);
-                            } else {
-                                rules.has_unanchored_glob_exclusions = true;
-                            }
-                        } else {
-                            rules.has_unanchored_glob_exclusions = true;
-                        }
-                    }
+                    register_glob_pattern_in_dir(&mut rules, "", &ex.pattern);
                 }
             }
         }
+
+        let global = self.store.load_global_ignore_config()?;
+        for &preset in &global.enabled_presets {
+            for &pat in preset.patterns() {
+                register_glob_pattern_in_dir(&mut rules, "", pat);
+            }
+            if matches!(
+                preset,
+                IgnorePresetId::EnvAndSystemCaches | IgnorePresetId::ScientificAndDataTools
+            ) {
+                rules.has_unanchored_glob_exclusions = true;
+            }
+        }
+        for rule in &global.custom_rules {
+            if rule.enabled {
+                register_glob_pattern_in_dir(&mut rules, "", &rule.pattern);
+            }
+        }
+
+        if is_linux_system_etc_root(root_dir) {
+            for &pat in LINUX_ETC_SECRET_PATTERNS {
+                register_glob_pattern_in_dir(&mut rules, "", pat);
+            }
+        }
+
+        if let Ok(content) = fs::read_to_string(to_os_fs_path(&root_dir.join(BOXIGNORE_FILENAME))) {
+            register_boxignore_content_in_dir(&mut rules, "", &content);
+        }
+
         let nested = self.collect_nested_online_only_rel_prefixes(root, root_dir)?;
         rules.rel_prefixes.extend(nested);
         Ok(rules)
+    }
+
+    pub(in crate::reconciler) fn collect_protected_delete_rules_for_prefix(
+        &self,
+        root: &SyncRoot,
+        root_dir: &Path,
+        rel_path: &str,
+    ) -> Result<ProtectedDeleteRules, ReconcileError> {
+        let mut rules = self.collect_protected_delete_rules(root, root_dir)?;
+        collect_ancestor_boxignore_protected_rules(&mut rules, root_dir, rel_path);
+        Ok(rules)
+    }
+
+    pub(in crate::reconciler) fn layer_ancestor_boxignores<'a>(
+        base_ignore: &'a IgnoreFilter,
+        root_dir: &Path,
+        rel_path: &str,
+    ) -> Cow<'a, IgnoreFilter> {
+        let norm = normalize_local_rel_path(rel_path);
+        if norm.is_empty() {
+            return Cow::Borrowed(base_ignore);
+        }
+        let mut accum = String::new();
+        let mut layered: Option<IgnoreFilter> = None;
+        for seg in norm.split('/').filter(|s| !s.is_empty()) {
+            if !accum.is_empty() {
+                accum.push('/');
+            }
+            accum.push_str(seg);
+            let bi_path = rel_path_to_local_path(root_dir, &accum).join(BOXIGNORE_FILENAME);
+            if let Ok(content) = fs::read_to_string(to_os_fs_path(&bi_path)) {
+                layered
+                    .get_or_insert_with(|| base_ignore.clone())
+                    .add_boxignore_file(&accum, &content);
+            }
+        }
+        match layered {
+            Some(f) => Cow::Owned(f),
+            None => Cow::Borrowed(base_ignore),
+        }
+    }
+
+    pub(in crate::reconciler) fn is_item_protected_from_remote_delete(
+        rel_path: &str,
+        box_id: &str,
+        item_type: ItemType,
+        ignore_filter: &IgnoreFilter,
+        protected_delete_rules: &ProtectedDeleteRules,
+    ) -> bool {
+        if ignore_filter.is_box_id_excluded(box_id)
+            || ignore_filter.should_ignore_local(rel_path, item_type == ItemType::Folder)
+        {
+            return true;
+        }
+        match item_type {
+            ItemType::Folder => protected_delete_rules.encloses_or_matches(rel_path, box_id),
+            ItemType::File => {
+                protected_delete_rules.box_item_ids.contains(box_id)
+                    || is_equal_or_under_any_prefix(rel_path, &protected_delete_rules.rel_prefixes)
+            }
+        }
+    }
+
+    /// Verifies that the remote Box folder subtree rooted at `folder_box_id` contains ONLY items
+    /// present in `expected_file_ids` / `expected_folder_ids` (no untracked remote files, ignored
+    /// items, `.boxnote`/`web_link` virtual items, sidecars, or excluded subfolders) within bounded
+    /// folder/page caps.
+    ///
+    /// Returns:
+    /// - `Ok(Some(true))` when the entire remote subtree is verified safe for `recursive = true`.
+    /// - `Ok(Some(false))` when any untracked/protected remote item exists or caps were exceeded.
+    /// - `Ok(None)` when `folder_box_id` is already missing (`404 NotFound`) on Box.
+    /// - `Err(ReconcileError::Api(BoxApiError::Forbidden { .. }))` on read-only `403`.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::reconciler) async fn verify_box_subtree_deletable_recursively(
+        &self,
+        folder_box_id: &str,
+        expected_file_ids: &HashSet<&str>,
+        expected_folder_ids: &HashSet<&str>,
+        protected_box_ids: &HashSet<String>,
+        cancel: Option<&CancelSignal>,
+        max_folders: usize,
+        max_pages: usize,
+    ) -> Result<Option<bool>, ReconcileError> {
+        const PAGE_LIMIT: u64 = 1000;
+
+        let mut queue: VecDeque<String> = VecDeque::from([folder_box_id.to_string()]);
+        let mut visited: HashSet<String> = HashSet::from([folder_box_id.to_string()]);
+        let mut pages_fetched = 0usize;
+
+        while let Some(fid) = queue.pop_front() {
+            let mut marker: Option<String> = None;
+            let mut offset: Option<u64> = None;
+            loop {
+                pages_fetched += 1;
+                if pages_fetched > max_pages {
+                    return Ok(Some(false));
+                }
+                let page = match await_cancellable_api(
+                    cancel,
+                    self.client
+                        .list_folder_items_page(&fid, marker.as_deref(), offset, PAGE_LIMIT),
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(ReconcileError::Api(BoxApiError::NotFound(_))) => {
+                        if fid == folder_box_id {
+                            return Ok(None);
+                        }
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                };
+
+                let fetched = page.entries.len() as u64;
+                for entry in &page.entries {
+                    if protected_box_ids.contains(entry.id.as_str()) {
+                        return Ok(Some(false));
+                    }
+                    match entry.item_type.as_str() {
+                        "file" => {
+                            if !expected_file_ids.contains(entry.id.as_str()) {
+                                return Ok(Some(false));
+                            }
+                        }
+                        "folder" => {
+                            if !expected_folder_ids.contains(entry.id.as_str()) {
+                                return Ok(Some(false));
+                            }
+                            if visited.insert(entry.id.clone()) {
+                                if visited.len() > max_folders {
+                                    return Ok(Some(false));
+                                }
+                                queue.push_back(entry.id.clone());
+                            }
+                        }
+                        _ => return Ok(Some(false)),
+                    }
+                }
+
+                if let Some(next) = page.next_marker.filter(|m| !m.is_empty()) {
+                    marker = Some(next);
+                    offset = None;
+                    continue;
+                }
+                if let Some(total) = page.total_count {
+                    let current_offset = page.offset.unwrap_or(0) + fetched;
+                    if current_offset < total && fetched > 0 {
+                        offset = Some(current_offset);
+                        marker = None;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+
+        Ok(Some(true))
     }
 
     pub(in crate::reconciler) fn effective_remote_delete_concurrency(&self) -> usize {
@@ -289,11 +602,22 @@ impl SyncEngine {
                 .get_tracked_item_by_box_id(box_id)?
                 .filter(|t| t.remote_name.is_some())
                 .map(|t| {
-                    (
-                        t.parent_box_id
-                            .unwrap_or_else(|| root.box_folder_id.clone()),
-                        parent_rel_of(rel_path).to_string(),
-                    )
+                    let parent_rel = parent_rel_of(rel_path).to_string();
+                    let parent_box_id = t
+                        .parent_box_id
+                        .or_else(|| {
+                            if parent_rel.is_empty() {
+                                Some(root.box_folder_id.clone())
+                            } else {
+                                self.store
+                                    .get_tracked_item_by_rel_path(root.id, &parent_rel)
+                                    .ok()
+                                    .flatten()
+                                    .map(|p| p.box_id)
+                            }
+                        })
+                        .unwrap_or_else(|| root.box_folder_id.clone());
+                    (parent_box_id, parent_rel)
                 }))
         } else {
             Ok(None)
@@ -310,6 +634,13 @@ impl SyncEngine {
         }
         check_cancelled(ctx.cancel)?;
         self.verify_sync_root_marker(ctx.root, ctx.root_dir)?;
+        if ctx.root.sync_mode == SyncMode::BackupUploadOnly {
+            ctx.dirty_namemap_parents.absorb_persisted(&self.store);
+        }
+        let base_ignore = self
+            .store
+            .load_root_ignore_filter(ctx.root.id, ctx.root_dir)?;
+        let mut ignore_cache = AncestorBoxignoreCache::new(ctx.root_dir, &base_ignore);
         pre_replacement_deletes.sort_by(|a, b| match (a, b) {
             (
                 SyncAction::DeleteRemote { rel_path: pa, .. },
@@ -326,15 +657,20 @@ impl SyncEngine {
                 etag,
             } = action
             {
-                if item_type == ItemType::Folder
-                    && ctx
-                        .protected_delete_rules
-                        .encloses_or_matches(&rel_path, &box_id)
-                {
-                    ctx.folder_id_map.remove(&rel_path);
+                let item_ignore = ignore_cache.filter_for_item(&rel_path);
+                if Self::is_item_protected_from_remote_delete(
+                    &rel_path,
+                    &box_id,
+                    item_type,
+                    item_ignore.as_ref(),
+                    &ctx.protected_delete_rules,
+                ) {
+                    if item_type == ItemType::Folder {
+                        ctx.folder_id_map.remove(&rel_path);
+                    }
                     self.store.delete_tracked_item(&box_id)?;
                     let warn_msg = format!(
-                        "Preserved Box folder '{rel_path}' because it matches or encloses excluded/Online-Only items; local replacement skipped"
+                        "Preserved Box item '{rel_path}' because it matches or encloses excluded/ignored/Online-Only rules; local replacement skipped"
                     );
                     let _ = record_upload_rejection(
                         &self.store,
@@ -357,6 +693,18 @@ impl SyncEngine {
                     ctx.uploads_rejected += 1;
                     ctx.actions_executed += 1;
                     continue;
+                }
+                if item_type == ItemType::Folder {
+                    if let Some((pid, prel)) = ctx.dirty_namemap_parents.take_one(&box_id) {
+                        ctx.uploads_rejected += self
+                            .flush_dirty_namemap_parents(
+                                ctx.root.id,
+                                ctx.root_dir,
+                                BTreeMap::from([(pid, prel)]),
+                                ctx.cancel,
+                            )
+                            .await?;
+                    }
                 }
                 let deleted_mapped_parent =
                     self.lookup_deleted_mapped_parent(ctx.root, &box_id, &rel_path)?;
@@ -448,6 +796,8 @@ impl SyncEngine {
         ctx: &mut ReconcileExecCtx<'_>,
         delete_remotes: &mut Vec<SyncAction>,
         non_delete_rel_paths: &[String],
+        base_ignore: &IgnoreFilter,
+        has_split_backups: bool,
     ) -> Result<(), ReconcileError> {
         let delete_remote_ids: HashSet<String> = delete_remotes
             .iter()
@@ -507,6 +857,26 @@ impl SyncEngine {
             {
                 continue;
             }
+            let mut ancestor_rules = ProtectedDeleteRules::default();
+            collect_ancestor_boxignore_protected_rules(
+                &mut ancestor_rules,
+                ctx.root_dir,
+                &folder_rel,
+            );
+            if ancestor_rules.blocks_recursive_delete_for(&folder_rel, &folder_box_id) {
+                continue;
+            }
+            let folder_ignore =
+                Self::layer_ancestor_boxignores(base_ignore, ctx.root_dir, &folder_rel);
+            if Self::is_item_protected_from_remote_delete(
+                &folder_rel,
+                &folder_box_id,
+                ItemType::Folder,
+                folder_ignore.as_ref(),
+                &ctx.protected_delete_rules,
+            ) {
+                continue;
+            }
             let tracked_under = self
                 .store
                 .list_tracked_items_under_prefix(ctx.root.id, &folder_rel)?;
@@ -516,6 +886,61 @@ impl SyncEngine {
             if !all_tracked_deleted {
                 continue;
             }
+            if tracked_under.iter().any(|t| {
+                t.name == BOXIGNORE_FILENAME
+                    || Self::is_item_protected_from_remote_delete(
+                        &t.rel_path,
+                        &t.box_id,
+                        t.item_type,
+                        folder_ignore.as_ref(),
+                        &ctx.protected_delete_rules,
+                    )
+            }) {
+                continue;
+            }
+            if has_split_backups
+                && tracked_under.iter().any(|t| {
+                    t.item_type == ItemType::File
+                        && self
+                            .store
+                            .get_split_backup_by_folder_id(&t.box_id)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                })
+            {
+                continue;
+            }
+
+            let expected_file_ids: HashSet<&str> = tracked_under
+                .iter()
+                .filter(|t| t.item_type == ItemType::File)
+                .map(|t| t.box_id.as_str())
+                .collect();
+            let expected_folder_ids: HashSet<&str> = tracked_under
+                .iter()
+                .filter(|t| t.item_type == ItemType::Folder)
+                .map(|t| t.box_id.as_str())
+                .collect();
+            let verify_res = self
+                .verify_box_subtree_deletable_recursively(
+                    &folder_box_id,
+                    &expected_file_ids,
+                    &expected_folder_ids,
+                    &ctx.protected_delete_rules.box_item_ids,
+                    ctx.cancel,
+                    RECURSIVE_VERIFY_MAX_FOLDERS,
+                    RECURSIVE_VERIFY_MAX_PAGES,
+                )
+                .await;
+            let already_missing = match verify_res {
+                Ok(Some(true)) => false,
+                Ok(None) => true,
+                Ok(Some(false)) | Err(ReconcileError::Api(BoxApiError::Forbidden { .. })) => {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
 
             let deleted_mapped_parent =
                 self.lookup_deleted_mapped_parent(ctx.root, &folder_box_id, &folder_rel)?;
@@ -529,11 +954,14 @@ impl SyncEngine {
                 None,
                 None,
             );
-            match self
-                .client
-                .delete_folder(&folder_box_id, true, folder_etag.as_deref())
-                .await
-            {
+            let delete_res = if already_missing {
+                Ok(())
+            } else {
+                self.client
+                    .delete_folder(&folder_box_id, true, folder_etag.as_deref())
+                    .await
+            };
+            match delete_res {
                 Ok(()) | Err(BoxApiError::NotFound(_)) => {
                     ctx.deleted_folder_box_ids.insert(folder_box_id.clone());
                     ctx.dirty_namemap_parents
@@ -806,8 +1234,26 @@ impl SyncEngine {
         self.keep_what_cannot_be_looked_at(ctx, &mut delete_remotes)
             .await?;
 
-        self.try_recursive_folder_deletes_fast_path(ctx, &mut delete_remotes, non_delete_rel_paths)
-            .await?;
+        if ctx.root.sync_mode == SyncMode::BackupUploadOnly {
+            ctx.dirty_namemap_parents.absorb_persisted(&self.store);
+        }
+        let base_ignore = self
+            .store
+            .load_root_ignore_filter(ctx.root.id, ctx.root_dir)?;
+        let has_split_backups = ctx.root.sync_mode == SyncMode::BackupUploadOnly
+            && self
+                .store
+                .has_split_backups_for_root(ctx.root.id)
+                .unwrap_or(false);
+
+        self.try_recursive_folder_deletes_fast_path(
+            ctx,
+            &mut delete_remotes,
+            non_delete_rel_paths,
+            &base_ignore,
+            has_split_backups,
+        )
+        .await?;
 
         if delete_remotes.is_empty() {
             return Ok(());
@@ -821,11 +1267,7 @@ impl SyncEngine {
             deleted_mapped_parent: Option<(String, String)>,
         }
 
-        let has_split_backups = ctx.root.sync_mode == SyncMode::BackupUploadOnly
-            && self
-                .store
-                .has_split_backups_for_root(ctx.root.id)
-                .unwrap_or(false);
+        let mut ignore_cache = AncestorBoxignoreCache::new(ctx.root_dir, &base_ignore);
 
         let mut file_entries: Vec<RemoteDeleteEntry> = Vec::new();
         let mut folders_by_depth: BTreeMap<usize, Vec<RemoteDeleteEntry>> = BTreeMap::new();
@@ -882,8 +1324,12 @@ impl SyncEngine {
         let mut processed_total = 0usize;
         let mut last_hb_at = std::time::Instant::now();
         let mut hb_deletes_at_last = ctx.remote_delete_count;
+        let mut protected_ancestor_rels: HashSet<String> = HashSet::new();
 
         for mut level_entries in ordered_levels {
+            let is_folder_level = level_entries
+                .first()
+                .is_some_and(|e| e.item_type == ItemType::Folder);
             while !level_entries.is_empty() {
                 check_cancelled(ctx.cancel)?;
                 if !self.executor.wait_if_paused_cancellable(ctx.cancel).await {
@@ -910,17 +1356,30 @@ impl SyncEngine {
 
                 for entry in wave {
                     last_wave_rel = Some(entry.rel_path.clone());
-                    if entry.item_type == ItemType::Folder
-                        && ctx
-                            .protected_delete_rules
-                            .encloses_or_matches(&entry.rel_path, &entry.box_id)
-                    {
+                    let entry_ignore = ignore_cache.filter_for_item(&entry.rel_path);
+                    let is_protected = Self::is_item_protected_from_remote_delete(
+                        &entry.rel_path,
+                        &entry.box_id,
+                        entry.item_type,
+                        entry_ignore.as_ref(),
+                        &ctx.protected_delete_rules,
+                    ) || (entry.item_type == ItemType::Folder
+                        && protected_ancestor_rels.contains(&entry.rel_path));
+                    if is_protected {
+                        let mut anc = parent_rel_of(&entry.rel_path);
+                        while !anc.is_empty() {
+                            if !protected_ancestor_rels.insert(anc.to_string()) {
+                                break;
+                            }
+                            anc = parent_rel_of(anc);
+                        }
                         protected_untrack_ids.push(entry.box_id.clone());
                         tracing::info!(
                             root = %ctx.root.name,
                             rel_path = %entry.rel_path,
                             box_id = %entry.box_id,
-                            "preserved Box folder matching or enclosing excluded/Online-Only items; untracked locally"
+                            item_type = ?entry.item_type,
+                            "preserved Box item matching or enclosing excluded/ignored/Online-Only rules; untracked locally"
                         );
                         let _ = self.store.log_activity(&NewActivityEntry {
                             level: ActivityLevel::Info,
@@ -928,7 +1387,7 @@ impl SyncEngine {
                             sync_root_id: Some(ctx.root.id),
                             box_id: Some(entry.box_id),
                             rel_path: Some(entry.rel_path),
-                            message: "Preserved Box folder because it matches or encloses excluded/Online-Only items".to_string(),
+                            message: "Preserved Box item because it matches or encloses excluded/ignored/Online-Only rules".to_string(),
                             details_json: None,
                         });
                         ctx.actions_executed += 1;
@@ -940,6 +1399,25 @@ impl SyncEngine {
                 if !protected_untrack_ids.is_empty() {
                     self.store
                         .bulk_delete_tracked_items(&protected_untrack_ids)?;
+                }
+
+                if is_folder_level && !api_wave.is_empty() && !ctx.dirty_namemap_parents.is_empty()
+                {
+                    let wave_folder_ids: HashSet<&str> =
+                        api_wave.iter().map(|e| e.box_id.as_str()).collect();
+                    let to_flush = ctx
+                        .dirty_namemap_parents
+                        .take_matching_ids(&wave_folder_ids);
+                    if !to_flush.is_empty() {
+                        ctx.uploads_rejected += self
+                            .flush_dirty_namemap_parents(
+                                ctx.root.id,
+                                ctx.root_dir,
+                                to_flush,
+                                ctx.cancel,
+                            )
+                            .await?;
+                    }
                 }
 
                 if !api_wave.is_empty() {

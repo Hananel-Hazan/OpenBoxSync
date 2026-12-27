@@ -97,6 +97,131 @@ pub(super) const FAILED_SAVE_NOTIFY_COOLDOWN: Duration = Duration::from_secs(30)
 pub(super) const HYDRATION_NOTIFY_PER_FILE_COOLDOWN: Duration = Duration::from_secs(30);
 pub(super) const HYDRATION_TRANSIENT_TIMEOUT_MS: i32 = 2500;
 
+/// RAII guard for a single `HydrationCacheManager::register_open_cloud_reader` lease.
+/// Shared via `Arc` across temporary clones of [`OpenFileHandle`] during `op_read`/`op_write`/
+/// `op_flush` so `unregister_open_cloud_reader` runs exactly once when the handle is closed,
+/// demoted to local scratch, or drained on unmount.
+pub(crate) struct CloudReaderGuard {
+    hydration: Arc<HydrationCacheManager>,
+    box_file_id: String,
+}
+
+impl CloudReaderGuard {
+    pub(crate) fn acquire(hydration: Arc<HydrationCacheManager>, box_file_id: String) -> Arc<Self> {
+        hydration.register_open_cloud_reader(&box_file_id);
+        Arc::new(Self {
+            hydration,
+            box_file_id,
+        })
+    }
+}
+
+impl Drop for CloudReaderGuard {
+    fn drop(&mut self) {
+        self.hydration
+            .unregister_open_cloud_reader(&self.box_file_id);
+    }
+}
+
+/// RAII drop-guard ensuring every reply-expecting `/dev/fuse` request receives exactly one
+/// kernel response. If a handler panics or is cancelled before replying, `Drop` sends `-EIO`
+/// so kernel VFS callers never wedge waiting on an unanswered `unique` ID.
+pub(crate) struct FuseReplyGuard {
+    fuse_fd: RawFd,
+    unique: u64,
+    opcode: u32,
+    replied: bool,
+}
+
+impl FuseReplyGuard {
+    pub(crate) fn new(fuse_fd: RawFd, unique: u64, opcode: u32) -> Self {
+        Self {
+            fuse_fd,
+            unique,
+            opcode,
+            replied: false,
+        }
+    }
+
+    pub(crate) fn reply_ok(mut self, payload: &[u8]) {
+        self.replied = true;
+        write_fuse_reply(self.fuse_fd, self.unique, payload);
+    }
+
+    pub(crate) fn reply_err(mut self, errno: i32) {
+        self.replied = true;
+        write_fuse_error(self.fuse_fd, self.unique, errno);
+    }
+}
+
+impl Drop for FuseReplyGuard {
+    fn drop(&mut self) {
+        if !self.replied {
+            tracing::error!(
+                unique = self.unique,
+                opcode = self.opcode,
+                "FUSE request handler terminated without replying; sending -EIO"
+            );
+            write_fuse_error(self.fuse_fd, self.unique, libc::EIO);
+        }
+    }
+}
+
+/// Catches unwinds across `Future::poll` without external crate dependencies so a panic inside
+/// any FUSE request handler never crashes the mount loop or wedges kernel callers.
+struct CatchUnwindFuture<F>(std::panic::AssertUnwindSafe<F>);
+
+impl<F: std::future::Future> std::future::Future for CatchUnwindFuture<F> {
+    type Output = Result<F::Output, Box<dyn std::any::Any + Send>>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        // SAFETY: structural projection through `AssertUnwindSafe` preserves pinning invariants.
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.0 .0) };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(cx)))
+            .map_or_else(|err| std::task::Poll::Ready(Err(err)), |p| p.map(Ok))
+    }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+/// Resolves only once `rx` observes `true`. If the corresponding `watch::Sender` is dropped while
+/// the value is still `false`, stays pending forever instead of spuriously waking callers.
+pub(super) async fn wait_for_watch_true(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            if *rx.borrow() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+struct RequestCancelGuard<'a> {
+    fs: &'a OnlineOnlyFs,
+    unique: u64,
+}
+
+impl Drop for RequestCancelGuard<'_> {
+    fn drop(&mut self) {
+        self.fs.unregister_request_cancel(self.unique);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum OpenFileHandle {
     ReadOnlyVirtual {
@@ -107,6 +232,7 @@ pub(crate) enum OpenFileHandle {
         spec: RemoteFileSpec,
         /// The `foreign_versions` of the node when it was opened.
         opened_version: u32,
+        _reader_guard: Arc<CloudReaderGuard>,
     },
     /// Opened with `O_RDWR` / `O_WRONLY` without `O_TRUNC` (e.g. LibreOffice view-only open,
     /// `flock`, `touch`): avoids eagerly downloading or re-uploading unmodified cloud files,
@@ -117,6 +243,7 @@ pub(crate) enum OpenFileHandle {
         /// The `foreign_versions` of the node when it was opened.
         opened_version: u32,
         promoted_writer: Arc<Mutex<Option<WritableStagingHandle>>>,
+        _reader_guard: Arc<CloudReaderGuard>,
     },
     ReadOnlyLocalDirty {
         ino: u64,
@@ -489,18 +616,56 @@ impl OnlineOnlyFs {
         None
     }
 
+    /// Drains any remaining open file and directory handles during unmount (when Linux will never
+    /// deliver `FUSE_RELEASE` / `FUSE_RELEASEDIR`) so `CloudReaderGuard` releases
+    /// `open_cloud_readers` counts and any open staging writers flush/decrement cleanly.
+    pub(crate) async fn drain_open_handles_on_unmount(&self) {
+        let drained_files: Vec<OpenFileHandle> = {
+            let mut handles = self.file_handles.lock().await;
+            handles.drain().map(|(_, h)| h).collect()
+        };
+        let drained_dirs: Vec<OpenDirHandle> = {
+            let mut dirs = self.dir_handles.lock().await;
+            dirs.drain().map(|(_, h)| h).collect()
+        };
+        drop(drained_dirs);
+        if !drained_files.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                drop(drained_files);
+            })
+            .await;
+        }
+    }
+
+    /// Returns the live `LocalScratch` handle details for `fh` if a concurrent rename-to-ignored
+    /// demoted `fh` while an I/O caller was waiting on the old staging writer lock.
+    pub(super) async fn get_demoted_local_scratch(
+        &self,
+        fh: u64,
+    ) -> Option<(u64, Arc<StdMutex<fs::File>>, bool, Arc<AtomicBool>)> {
+        let handles = self.file_handles.lock().await;
+        match handles.get(&fh) {
+            Some(OpenFileHandle::LocalScratch {
+                ino,
+                file,
+                writable,
+                flushed,
+            }) => Some((*ino, Arc::clone(file), *writable, Arc::clone(flushed))),
+            _ => None,
+        }
+    }
+
     async fn run_interruptible<T, F>(self: &Arc<Self>, unique: u64, fut: F) -> Result<T, i32>
     where
         F: std::future::Future<Output = Result<T, i32>>,
     {
         let mut cancel_rx = self.register_request_cancel(unique);
-        let res = tokio::select! {
+        let _cancel_guard = RequestCancelGuard { fs: self, unique };
+        tokio::select! {
             biased;
-            _ = cancel_rx.wait_for(|v| *v) => Err(libc::EINTR),
+            _ = wait_for_watch_true(&mut cancel_rx) => Err(libc::EINTR),
             out = fut => out,
-        };
-        self.unregister_request_cancel(unique);
-        res
+        }
     }
 
     fn handle_fuse_init(body: &[u8]) -> Result<Vec<u8>, i32> {
@@ -549,6 +714,40 @@ impl OnlineOnlyFs {
             return;
         }
         let header: FuseInHeader = unsafe { read_pod_unaligned(&packet, 0) };
+        let expects_reply = !matches!(
+            header.opcode,
+            FUSE_FORGET | FUSE_BATCH_FORGET | FUSE_INTERRUPT
+        );
+        let mut reply_guard =
+            expects_reply.then(|| FuseReplyGuard::new(fuse_fd, header.unique, header.opcode));
+
+        let result = CatchUnwindFuture(std::panic::AssertUnwindSafe(self.dispatch_packet_inner(
+            header,
+            &packet,
+            &mut reply_guard,
+        )))
+        .await;
+        if let Err(payload) = result {
+            let panic_msg = panic_payload_message(&*payload);
+            tracing::error!(
+                unique = header.unique,
+                opcode = header.opcode,
+                nodeid = header.nodeid,
+                panic = %panic_msg,
+                "FUSE request handler panicked; sending -EIO to unblock kernel caller"
+            );
+            if let Some(guard) = reply_guard.take() {
+                guard.reply_err(libc::EIO);
+            }
+        }
+    }
+
+    async fn dispatch_packet_inner(
+        self: &Arc<Self>,
+        header: FuseInHeader,
+        packet: &[u8],
+        reply_guard: &mut Option<FuseReplyGuard>,
+    ) {
         let body = &packet[size_of::<FuseInHeader>()..];
 
         match header.opcode {
@@ -674,11 +873,12 @@ impl OnlineOnlyFs {
             FUSE_READ => match try_read_pod::<FuseReadIn>(body) {
                 Some(arg) => {
                     let cancel_rx = self.register_request_cancel(header.unique);
-                    let res = self
-                        .op_read(arg.fh, arg.offset, arg.size, header.pid, cancel_rx)
-                        .await;
-                    self.unregister_request_cancel(header.unique);
-                    res
+                    let _cancel_guard = RequestCancelGuard {
+                        fs: self,
+                        unique: header.unique,
+                    };
+                    self.op_read(arg.fh, arg.offset, arg.size, header.pid, cancel_rx)
+                        .await
                 }
                 None => Err(libc::EINVAL),
             },
@@ -808,9 +1008,146 @@ impl OnlineOnlyFs {
             _ => Err(libc::ENOSYS),
         };
 
-        match reply {
-            Ok(payload) => write_fuse_reply(fuse_fd, header.unique, &payload),
-            Err(errno) => write_fuse_error(fuse_fd, header.unique, errno),
+        if let Some(guard) = reply_guard.take() {
+            match reply {
+                Ok(payload) => guard.reply_ok(&payload),
+                Err(errno) => guard.reply_err(errno),
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod reply_guard_tests {
+    use super::super::protocol::{
+        pod_to_bytes, try_read_pod, FuseInHeader, FuseOpenIn, FuseOutHeader, FuseSetattrIn,
+        FATTR_MTIME, FUSE_GETATTR, FUSE_OPEN, FUSE_ROOT_ID, FUSE_SETATTR,
+    };
+    use super::super::test_support::{mock_box, save_new, OnlineFolderParts};
+    use super::*;
+    use crate::notifications::NoopNotifier;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    fn make_pipe() -> (fs::File, OwnedFd) {
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let reader = unsafe { fs::File::from_raw_fd(fds[0]) };
+        let writer = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        (reader, writer)
+    }
+
+    #[test]
+    fn test_fuse_reply_guard_sends_eio_on_drop_and_single_reply_on_explicit_reply() {
+        let (mut reader, writer) = make_pipe();
+        {
+            let _unreplied = FuseReplyGuard::new(writer.as_raw_fd(), 42, FUSE_SETATTR);
+        }
+        let mut hdr_buf = [0u8; size_of::<FuseOutHeader>()];
+        reader.read_exact(&mut hdr_buf).unwrap();
+        let hdr: FuseOutHeader = try_read_pod(&hdr_buf).unwrap();
+        assert_eq!(hdr.unique, 42);
+        assert_eq!(hdr.len as usize, size_of::<FuseOutHeader>());
+        assert_eq!(hdr.error, -libc::EIO);
+
+        FuseReplyGuard::new(writer.as_raw_fd(), 99, FUSE_GETATTR).reply_ok(b"ok");
+        drop(writer);
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest.len(), size_of::<FuseOutHeader>() + 2);
+        let ok_hdr: FuseOutHeader = try_read_pod(&rest).unwrap();
+        assert_eq!(ok_hdr.unique, 99);
+        assert_eq!(ok_hdr.error, 0);
+        assert_eq!(&rest[size_of::<FuseOutHeader>()..], b"ok");
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_packet_catches_handler_panic_and_replies_with_eio() {
+        let (server, _on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (_keep_running, shutdown_rx) = watch::channel(false);
+        let folder = OnlineOnlyFs::new(OnlineOnlyFsInit {
+            root: parts.root,
+            store: parts.store,
+            client: parts.client,
+            hydration: parts.hydration,
+            notifier: Arc::new(NoopNotifier),
+            config: OnlineOnlyMountConfig {
+                new_file_flush_coalesce: Duration::from_secs(600),
+                caller_comm_resolver: Some(Arc::new(|pid| {
+                    if pid == 9999 {
+                        panic!("simulated handler panic");
+                    }
+                    None
+                })),
+                ..OnlineOnlyMountConfig::default()
+            },
+            root_marker_bytes: Vec::new(),
+            initial_root_boxignore: None,
+            shared_global_ignore: None,
+            shutdown_rx,
+        });
+
+        save_new(&folder, "boom.txt", b"payload").await;
+        assert!(folder.flush_and_sync_inode_metadata("boom.txt").await);
+        let ino = folder.meta.lock().await.by_rel_path["boom.txt"];
+
+        // 1. Dispatching a FUSE_OPEN packet whose handler panics MUST NOT unwind and MUST send -EIO.
+        let (mut reader, writer) = make_pipe();
+        let open_in = FuseOpenIn {
+            flags: libc::O_RDONLY as u32,
+            open_flags: 0,
+        };
+        let mut packet = pod_to_bytes(&FuseInHeader {
+            len: (size_of::<FuseInHeader>() + size_of::<FuseOpenIn>()) as u32,
+            opcode: FUSE_OPEN,
+            unique: 777,
+            nodeid: ino,
+            uid: 0,
+            gid: 0,
+            pid: 9999,
+            total_extlen: 0,
+            padding: 0,
+        });
+        packet.extend_from_slice(&pod_to_bytes(&open_in));
+        folder.dispatch_packet(writer.as_raw_fd(), packet).await;
+
+        let mut hdr_buf = [0u8; size_of::<FuseOutHeader>()];
+        reader.read_exact(&mut hdr_buf).unwrap();
+        let hdr: FuseOutHeader = try_read_pod(&hdr_buf).unwrap();
+        assert_eq!(hdr.unique, 777);
+        assert_eq!(hdr.len as usize, size_of::<FuseOutHeader>());
+        assert_eq!(hdr.error, -libc::EIO);
+
+        // 2. Dispatching a real FUSE_SETATTR wire packet with pre-1970 mtime succeeds cleanly (error == 0).
+        let setattr_in = FuseSetattrIn {
+            valid: FATTR_MTIME,
+            mtime: (-100i64) as u64,
+            mtimensec: 1_500_000_000,
+            ..FuseSetattrIn::default()
+        };
+        let mut setattr_pkt = pod_to_bytes(&FuseInHeader {
+            len: (size_of::<FuseInHeader>() + size_of::<FuseSetattrIn>()) as u32,
+            opcode: FUSE_SETATTR,
+            unique: 888,
+            nodeid: FUSE_ROOT_ID,
+            uid: 0,
+            gid: 0,
+            pid: 1,
+            total_extlen: 0,
+            padding: 0,
+        });
+        setattr_pkt.extend_from_slice(&pod_to_bytes(&setattr_in));
+        folder
+            .dispatch_packet(writer.as_raw_fd(), setattr_pkt)
+            .await;
+        drop(writer);
+
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        let ok_hdr: FuseOutHeader = try_read_pod(&rest).unwrap();
+        assert_eq!(ok_hdr.unique, 888);
+        assert_eq!(ok_hdr.error, 0);
     }
 }

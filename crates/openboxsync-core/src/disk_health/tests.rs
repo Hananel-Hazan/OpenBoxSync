@@ -995,3 +995,18 @@ fn test_windows_multi_sensor_temp_seek_penalty_and_public_role_sanitization() {
     );
     assert_eq!(sanitize_role_for_public_status("Cache"), "Cache");
 }
+
+#[test]
+fn test_parse_detailed_mountinfo_uses_byte_exact_octal_unescaper() {
+    let mi = "\
+90 28 8:16 / /mnt/My\\040Caf\\303\\251 rw,relatime - ext4 /dev/disk/by-label/My\\040Disk rw
+91 28 8:32 / /mnt/octal\\400literal rw,relatime - ext4 /dev/sdd\\777 rw
+";
+    let entries = parse_detailed_mountinfo(mi);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].mount_point, Path::new("/mnt/My Café"));
+    assert_eq!(entries[0].mount_source, "/dev/disk/by-label/My Disk");
+    // Out-of-range octal sequences (`\400`, `\777`) must remain literal rather than overflowing u8.
+    assert_eq!(entries[1].mount_point, Path::new("/mnt/octal\\400literal"));
+    assert_eq!(entries[1].mount_source, "/dev/sdd\\777");
+}

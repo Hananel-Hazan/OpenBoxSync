@@ -249,7 +249,8 @@ impl HydrationCacheManager {
         }
         let block_size = self.config.block_size_bytes;
         let first_block_idx = offset / block_size;
-        let last_block_idx = (offset + max_readable as u64 - 1) / block_size;
+        let last_block_idx =
+            offset.saturating_add((max_readable as u64).saturating_sub(1)) / block_size;
 
         // Fast single-block path (99%+ of 128 KiB FUSE reads inside 4 MiB blocks): return the
         // `Vec<u8>` directly without allocating & copying through a second buffer.
@@ -260,9 +261,13 @@ impl HydrationCacheManager {
                 .await?;
             let copied = bytes.len();
             if copied > 0
-                && (first_block_idx >= 1 || (in_block_offset + copied) as u64 * 2 >= block_size)
+                && (first_block_idx >= 1
+                    || (in_block_offset as u64)
+                        .saturating_add(copied as u64)
+                        .saturating_mul(2)
+                        >= block_size)
             {
-                self.maybe_prefetch_next_block(spec, first_block_idx + 1);
+                self.maybe_prefetch_next_block(spec, first_block_idx.saturating_add(1));
             }
             return Ok(bytes);
         }
@@ -290,8 +295,13 @@ impl HydrationCacheManager {
                 break;
             }
             out[total_copied..total_copied + copied].copy_from_slice(&chunk[..copied]);
-            if block_idx >= 1 || (in_block_offset + copied) as u64 * 2 >= block_size {
-                self.maybe_prefetch_next_block(spec, block_idx + 1);
+            if block_idx >= 1
+                || (in_block_offset as u64)
+                    .saturating_add(copied as u64)
+                    .saturating_mul(2)
+                    >= block_size
+            {
+                self.maybe_prefetch_next_block(spec, block_idx.saturating_add(1));
             }
             total_copied += copied;
             if copied < want_from_block {
@@ -310,13 +320,14 @@ impl HydrationCacheManager {
         in_block_offset: usize,
         want: usize,
     ) -> Result<Vec<u8>, HydrationError> {
-        let block_size = self.config.block_size_bytes;
-        let block_start = block_idx * block_size;
-        if block_start >= spec.size || want == 0 {
+        if want == 0 {
             return Ok(Vec::new());
         }
-        let block_end_inclusive = (block_start + block_size - 1).min(spec.size - 1);
-        let expected_len = (block_end_inclusive - block_start + 1) as usize;
+        let Some((block_start, block_end_inclusive, expected_len)) =
+            single_block_byte_bounds(spec.size, self.config.block_size_bytes, block_idx)
+        else {
+            return Ok(Vec::new());
+        };
         let etag_tag = sanitize_etag_tag(spec.etag.as_deref());
         let key = BlockKey {
             box_file_id: spec.box_file_id.clone(),
@@ -462,10 +473,11 @@ impl HydrationCacheManager {
 
     fn maybe_prefetch_next_block(self: &Arc<Self>, spec: &RemoteFileSpec, next_block_idx: u64) {
         let block_size = self.config.block_size_bytes;
-        let next_start = next_block_idx.saturating_mul(block_size);
-        if block_size == 0 || next_start >= spec.size {
+        let Some((next_start, next_end, expected_len)) =
+            single_block_byte_bounds(spec.size, block_size, next_block_idx)
+        else {
             return;
-        }
+        };
         if self.client.active_rate_limit_cooldown_remaining().is_some() {
             return;
         }
@@ -503,8 +515,6 @@ impl HydrationCacheManager {
 
         let mgr = Arc::clone(self);
         let spec_cloned = spec.clone();
-        let next_end = (next_start + block_size - 1).min(spec.size - 1);
-        let expected_len = (next_end - next_start + 1) as usize;
 
         rt.spawn(async move {
             let mut guard = InFlightBlockGuard {
@@ -1004,4 +1014,170 @@ pub(super) async fn download_remote_to_local_verified(
         .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
     let _ = tmp_cleanup_guard.take();
     Ok(())
+}
+
+/// Computes `(block_start, block_end_inclusive, expected_len)` for `block_idx` inside a file of
+/// `file_size` bytes without overflowing `u64` near `u64::MAX`.
+fn single_block_byte_bounds(
+    file_size: u64,
+    block_size: u64,
+    block_idx: u64,
+) -> Option<(u64, u64, usize)> {
+    if block_size == 0 {
+        return None;
+    }
+    let block_start = block_idx.checked_mul(block_size)?;
+    if block_start >= file_size {
+        return None;
+    }
+    let block_end_inclusive = block_start
+        .saturating_add(block_size.saturating_sub(1))
+        .min(file_size - 1);
+    let expected_len = usize::try_from(block_end_inclusive - block_start + 1).ok()?;
+    Some((block_start, block_end_inclusive, expected_len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{AuthError, AuthProvider};
+    use crate::box_api::BoxApiConfig;
+    use crate::db::{StateStore, SyncMode};
+    use crate::hydration::HydrationConfig;
+    use crate::paths::AppPaths;
+    use crate::startup::{initialize_sync_root, MountTable};
+    use async_trait::async_trait;
+    use tempfile::TempDir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct DummyAuth;
+
+    #[async_trait]
+    impl AuthProvider for DummyAuth {
+        fn provider_name(&self) -> &'static str {
+            "TestBearer"
+        }
+
+        async fn access_token(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+
+        async fn force_refresh(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn test_single_block_byte_bounds_saturates_near_u64_max() {
+        // Power-of-two 4 MiB block right at the end of a `u64::MAX`-byte file.
+        let blk_4m = 4 * 1024 * 1024u64;
+        let last_idx = u64::MAX / blk_4m;
+        let last_start = last_idx * blk_4m;
+        assert_eq!(
+            single_block_byte_bounds(u64::MAX, blk_4m, last_idx),
+            Some((last_start, u64::MAX - 1, (blk_4m - 1) as usize))
+        );
+
+        // Non-power-of-two block size whose `block_start + block_size` overflows `u64`.
+        let blk_10 = 10u64;
+        let idx_10 = u64::MAX / blk_10;
+        let start_10 = idx_10 * blk_10;
+        assert_eq!(
+            single_block_byte_bounds(u64::MAX, blk_10, idx_10),
+            Some((start_10, u64::MAX - 1, 5))
+        );
+
+        // Out-of-bounds, zero-size, or overflowing block index return None cleanly.
+        assert_eq!(
+            single_block_byte_bounds(u64::MAX, blk_4m, last_idx + 1),
+            None
+        );
+        assert_eq!(single_block_byte_bounds(100, 0, 0), None);
+        assert_eq!(single_block_byte_bounds(0, blk_4m, 0), None);
+    }
+
+    #[tokio::test]
+    async fn test_read_at_near_u64_max_does_not_overflow() {
+        let tmp = TempDir::new().unwrap();
+        let app_paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
+        app_paths.ensure_dirs().unwrap();
+        let store = Arc::new(StateStore::open_in_app_paths(&app_paths).unwrap());
+        let mount_dir = tmp.path().join("BoxMount");
+        let mounts = MountTable::from_mount_points(["/"]);
+        let root = initialize_sync_root(
+            &store,
+            &mounts,
+            "1000",
+            "CloudBox",
+            SyncMode::OnlineOnly,
+            &mount_dir,
+            None,
+        )
+        .unwrap();
+
+        let blk_size = 16u64;
+        let file_size = u64::MAX;
+        let last_idx = file_size / blk_size;
+        let block_start = last_idx * blk_size;
+        let block_end = file_size - 1;
+        let tail_payload = b"0123456789abcde"; // 15 bytes: [0xffff..fff0 ..= 0xffff..fffe]
+        assert_eq!(tail_payload.len() as u64, block_end - block_start + 1);
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/2.0/files/huge-max/content"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("ETag", "\"etag-huge\"")
+                    .insert_header(
+                        "Content-Range",
+                        format!("bytes {block_start}-{block_end}/{file_size}"),
+                    )
+                    .set_body_bytes(tail_payload.as_slice()),
+            )
+            .mount(&server)
+            .await;
+
+        let client = Arc::new(
+            BoxApiClient::new(
+                Arc::new(DummyAuth),
+                BoxApiConfig {
+                    api_base_url: server.uri(),
+                    upload_base_url: server.uri(),
+                    max_retries: 0,
+                    base_retry_delay: Duration::from_millis(1),
+                    request_timeout: Duration::from_secs(10),
+                },
+            )
+            .unwrap(),
+        );
+        let cfg = HydrationConfig {
+            block_size_bytes: blk_size,
+            ..HydrationConfig::default()
+        };
+        let mgr = HydrationCacheManager::open(app_paths, store, client, cfg).unwrap();
+
+        let spec = RemoteFileSpec {
+            sync_root_id: root.id,
+            box_file_id: "huge-max".to_string(),
+            parent_box_id: root.box_folder_id.clone(),
+            rel_path: "huge.bin".to_string(),
+            size: file_size,
+            sha1: None,
+            etag: Some("etag-huge".to_string()),
+            content_modified_at: None,
+        };
+        let mut buf = [0u8; 4];
+        let n = mgr
+            .read_at(&spec, block_start + 11, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(&buf, b"bcde");
+    }
 }

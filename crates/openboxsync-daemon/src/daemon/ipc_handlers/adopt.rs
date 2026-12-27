@@ -19,6 +19,7 @@ pub(super) struct AdoptionExecuteParams {
 
 #[derive(Default)]
 struct AdoptionExecutionHooks {
+    job_id: Option<String>,
     cancel: Option<CancelSignal>,
     mutations_started: Option<Arc<AtomicBool>>,
     progress_slot: Option<Arc<StdMutex<AdoptionJobProgress>>>,
@@ -537,6 +538,7 @@ impl DaemonController {
             ..params
         };
         let hooks = AdoptionExecutionHooks {
+            job_id: Some(job_id.clone()),
             cancel: Some(cancel),
             mutations_started: Some(mutations_started),
             progress_slot: Some(progress),
@@ -560,7 +562,9 @@ impl DaemonController {
                     let status = ctrl.build_status().await;
                     let mut guard = ctrl.adoption_job.lock().await;
                     if let Some(ref mut job) = *guard {
-                        if job.job_id == job_id_bg {
+                        if job.job_id == job_id_bg
+                            && matches!(job.outcome, AdoptionJobOutcome::Running)
+                        {
                             job.outcome = AdoptionJobOutcome::ExecuteCompleted(
                                 Box::new(report),
                                 Box::new(status),
@@ -593,7 +597,9 @@ impl DaemonController {
                     );
                     let mut guard = ctrl.adoption_job.lock().await;
                     if let Some(ref mut job) = *guard {
-                        if job.job_id == job_id_bg {
+                        if job.job_id == job_id_bg
+                            && matches!(job.outcome, AdoptionJobOutcome::Running)
+                        {
                             job.outcome = AdoptionJobOutcome::Failed {
                                 code: code.to_string(),
                                 message,
@@ -767,6 +773,7 @@ impl DaemonController {
             reuse_cached_preview,
         } = params;
         let AdoptionExecutionHooks {
+            job_id,
             cancel,
             mutations_started,
             progress_slot,
@@ -910,19 +917,49 @@ impl DaemonController {
         {
             Some(explicit) => explicit.to_string(),
             None if trimmed_fid == "0" => "Box".to_string(),
-            None => match engine.client.get_folder_info(trimmed_fid).await {
-                Ok(entry) if !entry.name.trim().is_empty() => entry.name,
-                _ => effective_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Box")
-                    .to_string(),
-            },
+            None => {
+                let info_res = if let Some(ref sig) = cancel {
+                    tokio::select! {
+                        biased;
+                        _ = sig.cancelled() => {
+                            return Err(("cancelled", "Adoption execution cancelled".to_string()));
+                        }
+                        res = engine.client.get_folder_info(trimmed_fid) => res,
+                    }
+                } else {
+                    engine.client.get_folder_info(trimmed_fid).await
+                };
+                match info_res {
+                    Ok(entry) if !entry.name.trim().is_empty() => entry.name,
+                    _ => effective_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Box")
+                        .to_string(),
+                }
+            }
         };
 
-        if let Some(ref flag) = mutations_started {
-            flag.store(true, Ordering::SeqCst);
+        // Atomically check cancellation and cross the point-of-no-return under `adoption_job`
+        // so `cancel_adoption_job` can never return `Cancelled` while mutations proceed.
+        if cancel.is_some() || mutations_started.is_some() || job_id.is_some() {
+            let guard = self.adoption_job.lock().await;
+            if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+                return Err(("cancelled", "Adoption execution cancelled".to_string()));
+            }
+            if let Some(ref expected_job_id) = job_id {
+                let still_running = guard.as_ref().is_some_and(|job| {
+                    job.job_id == *expected_job_id
+                        && matches!(job.outcome, AdoptionJobOutcome::Running)
+                });
+                if !still_running {
+                    return Err(("cancelled", "Adoption execution cancelled".to_string()));
+                }
+            }
+            if let Some(ref flag) = mutations_started {
+                flag.store(true, Ordering::SeqCst);
+            }
         }
 
         let executor = AdoptionExecutor::new(

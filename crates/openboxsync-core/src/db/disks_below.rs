@@ -27,13 +27,17 @@ pub fn missing_disks_at<'a>(
 }
 
 /// Returns `true` when `path` is backed by a Linux `autofs` mount according to `/proc/self/mountinfo`
-/// (checked purely via mountinfo without issuing any `stat` that would trigger an automount, and
-/// without coupling `db` to `startup`).
+/// (checked purely via mountinfo without issuing any `stat` that would trigger an automount).
 #[cfg(target_os = "linux")]
 fn is_autofs_mount(path: &Path) -> bool {
     let Ok(raw) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return false;
     };
+    is_autofs_mount_in_mountinfo(&raw, path)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_autofs_mount_in_mountinfo(raw: &str, path: &Path) -> bool {
     let mut best_len = 0usize;
     let mut best_is_autofs = false;
     for line in raw.lines() {
@@ -47,10 +51,9 @@ fn is_autofs_mount(path: &Path) -> bool {
         let Some(fstype) = right.split(' ').next() else {
             continue;
         };
-        let mp = unescape_mount_path(mp_raw);
-        let mp_path = Path::new(&mp);
-        if path == mp_path || path.starts_with(mp_path) {
-            let len = mp.len();
+        let mp_path = crate::startup::mounts::unescape_mountinfo_field(mp_raw);
+        if path == mp_path || path.starts_with(&mp_path) {
+            let len = mp_path.as_os_str().len();
             if len >= best_len {
                 best_len = len;
                 best_is_autofs = fstype.eq_ignore_ascii_case("autofs");
@@ -58,27 +61,6 @@ fn is_autofs_mount(path: &Path) -> bool {
         }
     }
     best_is_autofs
-}
-
-#[cfg(target_os = "linux")]
-fn unescape_mount_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            let oct = &bytes[i + 1..i + 4];
-            if oct.iter().all(|b| (b'0'..=b'7').contains(b)) {
-                let val = ((oct[0] - b'0') << 6) | ((oct[1] - b'0') << 3) | (oct[2] - b'0');
-                out.push(val);
-                i += 4;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -450,5 +432,26 @@ mod tests {
             !due.contains(&"disk_other/b.bin".to_string()),
             "sibling prefix must not be reset: {due:?}"
         );
+    }
+
+    #[test]
+    fn test_is_autofs_mount_in_mountinfo_uses_byte_exact_octal_unescaper() {
+        let mi = "\
+28 1 259:2 / / rw,relatime - ext4 /dev/nvme0n1p2 rw
+91 28 0:55 / /mnt/Auto\\040Caf\\303\\251 rw,relatime - autofs systemd-1 rw
+92 28 0:56 / /mnt/bad\\400dir rw,relatime - autofs systemd-1 rw
+";
+        assert!(is_autofs_mount_in_mountinfo(
+            mi,
+            Path::new("/mnt/Auto Café/sub")
+        ));
+        assert!(is_autofs_mount_in_mountinfo(
+            mi,
+            Path::new("/mnt/bad\\400dir/file")
+        ));
+        assert!(!is_autofs_mount_in_mountinfo(
+            mi,
+            Path::new("/mnt/bad\0dir/file")
+        ));
     }
 }

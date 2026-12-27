@@ -1146,7 +1146,7 @@ async fn test_non_kde_file_managers_nemo_actions_live_monitor_and_startup_badge_
         fs::write(&test_file, b"payload").unwrap();
 
         let py_script = r#"
-import importlib.util, json, os, sys, types, urllib.parse
+import importlib.util, json, os, re, sys, types, urllib.parse
 import gi
 gi.require_version("GLib", "2.0")
 gi.require_version("Gio", "2.0")
@@ -1164,7 +1164,15 @@ for fname in action_files:
     assert kf.get_string("Nemo Action", "Quote") == "double"
     assert kf.get_boolean("Nemo Action", "EscapeSpaces") is False
     raw_exec = kf.get_string("Nemo Action", "Exec")
-    expanded = raw_exec.replace("%F", '"' + test_file.replace('"', '\\"') + '"')
+    assert expected_bin.replace("%", "%%") in raw_exec and expected_home.replace("%", "%%") in raw_exec, (
+        f"literal % in paths must be escaped as %% in {fname}: {raw_exec!r}"
+    )
+    quoted_file = '"' + test_file.replace('"', '\\"') + '"'
+    expanded = re.sub(
+        r"%%|%F",
+        lambda m: "%" if m.group(0) == "%%" else quoted_file,
+        raw_exec,
+    )
     ok, argv = GLib.shell_parse_argv(expanded)
     assert ok and argv[0] == "/bin/sh" and argv[1] == "-c" and argv[3] == "sh" and argv[4] == test_file, (
         f"unexpected parsed argv for {fname}: {argv!r}"

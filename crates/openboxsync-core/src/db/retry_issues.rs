@@ -148,7 +148,7 @@ impl StateStore {
         let now = Utc::now();
         let wait = Duration::seconds(BLOCKED_CHANGE_RETRY_SECS);
         let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Select and mark `is_being_retried = 1` inside one transaction so a concurrent
         // `note_blocked_change` can never be clobbered between read and write.
         let to_retry: Vec<BlockedChange> = {
@@ -551,49 +551,49 @@ impl StateStore {
         }
         let mut by_folder: BTreeMap<i64, Vec<String>> = BTreeMap::new();
         // A time further away than any wait only means that the clock was put back since.
-        let times = params![
-            format_utc(now),
-            format_utc(now + SkipProblem::DiskFault.wait_before_retry()),
-            SyncMode::OnlineOnly.as_str(),
-        ];
+        let now_str = format_utc(now);
+        let next_disk_fault = format_utc(now + SkipProblem::DiskFault.wait_before_retry());
+        let next_normal = format_utc(now + SkipProblem::NotReadable.wait_before_retry());
         let is_due = "(try_again_at <= ?1 OR try_again_at > ?2)
                       AND sync_root_id IN (SELECT id FROM sync_roots
                                            WHERE enabled = 1 AND sync_mode <> ?3)";
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Select and advance `try_again_at` inside one writer transaction so concurrent callers
+        // cannot claim the same due rows twice or overwrite an interleaved update.
         {
-            let conn = self.lock_read_conn();
-            let mut stmt = conn.prepare_cached(&format!(
-                "SELECT sync_root_id, rel_path FROM skipped_paths WHERE {is_due};"
+            let mut stmt = tx.prepare_cached(&format!(
+                "SELECT sync_root_id, rel_path FROM skipped_paths
+                 WHERE {is_due}
+                 ORDER BY sync_root_id, rel_path;"
             ))?;
-            let rows = stmt.query_map(times, |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let rows = stmt.query_map(
+                params![&now_str, &next_disk_fault, SyncMode::OnlineOnly.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             for row in rows {
                 let (sync_root_id, rel_path) = row?;
                 by_folder.entry(sync_root_id).or_default().push(rel_path);
             }
         }
         if !by_folder.is_empty() {
-            let next_disk_fault = format_utc(now + SkipProblem::DiskFault.wait_before_retry());
-            let next_normal = format_utc(now + SkipProblem::NotReadable.wait_before_retry());
-            let mut conn = self.lock_conn();
-            let tx = conn.transaction()?;
-            {
-                let mut upd = tx.prepare_cached(
-                    "UPDATE skipped_paths
-                     SET try_again_at = CASE WHEN problem = 'disk_fault' THEN ?3 ELSE ?4 END
-                     WHERE sync_root_id = ?1 AND rel_path = ?2;",
-                )?;
-                for (sync_root_id, rel_paths) in &by_folder {
-                    for rel_path in rel_paths {
-                        upd.execute(params![
-                            sync_root_id,
-                            rel_path,
-                            &next_disk_fault,
-                            &next_normal
-                        ])?;
-                    }
+            let mut upd = tx.prepare_cached(
+                "UPDATE skipped_paths
+                 SET try_again_at = CASE WHEN problem = 'disk_fault' THEN ?3 ELSE ?4 END
+                 WHERE sync_root_id = ?1 AND rel_path = ?2;",
+            )?;
+            for (sync_root_id, rel_paths) in &by_folder {
+                for rel_path in rel_paths {
+                    upd.execute(params![
+                        sync_root_id,
+                        rel_path,
+                        &next_disk_fault,
+                        &next_normal
+                    ])?;
                 }
             }
-            tx.commit()?;
         }
+        tx.commit()?;
         Ok(by_folder.into_iter().collect())
     }
 
@@ -979,5 +979,86 @@ mod skipped_path_tests {
             let online_dirs = StateStore::peek_online_only_dirs(&db_path).unwrap();
             assert!(online_dirs.is_empty());
         }
+    }
+
+    #[test]
+    fn test_take_skipped_paths_to_retry_is_atomic_under_writer_lock_and_concurrency() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = TempDir::new().unwrap();
+        let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+        let root_id = make_root(&store, "42", "AtomicRoot", true);
+        let now = Utc::now();
+        let due_at = now + Duration::hours(2);
+
+        // 1. Deterministic serialization check: while a writer holds `lock_conn()` and resolves a
+        //    due skipped path, `take_skipped_paths_to_retry` must wait for the writer transaction
+        //    rather than reading stale pre-commit state from the reader connection.
+        store
+            .note_skipped_path(
+                root_id,
+                "raced.txt",
+                SkipProblem::NotReadable,
+                "eacces",
+                now,
+            )
+            .unwrap();
+        let started_tx = Arc::new(Barrier::new(2));
+        let store_reader = Arc::clone(&store);
+        let started_bg = Arc::clone(&started_tx);
+        let writer_guard = store.lock_conn();
+        let reader_handle = std::thread::spawn(move || {
+            started_bg.wait();
+            store_reader.take_skipped_paths_to_retry(due_at).unwrap()
+        });
+        started_tx.wait();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        writer_guard
+            .execute(
+                "DELETE FROM skipped_paths WHERE sync_root_id = ?1 AND rel_path = 'raced.txt';",
+                [root_id],
+            )
+            .unwrap();
+        drop(writer_guard);
+        let taken = reader_handle.join().unwrap();
+        assert!(
+            taken.is_empty(),
+            "take_skipped_paths_to_retry must observe committed writer state atomically, got {taken:?}"
+        );
+
+        // 2. Concurrent callers racing on due skipped paths must claim each path strictly once.
+        for i in 0..16 {
+            store
+                .note_skipped_path(
+                    root_id,
+                    &format!("item_{i:02}.bin"),
+                    SkipProblem::NotReadable,
+                    "eacces",
+                    now,
+                )
+                .unwrap();
+        }
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                s.take_skipped_paths_to_retry(due_at).unwrap()
+            }));
+        }
+        let mut claimed = Vec::new();
+        for h in handles {
+            for (_, paths) in h.join().unwrap() {
+                claimed.extend(paths);
+            }
+        }
+        claimed.sort();
+        let expected: Vec<String> = (0..16).map(|i| format!("item_{i:02}.bin")).collect();
+        assert_eq!(
+            claimed, expected,
+            "every due skipped path must be claimed exactly once across concurrent callers"
+        );
     }
 }

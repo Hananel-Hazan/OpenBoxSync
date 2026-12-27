@@ -2249,3 +2249,902 @@ async fn test_query_path_badges_p99_latency_budget_on_200k_tracked_items_under_a
     daemon.shutdown();
     daemon.wait().await;
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_python_gtk_extension_epoch_race_handle_equality_stderr_and_nonblocking_stat() {
+    let tmp = TempDir::new().unwrap();
+    let script_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../integrations/filemanager-python/openboxsync_badges.py");
+    assert!(script_path.is_file());
+
+    let py_test = r#"
+import importlib.util
+import os
+import queue
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+import urllib.parse
+
+ext_path = sys.argv[1]
+work_dir = sys.argv[2]
+
+idle_queue = queue.Queue()
+timeout_calls = []
+callbacks_fired = []
+next_source_id = 1
+
+fake_gi = types.ModuleType("gi")
+fake_gi.require_version = lambda *_a, **_kw: None
+fake_repo = types.ModuleType("gi.repository")
+fake_gobject = types.ModuleType("gi.repository.GObject")
+class _BaseGObject:
+    pass
+fake_gobject.GObject = _BaseGObject
+
+fake_glib = types.ModuleType("gi.repository.GLib")
+def _idle_add(fn, *args):
+    global next_source_id
+    sid = next_source_id
+    next_source_id += 1
+    idle_queue.put((fn, args))
+    return sid
+
+def _timeout_add(ms, fn, *args):
+    global next_source_id
+    sid = next_source_id
+    next_source_id += 1
+    timeout_calls.append(("ms", ms, fn, args))
+    return sid
+
+def _timeout_add_seconds(secs, fn, *args):
+    global next_source_id
+    sid = next_source_id
+    next_source_id += 1
+    timeout_calls.append(("secs", secs, fn, args))
+    return sid
+
+fake_glib.idle_add = _idle_add
+fake_glib.timeout_add = _timeout_add
+fake_glib.timeout_add_seconds = _timeout_add_seconds
+fake_glib.source_remove = lambda _sid: True
+
+fake_nautilus = types.ModuleType("gi.repository.Nautilus")
+class _InfoProvider:
+    pass
+class _MenuProvider:
+    pass
+class _Menu:
+    def __init__(self):
+        self.items = []
+    def append_item(self, item):
+        self.items.append(item)
+class _MenuItem:
+    def __init__(self, name="", label="", tip="", icon=""):
+        self.name = name
+        self.label = label
+        self.tip = tip
+        self.icon = icon
+        self.submenu = None
+    def set_submenu(self, sub):
+        self.submenu = sub
+    def connect(self, *_a):
+        pass
+class _OpRes:
+    COMPLETE = 0
+    IN_PROGRESS = 1
+
+fake_nautilus.InfoProvider = _InfoProvider
+fake_nautilus.MenuProvider = _MenuProvider
+fake_nautilus.Menu = _Menu
+fake_nautilus.MenuItem = _MenuItem
+fake_nautilus.OperationResult = _OpRes
+fake_nautilus.info_provider_update_complete_invoke = lambda *a: callbacks_fired.append(a)
+
+fake_repo.GObject = fake_gobject
+fake_repo.GLib = fake_glib
+fake_repo.Nautilus = fake_nautilus
+fake_gi.repository = fake_repo
+
+sys.modules["gi"] = fake_gi
+sys.modules["gi.repository"] = fake_repo
+sys.modules["gi.repository.GObject"] = fake_gobject
+sys.modules["gi.repository.GLib"] = fake_glib
+sys.modules["gi.repository.Nautilus"] = fake_nautilus
+sys.modules.pop("gi.repository.Gio", None)
+
+spec = importlib.util.spec_from_file_location("obs_gtk_ext_test", ext_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+
+def drain_idle(expected_min=1, timeout_secs=2.0):
+    ran = 0
+    deadline = time.monotonic() + timeout_secs
+    while ran < expected_min and time.monotonic() < deadline:
+        rem = max(0.01, deadline - time.monotonic())
+        try:
+            fn, args = idle_queue.get(timeout=rem)
+        except queue.Empty:
+            break
+        fn(*args)
+        ran += 1
+    while True:
+        try:
+            fn, args = idle_queue.get_nowait()
+        except queue.Empty:
+            break
+        fn(*args)
+        ran += 1
+    return ran
+
+
+class _FakeFileInfo:
+    def __init__(self, path):
+        self._path = path
+        self.emblems = []
+        self.invalidated = 0
+        self.invalidated_threads = []
+    def get_uri(self):
+        return "file://" + urllib.parse.quote(self._path)
+    def add_emblem(self, e):
+        self.emblems.append(e)
+    def invalidate_extension_info(self):
+        self.invalidated += 1
+        self.invalidated_threads.append(threading.get_ident())
+
+
+class _HashableHandle:
+    def __init__(self, ptr):
+        self.ptr = ptr
+    def __eq__(self, other):
+        return isinstance(other, _HashableHandle) and self.ptr == other.ptr
+    def __hash__(self):
+        return hash(self.ptr)
+
+
+class _UnhashableHandle:
+    __hash__ = None
+    def __init__(self, ptr):
+        self.ptr = ptr
+    def __eq__(self, other):
+        return isinstance(other, _UnhashableHandle) and self.ptr == other.ptr
+
+
+class _MismatchedHashHandle:
+    """Simulates a C-extension wrapper whose __eq__ compares C pointers while __hash__ hashes id(self)."""
+    def __init__(self, ptr):
+        self.ptr = ptr
+    def __eq__(self, other):
+        return isinstance(other, _MismatchedHashHandle) and self.ptr == other.ptr
+    def __hash__(self):
+        return id(self)
+
+
+class GtkBadgeExtensionFixesTest(unittest.TestCase):
+    def setUp(self):
+        while not idle_queue.empty():
+            idle_queue.get_nowait()
+        timeout_calls.clear()
+        callbacks_fired.clear()
+        mod._VISIBLE_ROOT_REFS.clear()
+        mod._SYNCING_REFS.clear()
+        mod._SYNCING_TIMER_ACTIVE = False
+        mod._CACHE.invalidate(None)
+        with mod._BADGE_EPOCH_LOCK:
+            mod._LAST_BADGE_EPOCH = None
+            mod._LAST_VISIBLE_BADGE_EPOCH = None
+
+    def test_epoch_lock_and_visible_invalidation_race(self):
+        existing = os.path.join(work_dir, "visible_epoch.txt")
+        with open(existing, "w", encoding="utf-8") as fh:
+            fh.write("v1")
+        fi = _FakeFileInfo(existing)
+        mod._remember_visible_root_ref(existing, fi)
+        mod._CACHE.put_many({existing: {"path": existing, "status": "offline", "sync_root_id": 1}})
+
+        # Initial observation of epoch "0" sets baseline without spuriously invalidating.
+        self.assertEqual(mod._sync_cache_epoch({"badge_epoch": "0"}), "0")
+        self.assertEqual(fi.invalidated, 0)
+
+        # Transition "0" -> "1" must also be treated as a real change (no "0" sentinel blind spot).
+        self.assertTrue(mod._handle_badge_epoch_change({"badge_epoch": "1"}, invalidate_visible=True))
+        drain_idle(1)
+        self.assertEqual(fi.invalidated, 1)
+
+        # Now test the exact race: worker sees epoch "2" via _sync_cache_epoch (invalidate_visible=False)
+        # BEFORE the debounced main-loop _handle_badge_epoch_change(..., invalidate_visible=True) runs.
+        mod._CACHE.put_many({existing: {"path": existing, "status": "offline", "sync_root_id": 1}})
+        self.assertEqual(mod._sync_cache_epoch({"badge_epoch": "2"}), "2")
+        self.assertIsNone(mod._CACHE.get(existing), "worker epoch bump must invalidate cache")
+        self.assertEqual(fi.invalidated, 1, "worker must not touch visible refs directly")
+
+        # Debounced main-loop flush runs for epoch "2" and MUST still invalidate visible refs!
+        self.assertTrue(mod._handle_badge_epoch_change({"badge_epoch": "2"}, invalidate_visible=True))
+        drain_idle(1)
+        self.assertEqual(fi.invalidated, 2, "visible ref invalidation must not be stolen by _sync_cache_epoch")
+
+        # Repeat flush for the same epoch "2" is a no-op.
+        self.assertFalse(mod._handle_badge_epoch_change({"badge_epoch": "2"}, invalidate_visible=True))
+        self.assertEqual(fi.invalidated, 2)
+
+        # Concurrent stress across 8 worker threads + main-thread visible flushes.
+        errors = []
+        def _worker(tid):
+            try:
+                for ep in range(3, 21):
+                    mod._sync_cache_epoch({"badge_epoch": str(ep)})
+            except Exception as exc:
+                errors.append(exc)
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertTrue(mod._handle_badge_epoch_change({"badge_epoch": "20"}, invalidate_visible=True))
+        drain_idle(1)
+        self.assertGreaterEqual(fi.invalidated, 3)
+
+        # Stale in-flight worker completion must complete handle without applying stale emblem
+        # and schedule a main-loop invalidation for re-query.
+        fi_stale = _FakeFileInfo(existing)
+        mod._CACHE.put_many({existing: {"path": existing, "status": "offline", "sync_root_id": 1}})
+        batch = [(existing, object(), _HashableHandle(99), object(), fi_stale)]
+        mod._BATCHER._complete_on_main_loop(batch, True, stale_epoch=True)
+        self.assertEqual(fi_stale.emblems, [], "stale batch must not apply stale emblem")
+        self.assertEqual(len(callbacks_fired), 1, "stale batch must still complete async handle")
+        drain_idle(1)
+        self.assertEqual(fi_stale.invalidated, 1, "stale batch must schedule main-loop re-invalidation")
+
+    def test_handle_value_equality_for_recreated_wrappers(self):
+        batcher = mod._BATCHER
+        self.assertIsNotNone(batcher)
+        p = os.path.join(work_dir, "handle_item.txt")
+        fi = _FakeFileInfo(p)
+
+        for cls, ptr in (
+            (_HashableHandle, 0x1001),
+            (_UnhashableHandle, 0x2002),
+            (_MismatchedHashHandle, 0x3003),
+        ):
+            w1 = cls(ptr)
+            w2 = cls(ptr)
+            self.assertIsNot(w1, w2)
+            self.assertNotEqual(id(w1), id(w2))
+            self.assertEqual(w1, w2)
+
+            # Cancel via recreated wrapper w2 while w1 is in-flight: must match by value equality!
+            batcher.cancel(w2)
+            self.assertTrue(batcher.is_cancelled(w1), f"{cls.__name__} failed is_cancelled match")
+            self.assertFalse(batcher.is_cancelled(cls(ptr + 1)))
+
+            before_cb = len(callbacks_fired)
+            batcher._complete_on_main_loop([(p, object(), w1, object(), fi)], True)
+            self.assertEqual(
+                len(callbacks_fired),
+                before_cb,
+                f"{cls.__name__} cancelled handle must not invoke completion callback",
+            )
+            self.assertFalse(
+                batcher.is_cancelled(w1),
+                f"{cls.__name__} cancelled handle should be consumed on completion",
+            )
+
+            # Re-enqueuing a reused pointer value clears any stale cancelled record.
+            batcher.cancel(w1)
+            self.assertTrue(batcher.is_cancelled(w2))
+            with batcher._cond:
+                batcher._remove_cancelled_locked(w2)
+            self.assertFalse(batcher.is_cancelled(w1))
+            batcher._complete_on_main_loop([(p, object(), w2, object(), fi)], True)
+            self.assertEqual(len(callbacks_fired), before_cb + 1)
+
+        # Pending queue removal also matches by value equality across recreated wrappers.
+        with batcher._cond:
+            p1 = _MismatchedHashHandle(0x4004)
+            p2 = _MismatchedHashHandle(0x4004)
+            batcher._pending.append((p, object(), p1, object(), fi))
+        batcher.cancel(p2)
+        with batcher._cond:
+            remaining = [item for item in batcher._pending if item[2] == p1]
+            self.assertEqual(remaining, [], "cancel(w2) must drop matching w1 from _pending")
+
+    def test_empty_and_whitespace_stderr_guard(self):
+        self.assertIsNone(mod._extract_first_error_line(None))
+        self.assertIsNone(mod._extract_first_error_line(""))
+        self.assertIsNone(mod._extract_first_error_line("   \n\t\r\n  "))
+        self.assertEqual(
+            mod._extract_first_error_line("\n  First error message  \nSecond line\n"),
+            "First error message",
+        )
+        self.assertEqual(len(mod._extract_first_error_line("x" * 350)), 200)
+
+        ext = mod.OpenBoxSyncExtension()
+        fi = _FakeFileInfo(os.path.join(work_dir, "stderr_item.txt"))
+        notifications = []
+        orig_notify = mod._notify_desktop
+        orig_run = mod.subprocess.run
+        orig_cfg = mod.resolve_runtime_config
+        try:
+            mod._notify_desktop = lambda title, body, is_error=False: notifications.append(
+                (title, body, is_error)
+            )
+            mod.resolve_runtime_config = lambda **_kw: {
+                "real_home": work_dir,
+                "socket_path": os.path.join(work_dir, "run.sock"),
+                "exec_path": "/bin/true",
+                "state_root": "",
+                "badge_epoch": "1",
+            }
+
+            class _FakeRes:
+                def __init__(self, rc, stderr):
+                    self.returncode = rc
+                    self.stderr = stderr
+
+            # Case 1: returncode == 2 with whitespace-only stderr must NOT raise IndexError!
+            mod.subprocess.run = lambda *_a, **_kw: _FakeRes(2, "   \n\n\t  ")
+            ext._spawn_cli_action(None, ["pin", "--notify"], [fi._path], [fi], True)
+            drain_idle(1)
+            self.assertEqual(notifications, [], "whitespace-only stderr must not trigger error notification or IndexError")
+            self.assertEqual(fi.invalidated, 1)
+
+            # Case 2: returncode == 2 with real stderr notifies first non-empty line.
+            mod.subprocess.run = lambda *_a, **_kw: _FakeRes(2, "\n  Permission denied  \nignored")
+            ext._spawn_cli_action(None, ["pin", "--notify"], [fi._path], [fi], True)
+            drain_idle(1)
+            self.assertEqual(notifications, [("OpenBoxSync Error", "Permission denied", True)])
+            self.assertEqual(fi.invalidated, 2)
+        finally:
+            mod._notify_desktop = orig_notify
+            mod.subprocess.run = orig_run
+            mod.resolve_runtime_config = orig_cfg
+
+    def test_blocking_path_exists_runs_off_gtk_main_thread(self):
+        alive_path = os.path.join(work_dir, "still_here.txt")
+        gone_path = os.path.join(work_dir, "already_deleted.txt")
+        with open(alive_path, "w", encoding="utf-8") as fh:
+            fh.write("ok")
+
+        main_tid = threading.get_ident()
+        probe_threads = []
+        real_exists = os.path.exists
+
+        def _slow_exists(path):
+            if path in (alive_path, gone_path):
+                probe_threads.append((path, threading.get_ident()))
+                time.sleep(0.15)
+            return real_exists(path)
+
+        orig_exists = os.path.exists
+        os.path.exists = _slow_exists
+        try:
+            # 1. Visible invalidation must NOT block main thread on os.path.exists.
+            fi_alive = _FakeFileInfo(alive_path)
+            fi_gone = _FakeFileInfo(gone_path)
+            mod._remember_visible_root_ref(alive_path, fi_alive)
+            mod._remember_visible_root_ref(gone_path, fi_gone)
+
+            t0 = time.monotonic()
+            mod._invalidate_tracked_visible_refs()
+            dt = time.monotonic() - t0
+            self.assertLess(dt, 0.08, f"_invalidate_tracked_visible_refs blocked main thread ({dt:.3f}s)")
+
+            drain_idle(1, timeout_secs=2.0)
+            self.assertEqual(fi_alive.invalidated, 1)
+            self.assertEqual(fi_alive.invalidated_threads, [main_tid])
+            self.assertEqual(fi_gone.invalidated, 0)
+            self.assertNotIn(gone_path, mod._VISIBLE_ROOT_REFS)
+            self.assertIn(alive_path, mod._VISIBLE_ROOT_REFS)
+            self.assertTrue(probe_threads, "expected os.path.exists probes to run")
+            for probed_path, tid in probe_threads:
+                self.assertNotEqual(
+                    tid,
+                    main_tid,
+                    f"os.path.exists({probed_path}) ran on GTK main thread!",
+                )
+
+            # 2. Syncing poll must also run os.path.exists off the GTK main thread.
+            probe_threads.clear()
+            timeout_calls.clear()
+            fi_sync = _FakeFileInfo(alive_path)
+            fi_sync_gone = _FakeFileInfo(gone_path)
+            mod._SYNCING_REFS[alive_path] = (mod._make_file_ref(fi_sync), 0)
+            mod._SYNCING_REFS[gone_path] = (mod._make_file_ref(fi_sync_gone), 0)
+            mod._SYNCING_TIMER_ACTIVE = True
+
+            t1 = time.monotonic()
+            mod._poll_syncing_refs()
+            dt2 = time.monotonic() - t1
+            self.assertLess(dt2, 0.08, f"_poll_syncing_refs blocked main thread ({dt2:.3f}s)")
+
+            drain_idle(1, timeout_secs=2.0)
+            self.assertEqual(fi_sync.invalidated, 1)
+            self.assertEqual(fi_sync.invalidated_threads, [main_tid])
+            self.assertEqual(fi_sync_gone.invalidated, 0)
+            self.assertNotIn(gone_path, mod._SYNCING_REFS)
+            self.assertIn(alive_path, mod._SYNCING_REFS)
+            self.assertEqual(mod._SYNCING_REFS[alive_path][1], 1)
+            self.assertTrue(timeout_calls, "syncing poll must reschedule timer for active syncing ref")
+            for probed_path, tid in probe_threads:
+                self.assertNotEqual(
+                    tid,
+                    main_tid,
+                    f"syncing poll os.path.exists({probed_path}) ran on GTK main thread!",
+                )
+        finally:
+            os.path.exists = orig_exists
+
+
+suite = unittest.defaultTestLoader.loadTestsFromTestCase(GtkBadgeExtensionFixesTest)
+res = unittest.TextTestRunner(verbosity=2).run(suite)
+sys.exit(0 if res.wasSuccessful() else 1)
+"#;
+
+    let out = Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg("-c")
+        .arg(py_test)
+        .arg(&script_path)
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "python GTK extension unit tests failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_dolphin_kf6_overlay_plugin_event_driven_watch_and_partial_eviction() {
+    let kf6_header = Path::new("/usr/include/KF6/KIOCore/KOverlayIconPlugin");
+    let kf6_header_alt = Path::new("/usr/include/KF6/KIOCore/koverlayiconplugin.h");
+    if !kf6_header.exists() && !kf6_header_alt.exists() {
+        eprintln!("skipping Dolphin KF6 runtime test: KF6KIOCore headers not installed");
+        return;
+    }
+    if Command::new("cmake").arg("--version").output().is_err() {
+        eprintln!("skipping Dolphin KF6 runtime test: cmake not installed");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let staged_src = tmp.path().join("dolphin-test-src");
+    let build_dir = tmp.path().join("dolphin-test-build");
+    let repo_plugin_src =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations/dolphin-badges");
+    fs::create_dir_all(&staged_src).unwrap();
+    for fname in [
+        "openboxsync_dolphin_badges.h",
+        "openboxsync_dolphin_badges.cpp",
+        "openboxsync_dolphin_badges.json",
+    ] {
+        fs::copy(repo_plugin_src.join(fname), staged_src.join(fname)).unwrap();
+    }
+
+    let test_cmake = r#"cmake_minimum_required(VERSION 3.16)
+project(openboxsync-dolphin-badges-test LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_AUTOMOC ON)
+find_package(Qt6 REQUIRED COMPONENTS Core)
+find_package(KF6CoreAddons REQUIRED)
+find_package(KF6KIO REQUIRED)
+add_executable(dolphin_badges_test
+    test_main.cpp
+    openboxsync_dolphin_badges.cpp
+    openboxsync_dolphin_badges.h
+)
+target_link_libraries(dolphin_badges_test
+    PRIVATE
+        Qt6::Core
+        KF6::CoreAddons
+        KF6::KIOCore
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(dolphin_badges_test PRIVATE -Wall -Wextra -Werror)
+endif()
+"#;
+    fs::write(staged_src.join("CMakeLists.txt"), test_cmake).unwrap();
+
+    let test_cpp = r#"#include "openboxsync_dolphin_badges.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QFile>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTemporaryDir>
+#include <QTimer>
+#include <QUrl>
+
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <poll.h>
+#include <string>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+
+class MockBadgeServer
+{
+public:
+    explicit MockBadgeServer(const QString &socketPath)
+        : m_socketPath(socketPath)
+    {
+        m_listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (m_listenFd < 0) {
+            return;
+        }
+        const QByteArray encoded = QFile::encodeName(socketPath);
+        ::unlink(encoded.constData());
+        struct sockaddr_un addr {};
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, encoded.constData(), static_cast<size_t>(encoded.size()));
+        if (::bind(m_listenFd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0
+            || ::listen(m_listenFd, 16) != 0) {
+            ::close(m_listenFd);
+            m_listenFd = -1;
+            return;
+        }
+        m_thread = std::thread(&MockBadgeServer::run, this);
+    }
+
+    ~MockBadgeServer()
+    {
+        m_stop.store(true);
+        if (m_thread.joinable()) {
+            m_thread.join();
+        }
+        if (m_listenFd >= 0) {
+            ::close(m_listenFd);
+        }
+        const QByteArray encoded = QFile::encodeName(m_socketPath);
+        ::unlink(encoded.constData());
+    }
+
+    bool isListening() const { return m_listenFd >= 0; }
+
+    void setDefaultStatus(const QString &status)
+    {
+        std::lock_guard<std::mutex> lk(m_statusMutex);
+        m_defaultStatus = status;
+    }
+
+private:
+    void run()
+    {
+        while (!m_stop.load()) {
+            struct pollfd pfd { m_listenFd, POLLIN, 0 };
+            const int rc = ::poll(&pfd, 1, 25);
+            if (rc <= 0) {
+                continue;
+            }
+            const int clientFd = ::accept4(m_listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+            if (clientFd < 0) {
+                continue;
+            }
+            handleClient(clientFd);
+            ::close(clientFd);
+        }
+    }
+
+    void handleClient(int fd)
+    {
+        QByteArray reqBytes;
+        char buf[4096];
+        for (;;) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                break;
+            }
+            reqBytes.append(buf, static_cast<qsizetype>(n));
+            if (reqBytes.contains('\n')) {
+                break;
+            }
+        }
+        const qsizetype nl = reqBytes.indexOf('\n');
+        if (nl >= 0) {
+            reqBytes.truncate(nl);
+        }
+        const QJsonDocument reqDoc = QJsonDocument::fromJson(reqBytes);
+        const QJsonArray paths = reqDoc.object().value(QStringLiteral("paths")).toArray();
+
+        QString statusNow;
+        {
+            std::lock_guard<std::mutex> lk(m_statusMutex);
+            statusNow = m_defaultStatus;
+        }
+
+        QJsonArray dataArr;
+        for (const QJsonValue &v : paths) {
+            QJsonObject entry;
+            entry.insert(QStringLiteral("path"), v.toString());
+            entry.insert(QStringLiteral("status"), statusNow);
+            entry.insert(QStringLiteral("sync_root_id"), 1);
+            dataArr.append(entry);
+        }
+        QJsonObject resp;
+        resp.insert(QStringLiteral("status"), QStringLiteral("ok"));
+        resp.insert(QStringLiteral("kind"), QStringLiteral("path_badges"));
+        resp.insert(QStringLiteral("data"), dataArr);
+        QByteArray payload = QJsonDocument(resp).toJson(QJsonDocument::Compact);
+        payload.append('\n');
+
+        ssize_t sent = 0;
+        while (sent < payload.size()) {
+            const ssize_t n = ::send(
+                fd,
+                payload.constData() + sent,
+                static_cast<size_t>(payload.size() - sent),
+                MSG_NOSIGNAL);
+            if (n <= 0) {
+                break;
+            }
+            sent += n;
+        }
+    }
+
+    QString m_socketPath;
+    int m_listenFd = -1;
+    std::atomic<bool> m_stop{false};
+    std::mutex m_statusMutex;
+    QString m_defaultStatus = QStringLiteral("online_only");
+    std::thread m_thread;
+};
+
+bool writeBadgesJsonAtomic(const QString &cfgDir, const QString &socketPath, quint64 epoch)
+{
+    QDir().mkpath(cfgDir);
+    const QString finalPath = cfgDir + QStringLiteral("/badges.json");
+    const QString tmpPath = finalPath + QStringLiteral(".tmp");
+    QJsonObject obj;
+    obj.insert(QStringLiteral("socket_path"), socketPath);
+    obj.insert(QStringLiteral("badge_epoch"), static_cast<qint64>(epoch));
+    QFile f(tmpPath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    f.close();
+    const QByteArray src = QFile::encodeName(tmpPath);
+    const QByteArray dst = QFile::encodeName(finalPath);
+    return ::rename(src.constData(), dst.constData()) == 0;
+}
+
+bool waitUntil(int timeoutMs, const std::function<bool()> &pred)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (!pred()) {
+        if (timer.elapsed() >= timeoutMs) {
+            return false;
+        }
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        ::usleep(10000);
+    }
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+
+    QTemporaryDir tempDir;
+    if (!tempDir.isValid()) {
+        std::fprintf(stderr, "failed to create temp dir\n");
+        return 1;
+    }
+
+    const QString fakeHome = tempDir.path() + QStringLiteral("/home");
+    const QString cfgDir = fakeHome + QStringLiteral("/.config/openboxsync");
+    const QString sockPath = tempDir.path() + QStringLiteral("/run.sock");
+    QDir().mkpath(cfgDir);
+
+    MockBadgeServer server(sockPath);
+    if (!server.isListening()) {
+        std::fprintf(stderr, "mock badge server failed to listen\n");
+        return 1;
+    }
+    if (!writeBadgesJsonAtomic(cfgDir, sockPath, 1)) {
+        std::fprintf(stderr, "failed to write initial badges.json\n");
+        return 1;
+    }
+
+    OpenBoxSyncOverlayPlugin plugin(nullptr, fakeHome);
+    QHash<QUrl, QStringList> lastEmitted;
+    QObject::connect(
+        &plugin,
+        &KOverlayIconPlugin::overlaysChanged,
+        &app,
+        [&lastEmitted](const QUrl &url, const QStringList &overlays) {
+            lastEmitted.insert(url, overlays);
+        });
+
+    // Part 1: Event-driven QFileSystemWatcher on atomic rename + watcher re-arming.
+    const QUrl watchedUrl = QUrl::fromLocalFile(tempDir.path() + QStringLiteral("/box/doc.txt"));
+    plugin.getOverlays(watchedUrl);
+    if (!waitUntil(3000, [&] {
+            return lastEmitted.value(watchedUrl) == QStringList{QStringLiteral("cloud-download")};
+        })) {
+        std::fprintf(stderr, "initial online_only overlay was not emitted\n");
+        return 1;
+    }
+
+    // Idle with 0 syncing entries: bump badges.json via atomic rename -> must auto-refresh
+    // with ZERO additional getOverlays() calls!
+    server.setDefaultStatus(QStringLiteral("offline"));
+    if (!writeBadgesJsonAtomic(cfgDir, sockPath, 2)) {
+        std::fprintf(stderr, "failed atomic rename #1\n");
+        return 1;
+    }
+    if (!waitUntil(3000, [&] {
+            return lastEmitted.value(watchedUrl) == QStringList{QStringLiteral("emblem-checked")};
+        })) {
+        std::fprintf(stderr, "event-driven watch did not refresh overlay after atomic rename #1\n");
+        return 1;
+    }
+
+    // Second atomic rename: proves QFileSystemWatcher cleanly re-added badges.json after rename #1!
+    server.setDefaultStatus(QStringLiteral("error"));
+    if (!writeBadgesJsonAtomic(cfgDir, sockPath, 3)) {
+        std::fprintf(stderr, "failed atomic rename #2\n");
+        return 1;
+    }
+    if (!waitUntil(3000, [&] {
+            return lastEmitted.value(watchedUrl) == QStringList{QStringLiteral("emblem-error")};
+        })) {
+        std::fprintf(stderr, "event-driven watch did not re-arm after atomic rename #1\n");
+        return 1;
+    }
+
+    // Part 2: Bounded partial LRU eviction preserves hot entries instead of wiping all 8,192 entries.
+    server.setDefaultStatus(QStringLiteral("offline"));
+    const int kColdCount = 8100;
+    const int kHotCount = 80;
+    const int kOverflowCount = 250;
+
+    for (int start = 0; start < kColdCount; start += 450) {
+        const int end = qMin(kColdCount, start + 450);
+        QUrl lastUrl;
+        for (int i = start; i < end; ++i) {
+            lastUrl = QUrl::fromLocalFile(
+                tempDir.path() + QStringLiteral("/box/cold_%1.dat").arg(i));
+            plugin.getOverlays(lastUrl);
+        }
+        if (!waitUntil(5000, [&] { return lastEmitted.contains(lastUrl); })) {
+            std::fprintf(stderr, "timed out populating cold cache chunk ending at %d\n", end);
+            return 1;
+        }
+    }
+
+    QList<QUrl> hotUrls;
+    hotUrls.reserve(kHotCount);
+    for (int i = 0; i < kHotCount; ++i) {
+        const QUrl u = QUrl::fromLocalFile(
+            tempDir.path() + QStringLiteral("/box/hot_%1.dat").arg(i));
+        hotUrls.append(u);
+        plugin.getOverlays(u);
+    }
+    if (!waitUntil(5000, [&] { return lastEmitted.contains(hotUrls.last()); })) {
+        std::fprintf(stderr, "timed out populating hot entries\n");
+        return 1;
+    }
+
+    // Touch all hot entries again so they hold the highest lastAccessSeq.
+    for (const QUrl &u : hotUrls) {
+        if (plugin.getOverlays(u).isEmpty()) {
+            std::fprintf(stderr, "expected hot entry to be cached before overflow\n");
+            return 1;
+        }
+    }
+
+    // Trigger cache overflow (> 8,192 entries) -> bounded partial eviction must run.
+    QUrl lastOverflowUrl;
+    for (int i = 0; i < kOverflowCount; ++i) {
+        lastOverflowUrl = QUrl::fromLocalFile(
+            tempDir.path() + QStringLiteral("/box/overflow_%1.dat").arg(i));
+        plugin.getOverlays(lastOverflowUrl);
+    }
+    if (!waitUntil(5000, [&] { return lastEmitted.contains(lastOverflowUrl); })) {
+        std::fprintf(stderr, "timed out populating overflow entries\n");
+        return 1;
+    }
+
+    // All 80 hot entries must remain cached (partial eviction, NOT a full-cache wipe!).
+    int hotHits = 0;
+    for (const QUrl &u : hotUrls) {
+        if (!plugin.getOverlays(u).isEmpty()) {
+            ++hotHits;
+        }
+    }
+    if (hotHits != kHotCount) {
+        std::fprintf(
+            stderr,
+            "expected all %d hot entries to survive partial eviction, got %d\n",
+            kHotCount,
+            hotHits);
+        return 1;
+    }
+
+    // Earliest cold entries must have been evicted to keep cache bounded.
+    int coldEvicted = 0;
+    for (int i = 0; i < 100; ++i) {
+        const QUrl coldUrl = QUrl::fromLocalFile(
+            tempDir.path() + QStringLiteral("/box/cold_%1.dat").arg(i));
+        if (plugin.getOverlays(coldUrl).isEmpty()) {
+            ++coldEvicted;
+        }
+    }
+    if (coldEvicted < 90) {
+        std::fprintf(
+            stderr,
+            "expected earliest cold entries to be evicted (bounded cache), only %d/100 evicted\n",
+            coldEvicted);
+        return 1;
+    }
+
+    return 0;
+}
+"#;
+    fs::write(staged_src.join("test_main.cpp"), test_cpp).unwrap();
+
+    let cfg_out = Command::new("cmake")
+        .arg("-S")
+        .arg(&staged_src)
+        .arg("-B")
+        .arg(&build_dir)
+        .arg("-DCMAKE_BUILD_TYPE=Release")
+        .output()
+        .unwrap();
+    assert!(
+        cfg_out.status.success(),
+        "cmake configure for Dolphin runtime test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cfg_out.stdout),
+        String::from_utf8_lossy(&cfg_out.stderr)
+    );
+
+    let build_out = Command::new("cmake")
+        .arg("--build")
+        .arg(&build_dir)
+        .arg("--parallel")
+        .output()
+        .unwrap();
+    assert!(
+        build_out.status.success(),
+        "cmake build for Dolphin runtime test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    let test_bin = build_dir.join("dolphin_badges_test");
+    assert!(test_bin.is_file());
+    let run_out = Command::new(&test_bin).output().unwrap();
+    assert!(
+        run_out.status.success(),
+        "Dolphin runtime test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+}

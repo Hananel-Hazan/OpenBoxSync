@@ -2913,3 +2913,481 @@ async fn test_cli_smart_pin_unpin_converts_restores_and_explains_rejections() {
     daemon.shutdown();
     daemon.wait().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_cloud_here_keep_online_only_inside_disk_root_succeeds_and_preserves_exclusions_on_failure(
+) {
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("cloud-here-carveout.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    app_paths.ensure_dirs().unwrap();
+
+    let box_dir = tmp.path().join("Box");
+    let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+    store.set_machine_id("cloud-here-machine").unwrap();
+    store.set_initialized(true).unwrap();
+    let mounts = MountTable::from_proc_mountinfo().unwrap();
+    let parent_root = initialize_sync_root(
+        &store,
+        &mounts,
+        "0",
+        "Box",
+        SyncMode::ActiveTwoWay,
+        &box_dir,
+        None,
+    )
+    .unwrap();
+    // Both folders start explicitly excluded on the local disk root.
+    for (box_id, rel) in [("200", "Archive"), ("202", "BlockedDir")] {
+        store
+            .add_exclusion_rule(parent_root.id, ExclusionRuleType::BoxItemId, box_id)
+            .unwrap();
+        store
+            .add_exclusion_rule(parent_root.id, ExclusionRuleType::RelPath, rel)
+            .unwrap();
+    }
+    drop(store);
+
+    // Seed an unsynced local file inside BlockedDir so MakeSubtreeOnlineOnly blocks safely.
+    fs::create_dir_all(box_dir.join("BlockedDir")).unwrap();
+    fs::write(
+        box_dir.join("BlockedDir/local_unsynced.txt"),
+        b"do not lose me",
+    )
+    .unwrap();
+
+    let archive_bytes = Arc::new(deterministic_bytes(16 * 1024, 0x4C));
+    let mtime = "2026-10-01T12:00:00Z";
+    let mock = MockServer::start().await;
+    mount_default_events(&mock).await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/0/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [
+                folder_entry("200", "Archive", "0"),
+                folder_entry("202", "BlockedDir", "0")
+            ],
+            "total_count": 2
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/200/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [file_entry("201", "data.bin", "200", &archive_bytes, mtime)],
+            "total_count": 1
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/202/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "entries": [],
+            "total_count": 0
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/201/content"))
+        .respond_with(RangeBytesResponder {
+            data: Arc::clone(&archive_bytes),
+            etag: "0".to_string(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })
+        .mount(&mock)
+        .await;
+
+    let env = make_test_env(app_paths.clone(), real_home, "cloud-here-machine");
+    let daemon = start_daemon(make_daemon_config(
+        app_paths.clone(),
+        env,
+        &mock.uri(),
+        5000,
+    ))
+    .await
+    .unwrap();
+    let sock = daemon.socket_path.clone();
+    wait_for_daemon_idle(&sock).await;
+
+    let bin = env!("CARGO_BIN_EXE_openboxsync");
+    let has_both_exclusions = |box_id: &str, rel: &str| -> bool {
+        let s = StateStore::open_in_app_paths(&app_paths).unwrap();
+        let rules = s.list_exclusion_rules(parent_root.id).unwrap();
+        rules
+            .iter()
+            .any(|r| r.rule_type == ExclusionRuleType::BoxItemId && r.pattern == box_id)
+            && rules
+                .iter()
+                .any(|r| r.rule_type == ExclusionRuleType::RelPath && r.pattern == rel)
+    };
+
+    // 1. Failure due to unsynced local file in BlockedDir: CLI fails AND exclusions stay intact!
+    if require_or_probe_fuse_for_tests() {
+        let dirty_out = TokioCommand::new(bin)
+            .arg("--home")
+            .arg(app_paths.root())
+            .arg("--no-notifications")
+            .args(["cloud-here"])
+            .arg(&box_dir)
+            .args(["--keep-online-only", "BlockedDir", "--json"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !dirty_out.status.success(),
+            "cloud-here --keep-online-only must fail on dirty local files"
+        );
+        let dirty_stdout = String::from_utf8_lossy(&dirty_out.stdout);
+        assert!(
+            dirty_stdout.contains("local_unsynced.txt"),
+            "expected dirty file path in JSON output, got: {dirty_stdout}"
+        );
+        assert!(
+            has_both_exclusions("202", "BlockedDir"),
+            "parent exclusions for BlockedDir must remain intact after failure"
+        );
+        assert!(
+            box_dir.join("BlockedDir/local_unsynced.txt").is_file(),
+            "unsynced local file must remain untouched"
+        );
+    }
+
+    // 2. Failure while daemon is paused: CLI fails AND exclusions for Archive stay intact!
+    let pause_resp = IpcClient::send(&sock, &IpcRequest::Pause).await.unwrap();
+    assert!(matches!(pause_resp, IpcResponse::Ok(_)));
+    let paused_out = TokioCommand::new(bin)
+        .arg("--home")
+        .arg(app_paths.root())
+        .arg("--no-notifications")
+        .args(["cloud-here"])
+        .arg(&box_dir)
+        .args(["--keep-online-only", "Archive"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !paused_out.status.success(),
+        "cloud-here --keep-online-only must fail while daemon is paused"
+    );
+    assert!(
+        has_both_exclusions("200", "Archive"),
+        "parent exclusions for Archive must NEVER be removed when make-online-only fails"
+    );
+    {
+        let s = StateStore::open_in_app_paths(&app_paths).unwrap();
+        assert!(
+            s.get_sync_root_by_box_folder_id("200").unwrap().is_none(),
+            "no child root may be created on failure"
+        );
+    }
+
+    // 3. Raw UpsertSyncRoot for a nested OnlineOnly subfolder still returns `[use_make_online_only]`.
+    let raw_upsert = IpcClient::send(
+        &sock,
+        &IpcRequest::UpsertSyncRoot {
+            box_folder_id: "200".to_string(),
+            name: "Archive".to_string(),
+            sync_mode: SyncMode::OnlineOnly,
+            local_path: box_dir.join("Archive").display().to_string(),
+            local_override_path: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(raw_upsert, IpcResponse::Error { ref code, .. } if code == "use_make_online_only"),
+        "raw UpsertSyncRoot inside local sync root must still enforce use_make_online_only, got: {raw_upsert:?}"
+    );
+
+    // 4. Resume daemon and run CLI `cloud-here --keep-online-only Archive`: succeeds atomically!
+    let resume_resp = IpcClient::send(&sock, &IpcRequest::Resume).await.unwrap();
+    assert!(matches!(resume_resp, IpcResponse::Ok(_)));
+    wait_for_daemon_idle(&sock).await;
+
+    if require_or_probe_fuse_for_tests() {
+        let ok_out = TokioCommand::new(bin)
+            .arg("--home")
+            .arg(app_paths.root())
+            .arg("--no-notifications")
+            .args(["cloud-here"])
+            .arg(&box_dir)
+            .args(["--keep-online-only", "Archive"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            ok_out.status.success(),
+            "cloud-here --keep-online-only Archive failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&ok_out.stdout),
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+        assert!(
+            ok_stdout.contains("Added 'Archive' as Online-Only (0 B)"),
+            "unexpected stdout: {ok_stdout}"
+        );
+        let archive_dir = box_dir.join("Archive");
+        assert!(
+            wait_for_mount(&archive_dir, true).await,
+            "Archive should be mounted as a carved-out Online-Only FUSE folder"
+        );
+        assert_eq!(
+            fs::read(archive_dir.join("data.bin")).unwrap(),
+            *archive_bytes
+        );
+        assert!(
+            has_both_exclusions("200", "Archive"),
+            "parent disk root must keep BoxItemId + RelPath exclusions for carved-out child"
+        );
+        let s = StateStore::open_in_app_paths(&app_paths).unwrap();
+        let child = s
+            .get_sync_root_by_box_folder_id("200")
+            .unwrap()
+            .expect("child OnlineOnly sync root must exist");
+        assert_eq!(child.sync_mode, SyncMode::OnlineOnly);
+    }
+
+    daemon.shutdown();
+    daemon.wait().await;
+}
+
+struct NotifyDelayedJsonResponder {
+    body: Value,
+    delay: Duration,
+    hit_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+impl Respond for NotifyDelayedJsonResponder {
+    fn respond(&self, _request: &Request) -> ResponseTemplate {
+        if let Some(tx) = self.hit_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        ResponseTemplate::new(200)
+            .set_delay(self.delay)
+            .set_body_json(self.body.clone())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_adoption_execute_cancel_during_get_folder_info_blocks_mutations_and_registration() {
+    use openboxsync_core::adopt::{
+        AdoptionJobKind, AdoptionPlan, AdoptionPolicyPreset, AdoptionScanOptions,
+    };
+    use openboxsync_core::ipc::AdoptionJobState;
+
+    let tmp = TempDir::new().unwrap();
+    let app_paths = AppPaths::from_root(tmp.path().join("adopt-cancel-race.home"));
+    let real_home = RealUserHome::from_path(tmp.path().join("real-home"));
+    fs::create_dir_all(real_home.path()).unwrap();
+    app_paths.ensure_dirs().unwrap();
+
+    let adopt_dir = tmp.path().join("AdoptRaceDir");
+    fs::create_dir_all(&adopt_dir).unwrap();
+    let doc_bytes = b"matched-file-content";
+    fs::write(adopt_dir.join("doc.txt"), doc_bytes).unwrap();
+
+    let store = StateStore::open_in_app_paths(&app_paths).unwrap();
+    store.set_machine_id("adopt-cancel-race-machine").unwrap();
+    store.set_initialized(true).unwrap();
+    drop(store);
+
+    let mtime = "2026-10-01T12:00:00Z";
+    let mock = MockServer::start().await;
+    mount_default_events(&mock).await;
+
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/600/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1,
+            "entries": [file_entry("601", "doc.txt", "600", doc_bytes, mtime)]
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let (hit_tx, hit_rx) = std::sync::mpsc::channel();
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/600"))
+        .respond_with(NotifyDelayedJsonResponder {
+            body: folder_entry("600", "RemoteAdoptedFolder", "0"),
+            delay: Duration::from_millis(600),
+            hit_tx: Mutex::new(Some(hit_tx)),
+        })
+        .mount(&mock)
+        .await;
+
+    let env = make_test_env(app_paths.clone(), real_home, "adopt-cancel-race-machine");
+    let daemon = start_daemon(make_daemon_config(
+        app_paths.clone(),
+        env,
+        &mock.uri(),
+        5000,
+    ))
+    .await
+    .unwrap();
+    let sock = daemon.socket_path.clone();
+
+    // 1. Complete pre-flight scan so cached preview is available for StartAdoptionExecute.
+    let start_scan = IpcClient::send(
+        &sock,
+        &IpcRequest::StartAdoptionScan {
+            local_dir: adopt_dir.display().to_string(),
+            box_folder_id: "600".to_string(),
+            options: AdoptionScanOptions::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let scan_job_id = match start_scan {
+        IpcResponse::Ok(IpcPayload::AdoptionJob(job)) => job.job_id().to_string(),
+        other => panic!("unexpected StartAdoptionScan response: {other:?}"),
+    };
+    let mut scan_done = false;
+    for _ in 0..40 {
+        let poll = IpcClient::send(
+            &sock,
+            &IpcRequest::GetAdoptionJob {
+                job_id: Some(scan_job_id.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        if matches!(
+            poll,
+            IpcResponse::Ok(IpcPayload::AdoptionJob(ref j))
+                if matches!(**j, AdoptionJobState::ScanCompleted { .. })
+        ) {
+            scan_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(scan_done, "adoption scan should complete");
+
+    // 2. Start execute with `root_name: None` + `reuse_cached_preview: true` so it proceeds
+    //    straight to `engine.client.get_folder_info("600")`.
+    let start_exec = IpcClient::send(
+        &sock,
+        &IpcRequest::StartAdoptionExecute {
+            local_dir: adopt_dir.display().to_string(),
+            box_folder_id: "600".to_string(),
+            root_name: None,
+            sync_mode: SyncMode::ActiveTwoWay,
+            local_override_path: None,
+            options: AdoptionScanOptions::default(),
+            plan: AdoptionPlan::new(AdoptionPolicyPreset::CloudAuthoritative),
+            reuse_cached_preview: true,
+        },
+    )
+    .await
+    .unwrap();
+    let exec_job_id = match start_exec {
+        IpcResponse::Ok(IpcPayload::AdoptionJob(job)) => job.job_id().to_string(),
+        other => panic!("unexpected StartAdoptionExecute response: {other:?}"),
+    };
+
+    // 3. Wait until `get_folder_info("600")` is actively in flight on the mock server.
+    tokio::task::spawn_blocking(move || hit_rx.recv_timeout(Duration::from_secs(3)))
+        .await
+        .unwrap()
+        .expect("expected execute_adoption_inner to reach get_folder_info");
+
+    // 4. Cancel while `get_folder_info` is in flight -> must report Cancelled.
+    let cancel_resp = IpcClient::send(
+        &sock,
+        &IpcRequest::CancelAdoptionJob {
+            job_id: exec_job_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            cancel_resp,
+            IpcResponse::Ok(IpcPayload::AdoptionJob(ref j))
+                if matches!(**j, AdoptionJobState::Cancelled { kind: AdoptionJobKind::Execute, .. })
+        ),
+        "expected Cancelled response during get_folder_info, got {cancel_resp:?}"
+    );
+
+    // 5. Wait past the 600ms mock delay so any non-cancelled continuation would have completed.
+    tokio::time::sleep(Duration::from_millis(750)).await;
+
+    let final_job = IpcClient::send(
+        &sock,
+        &IpcRequest::GetAdoptionJob {
+            job_id: Some(exec_job_id),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            final_job,
+            IpcResponse::Ok(IpcPayload::AdoptionJob(ref j))
+                if matches!(**j, AdoptionJobState::Cancelled { kind: AdoptionJobKind::Execute, .. })
+        ),
+        "cancelled execute job must remain Cancelled and never flip to ExecuteCompleted/Failed, got {final_job:?}"
+    );
+    assert!(
+        !adopt_dir.join(ROOT_MARKER_FILENAME).exists(),
+        "cancelled adoption must NEVER write .openboxsync-root"
+    );
+    {
+        let s = StateStore::open_in_app_paths(&app_paths).unwrap();
+        assert!(
+            s.list_sync_roots().unwrap().is_empty(),
+            "cancelled adoption must NEVER register a sync root in SQLite"
+        );
+    }
+
+    // 6. Retrying execute afterwards succeeds cleanly using the preserved cached preview.
+    let retry_exec = IpcClient::send(
+        &sock,
+        &IpcRequest::StartAdoptionExecute {
+            local_dir: adopt_dir.display().to_string(),
+            box_folder_id: "600".to_string(),
+            root_name: Some("AdoptedAfterCancel".to_string()),
+            sync_mode: SyncMode::ActiveTwoWay,
+            local_override_path: None,
+            options: AdoptionScanOptions::default(),
+            plan: AdoptionPlan::new(AdoptionPolicyPreset::CloudAuthoritative),
+            reuse_cached_preview: true,
+        },
+    )
+    .await
+    .unwrap();
+    let retry_job_id = match retry_exec {
+        IpcResponse::Ok(IpcPayload::AdoptionJob(job)) => job.job_id().to_string(),
+        other => panic!("unexpected retry StartAdoptionExecute response: {other:?}"),
+    };
+    let mut completed = false;
+    for _ in 0..40 {
+        let poll = IpcClient::send(
+            &sock,
+            &IpcRequest::GetAdoptionJob {
+                job_id: Some(retry_job_id.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        if matches!(
+            poll,
+            IpcResponse::Ok(IpcPayload::AdoptionJob(ref j))
+                if matches!(**j, AdoptionJobState::ExecuteCompleted { .. })
+        ) {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        completed,
+        "adoption execute should succeed cleanly after a prior cancelled attempt"
+    );
+
+    daemon.shutdown();
+    daemon.wait().await;
+}

@@ -5,8 +5,8 @@ use super::super::protocol::{
     VIRTUAL_ROOT_MARKER_INO,
 };
 use super::{
-    OnlineOnlyFs, OpenFileHandle, EVICTED_NODE_ERRNO, HYDRATION_NOTIFY_PER_FILE_COOLDOWN,
-    HYDRATION_TRANSIENT_TIMEOUT_MS,
+    wait_for_watch_true, CloudReaderGuard, OnlineOnlyFs, OpenFileHandle, EVICTED_NODE_ERRNO,
+    HYDRATION_NOTIFY_PER_FILE_COOLDOWN, HYDRATION_TRANSIENT_TIMEOUT_MS,
 };
 use crate::notifications::{NotificationSpec, NotificationUrgency};
 use openboxsync_core::hydration::RemoteFileSpec;
@@ -166,11 +166,16 @@ impl OnlineOnlyFs {
                         )
                         .await
                         .map_err(hydration_err_to_errno)?;
+                    let reader_guard = CloudReaderGuard::acquire(
+                        Arc::clone(&self.hydration),
+                        spec.box_file_id.clone(),
+                    );
                     OpenFileHandle::LazyReadWriteCloud {
                         ino,
                         spec,
                         opened_version: rec.foreign_versions,
                         promoted_writer: Arc::new(Mutex::new(None)),
+                        _reader_guard: reader_guard,
                     }
                 } else {
                     let caller_comm = self.resolve_caller_comm(caller_pid);
@@ -184,20 +189,19 @@ impl OnlineOnlyFs {
                         )
                         .await
                         .map_err(hydration_err_to_errno)?;
+                    let reader_guard = CloudReaderGuard::acquire(
+                        Arc::clone(&self.hydration),
+                        spec.box_file_id.clone(),
+                    );
                     OpenFileHandle::ReadOnlyCloud {
                         ino,
                         spec,
                         opened_version: rec.foreign_versions,
+                        _reader_guard: reader_guard,
                     }
                 }
             }
             _ => return Err(libc::EISDIR),
-        };
-
-        let cloud_reader_id = match &open_handle {
-            OpenFileHandle::ReadOnlyCloud { spec, .. }
-            | OpenFileHandle::LazyReadWriteCloud { spec, .. } => Some(spec.box_file_id.clone()),
-            _ => None,
         };
 
         {
@@ -215,9 +219,6 @@ impl OnlineOnlyFs {
         }
         let fh = self.alloc_fh();
         self.file_handles.lock().await.insert(fh, open_handle);
-        if let Some(ref bid) = cloud_reader_id {
-            self.hydration.register_open_cloud_reader(bid);
-        }
         Ok(FuseOpenOut {
             fh,
             open_flags: 0,
@@ -326,29 +327,14 @@ impl OnlineOnlyFs {
         };
 
         let read_res = tokio::select! {
-            _ = req_cancel_rx.changed() => {
-                if *req_cancel_rx.borrow() {
-                    // Single-request FUSE_INTERRUPT cancels ONLY this read call (`EINTR`),
-                    // never aborting other open readers or emitting global cancel popups.
-                    return Err(libc::EINTR);
-                }
-                self.hydration
-                    .read_vec_for_caller_with_overlay(
-                        &live_spec,
-                        offset,
-                        want,
-                        caller_comm.as_deref(),
-                        dirty_opt.as_ref(),
-                        pin_opt.as_ref(),
-                    )
-                    .await
+            _ = wait_for_watch_true(&mut req_cancel_rx) => {
+                // Single-request FUSE_INTERRUPT cancels ONLY this read call (`EINTR`),
+                // never aborting other open readers or emitting global cancel popups.
+                return Err(libc::EINTR);
             }
             _ = async {
                 if let Some(ref mut rx) = file_cancel_rx {
-                    if *rx.borrow_and_update() {
-                        return;
-                    }
-                    let _ = rx.changed().await;
+                    wait_for_watch_true(rx).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -432,6 +418,10 @@ impl OnlineOnlyFs {
             OpenFileHandle::WritableStaging { ino, writer, .. } => {
                 let mut guard = writer.lock().await;
                 if guard.is_none() {
+                    if let Some((_, file, _, _)) = self.get_demoted_local_scratch(fh).await {
+                        drop(guard);
+                        return Self::read_std_file_slice_async(file, offset, want).await;
+                    }
                     let reopened = self.reopen_writable_staging_for_ino(ino).await?;
                     *guard = Some(reopened);
                 }
@@ -447,6 +437,7 @@ impl OnlineOnlyFs {
                 spec,
                 opened_version,
                 promoted_writer,
+                ..
             } => {
                 {
                     let guard = promoted_writer.lock().await;
@@ -455,6 +446,10 @@ impl OnlineOnlyFs {
                             .read_at_async(offset, want)
                             .await
                             .map_err(hydration_err_to_errno);
+                    }
+                    if let Some((_, file, _, _)) = self.get_demoted_local_scratch(fh).await {
+                        drop(guard);
+                        return Self::read_std_file_slice_async(file, offset, want).await;
                     }
                 }
                 let is_other_version = |rec: &InodeRecord| rec.foreign_versions != opened_version;
@@ -535,6 +530,7 @@ impl OnlineOnlyFs {
                 ino,
                 spec,
                 opened_version,
+                ..
             } => {
                 let is_other_version = |rec: &InodeRecord| rec.foreign_versions != opened_version;
                 if self
@@ -670,5 +666,166 @@ impl OnlineOnlyFs {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::protocol::FUSE_ROOT_ID;
+    use super::super::super::test_support::{mock_box, save_new, OnlineFolderParts};
+    use super::super::{OnlineOnlyFs, OnlineOnlyFsInit, OnlineOnlyMountConfig};
+    use super::*;
+    use crate::notifications::NoopNotifier;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_wait_for_watch_true_ignores_dropped_false_sender_and_wakes_on_true() {
+        let (tx, mut rx) = watch::channel(false);
+        drop(tx);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), wait_for_watch_true(&mut rx))
+                .await
+                .is_err(),
+            "dropping watch::Sender while false must stay pending"
+        );
+
+        let (tx2, mut rx2) = watch::channel(false);
+        let _ = tx2.send(false);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), wait_for_watch_true(&mut rx2))
+                .await
+                .is_err(),
+            "sending false must not trigger cancel"
+        );
+        let _ = tx2.send(true);
+        drop(tx2);
+        tokio::time::timeout(Duration::from_millis(50), wait_for_watch_true(&mut rx2))
+            .await
+            .expect("sending true (even followed by immediate drop) must wake immediately");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_dropped_watch_sender_does_not_emit_false_ecanceled_or_eintr() {
+        let (server, on_box) = mock_box().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parts = OnlineFolderParts::new(tmp.path(), &server.uri());
+        let (_keep_running, shutdown_rx) = watch::channel(false);
+        let folder = OnlineOnlyFs::new(OnlineOnlyFsInit {
+            root: parts.root,
+            store: parts.store,
+            client: parts.client,
+            hydration: parts.hydration,
+            notifier: Arc::new(NoopNotifier),
+            config: OnlineOnlyMountConfig {
+                new_file_flush_coalesce: Duration::from_secs(600),
+                hydration_notify_threshold_bytes: 0,
+                ..OnlineOnlyMountConfig::default()
+            },
+            root_marker_bytes: Vec::new(),
+            initial_root_boxignore: None,
+            shared_global_ignore: None,
+            shutdown_rx,
+        });
+
+        // 1. Seed two remote files and make downloads take 250ms so we can drop the watch
+        //    senders mid-flight.
+        save_new(&folder, "keep_reading.bin", b"full-payload-bytes").await;
+        assert!(
+            folder
+                .flush_and_sync_inode_metadata("keep_reading.bin")
+                .await
+        );
+        save_new(&folder, "real_cancel.bin", b"cancel-me-bytes").await;
+        assert!(
+            folder
+                .flush_and_sync_inode_metadata("real_cancel.bin")
+                .await
+        );
+        folder.hydration.empty_clean_cache().await.unwrap();
+
+        let keep_box_id = on_box
+            .lock()
+            .unwrap()
+            .files
+            .values()
+            .find(|f| f.name == "keep_reading.bin")
+            .unwrap()
+            .id
+            .clone();
+        let cancel_box_id = on_box
+            .lock()
+            .unwrap()
+            .files
+            .values()
+            .find(|f| f.name == "real_cancel.bin")
+            .unwrap()
+            .id
+            .clone();
+
+        {
+            let mut st = on_box.lock().unwrap();
+            st.full_service = false;
+            st.download_delay = Duration::from_millis(300);
+        }
+
+        // Drop BOTH `hydration_progress` entry (file_cancel_rx sender) AND `req_cancel_tx` while
+        // the read is in flight: read MUST complete cleanly without false ECANCELED / EINTR!
+        let keep_ino = folder
+            .op_lookup(FUSE_ROOT_ID, "keep_reading.bin")
+            .await
+            .unwrap()
+            .nodeid;
+        let keep_fh = folder
+            .op_open(keep_ino, libc::O_RDONLY as u32, 0)
+            .await
+            .unwrap()
+            .fh;
+        let (req_tx, req_rx) = watch::channel(false);
+        let folder_r = Arc::clone(&folder);
+        let read_task =
+            tokio::spawn(async move { folder_r.op_read(keep_fh, 0, 64, 0, req_rx).await });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !folder.hydration_progress.has_open_session(&keep_box_id) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        folder.hydration_progress.remove(&keep_box_id);
+        drop(req_tx);
+
+        assert_eq!(
+            read_task.await.unwrap(),
+            Ok(b"full-payload-bytes".to_vec()),
+            "dropped watch::Sender while false must not fail an active read with ECANCELED/EINTR"
+        );
+        folder.op_release(keep_fh).await.unwrap();
+
+        // 2. Explicit `cancel_file` sends `true` and MUST still return ECANCELED!
+        let cancel_ino = folder
+            .op_lookup(FUSE_ROOT_ID, "real_cancel.bin")
+            .await
+            .unwrap()
+            .nodeid;
+        let cancel_fh = folder
+            .op_open(cancel_ino, libc::O_RDONLY as u32, 0)
+            .await
+            .unwrap()
+            .fh;
+        let (_req_tx2, req_rx2) = watch::channel(false);
+        let folder_c = Arc::clone(&folder);
+        let cancel_task =
+            tokio::spawn(async move { folder_c.op_read(cancel_fh, 0, 64, 0, req_rx2).await });
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !folder.hydration_progress.has_open_session(&cancel_box_id) {
+            assert!(tokio::time::Instant::now() < deadline2);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(folder
+            .hydration_progress
+            .cancel_file(&cancel_box_id)
+            .is_some());
+        assert_eq!(cancel_task.await.unwrap(), Err(libc::ECANCELED));
+        folder.op_release(cancel_fh).await.unwrap();
     }
 }
