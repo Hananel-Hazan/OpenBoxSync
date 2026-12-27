@@ -521,6 +521,85 @@ impl ActiveCfFetchRegistry {
     }
 }
 
+/// Clean placeholder rename/move performed while Box was unreachable; replayed by the
+/// Windows `CfApi` background sweeper once connectivity returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOfflineMove {
+    pub kind: CfItemKind,
+    pub box_id: String,
+    pub target_rel: String,
+    pub target_parent_box_id: String,
+    pub move_parent: bool,
+    pub target_name: String,
+    pub etag: Option<String>,
+    pub size: u64,
+    pub sha1: Option<String>,
+    pub content_modified_at: Option<String>,
+}
+
+/// Thread-safe FIFO queue of offline placeholder renames/moves that preserves prior cross-folder
+/// `move_parent` state when an item is moved then renamed offline, and rewrites descendant
+/// `target_rel` paths when an enclosing folder is renamed offline.
+#[derive(Debug, Default)]
+pub struct PendingOfflineMoveQueue {
+    moves: Mutex<Vec<PendingOfflineMove>>,
+}
+
+impl PendingOfflineMoveQueue {
+    pub fn record(&self, source_rel: &str, mut mv: PendingOfflineMove) {
+        let src_norm = normalize_rel(source_rel);
+        mv.target_rel = normalize_rel(&mv.target_rel);
+        let mut guard = self.moves.lock().unwrap_or_else(|e| e.into_inner());
+
+        // If an enclosing folder was renamed/moved offline, rewrite queued descendant target_rels
+        // so placeholder metadata updates after Box replay still point to the live local path.
+        if mv.kind == CfItemKind::Folder && !src_norm.is_empty() && src_norm != mv.target_rel {
+            let src_prefix = format!("{src_norm}/");
+            for queued in guard.iter_mut() {
+                if let Some(rest) = queued.target_rel.strip_prefix(&src_prefix) {
+                    queued.target_rel = if mv.target_rel.is_empty() {
+                        rest.to_string()
+                    } else {
+                        format!("{}/{rest}", mv.target_rel)
+                    };
+                }
+            }
+        }
+
+        // Preserve `move_parent = true` if a previous offline move changed the parent folder and
+        // this subsequent rename only changed the name inside that already-rebound parent.
+        let prev_move_parent = guard
+            .iter()
+            .find(|m| m.box_id == mv.box_id)
+            .is_some_and(|m| m.move_parent);
+        mv.move_parent |= prev_move_parent;
+        guard.retain(|m| m.box_id != mv.box_id);
+        guard.push(mv);
+    }
+
+    pub fn take_all(&self) -> Vec<PendingOfflineMove> {
+        let mut guard = self.moves.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    pub fn requeue_front(&self, mut failed: Vec<PendingOfflineMove>) {
+        if failed.is_empty() {
+            return;
+        }
+        let mut guard = self.moves.lock().unwrap_or_else(|e| e.into_inner());
+        // If a newer offline move for the same box_id arrived while replay was running, let the
+        // newer move win while preserving `move_parent`.
+        for newer in guard.iter_mut() {
+            if let Some(old) = failed.iter().find(|m| m.box_id == newer.box_id) {
+                newer.move_parent |= old.move_parent;
+            }
+        }
+        failed.retain(|old| !guard.iter().any(|newer| newer.box_id == old.box_id));
+        failed.extend(guard.drain(..));
+        *guard = failed;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,5 +825,98 @@ mod tests {
         reg.unregister(101, 555);
         reg.unregister(101, 556);
         assert_eq!(reg.active_count(), 0);
+    }
+
+    #[test]
+    fn test_pending_offline_move_queue_preserves_parent_move_and_rewrites_descendants() {
+        let q = PendingOfflineMoveQueue::default();
+        // Step 1: move file from dirA (parent pA) -> dirB (parent pB) while offline.
+        q.record(
+            "dirA/a.txt",
+            PendingOfflineMove {
+                kind: CfItemKind::File,
+                box_id: "f1".to_string(),
+                target_rel: "dirB/a.txt".to_string(),
+                target_parent_box_id: "pB".to_string(),
+                move_parent: true,
+                target_name: "a.txt".to_string(),
+                etag: Some("e1".to_string()),
+                size: 12,
+                sha1: None,
+                content_modified_at: Some("2026-12-20T00:00:00Z".to_string()),
+            },
+        );
+        // Step 2: rename the moved file inside dirB (same parent pB -> move_parent=false on this step).
+        q.record(
+            "dirB/a.txt",
+            PendingOfflineMove {
+                kind: CfItemKind::File,
+                box_id: "f1".to_string(),
+                target_rel: "dirB/b.txt".to_string(),
+                target_parent_box_id: "pB".to_string(),
+                move_parent: false,
+                target_name: "b.txt".to_string(),
+                etag: Some("e1".to_string()),
+                size: 12,
+                sha1: None,
+                content_modified_at: Some("2026-12-20T00:00:00Z".to_string()),
+            },
+        );
+        // Step 3: rename parent folder dirB -> dirC while offline; child target_rel must follow.
+        q.record(
+            "dirB",
+            PendingOfflineMove {
+                kind: CfItemKind::Folder,
+                box_id: "pB".to_string(),
+                target_rel: "dirC".to_string(),
+                target_parent_box_id: "root".to_string(),
+                move_parent: false,
+                target_name: "dirC".to_string(),
+                etag: Some("e2".to_string()),
+                size: 0,
+                sha1: None,
+                content_modified_at: None,
+            },
+        );
+
+        let drained = q.take_all();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].box_id, "f1");
+        assert!(
+            drained[0].move_parent,
+            "subsequent same-folder rename must never discard earlier cross-folder move_parent"
+        );
+        assert_eq!(drained[0].target_parent_box_id, "pB");
+        assert_eq!(drained[0].target_name, "b.txt");
+        assert_eq!(
+            drained[0].target_rel, "dirC/b.txt",
+            "renaming parent folder offline must rewrite queued child target_rel"
+        );
+        assert_eq!(drained[1].box_id, "pB");
+        assert_eq!(drained[1].target_rel, "dirC");
+
+        // Requeuing failed moves must keep newer moves that arrived concurrently while preserving move_parent.
+        q.record(
+            "dirC/b.txt",
+            PendingOfflineMove {
+                kind: CfItemKind::File,
+                box_id: "f1".to_string(),
+                target_rel: "dirC/c.txt".to_string(),
+                target_parent_box_id: "pB".to_string(),
+                move_parent: false,
+                target_name: "c.txt".to_string(),
+                etag: Some("e1".to_string()),
+                size: 12,
+                sha1: None,
+                content_modified_at: None,
+            },
+        );
+        q.requeue_front(drained);
+        let merged = q.take_all();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].box_id, "pB");
+        assert_eq!(merged[1].box_id, "f1");
+        assert_eq!(merged[1].target_name, "c.txt");
+        assert!(merged[1].move_parent);
     }
 }

@@ -838,6 +838,18 @@ async fn apply_update_preferences(
     Ok(())
 }
 
+fn open_store_for_offline_update_check(paths: &AppPaths, system_mode: bool) -> Result<StateStore> {
+    if system_mode {
+        // Never open `/var/lib/openboxsync/state.sqlite` read-write when running as `root`
+        // (`sudo openboxsync --system update`) while the daemon is stopped, or SQLite WAL/SHM
+        // files would be created owned by `root:root` (`0600`) and lock out the `openboxsync`
+        // service user on restart.
+        return Ok(StateStore::open_in_memory()?);
+    }
+    paths.ensure_dirs_for_mode(false)?;
+    Ok(StateStore::open_in_app_paths_for_mode(paths, false)?)
+}
+
 async fn fetch_update_status(
     paths: &AppPaths,
     system_mode: bool,
@@ -867,8 +879,7 @@ async fn fetch_update_status(
             IpcResponse::Ok(other) => bail!("unexpected payload: {other:?}"),
         }
     } else {
-        paths.ensure_dirs_for_mode(system_mode)?;
-        let store = StateStore::open_in_app_paths_for_mode(paths, system_mode)?;
+        let store = open_store_for_offline_update_check(paths, system_mode)?;
         let cfg = UpdaterConfig::default();
         let resolved_kind = resolve_self_update_target(appimage_path, true)
             .map(|(_, k)| k)
@@ -971,14 +982,18 @@ fn restart_systemd_system_service() -> Result<()> {
 }
 
 /// Performs a privileged system-service binary swap (`0755` permissions), optionally restarts
-/// `openboxsync-system.service`, and rolls back automatically from `.prev` if service restart fails.
-fn finalize_system_binary_swap_with<FRestart>(
+/// `openboxsync-system.service` and verifies the restarted daemon actually came up healthy,
+/// rolling back automatically from `.prev` if restart or post-restart verification fails.
+async fn finalize_system_binary_swap_with<FRestart, FVerify, FutVerify>(
     outcome: &SwappedUpdateOutcome,
     should_restart_service: bool,
     mut restart_service: FRestart,
+    mut verify_started: FVerify,
 ) -> Result<bool>
 where
     FRestart: FnMut() -> Result<()>,
+    FVerify: FnMut() -> FutVerify,
+    FutVerify: std::future::Future<Output = Result<()>>,
 {
     ensure_system_binary_executable_permissions(&outcome.appimage_path).with_context(|| {
         format!(
@@ -988,7 +1003,11 @@ where
     })?;
 
     if should_restart_service {
-        if let Err(restart_err) = restart_service() {
+        let start_res = match restart_service() {
+            Ok(()) => verify_started().await,
+            Err(err) => Err(err),
+        };
+        if let Err(restart_err) = start_res {
             let rollback_res =
                 rollback_from_prev_binary(&outcome.appimage_path).and_then(|restored| {
                     if restored {
@@ -997,26 +1016,36 @@ where
                     Ok(restored)
                 });
             match rollback_res {
-                Ok(true) => {
-                    let _ = restart_service();
-                    bail!(
-                        "Failed restarting {SYSTEM_SERVICE_UNIT_NAME} after upgrading to v{}: \
-                         {restart_err}. Automatically rolled back '{}' to v{}.",
-                        outcome.new_version,
-                        outcome.appimage_path.display(),
-                        outcome.old_version
-                    );
-                }
+                Ok(true) => match restart_service() {
+                    Ok(()) => {
+                        bail!(
+                            "Failed starting {SYSTEM_SERVICE_UNIT_NAME} after upgrading to v{}: \
+                             {restart_err}. Automatically rolled back '{}' to v{} and restarted the service.",
+                            outcome.new_version,
+                            outcome.appimage_path.display(),
+                            outcome.old_version
+                        );
+                    }
+                    Err(rb_restart_err) => {
+                        bail!(
+                            "Failed starting {SYSTEM_SERVICE_UNIT_NAME} after upgrading to v{}: \
+                             {restart_err}. Automatically rolled back '{}' to v{}, but restarting the restored service also failed: {rb_restart_err}",
+                            outcome.new_version,
+                            outcome.appimage_path.display(),
+                            outcome.old_version
+                        );
+                    }
+                },
                 Ok(false) => {
                     bail!(
-                        "Failed restarting {SYSTEM_SERVICE_UNIT_NAME} after upgrading to v{}: \
+                        "Failed starting {SYSTEM_SERVICE_UNIT_NAME} after upgrading to v{}: \
                          {restart_err}; no previous backup binary was available to roll back.",
                         outcome.new_version
                     );
                 }
                 Err(rb_err) => {
                     bail!(
-                        "Failed restarting {SYSTEM_SERVICE_UNIT_NAME} after upgrading to v{}: \
+                        "Failed starting {SYSTEM_SERVICE_UNIT_NAME} after upgrading to v{}: \
                          {restart_err}; automatic rollback also failed: {rb_err}",
                         outcome.new_version
                     );
@@ -1027,6 +1056,34 @@ where
 
     sweep_stale_appimage_update_artifacts(&outcome.appimage_path);
     Ok(should_restart_service)
+}
+
+async fn verify_system_service_started(
+    sock: &Path,
+    daemon_running: bool,
+    old_pid: Option<u32>,
+) -> Result<()> {
+    if daemon_running {
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Ok(IpcResponse::Ok(IpcPayload::Status(st))) =
+                IpcClient::send_with_timeout(sock, &IpcRequest::Status, Duration::from_millis(500))
+                    .await
+            {
+                if old_pid.is_none_or(|prev| st.pid != prev) {
+                    return Ok(());
+                }
+            }
+        }
+        bail!(
+            "{SYSTEM_SERVICE_UNIT_NAME} did not answer IPC with a new daemon PID within 8 seconds after restart"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if !is_systemd_system_service_active() {
+        bail!("{SYSTEM_SERVICE_UNIT_NAME} exited immediately after restart");
+    }
+    Ok(())
 }
 
 async fn apply_system_service_update(
@@ -1058,22 +1115,13 @@ async fn apply_system_service_update(
     .await?;
 
     let should_restart = is_systemd_system_service_active() || daemon_running;
-    let restarted =
-        finalize_system_binary_swap_with(&outcome, should_restart, restart_systemd_system_service)?;
-
-    if restarted && daemon_running {
-        for _ in 0..80 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if let Ok(IpcResponse::Ok(IpcPayload::Status(st))) =
-                IpcClient::send_with_timeout(sock, &IpcRequest::Status, Duration::from_millis(500))
-                    .await
-            {
-                if old_pid.is_none_or(|prev| st.pid != prev) {
-                    break;
-                }
-            }
-        }
-    }
+    let restarted = finalize_system_binary_swap_with(
+        &outcome,
+        should_restart,
+        restart_systemd_system_service,
+        || verify_system_service_started(sock, daemon_running, old_pid),
+    )
+    .await?;
 
     if as_json {
         println!(
@@ -1240,6 +1288,10 @@ pub async fn run_update_command(
         })?;
     let (target_appimage, target_install_kind) = resolved_target;
 
+    if system_mode {
+        ensure_can_swap_system_binary(&target_appimage)?;
+    }
+
     if !args.yes {
         if !std::io::stdin().is_terminal() {
             bail!(
@@ -1321,8 +1373,8 @@ mod system_update_tests {
     use openboxsync_core::updater::SwappedUpdateOutcome;
     use tempfile::tempdir;
 
-    #[test]
-    fn test_finalize_system_binary_swap_sets_0755_restarts_and_cleans_prev() {
+    #[tokio::test]
+    async fn test_finalize_system_binary_swap_sets_0755_restarts_and_cleans_prev() {
         let dir = tempdir().unwrap();
         let bin = dir.path().join("openboxsync");
         let prev = openboxsync_core::updater::sibling_prev_appimage_path(&bin);
@@ -1342,16 +1394,27 @@ mod system_update_tests {
             prev_backup_path: Some(prev.clone()),
         };
         let mut restarts = 0usize;
-        let restarted = finalize_system_binary_swap_with(&outcome, true, || {
-            restarts += 1;
-            Ok(())
-        })
+        let mut verified = 0usize;
+        let restarted = finalize_system_binary_swap_with(
+            &outcome,
+            true,
+            || {
+                restarts += 1;
+                Ok(())
+            },
+            || {
+                verified += 1;
+                async { Ok(()) }
+            },
+        )
+        .await
         .unwrap();
         assert!(restarted);
         assert_eq!(restarts, 1);
+        assert_eq!(verified, 1);
         assert!(
             !prev.exists(),
-            ".prev backup should be swept after clean restart"
+            ".prev backup should be swept after clean restart and verification"
         );
         #[cfg(unix)]
         {
@@ -1361,8 +1424,8 @@ mod system_update_tests {
         }
     }
 
-    #[test]
-    fn test_finalize_system_binary_swap_rolls_back_on_restart_failure() {
+    #[tokio::test]
+    async fn test_finalize_system_binary_swap_rolls_back_on_restart_failure() {
         let dir = tempdir().unwrap();
         let bin = dir.path().join("openboxsync");
         let prev = openboxsync_core::updater::sibling_prev_appimage_path(&bin);
@@ -1377,13 +1440,19 @@ mod system_update_tests {
             prev_backup_path: Some(prev.clone()),
         };
         let mut attempts = 0usize;
-        let err = finalize_system_binary_swap_with(&outcome, true, || {
-            attempts += 1;
-            if attempts == 1 {
-                bail!("simulated systemd start failure");
-            }
-            Ok(())
-        })
+        let err = finalize_system_binary_swap_with(
+            &outcome,
+            true,
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    bail!("simulated systemd start failure");
+                }
+                Ok(())
+            },
+            || async { Ok(()) },
+        )
+        .await
         .unwrap_err();
         assert!(err.to_string().contains("rolled back"));
         assert_eq!(
@@ -1391,5 +1460,53 @@ mod system_update_tests {
             "must restart recovered previous binary after rollback"
         );
         assert_eq!(std::fs::read(&bin).unwrap(), b"working-old-binary");
+    }
+
+    #[tokio::test]
+    async fn test_finalize_system_binary_swap_rolls_back_when_post_restart_health_check_fails() {
+        let dir = tempdir().unwrap();
+        let bin = dir.path().join("openboxsync");
+        let prev = openboxsync_core::updater::sibling_prev_appimage_path(&bin);
+        std::fs::write(&bin, b"crash-after-fork-binary").unwrap();
+        std::fs::write(&prev, b"working-old-binary").unwrap();
+        let outcome = SwappedUpdateOutcome {
+            old_version: "0.7.9".to_string(),
+            new_version: "0.7.10".to_string(),
+            appimage_path: bin.clone(),
+            sha256_hex: "0123456789abcdef0123456789abcdef".to_string(),
+            bytes_written: 10,
+            prev_backup_path: Some(prev.clone()),
+        };
+        let mut restarts = 0usize;
+        let err = finalize_system_binary_swap_with(
+            &outcome,
+            true,
+            || {
+                restarts += 1;
+                Ok(())
+            },
+            || async { bail!("Type=simple daemon exited before answering IPC") },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("rolled back"));
+        assert_eq!(restarts, 2, "must restart rolled-back binary");
+        assert_eq!(
+            std::fs::read(&bin).unwrap(),
+            b"working-old-binary",
+            ".prev must remain intact until post-restart health check succeeds"
+        );
+    }
+
+    #[test]
+    fn test_offline_system_update_check_does_not_touch_system_state_dir() {
+        let dir = tempdir().unwrap();
+        let state_root = dir.path().join("var-lib-openboxsync");
+        let paths = AppPaths::from_root(state_root.clone());
+        let _store = open_store_for_offline_update_check(&paths, true).unwrap();
+        assert!(
+            !state_root.exists(),
+            "offline --system update check must not create root-owned DB/WAL files in state_root"
+        );
     }
 }

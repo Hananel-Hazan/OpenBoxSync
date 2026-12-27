@@ -559,18 +559,45 @@ impl OnlineOnlyFs {
             })
             .await
             .unwrap_or(0);
-            let mut meta = self.meta.lock().await;
-            meta.rebind_inode_on_rename(
-                ctx.src_rec.ino,
-                ctx.new_parent_ino,
-                ctx.new_name.clone(),
-                ctx.dst_rel.clone(),
-                NodeBacking::LocalScratchFile {
-                    scratch_path: scr_path,
-                    size: scr_len,
-                    modified_ns: current_unix_ns(),
-                },
-            );
+            let (new_ino, displaced_scratch) = {
+                let mut meta = self.meta.lock().await;
+                let displaced = ctx.dst_rec_opt.as_ref().and_then(|dst| {
+                    let live = meta.get(dst.ino)?;
+                    if live.open_handles == 0 {
+                        if let NodeBacking::LocalScratchFile {
+                            ref scratch_path, ..
+                        } = live.backing
+                        {
+                            return Some(scratch_path.clone());
+                        }
+                    }
+                    None
+                });
+                let new_ino = meta.rebind_inode_on_rename(
+                    ctx.src_rec.ino,
+                    ctx.new_parent_ino,
+                    ctx.new_name.clone(),
+                    ctx.dst_rel.clone(),
+                    NodeBacking::LocalScratchFile {
+                        scratch_path: scr_path,
+                        size: scr_len,
+                        modified_ns: current_unix_ns(),
+                    },
+                );
+                (new_ino, displaced)
+            };
+            if let Some(old_scr) = displaced_scratch {
+                self.hydration.remove_scratch_file(&old_scr).await;
+            }
+            if new_ino != ctx.src_rec.ino {
+                self.retarget_open_handle_inos_and_paths(
+                    ctx.src_rec.ino,
+                    new_ino,
+                    &ctx.src_rec.rel_path,
+                    &ctx.dst_rel,
+                )
+                .await;
+            }
             return Ok(());
         }
 
@@ -670,6 +697,11 @@ impl OnlineOnlyFs {
             .copy_remote_to_scratch(src_spec)
             .await
             .map_err(hydration_err_to_errno)?;
+        // Persist `.origin` BEFORE removing from Box so a crash immediately after Box accepts
+        // `delete_file` rescues the scratch copy instead of discarding it as unowned temp data.
+        self.hydration
+            .note_scratch_origin(&scr_path, &ctx.src_rec.rel_path)
+            .await;
         let remote_state = match self
             .client
             .delete_file(&src_spec.box_file_id, src_spec.etag.as_deref())
@@ -677,16 +709,17 @@ impl OnlineOnlyFs {
         {
             Ok(()) => {
                 self.tell_listings_in_flight(&src_spec.box_file_id, None);
-                self.hydration
-                    .note_scratch_origin(&scr_path, &ctx.src_rec.rel_path)
-                    .await;
                 DisplacedRemoteState::InTrash
             }
             Err(BoxApiError::NotFound(_)) => {
                 self.tell_listings_in_flight(&src_spec.box_file_id, None);
                 DisplacedRemoteState::LocalOnly
             }
-            Err(err) if err.is_box_unreachable() => DisplacedRemoteState::StillOnBox,
+            Err(err) if err.is_box_unreachable() => {
+                // File is still intact on Box; no crash rescue of the clean scratch copy is needed.
+                self.hydration.forget_scratch_origin(&scr_path).await;
+                DisplacedRemoteState::StillOnBox
+            }
             Err(err) => {
                 self.hydration.remove_scratch_file(&scr_path).await;
                 return Err(box_api_err_to_errno(err).into());
@@ -725,18 +758,45 @@ impl OnlineOnlyFs {
             },
         );
         self.refresh_overlay_async().await;
-        let mut meta = self.meta.lock().await;
-        meta.rebind_inode_on_rename(
-            ctx.src_rec.ino,
-            ctx.new_parent_ino,
-            ctx.new_name.clone(),
-            ctx.dst_rel.clone(),
-            NodeBacking::LocalScratchFile {
-                scratch_path: scr_path,
-                size: scr_len,
-                modified_ns: current_unix_ns(),
-            },
-        );
+        let (new_ino, displaced_scratch) = {
+            let mut meta = self.meta.lock().await;
+            let displaced = ctx.dst_rec_opt.as_ref().and_then(|dst| {
+                let live = meta.get(dst.ino)?;
+                if live.open_handles == 0 {
+                    if let NodeBacking::LocalScratchFile {
+                        ref scratch_path, ..
+                    } = live.backing
+                    {
+                        return Some(scratch_path.clone());
+                    }
+                }
+                None
+            });
+            let new_ino = meta.rebind_inode_on_rename(
+                ctx.src_rec.ino,
+                ctx.new_parent_ino,
+                ctx.new_name.clone(),
+                ctx.dst_rel.clone(),
+                NodeBacking::LocalScratchFile {
+                    scratch_path: scr_path,
+                    size: scr_len,
+                    modified_ns: current_unix_ns(),
+                },
+            );
+            (new_ino, displaced)
+        };
+        if let Some(old_scr) = displaced_scratch {
+            self.hydration.remove_scratch_file(&old_scr).await;
+        }
+        if new_ino != ctx.src_rec.ino {
+            self.retarget_open_handle_inos_and_paths(
+                ctx.src_rec.ino,
+                new_ino,
+                &ctx.src_rec.rel_path,
+                &ctx.dst_rel,
+            )
+            .await;
+        }
         Ok(())
     }
 

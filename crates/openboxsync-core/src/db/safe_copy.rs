@@ -87,7 +87,7 @@ impl StateStore {
         let Some(db_path) = &self.db_path else {
             return Ok(false);
         };
-        let made = fs::metadata(copy_path(db_path)).and_then(|m| m.modified());
+        let made = fs::metadata(to_os_fs_path(&copy_path(db_path))).and_then(|m| m.modified());
         // A time in the future (the clock was wrong) must not stop the copies.
         let is_fresh = made.is_ok_and(|t| {
             SystemTime::now()
@@ -310,7 +310,7 @@ fn is_copy_corrupt(err: &DbError) -> bool {
 /// A power cut can leave an empty file, or a valid one without anything that was still in its write
 /// log. Going on with it would start new records and hide that the old ones are lost.
 pub(super) fn refuse_blank_records(conn: &Connection, db_path: &Path) -> Result<(), DbError> {
-    if !copy_path(db_path).exists() {
+    if !to_os_fs_path(&copy_path(db_path)).exists() {
         return Ok(());
     }
     let has_settings: bool = conn.query_row(

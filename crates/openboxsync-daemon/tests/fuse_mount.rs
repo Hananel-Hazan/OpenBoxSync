@@ -2669,3 +2669,57 @@ async fn test_saving_a_new_file_again_while_its_upload_finishes() {
     }
     folder.handle.unmount().await.unwrap();
 }
+
+/// Repeated editor backup renames (`doc.txt` -> `doc.txt~`, then save new `doc.txt`, then rename
+/// again onto the existing `doc.txt~`) must clean up the overwritten scratch file instead of
+/// leaking orphaned files in `<cache_dir>/scratch/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_repeated_clean_remote_rename_to_existing_ignored_backup_does_not_leak_scratch() {
+    if !require_or_probe_fuse_for_tests() {
+        return;
+    }
+    let folder = OnlineFolder::mount(Duration::from_secs(60)).await;
+    folder.save("doc.txt", "version-1").await;
+    folder.upload("doc.txt").await;
+
+    let scratch_dir = folder._tmp.path().join("state/hydration-cache/scratch");
+    let count_scr_files = |dir: &Path| -> usize {
+        fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext == "scr")
+            })
+            .count()
+    };
+
+    for round in 1..=3 {
+        let dir_c = folder.dir.clone();
+        tokio::task::spawn_blocking(move || {
+            fs::rename(dir_c.join("doc.txt"), dir_c.join("doc.txt~")).unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            count_scr_files(&scratch_dir),
+            1,
+            "round {round}: overwriting existing doc.txt~ must leave exactly 1 scratch file, never leak old copies"
+        );
+        let next_text: &'static str = match round {
+            1 => "version-2",
+            2 => "version-3",
+            _ => "version-4",
+        };
+        folder.save("doc.txt", next_text).await;
+        folder.upload("doc.txt").await;
+    }
+
+    assert_eq!(folder.read("doc.txt~").await.1, "version-3");
+    assert_eq!(folder.read("doc.txt").await.1, "version-4");
+    folder.handle.unmount().await.unwrap();
+}

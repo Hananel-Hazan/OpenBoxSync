@@ -116,6 +116,8 @@ impl DaemonController {
                         detail: None,
                     };
                     self.notify_badge_epoch_for_paths(&[target_path.to_path_buf()]);
+                    #[cfg(target_os = "linux")]
+                    self.note_kept_offline_pin_changed();
                     Ok((entry, format!("{action_lbl}: {}", target_path.display())))
                 }
                 Err(errno) => Err((
@@ -146,6 +148,8 @@ impl DaemonController {
             .await;
         let final_entry = PathBadgeEntry { is_dir, ..entry };
         self.notify_badge_epoch_for_paths(&[target_path.to_path_buf()]);
+        #[cfg(target_os = "linux")]
+        self.note_kept_offline_pin_changed();
         let action_lbl = if pinned {
             "Pinned offline"
         } else {

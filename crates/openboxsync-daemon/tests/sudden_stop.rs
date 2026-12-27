@@ -1718,6 +1718,161 @@ async fn test_kept_offline_rebinds_renamed_items_and_refreshes_stale_ancestors()
     assert!(status.success(), "{status}\n{}", bench.log());
 }
 
+/// Moving a pinned folder or a standalone pinned file into a completely different branch on Box
+/// (where the Box `ITEM_MOVE` event only carries the destination parent, not the old parent) must
+/// rebind `pinned_items.rel_path`, cache the destination ancestor listing, and stay readable
+/// completely offline; moving a pinned item outside the sync root must prune its stale pin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_kept_offline_follows_cross_branch_moves_and_prunes_out_of_root_pins() {
+    if !require_or_probe_fuse_for_tests() {
+        return;
+    }
+    let bench = Bench::new(&[(ONLINE, "Online", SyncMode::OnlineOnly)]).await;
+    let online = bench.dir("Online");
+    let _unmount = Unmount(online.clone());
+    let (src_id, dest_id, kept_dir_id, inside_id, solo_id, evicted_id, outside_id) = {
+        let mut on_box = bench.state.lock().unwrap();
+        let src_id = on_box.seed_folder(ONLINE, "src_branch").id;
+        let dest_id = on_box.seed_folder(ONLINE, "dest_branch").id;
+        let outside_id = on_box.seed_folder("0", "outside_root").id;
+        let kept_dir_id = on_box.seed_folder(&src_id, "kept_dir").id;
+        let inside_id = on_box
+            .seed_file(&kept_dir_id, "inside.txt", b"INSIDE".to_vec())
+            .id;
+        let solo_id = on_box.seed_file(&src_id, "solo.txt", b"SOLO".to_vec()).id;
+        let evicted_id = on_box
+            .seed_file(&src_id, "evicted.txt", b"EVICTED".to_vec())
+            .id;
+        (
+            src_id,
+            dest_id,
+            kept_dir_id,
+            inside_id,
+            solo_id,
+            evicted_id,
+            outside_id,
+        )
+    };
+
+    let mut program = bench.start();
+    bench.wait_ready(&mut program).await;
+    bench.wait_mounted("Online").await;
+    for rel in [
+        "src_branch/kept_dir",
+        "src_branch/solo.txt",
+        "src_branch/evicted.txt",
+    ] {
+        bench
+            .ask(IpcRequest::SetPathPinned {
+                path: online.join(rel).to_string_lossy().into_owned(),
+                pinned: true,
+            })
+            .await;
+    }
+
+    let copies = bench.paths.default_hydration_cache_dir().join("pinned");
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let mut found: Vec<String> = fs::read_dir(&copies)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|file| fs::read_to_string(file.path()).ok())
+            .collect();
+        found.sort();
+        let store = StateStore::open_in_app_paths(&bench.paths).unwrap();
+        let root_id = store.list_sync_roots().unwrap()[0].id;
+        let src_cached = store
+            .load_folder_listing(root_id, &src_id)
+            .unwrap()
+            .is_some();
+        if found == ["EVICTED", "INSIDE", "SOLO"] && src_cached {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{found:?} src_cached={src_cached}\n{}",
+            bench.log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Let the initial Box events stream establish its cursor so the moves below arrive as
+    // normal incremental `ITEM_MOVE` events (not an initial full-resync `everything=true`).
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // Move `src_branch/kept_dir` -> `dest_branch/kept_dir`, move standalone pinned file
+    // `src_branch/solo.txt` -> `dest_branch/solo.txt`, and move `src_branch/evicted.txt` outside
+    // the OnlineOnly root entirely. Notice `src_branch` itself does NOT change!
+    {
+        let mut on_box = bench.state.lock().unwrap();
+        let kept = on_box.folders.get_mut(&kept_dir_id).unwrap();
+        kept.parent_id = Some(dest_id.clone());
+        kept.etag += 1;
+        let solo = on_box.files.get_mut(&solo_id).unwrap();
+        solo.parent_id = dest_id.clone();
+        solo.etag += 1;
+        let evicted = on_box.files.get_mut(&evicted_id).unwrap();
+        evicted.parent_id = outside_id.clone();
+        evicted.etag += 1;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let store = StateStore::open_in_app_paths(&bench.paths).unwrap();
+        let root_id = store.list_sync_roots().unwrap()[0].id;
+        let inside_pin = store
+            .get_pinned_item_by_box_id(root_id, &inside_id)
+            .unwrap();
+        let solo_pin = store.get_pinned_item_by_box_id(root_id, &solo_id).unwrap();
+        let evicted_pin = store
+            .get_pinned_item_by_box_id(root_id, &evicted_id)
+            .unwrap();
+        let dest_listing = store.load_folder_listing(root_id, &dest_id).unwrap();
+        let dest_cached = dest_listing
+            .as_ref()
+            .is_some_and(|items| items.iter().any(|e| e.name == "solo.txt"));
+        if inside_pin.as_ref().map(|p| p.rel_path.as_str())
+            == Some("dest_branch/kept_dir/inside.txt")
+            && solo_pin.as_ref().map(|p| p.rel_path.as_str()) == Some("dest_branch/solo.txt")
+            && evicted_pin.is_none()
+            && dest_cached
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "inside={inside_pin:?} solo={solo_pin:?} evicted={evicted_pin:?} dest_cached={dest_cached}\n{}",
+            bench.log()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Restart completely offline and verify both moved pins read cleanly at their new branch.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    program.signal(libc::SIGTERM);
+    program.wait_exit().await;
+    bench.state.lock().unwrap().offline = true;
+    let mut program = bench.start();
+    bench.wait_ready(&mut program).await;
+    bench.wait_mounted("Online").await;
+    let read = {
+        let online = online.clone();
+        tokio::task::spawn_blocking(move || {
+            [
+                fs::read_to_string(online.join("dest_branch/kept_dir/inside.txt")),
+                fs::read_to_string(online.join("dest_branch/solo.txt")),
+            ]
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(read.map(|r| r.unwrap()), ["INSIDE", "SOLO"]);
+    program.signal(libc::SIGTERM);
+    let status = program.wait_exit().await;
+    assert!(status.success(), "{status}\n{}", bench.log());
+}
+
 /// While Box is asked to create a folder, the kernel keeps the parent folder locked for the program
 /// that asked. News from Box about that parent makes OpenBoxSync wait for the same lock. If it stops
 /// right then, the kernel lets neither of the two go on, not even after a kill.

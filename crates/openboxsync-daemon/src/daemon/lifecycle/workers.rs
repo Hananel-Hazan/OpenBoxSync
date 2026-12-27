@@ -521,6 +521,7 @@ pub(super) async fn spawn_background_workers(
 
     // A good copy of the records, in case a power cut or a failing disk damages them.
     let store = Arc::clone(&controller.store);
+    let safe_copy_alert_wake = Arc::clone(&controller.alert_wake);
     let mut copy_shutdown = shutdown_rx.clone();
     tasks.push(tokio::spawn(async move {
         let mut wait = FIRST_SAFE_COPY_CHECK;
@@ -531,16 +532,24 @@ pub(super) async fn spawn_background_workers(
                 () = tokio::time::sleep(wait) => wait = SAFE_COPY_CHECK_INTERVAL,
             }
             let store_for_task = Arc::clone(&store);
+            let wake_alerts = Arc::clone(&safe_copy_alert_wake);
             match tokio::task::spawn_blocking(move || {
                 let res = store_for_task.refresh_safe_copy();
                 let now = Utc::now();
                 match &res {
                     Ok(made) => {
                         let _ = store_for_task.record_safe_copy_outcome(Ok(*made), now);
+                        if *made {
+                            wake_alerts.notify_one();
+                        }
                     }
                     Err(err) => {
                         let msg = err.to_string();
-                        let _ = store_for_task.record_safe_copy_outcome(Err(&msg), now);
+                        if let Ok(count) = store_for_task.record_safe_copy_outcome(Err(&msg), now) {
+                            if count >= openboxsync_core::db::safe_copy::SAFE_COPY_ALERT_FAILURE_THRESHOLD {
+                                wake_alerts.notify_one();
+                            }
+                        }
                     }
                 }
                 res

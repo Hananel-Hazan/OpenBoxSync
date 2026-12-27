@@ -1280,9 +1280,7 @@ pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
         if let Some(bytes) = query_dir(candidate) {
             return Some(bytes);
         }
-        let Some(parent) = candidate.parent() else {
-            return None;
-        };
+        let parent = candidate.parent()?;
         if parent == candidate || parent.as_os_str().is_empty() {
             return None;
         }

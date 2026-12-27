@@ -974,7 +974,10 @@ mod skipped_path_tests {
             .is_unconfirmed_upload(root_en, "sub/doc.txt", "aabbcc")
             .unwrap());
 
-        let online_dirs = StateStore::peek_online_only_dirs(&db_path).unwrap();
-        assert!(online_dirs.is_empty());
+        #[cfg(target_os = "linux")]
+        {
+            let online_dirs = StateStore::peek_online_only_dirs(&db_path).unwrap();
+            assert!(online_dirs.is_empty());
+        }
     }
 }

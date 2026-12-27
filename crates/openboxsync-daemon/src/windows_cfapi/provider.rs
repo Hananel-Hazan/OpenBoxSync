@@ -35,14 +35,14 @@ use openboxsync_core::virtual_fs::{
     join_rel, normalize_rel, plan_cfapi_transfer_slices, reconcile_placeholder_on_startup,
     should_reject_cfapi_fetch_for_caller, split_parent_and_name, ActiveCfFetchRegistry,
     AtomicSaveTracker, CfFileIdentity, CfItemKind, CfPlaceholderPinState, HydrationNoticeEvent,
-    NodeBacking, OnlineOnlyMountConfig, PlaceholderReconcileDecision, PreservedCloudIdentity,
-    VirtualFsCore, VIRTUAL_ROOT_NODE_ID,
+    NodeBacking, OnlineOnlyMountConfig, PendingOfflineMove, PendingOfflineMoveQueue,
+    PlaceholderReconcileDecision, PreservedCloudIdentity, VirtualFsCore, VIRTUAL_ROOT_NODE_ID,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle as TokioHandle;
 use windows_sys::Win32::Foundation::{
@@ -124,21 +124,6 @@ fn is_internal_root_control_file(rel_path: &str) -> bool {
         || norm == BOXIGNORE_FILENAME
 }
 
-/// Clean placeholder rename/move performed while Box was unreachable; replayed by the
-/// background sweeper once connectivity returns.
-#[derive(Debug, Clone)]
-pub struct PendingOfflineMove {
-    pub kind: CfItemKind,
-    pub box_id: String,
-    pub target_rel: String,
-    pub target_parent_box_id: String,
-    pub move_parent: bool,
-    pub target_name: String,
-    pub etag: Option<String>,
-    pub size: u64,
-    pub sha1: Option<String>,
-}
-
 /// Active per-root Windows Cloud Files API (`CfApi`) provider owning shared [`VirtualFsCore`] state.
 pub struct CfApiSyncRootProvider {
     pub root: SyncRoot,
@@ -151,7 +136,7 @@ pub struct CfApiSyncRootProvider {
     pub ignore_filter: StdRwLock<Arc<IgnoreFilter>>,
     pub atomic_saves: AtomicSaveTracker,
     pub active_fetches: ActiveCfFetchRegistry,
-    pub pending_offline_moves: StdMutex<Vec<PendingOfflineMove>>,
+    pub pending_offline_moves: PendingOfflineMoveQueue,
     pub rt_handle: TokioHandle,
 }
 
@@ -189,23 +174,17 @@ impl CfApiSyncRootProvider {
             ignore_filter: StdRwLock::new(initial_ignore),
             atomic_saves: AtomicSaveTracker::default(),
             active_fetches: ActiveCfFetchRegistry::new(),
-            pending_offline_moves: StdMutex::new(Vec::new()),
+            pending_offline_moves: PendingOfflineMoveQueue::default(),
             rt_handle,
         })
     }
 
     /// Replays clean placeholder renames/moves recorded while Box was unreachable.
     pub async fn replay_pending_offline_moves(&self) {
-        let queued: Vec<PendingOfflineMove> = {
-            let mut guard = self
-                .pending_offline_moves
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if guard.is_empty() {
-                return;
-            }
-            std::mem::take(&mut *guard)
-        };
+        let queued = self.pending_offline_moves.take_all();
+        if queued.is_empty() {
+            return;
+        }
         let mut retry_later = Vec::new();
         for mv in queued {
             let parent_arg = mv.move_parent.then_some(mv.target_parent_box_id.as_str());
@@ -235,14 +214,20 @@ impl CfApiSyncRootProvider {
                 Ok(updated) => {
                     let mod_ns = box_entry_modified_ns(&updated);
                     let sz = updated.size.unwrap_or(mv.size);
+                    let content_modified_at = updated
+                        .effective_modified_at()
+                        .map(str::to_string)
+                        .or_else(|| mv.content_modified_at.clone());
                     let ident = CfFileIdentity {
+                        sync_root_id: self.root.id,
                         kind: mv.kind,
                         box_id: updated.id.clone(),
                         parent_box_id: mv.target_parent_box_id.clone(),
                         rel_path: mv.target_rel.clone(),
                         size: sz,
                         etag: updated.etag.clone(),
-                        sha1: updated.sha1.clone().or(mv.sha1.clone()),
+                        sha1: updated.sha1.clone().or_else(|| mv.sha1.clone()),
+                        content_modified_at: content_modified_at.clone(),
                     };
                     let encoded = ident.encode();
                     let full = self.local_path_for_rel(&mv.target_rel);
@@ -250,6 +235,61 @@ impl CfApiSyncRootProvider {
                         let _ = ffi::update_placeholder_metadata(&full, &encoded, sz, mod_ns, true);
                     })
                     .await;
+                    let (dst_parent_rel, leaf_name) = split_parent_and_name(&mv.target_rel);
+                    let mut meta = self.core.meta.lock().await;
+                    let parent_ino = meta
+                        .by_box_id
+                        .get(&mv.target_parent_box_id)
+                        .copied()
+                        .or_else(|| {
+                            meta.by_rel_path
+                                .get(&normalize_rel(dst_parent_rel))
+                                .copied()
+                        })
+                        .unwrap_or(VIRTUAL_ROOT_NODE_ID);
+                    let backing = match mv.kind {
+                        CfItemKind::File => NodeBacking::RemoteFile {
+                            box_id: updated.id.clone(),
+                            parent_box_id: mv.target_parent_box_id.clone(),
+                            size: sz,
+                            sha1: ident.sha1,
+                            etag: updated.etag,
+                            content_modified_at,
+                            modified_ns: mod_ns,
+                        },
+                        CfItemKind::Folder => NodeBacking::RemoteFolder {
+                            box_id: updated.id.clone(),
+                            etag: updated.etag,
+                            modified_ns: mod_ns,
+                        },
+                    };
+                    if let Some(src_ino) = meta.by_box_id.get(&mv.box_id).copied() {
+                        let prev_rel = meta
+                            .get(src_ino)
+                            .map(|n| n.rel_path.clone())
+                            .unwrap_or_default();
+                        meta.rebind_inode_on_rename(
+                            src_ino,
+                            parent_ino,
+                            leaf_name.to_string(),
+                            mv.target_rel.clone(),
+                            backing,
+                        );
+                        if mv.kind == CfItemKind::Folder
+                            && !prev_rel.is_empty()
+                            && prev_rel != mv.target_rel
+                        {
+                            meta.rewrite_descendant_paths(&prev_rel, &mv.target_rel);
+                        }
+                    } else {
+                        meta.upsert_node(
+                            parent_ino,
+                            leaf_name.to_string(),
+                            mv.target_rel.clone(),
+                            backing,
+                        );
+                    }
+                    drop(meta);
                     self.refresh_overlay();
                 }
                 Err(BoxApiError::NotFound(_) | BoxApiError::Forbidden { .. }) => {
@@ -272,14 +312,7 @@ impl CfApiSyncRootProvider {
                 }
             }
         }
-        if !retry_later.is_empty() {
-            let mut guard = self
-                .pending_offline_moves
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            retry_later.extend(guard.drain(..));
-            *guard = retry_later;
-        }
+        self.pending_offline_moves.requeue_front(retry_later);
     }
 
     async fn sync_uploaded_entry_to_placeholder(&self, rel_path: &str, entry: &BoxEntry) {
@@ -294,7 +327,9 @@ impl CfApiSyncRootProvider {
             .unwrap_or_else(|| self.root.box_folder_id.clone());
         let mod_ns = box_entry_modified_ns(entry);
         let sz = entry.size.unwrap_or(0);
+        let content_modified_at = entry.effective_modified_at().map(str::to_string);
         let ident = CfFileIdentity {
+            sync_root_id: self.root.id,
             kind: CfItemKind::File,
             box_id: entry.id.clone(),
             parent_box_id: parent_box_id.clone(),
@@ -302,6 +337,7 @@ impl CfApiSyncRootProvider {
             size: sz,
             etag: entry.etag.clone(),
             sha1: entry.sha1.clone(),
+            content_modified_at: content_modified_at.clone(),
         };
         let encoded = ident.encode();
         let full = self.local_path_for_rel(&norm);
@@ -318,7 +354,6 @@ impl CfApiSyncRootProvider {
             .copied()
             .or_else(|| meta.by_rel_path.get(&normalize_rel(parent_rel)).copied())
             .unwrap_or(VIRTUAL_ROOT_NODE_ID);
-        let content_modified_at = entry.effective_modified_at().map(str::to_string);
         meta.upsert_node(
             parent_ino,
             leaf_name.to_string(),
@@ -2766,13 +2801,31 @@ unsafe extern "system" fn cf_on_notify_rename_completion(
                                         let encoded = new_ident.encode();
                                         let full = provider.local_path_for_rel(&target_rel);
                                         let sz = ident.size;
-                                        let mod_ns = current_unix_ns();
-                                        let _ = tokio::task::spawn_blocking(move || {
+                                        let fallback_mod_ns = ident
+                                            .content_modified_at
+                                            .as_deref()
+                                            .and_then(parse_rfc3339_to_system_time)
+                                            .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+                                            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64);
+                                        let mod_ns = tokio::task::spawn_blocking(move || {
+                                            let preserved_ns = fallback_mod_ns
+                                                .or_else(|| {
+                                                    fs::metadata(to_os_fs_path(&full))
+                                                        .ok()
+                                                        .and_then(|m| metadata_mtime_ns(&m))
+                                                })
+                                                .unwrap_or_else(current_unix_ns);
                                             let _ = ffi::update_placeholder_metadata(
-                                                &full, &encoded, sz, mod_ns, false,
+                                                &full,
+                                                &encoded,
+                                                sz,
+                                                preserved_ns,
+                                                false,
                                             );
+                                            preserved_ns
                                         })
-                                        .await;
+                                        .await
+                                        .unwrap_or_else(|_| current_unix_ns());
 
                                         let mut tracked_by_dirty_row = false;
                                         match ident.kind {
@@ -2818,23 +2871,76 @@ unsafe extern "system" fn cf_on_notify_rename_completion(
                                             &source_rel,
                                             &target_rel,
                                         );
+                                        {
+                                            let mut meta = provider.core.meta.lock().await;
+                                            let src_ino_opt = meta
+                                                .by_box_id
+                                                .get(&ident.box_id)
+                                                .copied()
+                                                .or_else(|| meta.by_rel_path.get(&source_rel).copied());
+                                            let new_parent_ino = meta
+                                                .by_box_id
+                                                .get(&effective_parent_id)
+                                                .copied()
+                                                .or_else(|| {
+                                                    meta.by_rel_path
+                                                        .get(&normalize_rel(dst_parent_rel))
+                                                        .copied()
+                                                })
+                                                .unwrap_or(VIRTUAL_ROOT_NODE_ID);
+                                            if let Some(src_ino) = src_ino_opt {
+                                                let backing = match ident.kind {
+                                                    CfItemKind::Folder => NodeBacking::RemoteFolder {
+                                                        box_id: ident.box_id.clone(),
+                                                        etag: ident.etag.clone(),
+                                                        modified_ns: mod_ns,
+                                                    },
+                                                    CfItemKind::File => NodeBacking::RemoteFile {
+                                                        box_id: ident.box_id.clone(),
+                                                        parent_box_id: effective_parent_id.clone(),
+                                                        size: ident.size,
+                                                        sha1: ident.sha1.clone(),
+                                                        etag: ident.etag.clone(),
+                                                        content_modified_at: ident
+                                                            .content_modified_at
+                                                            .clone(),
+                                                        modified_ns: mod_ns,
+                                                    },
+                                                };
+                                                meta.rebind_inode_on_rename(
+                                                    src_ino,
+                                                    new_parent_ino,
+                                                    dst_name.to_string(),
+                                                    target_rel.clone(),
+                                                    backing,
+                                                );
+                                                if ident.kind == CfItemKind::Folder {
+                                                    meta.rewrite_descendant_paths(
+                                                        &source_rel,
+                                                        &target_rel,
+                                                    );
+                                                }
+                                            }
+                                        }
                                         if !tracked_by_dirty_row {
-                                            let mut guard = provider
-                                                .pending_offline_moves
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            guard.retain(|m| m.box_id != ident.box_id);
-                                            guard.push(PendingOfflineMove {
-                                                kind: ident.kind,
-                                                box_id: ident.box_id.clone(),
-                                                target_rel: target_rel.clone(),
-                                                target_parent_box_id: effective_parent_id.clone(),
-                                                move_parent: move_parent_arg.is_some(),
-                                                target_name: dst_name.to_string(),
-                                                etag: ident.etag.clone(),
-                                                size: ident.size,
-                                                sha1: ident.sha1.clone(),
-                                            });
+                                            provider.pending_offline_moves.record(
+                                                &source_rel,
+                                                PendingOfflineMove {
+                                                    kind: ident.kind,
+                                                    box_id: ident.box_id.clone(),
+                                                    target_rel: target_rel.clone(),
+                                                    target_parent_box_id: effective_parent_id
+                                                        .clone(),
+                                                    move_parent: move_parent_arg.is_some(),
+                                                    target_name: dst_name.to_string(),
+                                                    etag: ident.etag.clone(),
+                                                    size: ident.size,
+                                                    sha1: ident.sha1.clone(),
+                                                    content_modified_at: ident
+                                                        .content_modified_at
+                                                        .clone(),
+                                                },
+                                            );
                                         }
                                         provider.refresh_overlay();
                                     }

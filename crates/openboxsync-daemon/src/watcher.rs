@@ -2209,16 +2209,13 @@ fn process_dynamic_watch_cmd(
                     let watch_mode = RecursiveMode::Recursive;
                     #[cfg(not(windows))]
                     let watch_mode = RecursiveMode::NonRecursive;
-                    for new_dir in to_rebind.into_iter().chain(to_watch) {
-                        let new_id = desired.get(&new_dir).copied().flatten();
-                        match w.watch(&new_dir, watch_mode) {
-                            Ok(()) => added.push((new_dir, new_id)),
+                    for new_dir in to_rebind.iter().chain(to_watch.iter()) {
+                        let new_id = desired.get(new_dir).copied().flatten();
+                        match w.watch(new_dir, watch_mode) {
+                            Ok(()) => added.push((new_dir.clone(), new_id)),
                             Err(err) => {
-                                let _ = note_watch_error_if_limit(
-                                    &err,
-                                    &new_dir,
-                                    watch_limit_exhausted,
-                                );
+                                let _ =
+                                    note_watch_error_if_limit(&err, new_dir, watch_limit_exhausted);
                             }
                         }
                     }
@@ -2236,8 +2233,8 @@ fn process_dynamic_watch_cmd(
                             &live_st.boxignore_cache,
                         ));
                     }
-                    for s in to_unwatch {
-                        live_st.watched_dirs.remove(&s);
+                    for s in to_unwatch.iter().chain(to_rebind.iter()) {
+                        live_st.watched_dirs.remove(s);
                     }
                     for (dir, id) in added {
                         live_st.watched_dirs.insert(dir, id);

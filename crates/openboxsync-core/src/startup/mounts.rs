@@ -1,13 +1,16 @@
 use super::root_ops::{effective_sync_root_path, sort_roots_deepest_first};
 use super::FUSE_OPENBOXSYNC_FSTYPE;
 use crate::db::{DbError, StateStore, SyncRoot};
+#[cfg(target_os = "linux")]
+use crate::paths::AppPaths;
 #[cfg(unix)]
-use crate::paths::sanitize_host_command_env;
-use crate::paths::{AppPaths, RealUserHome};
+use crate::paths::{sanitize_host_command_env, RealUserHome};
 use crate::platform::metadata_device_id;
 #[cfg(target_os = "linux")]
 use crate::platform::FuseConnection;
-use std::collections::{BTreeSet, HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::io;
