@@ -752,14 +752,14 @@ pub fn sweep_stale_appimage_update_artifacts(target_appimage_path: &Path) {
     sweep_stale_non_prev_update_artifacts(target_appimage_path);
 }
 
-/// Cross-platform helper indicating whether a process PID is currently alive (best-effort on
-/// Windows, exact via `kill(pid, 0)` on Unix).
+/// Cross-platform helper indicating whether a process PID is currently alive (`kill(pid, 0)` on
+/// Unix; `OpenProcess` + `GetExitCodeProcess` on Windows).
 pub fn is_pid_currently_alive(pid: u32) -> bool {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         crate::platform::is_process_pid_alive(pid)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false
@@ -2118,5 +2118,11 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  OpenBoxSync-aa
         assert_eq!(capped_err.len(), MAX_ERROR_BODY_BYTES);
 
         server_task.abort();
+    }
+
+    #[test]
+    fn test_is_pid_currently_alive_reports_self_on_unix_and_windows() {
+        assert!(is_pid_currently_alive(std::process::id()));
+        assert!(!is_pid_currently_alive(0));
     }
 }

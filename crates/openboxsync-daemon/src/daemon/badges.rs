@@ -969,10 +969,9 @@ impl DaemonController {
             final_entries[idx] = Some(entry);
         }
 
-        #[cfg(target_os = "linux")]
+        // Group `OnlineOnly` slots by `root.id` so each mounted FUSE/CfApi root resolves its
+        // batch in one pass instead of duplicating platform-specific branches.
         {
-            // Group `OnlineOnly` slots by `root.id` so each mounted FUSE root computes
-            // `resident_map` and `DirRollupIndex` once per batch instead of once per path.
             let mut online_by_root: HashMap<i64, Vec<(usize, SyncRoot, String)>> = HashMap::new();
             let mut fallback_online: Vec<(usize, SyncRoot, String)> = Vec::new();
             for (idx, slot) in slots.into_iter().enumerate() {
@@ -1037,55 +1036,6 @@ impl DaemonController {
                     )
                     .await;
                 final_entries[idx] = Some(entry);
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            for (idx, slot) in slots.into_iter().enumerate() {
-                match slot {
-                    BatchSlot::Resolved(e) => final_entries[idx] = Some(e),
-                    BatchSlot::PendingOnlineOnly { root, rel_path } => {
-                        let raw = &paths[idx];
-                        let entry = if let Some(mount_res) = self
-                            .mount_manager
-                            .query_rel_path_badge(root.id, &rel_path)
-                            .await
-                        {
-                            match mount_res {
-                                Ok((status, pinned, is_dir, detail)) => PathBadgeEntry {
-                                    path: raw.clone(),
-                                    status,
-                                    pinned,
-                                    sync_mode: Some(root.sync_mode),
-                                    sync_root_id: Some(root.id),
-                                    is_dir,
-                                    detail,
-                                },
-                                Err(_) => PathBadgeEntry {
-                                    path: raw.clone(),
-                                    status: PathBadgeStatus::Untracked,
-                                    pinned: false,
-                                    sync_mode: Some(root.sync_mode),
-                                    sync_root_id: Some(root.id),
-                                    is_dir: false,
-                                    detail: None,
-                                },
-                            }
-                        } else {
-                            self.resolve_unmounted_online_only_badge(
-                                raw,
-                                &root,
-                                &rel_path,
-                                &online_ignore_cache,
-                                engine.as_deref(),
-                                hyd.as_deref(),
-                            )
-                            .await
-                        };
-                        final_entries[idx] = Some(entry);
-                    }
-                    BatchSlot::PendingUnmatched | BatchSlot::PendingDisk => {}
-                }
             }
         }
 

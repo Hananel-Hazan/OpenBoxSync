@@ -481,14 +481,16 @@ pub mod live {
         buf[28..32].copy_from_slice(&512u32.to_le_bytes());
 
         let mut ret = 0u32;
+        let buf_len = buf.len() as u32;
+        let buf_ptr = buf.as_mut_ptr();
         let ok = unsafe {
             DeviceIoControl(
                 handle,
                 IOCTL_STORAGE_QUERY_PROPERTY,
-                buf.as_ptr().cast(),
-                buf.len() as u32,
-                buf.as_mut_ptr().cast(),
-                buf.len() as u32,
+                buf_ptr.cast_const().cast(),
+                buf_len,
+                buf_ptr.cast(),
+                buf_len,
                 &mut ret,
                 ptr::null_mut(),
             )

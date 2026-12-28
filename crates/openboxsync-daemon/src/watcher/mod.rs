@@ -127,19 +127,26 @@ impl DynamicWatchCmd {
     }
 }
 
-/// Platform directory identity (`(st_dev, st_ino)` on Unix) used to detect fast same-name
-/// directory replacements/swaps without re-registering unchanged `inotify` watches on resyncs.
+/// Platform directory identity (`(st_dev, st_ino)` on Unix, `(volume_serial, file_index)` on
+/// Windows NTFS/ReFS) used to detect fast same-name directory replacements/swaps without
+/// re-registering unchanged watches on resyncs.
 type DirIdentity = Option<(u64, u64)>;
 
 #[inline]
-fn dir_identity_from_meta(meta: &fs::Metadata) -> DirIdentity {
+fn dir_identity_for_path(path: &Path, meta: &fs::Metadata) -> DirIdentity {
     #[cfg(unix)]
     {
+        let _ = path;
         Some((meta.dev(), meta.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = meta;
+        openboxsync_core::platform::file_identity_for_path(path, Some(meta))
+            .map(|id| (id.dev as u64, id.ino as u64))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
         None
     }
 }
@@ -226,9 +233,13 @@ impl WatchedRootState {
             if is_watched_dir {
                 return self.ignore_filter.should_ignore_local(&rel, true);
             }
-            if self.ignore_filter.should_ignore_local(&rel, false)
-                && self.ignore_filter.should_ignore_local(&rel, true)
-            {
+            let ignored_as_file = self.ignore_filter.should_ignore_local(&rel, false);
+            let ignored_as_dir = self.ignore_filter.should_ignore_local(&rel, true);
+            if ignored_as_file && ignored_as_dir {
+                return true;
+            }
+            #[cfg(windows)]
+            if ignored_as_dir && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
                 return true;
             }
         }
@@ -534,6 +545,24 @@ impl WatcherCallbackCtx {
                 continue;
             };
             if is_excluded {
+                continue;
+            }
+
+            // On Windows, `ReadDirectoryChangesW` emits delayed `FILE_ACTION_MODIFIED`
+            // (`Modify(Any)`) on parent directories whenever a child changes or a directory handle
+            // closes (including during OpenBoxSync's own syncs and verification `read_dir` calls).
+            // All real additions, deletions, renames, and file edits already arrive as explicit
+            // child or `Modify(Name(_))` events, and Box never syncs directory mtimes/ACLs; skipping
+            // bare directory `Modify(Any | Metadata)` prevents delayed ghost echoes and needless
+            // full-subtree crawls.
+            #[cfg(windows)]
+            if !need_rescan
+                && matches!(
+                    event.kind,
+                    EventKind::Modify(ModifyKind::Any | ModifyKind::Metadata(_))
+                )
+                && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+            {
                 continue;
             }
 
@@ -1690,7 +1719,7 @@ fn is_dir_watchable_on_disk(
     let ok = norm_dir == norm_root
         || relative_subpath_str(norm_root, norm_dir)
             .is_none_or(|rel| !ignore_filter.is_skipped_env_on_disk(&rel, norm_dir));
-    ok.then(|| dir_identity_from_meta(&meta))
+    ok.then(|| dir_identity_for_path(norm_dir, &meta))
 }
 
 fn build_effective_ignore_with_cache(
@@ -1886,10 +1915,9 @@ fn dir_has_non_ignored_entry(dir: &Path) -> bool {
     false
 }
 
-/// Splits desired directories into `(rebind_changed_inode, newly_added)` so normal watch syncs
-/// only call `inotify_add_watch` on genuinely new directories or directories whose `(dev, ino)`
-/// changed (e.g., drive remounted or folder atomically swapped at the same path).
-#[cfg(not(windows))]
+/// Splits desired directories into `(rebind_changed_identity, newly_added)` so normal watch syncs
+/// only re-watch genuinely new directories or directories whose `(dev, ino)` / Windows file ID
+/// changed (e.g., drive remounted or folder/root replaced at the same path).
 fn dirs_to_watch(
     desired: &BTreeMap<PathBuf, DirIdentity>,
     watched: &BTreeMap<PathBuf, DirIdentity>,
@@ -1904,21 +1932,6 @@ fn dirs_to_watch(
         }
     }
     (to_rebind, to_add)
-}
-
-/// On Windows, only whole roots are watched recursively (`ReadDirectoryChangesW`); re-watching an
-/// unchanged root would lose events in between.
-#[cfg(windows)]
-fn dirs_to_watch(
-    desired: &BTreeMap<PathBuf, DirIdentity>,
-    watched: &BTreeMap<PathBuf, DirIdentity>,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let to_add = desired
-        .keys()
-        .filter(|dir| !watched.contains_key(*dir))
-        .cloned()
-        .collect();
-    (Vec::new(), to_add)
 }
 
 fn process_dynamic_watch_cmd(
@@ -2032,18 +2045,18 @@ fn process_dynamic_watch_cmd(
                 .filter(|(d, old_id)| {
                     if **d == root_st.root_dir {
                         // Never drop the root watch on `gone`, but DO rebind if the root directory
-                        // was atomically swapped to a different `(dev, ino)`.
+                        // was atomically swapped to a different platform directory identity.
                         return !*gone
                             && fs::symlink_metadata(d)
                                 .ok()
                                 .filter(|m| !m.file_type().is_symlink() && m.is_dir())
-                                .is_some_and(|m| dir_identity_from_meta(&m) != **old_id);
+                                .is_some_and(|m| dir_identity_for_path(d, &m) != **old_id);
                     }
                     *gone
                         || root_st.is_path_excluded_lexical(d)
                         || match fs::symlink_metadata(d) {
                             Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
-                                dir_identity_from_meta(&m) != **old_id
+                                dir_identity_for_path(d, &m) != **old_id
                             }
                             _ => true,
                         }

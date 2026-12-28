@@ -20,11 +20,12 @@ pub mod progress;
 
 pub use self::cfapi_protocol::{
     is_windows_atomic_temp_filename, plan_cfapi_transfer_slices, reconcile_placeholder_on_startup,
-    should_reject_cfapi_fetch_for_caller, unix_ns_to_windows_filetime, windows_filetime_to_unix_ns,
-    ActiveCfFetchRegistry, AtomicSaveTracker, CfFileIdentity, CfItemKind, CfPlaceholderPinState,
-    PendingOfflineMove, PendingOfflineMoveQueue, PlaceholderDiskSnapshot,
-    PlaceholderReconcileDecision, PreservedCloudIdentity, CF_IDENTITY_MAGIC,
-    CF_MAX_FILE_IDENTITY_BYTES, CF_TRANSFER_ALIGNMENT_BYTES, DEFAULT_ATOMIC_SAVE_TTL,
+    rel_path_from_windows_normalized, should_reject_cfapi_fetch_for_caller,
+    unix_ns_to_windows_filetime, windows_filetime_to_unix_ns, ActiveCfFetchRegistry,
+    AtomicSaveTracker, CfFileIdentity, CfItemKind, CfPlaceholderPinState, PendingOfflineMove,
+    PendingOfflineMoveQueue, PlaceholderDiskSnapshot, PlaceholderReconcileDecision,
+    PreservedCloudIdentity, CF_IDENTITY_MAGIC, CF_MAX_FILE_IDENTITY_BYTES,
+    CF_TRANSFER_ALIGNMENT_BYTES, DEFAULT_ATOMIC_SAVE_TTL,
 };
 
 pub use self::deferred_delete::{

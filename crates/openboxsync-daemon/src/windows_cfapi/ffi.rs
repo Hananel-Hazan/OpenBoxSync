@@ -40,16 +40,18 @@ use windows_sys::Win32::Storage::CloudFilters::{
     CF_OPERATION_PARAMETERS_0_3, CF_OPERATION_PARAMETERS_0_6, CF_OPERATION_PARAMETERS_0_7,
     CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
     CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
-    CF_OPERATION_TYPE_ACK_DEHYDRATE, CF_OPERATION_TYPE_ACK_DELETE, CF_OPERATION_TYPE_ACK_RENAME,
-    CF_OPERATION_TYPE_TRANSFER_DATA, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS, CF_PIN_STATE,
-    CF_PIN_STATE_EXCLUDED, CF_PIN_STATE_INHERIT, CF_PIN_STATE_PINNED, CF_PIN_STATE_UNPINNED,
+    CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE, CF_OPERATION_TYPE_ACK_DEHYDRATE,
+    CF_OPERATION_TYPE_ACK_DELETE, CF_OPERATION_TYPE_ACK_RENAME, CF_OPERATION_TYPE_TRANSFER_DATA,
+    CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS, CF_PIN_STATE, CF_PIN_STATE_EXCLUDED,
+    CF_PIN_STATE_INHERIT, CF_PIN_STATE_PINNED, CF_PIN_STATE_UNPINNED,
     CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_FLAG_SUPERSEDE,
     CF_PLACEHOLDER_CREATE_INFO, CF_PLACEHOLDER_INFO_STANDARD,
     CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT, CF_PLACEHOLDER_STANDARD_INFO,
     CF_PLACEHOLDER_STATE_PARTIAL, CF_POPULATION_POLICY, CF_POPULATION_POLICY_FULL,
     CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_NONE, CF_REGISTER_FLAG_UPDATE,
     CF_SET_IN_SYNC_FLAG_NONE, CF_SET_PIN_FLAG_NONE, CF_SET_PIN_FLAG_RECURSE, CF_SYNC_POLICIES,
-    CF_SYNC_REGISTRATION, CF_UPDATE_FLAG_CLEAR_IN_SYNC, CF_UPDATE_FLAG_MARK_IN_SYNC,
+    CF_SYNC_REGISTRATION, CF_UPDATE_FLAG_CLEAR_IN_SYNC, CF_UPDATE_FLAG_DEHYDRATE,
+    CF_UPDATE_FLAG_MARK_IN_SYNC,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_DIRECTORY,
@@ -324,6 +326,9 @@ fn create_placeholders_with_mode(
     specs: &[CfPlaceholderEntrySpec],
     supersede: bool,
 ) -> io::Result<u32> {
+    const HRESULT_ERROR_FILE_EXISTS: i32 = 0x8007_0050_u32 as i32;
+    const HRESULT_ERROR_ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
+
     if specs.is_empty() {
         return Ok(0);
     }
@@ -340,11 +345,64 @@ fn create_placeholders_with_mode(
             &mut processed,
         )
     };
-    if hr >= 0 {
-        Ok(processed)
-    } else {
-        Err(hresult_err(hr, "CfCreatePlaceholders"))
+
+    if supersede {
+        if hr < 0 {
+            return Err(hresult_err(hr, "CfCreatePlaceholders(supersede)"));
+        }
+        for (idx, info) in infos.iter().enumerate() {
+            if info.Result < 0 {
+                return Err(hresult_err(
+                    info.Result,
+                    &format!(
+                        "CfCreatePlaceholders(supersede entry '{}')",
+                        specs[idx].relative_name
+                    ),
+                ));
+            }
+        }
+        if (processed as usize) < infos.len() {
+            return Err(io::Error::other(format!(
+                "CfCreatePlaceholders(supersede) processed only {processed}/{} entries",
+                infos.len()
+            )));
+        }
+        return Ok(processed);
     }
+
+    let mut ok_count = 0u32;
+    let mut first_unexpected_err: Option<(usize, i32)> = None;
+    for (idx, info) in infos.iter().enumerate() {
+        if info.Result >= 0 {
+            ok_count += 1;
+        } else if info.Result == HRESULT_ERROR_FILE_EXISTS
+            || info.Result == HRESULT_ERROR_ALREADY_EXISTS
+        {
+            // Benign when non-superseding: pre-existing local or dirty file is preserved.
+        } else {
+            tracing::debug!(
+                entry = %specs[idx].relative_name,
+                hresult = format_args!("0x{:08X}", info.Result as u32),
+                "CfCreatePlaceholders per-entry creation reported error"
+            );
+            if first_unexpected_err.is_none() {
+                first_unexpected_err = Some((idx, info.Result));
+            }
+        }
+    }
+
+    if hr < 0 {
+        if let Some((idx, entry_hr)) = first_unexpected_err {
+            return Err(hresult_err(
+                entry_hr,
+                &format!("CfCreatePlaceholders(entry '{}')", specs[idx].relative_name),
+            ));
+        }
+        if ok_count == 0 && hr != HRESULT_ERROR_FILE_EXISTS && hr != HRESULT_ERROR_ALREADY_EXISTS {
+            return Err(hresult_err(hr, "CfCreatePlaceholders"));
+        }
+    }
+    Ok(ok_count)
 }
 
 /// Creates `0 B` file placeholders and on-demand-populated folder placeholders directly inside
@@ -363,14 +421,20 @@ pub fn create_or_supersede_placeholders(
     create_placeholders_with_mode(base_dir, specs, true)
 }
 
-/// Completes a `CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS` callback with child placeholders.
+/// Completes a `CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS` callback with child placeholders, or reports
+/// a failure status without disabling future on-demand population.
 pub fn execute_transfer_placeholders(
     connection_key: CF_CONNECTION_KEY,
     transfer_key: i64,
     specs: &[CfPlaceholderEntrySpec],
     completion_status: NTSTATUS,
 ) -> io::Result<()> {
-    let (_wide_names, mut infos) = build_create_infos(specs, false);
+    let is_success = completion_status == STATUS_SUCCESS;
+    let (_wide_names, mut infos) = if is_success {
+        build_create_infos(specs, false)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let op_info = CF_OPERATION_INFO {
         StructSize: size_of::<CF_OPERATION_INFO>() as u32,
         Type: CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS,
@@ -383,7 +447,11 @@ pub fn execute_transfer_placeholders(
     let mut op_params: CF_OPERATION_PARAMETERS = unsafe { zeroed() };
     op_params.ParamSize = cf_op_param_size::<CF_OPERATION_PARAMETERS_0_7>();
     op_params.Anonymous.TransferPlaceholders = CF_OPERATION_PARAMETERS_0_7 {
-        Flags: CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION,
+        Flags: if is_success {
+            CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION
+        } else {
+            CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE
+        },
         CompletionStatus: completion_status,
         PlaceholderTotalCount: infos.len() as i64,
         PlaceholderArray: if infos.is_empty() {
@@ -403,13 +471,54 @@ pub fn execute_transfer_placeholders(
     }
 }
 
-/// Transfers a 4 KiB-aligned (or EOF-bounded) chunk of hydrated bytes back to `cldflt.sys`,
-/// or completes a `FETCH_DATA` request with an `NTSTATUS` failure code.
+/// Transfers a 4 KiB-aligned (or EOF-bounded) chunk of hydrated bytes back to `cldflt.sys`.
 pub fn execute_transfer_data(
     connection_key: CF_CONNECTION_KEY,
     transfer_key: i64,
     offset: u64,
     data: &[u8],
+    completion_status: NTSTATUS,
+) -> io::Result<()> {
+    let is_success = completion_status == STATUS_SUCCESS;
+    let op_info = CF_OPERATION_INFO {
+        StructSize: size_of::<CF_OPERATION_INFO>() as u32,
+        Type: CF_OPERATION_TYPE_TRANSFER_DATA,
+        ConnectionKey: connection_key,
+        TransferKey: transfer_key,
+        CorrelationVector: ptr::null(),
+        SyncStatus: ptr::null(),
+        RequestKey: 0,
+    };
+    let mut op_params: CF_OPERATION_PARAMETERS = unsafe { zeroed() };
+    op_params.ParamSize = cf_op_param_size::<CF_OPERATION_PARAMETERS_0_6>();
+    op_params.Anonymous.TransferData = CF_OPERATION_PARAMETERS_0_6 {
+        Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+        CompletionStatus: completion_status,
+        Buffer: if !is_success || data.is_empty() {
+            ptr::null()
+        } else {
+            data.as_ptr().cast()
+        },
+        Offset: offset as i64,
+        Length: data.len() as i64,
+    };
+
+    let hr = unsafe { CfExecute(&op_info, &mut op_params) };
+    if hr >= 0 {
+        Ok(())
+    } else {
+        Err(hresult_err(hr, "CfExecute(TransferData)"))
+    }
+}
+
+/// Completes a failed or cancelled `FETCH_DATA` request with `Buffer = NULL` and the non-zero
+/// failed byte range `(offset, length)` required by `cldflt.sys` so Windows returns the error
+/// immediately instead of stalling until the 60-second kernel timeout.
+pub fn execute_transfer_data_error(
+    connection_key: CF_CONNECTION_KEY,
+    transfer_key: i64,
+    offset: u64,
+    length: u64,
     completion_status: NTSTATUS,
 ) -> io::Result<()> {
     let op_info = CF_OPERATION_INFO {
@@ -426,20 +535,16 @@ pub fn execute_transfer_data(
     op_params.Anonymous.TransferData = CF_OPERATION_PARAMETERS_0_6 {
         Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
         CompletionStatus: completion_status,
-        Buffer: if data.is_empty() {
-            ptr::null()
-        } else {
-            data.as_ptr().cast()
-        },
+        Buffer: ptr::null(),
         Offset: offset as i64,
-        Length: data.len() as i64,
+        Length: length.max(1) as i64,
     };
 
     let hr = unsafe { CfExecute(&op_info, &mut op_params) };
     if hr >= 0 {
         Ok(())
     } else {
-        Err(hresult_err(hr, "CfExecute(TransferData)"))
+        Err(hresult_err(hr, "CfExecute(TransferDataError)"))
     }
 }
 
@@ -809,6 +914,48 @@ pub fn update_placeholder_metadata(
         Ok(())
     } else {
         Err(hresult_err(hr, "CfUpdatePlaceholder"))
+    }
+}
+
+/// Atomically dehydrates an unpinned file placeholder to `0 B` on disk and updates its cloud
+/// identity, size, timestamp, and `IN_SYNC` state under an exclusive oplock so stale hydrated
+/// bytes are never marked `IN_SYNC` with a newer remote version.
+pub fn update_and_dehydrate_placeholder(
+    full_path: &Path,
+    identity_bytes: &[u8],
+    file_size: u64,
+    modified_ns: i64,
+) -> io::Result<()> {
+    let handle = OwnedCfProtectedHandle::open_exclusive(full_path)?;
+    let ft = unix_ns_to_windows_filetime(modified_ns);
+    let meta = CF_FS_METADATA {
+        BasicInfo: FILE_BASIC_INFO {
+            CreationTime: ft,
+            LastAccessTime: ft,
+            LastWriteTime: ft,
+            ChangeTime: ft,
+            FileAttributes: FILE_ATTRIBUTE_NORMAL,
+        },
+        FileSize: file_size as i64,
+    };
+    let mut usn: i64 = 0;
+    let hr = unsafe {
+        CfUpdatePlaceholder(
+            handle.raw(),
+            &meta,
+            identity_bytes.as_ptr().cast(),
+            identity_bytes.len() as u32,
+            ptr::null(),
+            0,
+            CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_DEHYDRATE,
+            &mut usn,
+            ptr::null_mut(),
+        )
+    };
+    if hr >= 0 {
+        Ok(())
+    } else {
+        Err(hresult_err(hr, "CfUpdatePlaceholder(DEHYDRATE)"))
     }
 }
 

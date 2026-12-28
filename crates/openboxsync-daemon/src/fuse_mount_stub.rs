@@ -66,6 +66,10 @@ impl OnlineOnlyMountManager {
         Vec::new()
     }
 
+    pub async fn has_ended_mounts(&self) -> bool {
+        false
+    }
+
     pub async fn is_mounted(&self, _root_id: i64) -> bool {
         false
     }
@@ -109,6 +113,14 @@ impl OnlineOnlyMountManager {
         _root_id: i64,
         _rel_path: &str,
     ) -> Option<Result<(PathBadgeStatus, bool, bool, Option<String>), i32>> {
+        None
+    }
+
+    pub async fn query_rel_path_badges(
+        &self,
+        _root_id: i64,
+        _rel_paths: &[&str],
+    ) -> Option<Vec<Result<(PathBadgeStatus, bool, bool, Option<String>), i32>>> {
         None
     }
 

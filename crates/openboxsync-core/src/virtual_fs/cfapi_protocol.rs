@@ -197,6 +197,54 @@ pub fn windows_filetime_to_unix_ns(filetime: i64) -> i64 {
     unix_hns.saturating_mul(NS_PER_HNS)
 }
 
+/// Resolves a sync-root-relative POSIX path from a Windows `CfApi` callback's `VolumeDosName`
+/// and `NormalizedPath` using Unicode case-insensitive path-component matching (safe for non-ASCII
+/// Unicode letters such as German `Ü`/`ü`, Hebrew, Greek, and Turkish `İ` with zero byte-offset
+/// slicing).
+pub fn rel_path_from_windows_normalized(
+    mountpoint_clean: &std::path::Path,
+    volume_dos: Option<&str>,
+    normalized_path: Option<&str>,
+) -> Option<String> {
+    let norm = normalized_path.filter(|s| !s.is_empty())?;
+    let full_candidate = if let Some(dos) = volume_dos.filter(|s| !s.is_empty()) {
+        if norm.starts_with('\\') || norm.starts_with('/') {
+            format!("{dos}{norm}")
+        } else if norm.len() >= 2 && norm.as_bytes()[1] == b':' {
+            norm.to_string()
+        } else {
+            format!("{dos}\\{norm}")
+        }
+    } else {
+        norm.to_string()
+    };
+
+    let mp_str = mountpoint_clean.to_string_lossy();
+    fn split_components(raw: &str) -> Vec<&str> {
+        let trimmed = raw
+            .strip_prefix(r"\\?\")
+            .or_else(|| raw.strip_prefix(r"\\.\"))
+            .unwrap_or(raw);
+        trimmed
+            .split(['\\', '/'])
+            .filter(|seg| !seg.is_empty())
+            .collect()
+    }
+
+    let mp_parts = split_components(&mp_str);
+    let full_parts = split_components(&full_candidate);
+    if mp_parts.is_empty() || full_parts.len() < mp_parts.len() {
+        return None;
+    }
+    for (mp_seg, full_seg) in mp_parts.iter().zip(full_parts.iter()) {
+        if mp_seg.to_lowercase() != full_seg.to_lowercase() {
+            return None;
+        }
+    }
+    let tail = &full_parts[mp_parts.len()..];
+    Some(normalize_rel(&tail.join("/")))
+}
+
 /// Computes `4 KiB`-aligned (or exact-EOF-bounded) `(offset, length)` slices for
 /// `CfExecute(CF_OPERATION_TYPE_TRANSFER_DATA)`, splitting large requests into `chunk_size` slices.
 pub fn plan_cfapi_transfer_slices(
@@ -577,6 +625,25 @@ impl PendingOfflineMoveQueue {
         guard.push(mv);
     }
 
+    pub fn has_pending_for_box_id(&self, box_id: &str) -> bool {
+        if box_id.is_empty() {
+            return false;
+        }
+        let guard = self.moves.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().any(|m| m.box_id == box_id)
+    }
+
+    pub fn has_pending_target_rel(&self, target_rel: &str) -> bool {
+        let target_lc = normalize_rel(target_rel).to_lowercase();
+        if target_lc.is_empty() {
+            return false;
+        }
+        let guard = self.moves.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .any(|m| normalize_rel(&m.target_rel).to_lowercase() == target_lc)
+    }
+
     pub fn take_all(&self) -> Vec<PendingOfflineMove> {
         let mut guard = self.moves.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)
@@ -918,5 +985,95 @@ mod tests {
         assert_eq!(merged[1].box_id, "f1");
         assert_eq!(merged[1].target_name, "c.txt");
         assert!(merged[1].move_parent);
+    }
+
+    #[test]
+    fn test_rel_path_from_windows_normalized_unicode_case_folding_and_no_slice_panic() {
+        use std::path::Path;
+
+        // Standard Windows path with spaces and mixed ASCII case.
+        assert_eq!(
+            rel_path_from_windows_normalized(
+                Path::new(r"C:\Users\Alex Smith\BoxOnlineOnly"),
+                Some("C:"),
+                Some(r"\Users\alex smith\boxonlineonly\Docs\Report.docx"),
+            )
+            .as_deref(),
+            Some("Docs/Report.docx")
+        );
+
+        // Non-ASCII German umlaut case difference (`Ü` vs `ü`).
+        assert_eq!(
+            rel_path_from_windows_normalized(
+                Path::new(r"C:\Users\JÜRGEN\Box"),
+                Some("C:"),
+                Some(r"\Users\jürgen\box\Sub\Datei.pdf"),
+            )
+            .as_deref(),
+            Some("Sub/Datei.pdf")
+        );
+
+        // Turkish dotted capital `İ` expands byte length on `to_lowercase()` (2 -> 3 bytes);
+        // component comparison must never slice on mismatched byte offsets or panic.
+        assert_eq!(
+            rel_path_from_windows_normalized(
+                Path::new(r"C:\Users\İstanbul\Box"),
+                Some("C:"),
+                Some(r"\Users\istanbul\Box\not_matching.txt"),
+            ),
+            None
+        );
+        assert_eq!(
+            rel_path_from_windows_normalized(
+                Path::new(r"C:\Users\İstanbul\Box"),
+                Some("C:"),
+                Some(r"\Users\İSTANBUL\BOX\Rapor.docx"),
+            )
+            .as_deref(),
+            Some("Rapor.docx")
+        );
+
+        // Sibling prefix must not falsely match (`Box2` != `Box`).
+        assert_eq!(
+            rel_path_from_windows_normalized(
+                Path::new(r"C:\Users\Alex\Box"),
+                Some("C:"),
+                Some(r"\Users\Alex\Box2\file.txt"),
+            ),
+            None
+        );
+
+        // Exact mountpoint root resolves to empty relative path.
+        assert_eq!(
+            rel_path_from_windows_normalized(
+                Path::new(r"C:\Users\Alex\Box"),
+                Some("C:"),
+                Some(r"\Users\Alex\Box"),
+            )
+            .as_deref(),
+            Some("")
+        );
+
+        // PendingOfflineMoveQueue lookups match box_id and Unicode case-insensitive target_rel.
+        let q = PendingOfflineMoveQueue::default();
+        q.record(
+            "Übung/Alt.txt",
+            PendingOfflineMove {
+                kind: CfItemKind::File,
+                box_id: "f-uni-1".to_string(),
+                target_rel: "Übung/Neu.txt".to_string(),
+                target_parent_box_id: "p1".to_string(),
+                move_parent: false,
+                target_name: "Neu.txt".to_string(),
+                etag: None,
+                size: 10,
+                sha1: None,
+                content_modified_at: None,
+            },
+        );
+        assert!(q.has_pending_for_box_id("f-uni-1"));
+        assert!(!q.has_pending_for_box_id("f-other"));
+        assert!(q.has_pending_target_rel("übung/neu.txt"));
+        assert!(!q.has_pending_target_rel("übung/alt.txt"));
     }
 }

@@ -111,42 +111,13 @@ fn make_isolated_daemon_cfg(
     cfg
 }
 
-/// Runs a parameterized SQLite statement against a closed SQLite database file using the host
-/// Python stdlib `sqlite3` module (cross-platform on Linux and Windows).
+/// Runs a SQLite script directly against a closed SQLite database file using bundled `rusqlite`
+/// (cross-platform on Linux and Windows without any external Python dependency).
 fn execute_sqlite_sql_for_legacy_fixture(db_path: &Path, sql: &str) {
-    #[cfg(windows)]
-    let candidates = ["python", "python3"];
-    #[cfg(not(windows))]
-    let candidates = ["python3", "python"];
-
-    let script = "import sqlite3, sys\n\
-conn = sqlite3.connect(sys.argv[1])\n\
-conn.executescript(sys.argv[2])\n\
-conn.commit()\n\
-conn.close()\n";
-
-    let mut last_err = String::new();
-    for prog in candidates {
-        match std::process::Command::new(prog)
-            .args(["-c", script])
-            .arg(db_path)
-            .arg(sql)
-            .output()
-        {
-            Ok(out) if out.status.success() => return,
-            Ok(out) => {
-                last_err = format!(
-                    "{prog} exited {:?}: {}",
-                    out.status.code(),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
-            Err(e) => {
-                last_err = format!("{prog}: {e}");
-            }
-        }
-    }
-    panic!("failed to seed legacy SQLite fixture via python sqlite3 ({last_err})");
+    let conn = rusqlite::Connection::open(db_path)
+        .unwrap_or_else(|e| panic!("failed to open SQLite fixture {}: {e}", db_path.display()));
+    conn.execute_batch(sql)
+        .unwrap_or_else(|e| panic!("failed to seed legacy SQLite fixture via rusqlite: {e}"));
 }
 
 /// 1. Always-Daily Unacknowledged Error Alerts, Explicit `--until-changed` Ack & Legacy Migration.

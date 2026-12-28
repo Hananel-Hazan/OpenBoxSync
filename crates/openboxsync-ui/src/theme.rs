@@ -349,7 +349,12 @@ pub fn apply_preferences(ctx: &egui::Context, prefs: &UiPreferences) {
         }
     }
 
-    ctx.set_style(style);
+    let egui_theme = match prefs.theme {
+        UiTheme::Dark => egui::Theme::Dark,
+        UiTheme::Light => egui::Theme::Light,
+    };
+    ctx.set_theme(egui_theme);
+    ctx.set_style_of(egui_theme, style);
 }
 
 /// Soft rounded content card container.
@@ -820,6 +825,56 @@ mod tests {
         assert_eq!(
             friendly_short_status(DaemonPhase::Idle, 0, true),
             ("Trying again", Tone::Warning)
+        );
+    }
+
+    #[test]
+    fn test_apply_preferences_locks_egui_theme_against_os_theme_override() {
+        let ctx = egui::Context::default();
+        // Simulate an OS reporting Light mode (e.g. default Windows 10/11 or GNOME Light) while
+        // OpenBoxSync preferences select Dark mode.
+        let mut raw = egui::RawInput {
+            system_theme: Some(egui::Theme::Light),
+            ..Default::default()
+        };
+        let dark_prefs = UiPreferences {
+            theme: UiTheme::Dark,
+            ..Default::default()
+        };
+        apply_preferences(&ctx, &dark_prefs);
+        let _ = ctx.run(raw.clone(), |_| {});
+        assert_eq!(
+            ctx.theme(),
+            egui::Theme::Dark,
+            "Dark UI preference must stay Dark even when OS reports Light theme"
+        );
+        let dark_fg = ctx
+            .style()
+            .visuals
+            .override_text_color
+            .expect("override_text_color must be set for Dark theme");
+        assert!(
+            dark_fg.r() > 200 && dark_fg.g() > 200 && dark_fg.b() > 200,
+            "Dark theme primary text must remain bright on dark backgrounds, got {dark_fg:?}"
+        );
+
+        // Switching to Light theme must lock egui::Theme::Light even if OS reports Dark.
+        raw.system_theme = Some(egui::Theme::Dark);
+        let light_prefs = UiPreferences {
+            theme: UiTheme::Light,
+            ..Default::default()
+        };
+        apply_preferences(&ctx, &light_prefs);
+        let _ = ctx.run(raw, |_| {});
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        let light_fg = ctx
+            .style()
+            .visuals
+            .override_text_color
+            .expect("override_text_color must be set for Light theme");
+        assert!(
+            light_fg.r() < 60 && light_fg.g() < 60 && light_fg.b() < 60,
+            "Light theme primary text must remain dark on light backgrounds, got {light_fg:?}"
         );
     }
 

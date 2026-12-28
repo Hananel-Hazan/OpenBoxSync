@@ -235,7 +235,7 @@ fn run_windows_devicechange_loop(
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        match msg {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
             WM_DEVICECHANGE => {
                 if matches!(
                     wparam,
@@ -261,7 +261,8 @@ fn run_windows_devicechange_loop(
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
+        }))
+        .unwrap_or(0)
     }
 
     let class_name: Vec<u16> = OsStr::new("OpenBoxSyncMountWatchClass")

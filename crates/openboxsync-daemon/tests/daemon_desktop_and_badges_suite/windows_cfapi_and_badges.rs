@@ -526,3 +526,439 @@ fn test_cfapi_fallback_identity_and_progress_cleanup_contract() {
     assert!(!tracker.is_in_progress(&spec.box_file_id));
     tracker.remove(&spec.box_file_id);
 }
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_windows_real_cfapi_ignore_safety_new_subfolder_office_swap_fast_error_and_offline_rename(
+) {
+    use openboxsync_core::box_api::{BoxApiClient, BoxApiConfig};
+    use openboxsync_core::hydration::{HydrationCacheManager, HydrationConfig};
+    use openboxsync_core::platform::{probe_cfapi_available, unregister_cfapi_sync_root};
+    use openboxsync_daemon::fuse_mount::{ffi, OnlineOnlyMountConfig, OnlineOnlyMountManager};
+    use openboxsync_daemon::notifications::NoopNotifier;
+    use serde_json::json;
+    use sha1::{Digest, Sha1};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    if !probe_cfapi_available() {
+        return;
+    }
+
+    let doc_v1 = b"Original Word Document v1 content!".repeat(16);
+    let doc_v1_sha1 = hex::encode(Sha1::digest(&doc_v1));
+    let secret_log = b"secret log bytes".to_vec();
+    let secret_sha1 = hex::encode(Sha1::digest(&secret_log));
+    let rename_me = b"clean cloud file to rename offline".to_vec();
+    let rename_sha1 = hex::encode(Sha1::digest(&rename_me));
+    let broken_body_len = 8192usize;
+
+    let server = MockServer::start().await;
+
+    // 1. Root folder listing: `report.docx`, `secret.log`, `rename_me.txt`, `broken.bin`.
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/600/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 4,
+            "entries": [
+                {
+                    "type": "file",
+                    "id": "cf-doc-1",
+                    "name": "report.docx",
+                    "etag": "1",
+                    "size": doc_v1.len(),
+                    "sha1": doc_v1_sha1,
+                    "modified_at": "2026-12-27T12:00:00Z"
+                },
+                {
+                    "type": "file",
+                    "id": "cf-log-2",
+                    "name": "secret.log",
+                    "etag": "1",
+                    "size": secret_log.len(),
+                    "sha1": secret_sha1,
+                    "modified_at": "2026-12-27T12:00:00Z"
+                },
+                {
+                    "type": "file",
+                    "id": "cf-ren-3",
+                    "name": "rename_me.txt",
+                    "etag": "1",
+                    "size": rename_me.len(),
+                    "sha1": rename_sha1,
+                    "modified_at": "2026-12-27T12:00:00Z"
+                },
+                {
+                    "type": "file",
+                    "id": "cf-broken-4",
+                    "name": "broken.bin",
+                    "etag": "1",
+                    "size": broken_body_len,
+                    "modified_at": "2026-12-27T12:00:00Z"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    // Track cloud delete requests — MUST stay 0 across ignore tightening and Office atomic save!
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_calls_c = Arc::clone(&delete_calls);
+    struct CountDeletes(Arc<AtomicUsize>);
+    impl Respond for CountDeletes {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(204)
+        }
+    }
+    Mock::given(method("DELETE"))
+        .respond_with(CountDeletes(delete_calls_c))
+        .mount(&server)
+        .await;
+
+    // Track `POST /2.0/folders` for nested new-subfolder chain creation (`SubProject` -> `Deep`).
+    let created_folders: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let created_folders_c = Arc::clone(&created_folders);
+    struct CreateFolderHandler(Arc<Mutex<Vec<(String, String)>>>);
+    impl Respond for CreateFolderHandler {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let name = body["name"].as_str().unwrap_or("").to_string();
+            let parent_id = body["parent"]["id"].as_str().unwrap_or("").to_string();
+            let id = match name.as_str() {
+                "SubProject" => "box-sub-601",
+                "Deep" => "box-deep-602",
+                _ => "box-other-699",
+            };
+            self.0
+                .lock()
+                .unwrap()
+                .push((parent_id.clone(), name.clone()));
+            ResponseTemplate::new(201).set_body_json(json!({
+                "type": "folder",
+                "id": id,
+                "name": name,
+                "etag": "1",
+                "parent": { "type": "folder", "id": parent_id },
+                "modified_at": "2026-12-27T12:01:00Z"
+            }))
+        }
+    }
+    Mock::given(method("POST"))
+        .and(path("/2.0/folders"))
+        .respond_with(CreateFolderHandler(created_folders_c))
+        .mount(&server)
+        .await;
+
+    // Track `POST /api/2.0/files/content` (brand-new file uploads) and capture target parent ID!
+    let new_uploads: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let new_uploads_c = Arc::clone(&new_uploads);
+    struct NewUploadHandler(Arc<Mutex<Vec<(String, String)>>>);
+    impl Respond for NewUploadHandler {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let body_txt = String::from_utf8_lossy(&req.body);
+            // Parse the JSON attributes part from the multipart payload (order-independent keys).
+            let mut parent_id = String::new();
+            let mut name = String::new();
+            if let Some(attr_pos) = body_txt.find("name=\"attributes\"") {
+                if let Some(hdr_end) = body_txt[attr_pos..].find("\r\n\r\n") {
+                    let json_start = attr_pos + hdr_end + 4;
+                    let json_end = body_txt[json_start..]
+                        .find("\r\n--")
+                        .or_else(|| body_txt[json_start..].find("\r\n"))
+                        .map(|rel| json_start + rel)
+                        .unwrap_or(body_txt.len());
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(
+                        body_txt[json_start..json_end].trim(),
+                    ) {
+                        name = v["name"].as_str().unwrap_or("").to_string();
+                        parent_id = v["parent"]["id"].as_str().unwrap_or("").to_string();
+                    }
+                }
+            }
+            self.0
+                .lock()
+                .unwrap()
+                .push((parent_id.clone(), name.clone()));
+            ResponseTemplate::new(201).set_body_json(json!({
+                "entries": [{
+                    "type": "file",
+                    "id": "box-new-file-700",
+                    "name": name,
+                    "etag": "1",
+                    "size": 21,
+                    "parent": { "type": "folder", "id": parent_id },
+                    "modified_at": "2026-12-27T12:02:00Z"
+                }]
+            }))
+        }
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/content"))
+        .respond_with(NewUploadHandler(new_uploads_c))
+        .mount(&server)
+        .await;
+
+    // Track `POST /api/2.0/files/cf-doc-1/content` (in-place version upload for Office 3-step save!).
+    let version_uploads = Arc::new(AtomicUsize::new(0));
+    let version_uploads_c = Arc::clone(&version_uploads);
+    struct VersionUploadHandler(Arc<AtomicUsize>);
+    impl Respond for VersionUploadHandler {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(201).set_body_json(json!({
+                "entries": [{
+                    "type": "file",
+                    "id": "cf-doc-1",
+                    "name": "report.docx",
+                    "etag": "2",
+                    "size": 31,
+                    "parent": { "type": "folder", "id": "600" },
+                    "modified_at": "2026-12-27T12:03:00Z"
+                }]
+            }))
+        }
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/files/cf-doc-1/content"))
+        .respond_with(VersionUploadHandler(version_uploads_c))
+        .mount(&server)
+        .await;
+
+    // `broken.bin` returns 404 so FETCH_DATA fails immediately instead of hanging 60 seconds!
+    Mock::given(method("GET"))
+        .and(path("/2.0/files/cf-broken-4/content"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    // `rename_me.txt` PUT returns 503 (simulating offline rename -> must NOT trigger upload!).
+    let offline_rename_puts = Arc::new(AtomicUsize::new(0));
+    let offline_rename_puts_c = Arc::clone(&offline_rename_puts);
+    struct OfflineRenamePutHandler(Arc<AtomicUsize>);
+    impl Respond for OfflineRenamePutHandler {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(503)
+        }
+    }
+    Mock::given(method("PUT"))
+        .and(path("/2.0/files/cf-ren-3"))
+        .respond_with(OfflineRenamePutHandler(offline_rename_puts_c))
+        .mount(&server)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("openboxsync.exe.home");
+    let sync_root_dir = tmp.path().join("BoxCfApiHardening");
+    fs::create_dir_all(&sync_root_dir).unwrap();
+
+    struct UnregGuard(std::path::PathBuf);
+    impl Drop for UnregGuard {
+        fn drop(&mut self) {
+            let _ = unregister_cfapi_sync_root(&self.0);
+        }
+    }
+    let _unreg = UnregGuard(sync_root_dir.clone());
+
+    let app_paths = AppPaths::from_root(&state_dir);
+    app_paths.ensure_dirs().unwrap();
+    let store = Arc::new(StateStore::open_in_app_paths(&app_paths).unwrap());
+    let mounts = MountTable::from_mount_points(["/"]);
+    let root = initialize_sync_root(
+        &store,
+        &mounts,
+        "600",
+        "BoxCfApiHardening",
+        SyncMode::OnlineOnly,
+        &sync_root_dir,
+        None,
+    )
+    .unwrap();
+
+    let api_cfg = BoxApiConfig {
+        api_base_url: server.uri(),
+        upload_base_url: server.uri(),
+        max_retries: 0,
+        ..BoxApiConfig::default()
+    };
+    let client = Arc::new(
+        BoxApiClient::new(Arc::new(openboxsync_test_support::DummyAuth), api_cfg).unwrap(),
+    );
+    let hydration = HydrationCacheManager::open(
+        app_paths.clone(),
+        Arc::clone(&store),
+        Arc::clone(&client),
+        HydrationConfig::default(),
+    )
+    .unwrap();
+
+    let manager = OnlineOnlyMountManager::new(
+        app_paths,
+        Arc::clone(&store),
+        Arc::new(NoopNotifier),
+        OnlineOnlyMountConfig::default(),
+    );
+    manager
+        .sync_mounts(std::slice::from_ref(&root), true, Some((client, hydration)))
+        .await
+        .expect("Windows CfApi sync_mounts must succeed");
+
+    // (a) Tightening `.boxignore` removes clean local placeholder `secret.log` with ZERO Box deletes!
+    assert!(sync_root_dir.join("secret.log").is_file());
+    fs::write(sync_root_dir.join(".boxignore"), "*.log\n").unwrap();
+    manager.invalidate_for_ignore_change(Some(root.id)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !sync_root_dir.join("secret.log").exists(),
+        "newly ignored clean placeholder should be hidden locally"
+    );
+    assert_eq!(
+        delete_calls.load(Ordering::SeqCst),
+        0,
+        "tightening ignore rules must NEVER trigger a Box cloud delete!"
+    );
+
+    // (b) Failed FETCH_DATA completes immediately via `execute_transfer_data_error` (< 5 s, never 60 s!).
+    let t0 = Instant::now();
+    let broken_path = sync_root_dir.join("broken.bin");
+    let hyd_err = tokio::task::spawn_blocking(move || ffi::hydrate_placeholder(&broken_path))
+        .await
+        .unwrap();
+    assert!(
+        hyd_err.is_err(),
+        "404 file must fail CfHydratePlaceholder cleanly"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "failed FETCH_DATA took {:?}; must fail immediately instead of 60s cldflt.sys timeout",
+        t0.elapsed()
+    );
+
+    // (c) Brand-new local nested subfolder + file detected live by root watcher -> creates Box
+    //     folder chain and uploads into `box-deep-602` (NEVER falls back to root `"600"`!).
+    let deep_dir = sync_root_dir.join("SubProject").join("Deep");
+    fs::create_dir_all(&deep_dir).unwrap();
+    fs::write(deep_dir.join("notes.txt"), b"hello nested subfolder").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if !new_uploads.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    {
+        let folders = created_folders.lock().unwrap().clone();
+        assert!(
+            folders.contains(&("600".to_string(), "SubProject".to_string()))
+                && folders.contains(&("box-sub-601".to_string(), "Deep".to_string())),
+            "expected nested Box folder chain creation, got: {folders:?}"
+        );
+        let uploads = new_uploads.lock().unwrap().clone();
+        assert_eq!(
+            uploads,
+            vec![("box-deep-602".to_string(), "notes.txt".to_string())],
+            "new file in nested subfolder must upload into its new subfolder ID, never root!"
+        );
+    }
+
+    // (d) Microsoft Office 3-step atomic save initiated by an external process (like real Word /
+    //     Notepad++, so `cldflt.sys` fires live `NOTIFY_RENAME` + `NOTIFY_DELETE` callbacks!)
+    //     preserves `box_file_id` ("cf-doc-1") and uploads a new version with ZERO Box deletes!
+    let tmp_new = sync_root_dir.join("~WRL0001.tmp");
+    fs::write(&tmp_new, b"Updated Word Document v2 bytes!").unwrap();
+    let office_swap = std::process::Command::new("cmd.exe")
+        .current_dir(&sync_root_dir)
+        .args([
+            "/C",
+            "ren report.docx ~WRL0002.tmp && ren ~WRL0001.tmp report.docx && del /F /Q ~WRL0002.tmp",
+        ])
+        .status()
+        .expect("cmd.exe must run Office 3-step save simulation");
+    assert!(
+        office_swap.success(),
+        "external Office 3-step rename sequence must succeed, got {office_swap:?}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if version_uploads.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        version_uploads.load(Ordering::SeqCst),
+        1,
+        "Office 3-step atomic save must upload a new version to original box_file_id cf-doc-1"
+    );
+    assert_eq!(
+        delete_calls.load(Ordering::SeqCst),
+        0,
+        "Office 3-step atomic save must NEVER delete the original file on Box"
+    );
+
+    // (e) Offline rename of a clean dehydrated placeholder initiated by an external process
+    //     triggers real `cldflt.sys` `NOTIFY_RENAME_COMPLETION` -> queues offline move (503) ->
+    //     clears IN_SYNC without self-echoing any spurious content upload!
+    let uploads_before_rename = new_uploads.lock().unwrap().len();
+    let ext_rename = std::process::Command::new("cmd.exe")
+        .current_dir(&sync_root_dir)
+        .args(["/C", "ren rename_me.txt renamed_offline.txt"])
+        .status()
+        .expect("cmd.exe must run offline rename simulation");
+    assert!(ext_rename.success(), "external rename must succeed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if offline_rename_puts.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        offline_rename_puts.load(Ordering::SeqCst) >= 1,
+        "external placeholder rename must trigger real cldflt.sys NOTIFY_RENAME_COMPLETION -> PUT /2.0/files/cf-ren-3"
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        new_uploads.lock().unwrap().len(),
+        uploads_before_rename,
+        "offline rename of clean placeholder must not self-echo a spurious file upload"
+    );
+    assert_eq!(
+        delete_calls.load(Ordering::SeqCst),
+        0,
+        "offline rename must not delete on Box"
+    );
+
+    assert!(manager.unmount_root(root.id).await.unwrap());
+}
+
+#[cfg(windows)]
+#[test]
+fn test_windows_real_disk_health_probe_and_pid_alive() {
+    use openboxsync_core::disk_health::windows_probe::live::{
+        probe_windows_physical_disk, resolve_windows_local_physical_disks,
+    };
+    use openboxsync_core::updater::is_pid_currently_alive;
+
+    // 1. Live `is_pid_currently_alive` on Windows.
+    assert!(is_pid_currently_alive(std::process::id()));
+    assert!(!is_pid_currently_alive(0));
+
+    // 2. Live Windows volume -> physical disk mapping & DeviceIoControl probe (zero UB/panics).
+    let tmp = TempDir::new().unwrap();
+    let resolved = resolve_windows_local_physical_disks(tmp.path());
+    if let Some((vol_root, disk_nums)) = resolved {
+        assert!(!vol_root.is_empty());
+        assert!(!disk_nums.is_empty());
+        let probe = probe_windows_physical_disk(disk_nums[0]);
+        assert!(!probe.disk_id.is_empty());
+        assert!(!probe.display_name.is_empty());
+    }
+}

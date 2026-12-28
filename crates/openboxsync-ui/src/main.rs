@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod app;
 mod events;
 mod fonts;
@@ -110,7 +112,34 @@ struct UiArgs {
     smoke_check: bool,
 }
 
+#[cfg(windows)]
+fn attach_parent_console_for_cli_flags() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+    };
+    let wants_console = std::env::args_os().skip(1).any(|arg| {
+        matches!(
+            arg.to_str(),
+            Some("--smoke-check" | "--help" | "-h" | "--version" | "-V")
+        )
+    });
+    if !wants_console {
+        return;
+    }
+    // SAFETY: querying stdout handle and attaching to an existing parent console (when not already
+    // redirected to a pipe/file) is safe and never allocates a new console window.
+    unsafe {
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    attach_parent_console_for_cli_flags();
     let args = UiArgs::parse();
     ensure_not_running_as_root()?;
     let paths = AppPaths::resolve(args.home.clone())?;
@@ -202,7 +231,8 @@ fn main() -> Result<()> {
         .map(|ms| Instant::now() + Duration::from_millis(ms));
 
     let window_title = format!("OpenBoxSync v{}", openboxsync_core::APP_VERSION);
-    let native_options = eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1060.0, 710.0])
             .with_min_inner_size([760.0, 520.0])
@@ -211,6 +241,40 @@ fn main() -> Result<()> {
             .with_icon(std::sync::Arc::new(build_window_icon())),
         ..Default::default()
     };
+    #[cfg(windows)]
+    {
+        use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+        use eframe::wgpu;
+        native_options.wgpu_options = WgpuConfiguration {
+            wgpu_setup: WgpuSetup::CreateNew(WgpuSetupCreateNew {
+                instance_descriptor: wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
+                    ..Default::default()
+                },
+                native_adapter_selector: Some(Arc::new(|adapters, surface| {
+                    let compatible =
+                        |a: &&wgpu::Adapter| surface.is_none_or(|s| a.is_surface_supported(s));
+                    let rank = |t: wgpu::DeviceType| match t {
+                        wgpu::DeviceType::IntegratedGpu => 0,
+                        wgpu::DeviceType::DiscreteGpu => 1,
+                        wgpu::DeviceType::VirtualGpu => 2,
+                        wgpu::DeviceType::Cpu => 3,
+                        wgpu::DeviceType::Other => 4,
+                    };
+                    adapters
+                        .iter()
+                        .filter(compatible)
+                        .min_by_key(|a| rank(a.get_info().device_type))
+                        .cloned()
+                        .ok_or_else(|| {
+                            "no compatible DirectX 12 or Vulkan adapter found".to_string()
+                        })
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+    }
 
     eframe::run_native(
         &window_title,

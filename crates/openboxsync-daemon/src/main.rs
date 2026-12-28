@@ -282,6 +282,24 @@ fn raise_open_file_limit() {
 #[cfg(not(unix))]
 fn raise_open_file_limit() {}
 
+#[cfg(windows)]
+fn detach_owned_console_if_gui_launch() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut pids = [0u32; 2];
+    // SAFETY: `pids` is a valid stack buffer of length 2.
+    let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+    // When double-clicked from Explorer, autostarted from HKCU\...\Run, or launched via Task
+    // Scheduler (not from an interactive terminal), Windows allocates a blank console shared by
+    // only our own PID (`count == 1`). Freeing it closes the blank window while preserving full
+    // stdout/stderr whenever run from PowerShell or cmd.exe.
+    if count == 1 {
+        // SAFETY: detaching our own unshared console is safe; daemon logs go to `<state_root>/logs`.
+        unsafe {
+            let _ = FreeConsole();
+        }
+    }
+}
+
 /// Caps Tokio async worker threads for the background sync daemon so high-core servers (32-128+
 /// threads) do not spawn dozens of idle runtime threads and glibc malloc arenas for a 4-8 stream
 /// network I/O workload.
@@ -363,6 +381,11 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     if cli.command.is_none() && !cli.has_explicit_ui_flag() && cli.ui_targets.is_empty() {
         let has_graphical_display = openboxsync_core::paths::has_graphical_display(headless_mode);
+
+        #[cfg(windows)]
+        if !headless_mode && !system_mode && !cli.no_tray && has_graphical_display {
+            detach_owned_console_if_gui_launch();
+        }
         let live_socket_for_ui =
             should_open_ui_when_already_running(&cli, headless_mode, has_graphical_display)
                 && std::os::unix::net::UnixStream::connect(paths.socket_path()).is_ok();
@@ -823,6 +846,11 @@ async fn run_daemon_entrypoint(
 ) -> Result<()> {
     let has_graphical_display = openboxsync_core::paths::has_graphical_display(headless_mode);
 
+    #[cfg(windows)]
+    if !headless_mode && !system_mode && !cli.no_tray && has_graphical_display {
+        detach_owned_console_if_gui_launch();
+    }
+
     // Deterministic activation: if the user launches the AppImage / `openboxsync` directly in a
     // desktop session while the background daemon is already active, open the UI window connected
     // to the running daemon instead of failing with AlreadyRunning.
@@ -954,6 +982,10 @@ async fn start_until_it_works(cfg: DaemonConfig) -> Result<DaemonHandle, DaemonE
 }
 
 async fn exec_ui_helper(paths: &AppPaths, cli: &Cli) -> Result<()> {
+    #[cfg(windows)]
+    if !cli.smoke_check {
+        detach_owned_console_if_gui_launch();
+    }
     let mut daemon_starting = false;
     if should_auto_start_daemon_for_ui(cli) && !is_socket_alive(&paths.socket_path()).await {
         let launch = DetachedDaemonLaunch {

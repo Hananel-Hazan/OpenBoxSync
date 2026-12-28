@@ -87,7 +87,7 @@ impl DeferredDeleteQueue {
     fn key(&self, rel_path: &str) -> String {
         let norm = normalize_rel(rel_path);
         if self.case_insensitive {
-            norm.to_ascii_lowercase()
+            norm.to_lowercase()
         } else {
             norm
         }

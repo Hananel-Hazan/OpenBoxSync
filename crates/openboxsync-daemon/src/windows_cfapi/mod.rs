@@ -12,6 +12,14 @@ pub mod provider;
 
 use self::provider::CfApiSyncRootProvider;
 use crate::notifications::Notifier;
+use crate::online_mount_shared::{
+    compile_shared_global_ignore, effective_per_mount_metadata_budget, group_handles_by_depth,
+    group_roots_shallowest_first,
+};
+pub use crate::online_mount_shared::{
+    DEFAULT_TOTAL_METADATA_ENTRIES_BUDGET, MIN_PER_MOUNT_METADATA_ENTRIES,
+};
+use notify::RecommendedWatcher;
 use openboxsync_core::box_api::{BoxApiClient, BoxEvent};
 use openboxsync_core::db::{StateStore, SyncMode, SyncRoot};
 use openboxsync_core::hydration::HydrationCacheManager;
@@ -25,7 +33,7 @@ pub use openboxsync_core::virtual_fs::{
     DEFAULT_HYDRATION_NOTIFY_THRESHOLD_BYTES, DEFAULT_MAX_METADATA_ENTRIES,
     DEFAULT_NEW_FILE_FLUSH_COALESCE, VIRTUAL_NOINDEX_FILENAME, XDG_ROBOTS_INDEX_XATTR,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs;
 use std::io;
@@ -37,10 +45,6 @@ use thiserror::Error;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use windows_sys::Win32::Storage::CloudFilters::CF_CONNECTION_KEY;
-
-/// Daemon-wide metadata entry budget shared across concurrent `OnlineOnly` mounts.
-pub const DEFAULT_TOTAL_METADATA_ENTRIES_BUDGET: usize = 100_000;
-pub const MIN_PER_MOUNT_METADATA_ENTRIES: usize = 2_000;
 
 #[derive(Debug, Error)]
 pub enum FuseMountError {
@@ -61,24 +65,6 @@ pub fn read_proc_caller_comm(_pid: u32) -> Option<String> {
     None
 }
 
-fn effective_per_mount_metadata_budget(
-    configured_per_mount: usize,
-    total_online_mounts: usize,
-) -> usize {
-    if configured_per_mount != DEFAULT_MAX_METADATA_ENTRIES || total_online_mounts <= 2 {
-        return configured_per_mount;
-    }
-    (DEFAULT_TOTAL_METADATA_ENTRIES_BUDGET / total_online_mounts)
-        .clamp(MIN_PER_MOUNT_METADATA_ENTRIES, DEFAULT_MAX_METADATA_ENTRIES)
-}
-
-fn compile_shared_global_ignore(store: &StateStore) -> Option<Arc<IgnoreFilter>> {
-    store
-        .load_global_ignore_config()
-        .ok()
-        .map(|g| Arc::new(IgnoreFilter::from_global_and_exclusion_rules(&g, &[])))
-}
-
 /// Live handle to a single registered and connected Windows `CfApi` sync root.
 pub struct OnlineOnlyMountHandle {
     root_id: i64,
@@ -88,6 +74,8 @@ pub struct OnlineOnlyMountHandle {
     callback_ctx_addr: usize,
     provider: Arc<CfApiSyncRootProvider>,
     shutdown_tx: watch::Sender<bool>,
+    local_watcher: Option<RecommendedWatcher>,
+    local_watcher_task: Option<JoinHandle<()>>,
     sweeper_task: Option<JoinHandle<()>>,
     disconnected: bool,
 }
@@ -99,6 +87,10 @@ impl Drop for OnlineOnlyMountHandle {
         }
         self.disconnected = true;
         let _ = self.shutdown_tx.send(true);
+        self.local_watcher.take();
+        if let Some(task) = self.local_watcher_task.take() {
+            task.abort();
+        }
         self.provider.active_fetches.cancel_all();
         self.provider.core.progress.cancel_all();
         if let Some(task) = self.sweeper_task.take() {
@@ -233,6 +225,13 @@ impl OnlineOnlyMountHandle {
         provider.populate_root_placeholders().await;
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (local_watcher, local_watcher_task) = match provider::watcher::spawn_cfapi_local_watcher(
+            Arc::clone(&provider),
+            shutdown_rx.clone(),
+        ) {
+            Some((w, t)) => (Some(w), Some(t)),
+            None => (None, None),
+        };
         let provider_sweep = Arc::clone(&provider);
         let sweeper_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
@@ -244,6 +243,7 @@ impl OnlineOnlyMountHandle {
                     _ = crate::wait_for_shutdown(&mut shutdown_rx) => break,
                     _ = interval.tick() => {
                         provider_sweep.replay_pending_offline_moves().await;
+                        provider_sweep.retry_untracked_local_entries().await;
                         if let Err(err) = provider_sweep
                             .hydration
                             .remove_withdrawn_uploads(provider_sweep.root.id)
@@ -275,6 +275,8 @@ impl OnlineOnlyMountHandle {
             callback_ctx_addr: ctx_addr,
             provider,
             shutdown_tx,
+            local_watcher,
+            local_watcher_task,
             sweeper_task: Some(sweeper_task),
             disconnected: false,
         })
@@ -325,6 +327,10 @@ impl OnlineOnlyMountHandle {
 
     pub async fn disconnect(mut self, also_unregister: bool) -> io::Result<()> {
         let _ = self.shutdown_tx.send(true);
+        self.local_watcher.take();
+        if let Some(task) = self.local_watcher_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
         self.provider.active_fetches.cancel_all();
         self.provider.core.progress.cancel_all();
         if let Some(task) = self.sweeper_task.take() {
@@ -409,6 +415,10 @@ impl OnlineOnlyMountManager {
         ids
     }
 
+    pub async fn has_ended_mounts(&self) -> bool {
+        false
+    }
+
     pub async fn is_mounted(&self, root_id: i64) -> bool {
         self.mounts.lock().await.contains_key(&root_id)
     }
@@ -490,14 +500,7 @@ impl OnlineOnlyMountManager {
             p.update_max_metadata_entries(per_mount_meta_budget).await;
         }
 
-        let mut by_depth: BTreeMap<usize, Vec<(i64, SyncRoot)>> = BTreeMap::new();
-        for (rid, root) in desired {
-            if already_mounted.contains(&rid) {
-                continue;
-            }
-            let depth = effective_sync_root_path(&root).components().count();
-            by_depth.entry(depth).or_default().push((rid, root));
-        }
+        let by_depth = group_roots_shallowest_first(desired, &already_mounted);
 
         let shared_global_ignore = if by_depth.is_empty() {
             None
@@ -509,8 +512,7 @@ impl OnlineOnlyMountManager {
         };
 
         let mut first_err: Option<FuseMountError> = None;
-        for (_depth, mut tier) in by_depth {
-            tier.sort_by_key(|(rid, _)| *rid);
+        for (_depth, tier) in by_depth {
             for (rid, root) in tier {
                 let mut config = self.config.clone();
                 config.max_metadata_entries = per_mount_meta_budget;
@@ -668,6 +670,18 @@ impl OnlineOnlyMountManager {
         Some(provider.query_rel_path_badge(rel_path).await)
     }
 
+    pub async fn query_rel_path_badges(
+        &self,
+        root_id: i64,
+        rel_paths: &[&str],
+    ) -> Option<Vec<Result<(PathBadgeStatus, bool, bool, Option<String>), i32>>> {
+        let provider = {
+            let guard = self.mounts.lock().await;
+            guard.get(&root_id).map(|h| Arc::clone(&h.provider))
+        }?;
+        Some(provider.query_rel_path_badges(rel_paths).await)
+    }
+
     pub async fn set_rel_path_pinned(
         &self,
         root_id: i64,
@@ -709,11 +723,7 @@ async fn disconnect_handles_deepest_first(
     if handles.is_empty() {
         return;
     }
-    let mut by_depth: BTreeMap<usize, Vec<OnlineOnlyMountHandle>> = BTreeMap::new();
-    for h in handles {
-        let depth = h.mountpoint().components().count();
-        by_depth.entry(depth).or_default().push(h);
-    }
+    let by_depth = group_handles_by_depth(handles, OnlineOnlyMountHandle::mountpoint);
     for (_depth, tier) in by_depth.into_iter().rev() {
         for h in tier {
             let _ = h.disconnect(also_unregister).await;

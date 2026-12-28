@@ -907,9 +907,6 @@ fn test_dirs_to_watch_skips_unchanged_dirs_and_rebinds_changed_inode() {
     desired.insert(PathBuf::from("/root/a"), Some((1, 999)));
     desired.insert(PathBuf::from("/root/c"), Some((1, 103)));
     let (rebind, add) = dirs_to_watch(&desired, &watched);
-    #[cfg(not(windows))]
     assert_eq!(rebind, vec![PathBuf::from("/root/a")]);
-    #[cfg(windows)]
-    assert!(rebind.is_empty());
     assert_eq!(add, vec![PathBuf::from("/root/c")]);
 }

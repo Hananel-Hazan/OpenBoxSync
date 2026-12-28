@@ -401,7 +401,7 @@ mod folder_without_write_permission {
 async fn test_connecting_a_folder_leaves_out_only_what_box_or_the_disk_refuses() {
     let pc = Computer::new(SyncMode::ActiveTwoWay).await;
     let (plain, secret, newer) = (content(SMALL, 1), content(SMALL, 2), content(SMALL, 3));
-    let long = "ש".repeat(200);
+    let long = "ש".repeat(260);
     let (secret_id, edited_id) = {
         let mut state = pc.state.lock().unwrap();
         let folder = state.seed_folder(ROOT, &long).id;

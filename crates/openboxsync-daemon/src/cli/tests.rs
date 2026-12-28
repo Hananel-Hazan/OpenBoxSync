@@ -238,7 +238,10 @@ fn test_ui_auto_start_policy_and_permission_denied_hint() {
         std::path::Path::new("/tmp/obs.AppImage.home"),
         false,
     );
+    #[cfg(not(windows))]
     assert!(hinted.to_string().contains("chown -R"));
+    #[cfg(windows)]
+    assert!(hinted.to_string().contains("icacls"));
 
     let sys_err = anyhow::Error::new(std::io::Error::new(
         std::io::ErrorKind::PermissionDenied,

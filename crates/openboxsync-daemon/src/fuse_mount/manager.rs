@@ -5,8 +5,14 @@ use super::protocol::{
     read_one_fuse_packet, read_pod_unaligned, FuseInHeader, FUSE_INIT, FUSE_INTERRUPT,
     FUSE_READ_BUF_BYTES,
 };
-use super::{FuseMountError, OnlineOnlyMountConfig, DEFAULT_MAX_METADATA_ENTRIES};
+use super::{FuseMountError, OnlineOnlyMountConfig};
 use crate::notifications::Notifier;
+#[cfg(test)]
+pub(super) use crate::online_mount_shared::MIN_PER_MOUNT_METADATA_ENTRIES;
+pub(crate) use crate::online_mount_shared::{
+    compile_shared_global_ignore, effective_per_mount_metadata_budget, group_handles_by_depth,
+    group_roots_shallowest_first,
+};
 use openboxsync_core::box_api::{BoxApiClient, BoxEvent};
 use openboxsync_core::db::{StateStore, SyncMode, SyncRoot};
 use openboxsync_core::hydration::HydrationCacheManager;
@@ -36,34 +42,7 @@ use tokio::task::JoinHandle;
 const MAX_POOLED_FUSE_READ_BUFFERS: usize = 4;
 /// How long requests that are being answered may still take when their mount goes away.
 const LAST_ANSWERS_TIMEOUT: Duration = Duration::from_secs(2);
-/// Daemon-wide total metadata entry budget shared across all active `OnlineOnly` FUSE mounts when
-/// using the default per-mount limit so 50+ mounts stay well under steady-state RSS targets.
-pub const DEFAULT_TOTAL_METADATA_ENTRIES_BUDGET: usize = 100_000;
-/// Minimum per-mount metadata entries floor when sharing [`DEFAULT_TOTAL_METADATA_ENTRIES_BUDGET`].
-pub const MIN_PER_MOUNT_METADATA_ENTRIES: usize = 2_000;
-
 const MOUNT_KIND: &str = "openboxsync";
-
-/// Computes the effective per-mount metadata cap. Custom (non-default) configs are preserved
-/// verbatim, while default configs scale smoothly across many concurrent mounts (`<= 100K` total
-/// cached inodes across 50 mounts instead of `50 * 50K = 2.5M`).
-pub(crate) fn effective_per_mount_metadata_budget(
-    configured_per_mount: usize,
-    total_online_mounts: usize,
-) -> usize {
-    if configured_per_mount != DEFAULT_MAX_METADATA_ENTRIES || total_online_mounts <= 2 {
-        return configured_per_mount;
-    }
-    (DEFAULT_TOTAL_METADATA_ENTRIES_BUDGET / total_online_mounts)
-        .clamp(MIN_PER_MOUNT_METADATA_ENTRIES, DEFAULT_MAX_METADATA_ENTRIES)
-}
-
-fn compile_shared_global_ignore(store: &StateStore) -> Option<Arc<IgnoreFilter>> {
-    store
-        .load_global_ignore_config()
-        .ok()
-        .map(|g| Arc::new(IgnoreFilter::from_global_and_exclusion_rules(&g, &[])))
-}
 
 fn shared_fuse_read_buffer_pool() -> &'static StdMutex<Vec<Vec<u8>>> {
     static POOL: OnceLock<StdMutex<Vec<Vec<u8>>>> = OnceLock::new();
@@ -553,15 +532,7 @@ impl OnlineOnlyMountManager {
         for fs in existing_fs_list {
             fs.update_max_metadata_entries(per_mount_meta_budget).await;
         }
-        let mut by_depth: std::collections::BTreeMap<usize, Vec<(i64, SyncRoot)>> =
-            std::collections::BTreeMap::new();
-        for (rid, root) in desired {
-            if already_mounted.contains(&rid) {
-                continue;
-            }
-            let depth = effective_sync_root_path(&root).components().count();
-            by_depth.entry(depth).or_default().push((rid, root));
-        }
+        let by_depth = group_roots_shallowest_first(desired, &already_mounted);
 
         let shared_global_ignore = if by_depth.is_empty() {
             None
@@ -575,8 +546,7 @@ impl OnlineOnlyMountManager {
         let mut first_err: Option<FuseMountError> = None;
         let mut failed_mountpoints: Vec<PathBuf> = Vec::new();
 
-        for (_depth, mut tier) in by_depth {
-            tier.sort_by_key(|(rid, _)| *rid);
+        for (_depth, tier) in by_depth {
             let sem = Arc::new(tokio::sync::Semaphore::new(8));
             let mut join_set = tokio::task::JoinSet::new();
             for (rid, root) in tier {
@@ -858,12 +828,7 @@ async fn unmount_handles_parallel_deepest_first(handles: Vec<OnlineOnlyMountHand
     if handles.is_empty() {
         return;
     }
-    let mut by_depth: std::collections::BTreeMap<usize, Vec<OnlineOnlyMountHandle>> =
-        std::collections::BTreeMap::new();
-    for h in handles {
-        let depth = h.mountpoint().components().count();
-        by_depth.entry(depth).or_default().push(h);
-    }
+    let by_depth = group_handles_by_depth(handles, OnlineOnlyMountHandle::mountpoint);
     for (_depth, tier) in by_depth.into_iter().rev() {
         let mut join_set = tokio::task::JoinSet::new();
         for h in tier {

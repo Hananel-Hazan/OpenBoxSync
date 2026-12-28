@@ -435,15 +435,19 @@ pub(super) async fn spawn_background_workers(
     //     drive-mount resume (`WaitingForDrive -> Idle`) and graceful runtime unmount protection.
     let (mount_event_tx, mount_event_rx) = mpsc::unbounded_channel::<MountTable>();
     let mount_monitor = if config.use_live_mount_table {
+        #[cfg(windows)]
+        let monitor_kind = "Windows WM_DEVICECHANGE";
+        #[cfg(not(windows))]
+        let monitor_kind = "/proc/self/mountinfo POLLPRI";
         match MountTableMonitor::start(mount_event_tx.clone()) {
             Ok(monitor) => {
-                tracing::info!("started /proc/self/mountinfo POLLPRI mount monitor");
+                tracing::info!("started {monitor_kind} mount monitor");
                 Some(monitor)
             }
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "failed to start /proc/self/mountinfo POLLPRI monitor; manual Re-check Drives remains available"
+                    "failed to start {monitor_kind} monitor; manual Re-check Drives remains available"
                 );
                 None
             }
@@ -782,7 +786,6 @@ impl DaemonController {
     }
 
     pub(in crate::daemon) async fn run_hydration_maintenance_tick(&self) {
-        #[cfg(target_os = "linux")]
         if self.mount_manager.has_ended_mounts().await {
             tracing::warn!("an online-only folder was unmounted; mounting it again");
             if let Err(err) = self.sync_online_only_mounts().await {

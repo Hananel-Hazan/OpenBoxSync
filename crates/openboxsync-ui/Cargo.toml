@@ -17,13 +17,20 @@ ab_glyph.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
-eframe.workspace = true
 egui.workspace = true
 openboxsync-core = { path = "../openboxsync-core" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 url.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
+wgpu = { version = "24", default-features = false, features = ["dx12", "wgsl"] }
+windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

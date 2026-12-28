@@ -907,13 +907,27 @@ pub fn ensure_not_running_as_root() -> io::Result<()> {
 
 /// Formats an actionable recovery hint when accessing `state_root` fails with `PermissionDenied`.
 pub fn format_state_root_permission_hint(state_root: &Path) -> String {
-    format!(
-        "Permission denied accessing OpenBoxSync state directory '{}'. \
-         If OpenBoxSync was previously run as root, restore ownership with: \
-         sudo chown -R \"$USER:$USER\" \"{}\"",
-        state_root.display(),
-        state_root.display()
-    )
+    #[cfg(windows)]
+    {
+        format!(
+            "Permission denied accessing OpenBoxSync state directory '{}'. \
+             Check folder permissions in Properties -> Security, or if OpenBoxSync was \
+             previously run as Administrator restore access with: \
+             icacls \"{}\" /grant \"%USERNAME%:(OI)(CI)F\"",
+            state_root.display(),
+            state_root.display()
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        format!(
+            "Permission denied accessing OpenBoxSync state directory '{}'. \
+             If OpenBoxSync was previously run as root, restore ownership with: \
+             sudo chown -R \"$USER:$USER\" \"{}\"",
+            state_root.display(),
+            state_root.display()
+        )
+    }
 }
 
 /// Returns an actionable error hint when an unprivileged user invokes an administrative
@@ -1752,7 +1766,10 @@ mod tests {
 
         let hint = format_state_root_permission_hint(Path::new("/opt/OpenBoxSync.AppImage.home"));
         assert!(hint.contains("/opt/OpenBoxSync.AppImage.home"));
+        #[cfg(not(windows))]
         assert!(hint.contains("chown -R"));
+        #[cfg(windows)]
+        assert!(hint.contains("icacls"));
     }
 
     #[test]

@@ -632,10 +632,11 @@ async fn test_system_prometheus_metrics_opt_in_privacy_heartbeat_custom_path_and
         String::from_utf8_lossy(&unit_out.stderr)
     );
     let unit_txt = String::from_utf8_lossy(&unit_out.stdout);
+    let escaped_collector =
+        openboxsync_core::service::escape_systemd_exec_arg(&collector_dir.to_string_lossy());
     assert!(
-        unit_txt.contains("ReadWritePaths=")
-            && unit_txt.contains(&collector_dir.display().to_string()),
-        "expected ReadWritePaths= to allow custom collector dir:\n{unit_txt}"
+        unit_txt.contains("ReadWritePaths=") && unit_txt.contains(&escaped_collector),
+        "expected ReadWritePaths= to allow custom collector dir ({escaped_collector}):\n{unit_txt}"
     );
 
     // 7. `config export` / `config import` round-trips Prometheus metrics settings & rejects bad paths.

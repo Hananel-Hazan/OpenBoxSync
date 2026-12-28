@@ -76,9 +76,13 @@ impl ReadyRootMeta {
             if is_watched_dir {
                 return self.ignore_filter.should_ignore_local(&rel, true);
             }
-            if self.ignore_filter.should_ignore_local(&rel, false)
-                && self.ignore_filter.should_ignore_local(&rel, true)
-            {
+            let ignored_as_file = self.ignore_filter.should_ignore_local(&rel, false);
+            let ignored_as_dir = self.ignore_filter.should_ignore_local(&rel, true);
+            if ignored_as_file && ignored_as_dir {
+                return true;
+            }
+            #[cfg(windows)]
+            if ignored_as_dir && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
                 return true;
             }
         }
@@ -520,10 +524,13 @@ pub(super) mod tests {
         rel: &str,
     ) {
         let mut item_path = PathBuf::new();
+        let mut rel_parts: Vec<&str> = Vec::new();
         for part in Path::new(rel) {
+            let part_str = part.to_str().unwrap();
             item_path.push(part);
+            rel_parts.push(part_str);
             let meta = fs::metadata(root_dir.join(&item_path)).unwrap();
-            let rel_path = item_path.to_str().unwrap().to_string();
+            let rel_path = rel_parts.join("/");
             store
                 .upsert_tracked_item(&TrackedItem {
                     box_id: format!("id:{rel_path}"),
@@ -534,7 +541,7 @@ pub(super) mod tests {
                     } else {
                         ItemType::File
                     },
-                    name: part.to_str().unwrap().to_string(),
+                    name: part_str.to_string(),
                     rel_path,
                     size: if meta.is_dir() { 0 } else { meta.len() as i64 },
                     sha1: None,

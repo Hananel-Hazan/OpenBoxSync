@@ -410,14 +410,16 @@ fn test_effective_part_upload_concurrency_respects_in_flight_byte_budget() {
     assert_eq!(effective_single_pass_lookahead(16 * 1024 * 1024), 1);
     assert_eq!(effective_single_pass_lookahead(64 * 1024 * 1024), 1);
 
-    // Global chunk RAM permits round up to 1 MiB and clamp cleanly to the process-wide cap.
+    // Global chunk RAM permits round up to 1 MiB and clamp cleanly to the host-adaptive cap.
+    let host_budget_mib = effective_transfer_memory_budgets().heavy_chunk_budget_mib;
     assert_eq!(chunk_memory_permits_for_bytes(1), 1);
     assert_eq!(chunk_memory_permits_for_bytes(8 * 1024 * 1024), 8);
     assert_eq!(chunk_memory_permits_for_bytes(64 * 1024 * 1024), 64);
     assert_eq!(
         chunk_memory_permits_for_bytes(1024 * 1024 * 1024),
-        MAX_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB
+        host_budget_mib
     );
+    assert!(host_budget_mib <= MAX_GLOBAL_CHUNK_UPLOAD_BUFFER_MIB);
 }
 
 #[test]

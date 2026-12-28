@@ -417,6 +417,13 @@ pub(crate) fn is_root_mount_missing(
         if mount_table.is_mounted(mp_path) {
             return false;
         }
+        // Synthetic single-volume root `/` used by cross-platform fixtures when validated against
+        // a live Windows host mount table (`C:\`, `D:\`, ...); real Windows volumes always store
+        // their explicit `X:\` or volume mount path and are still checked strictly above.
+        #[cfg(windows)]
+        if (mp == "/" || mp == "\\") && mount_table.mount_point_for(effective_path).is_some() {
+            return false;
+        }
         // Never mistake an unmounted OnlineOnly virtual FUSE root directory itself for a
         // missing physical drive when its enclosing host mount point is present.
         if root.sync_mode == SyncMode::OnlineOnly

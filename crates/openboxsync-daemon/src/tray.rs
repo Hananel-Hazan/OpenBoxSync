@@ -1298,10 +1298,10 @@ mod windows_tray {
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
         GetWindowLongPtrW, IsWindow, PostMessageW, PostQuitMessage, RegisterClassW,
-        SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
-        HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu,
+        TranslateMessage, GWLP_USERDATA, HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+        MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+        WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -1405,6 +1405,7 @@ mod windows_tray {
         cmd_tx: mpsc::UnboundedSender<TrayCommand>,
         current_icon: Cell<HICON>,
         current_visual_state: Cell<TrayVisualState>,
+        taskbar_created_msg: u32,
     }
 
     #[derive(Clone)]
@@ -1540,77 +1541,117 @@ mod windows_tray {
         }
     }
 
+    unsafe fn add_tray_icon_for_state(hwnd: HWND, state: &TrayWindowState) -> bool {
+        let snap = state.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
+        let visual = snap.visual_state();
+        let mut icon = state.current_icon.get();
+        if icon.is_null() || visual != state.current_visual_state.get() {
+            let new_icon = create_hicon_from_state(visual);
+            if !new_icon.is_null() {
+                let old_icon = state.current_icon.replace(new_icon);
+                state.current_visual_state.set(visual);
+                if !old_icon.is_null() {
+                    DestroyIcon(old_icon);
+                }
+                icon = new_icon;
+            }
+        }
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_UID;
+        nid.uFlags = NIF_MESSAGE | NIF_TIP | if !icon.is_null() { NIF_ICON } else { 0 };
+        nid.uCallbackMessage = WM_TRAY_CALLBACK;
+        nid.hIcon = icon;
+        write_tip_utf16(
+            &mut nid.szTip,
+            &format!("OpenBoxSync — {}", snap.status_line()),
+        );
+        Shell_NotifyIconW(NIM_ADD, &nid) != 0
+    }
+
     unsafe extern "system" fn tray_wnd_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let user_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayWindowState;
-        match msg {
-            WM_TRAY_CALLBACK if !user_ptr.is_null() => {
-                let event = (lparam as u32) & 0xFFFF;
-                if event == WM_RBUTTONUP {
-                    let (snap, cmd_tx) = {
-                        let state = &*user_ptr;
-                        let snap = state.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
-                        (snap, state.cmd_tx.clone())
-                    };
-                    show_context_menu(hwnd, &snap, &cmd_tx);
-                } else if event == WM_LBUTTONDBLCLK {
-                    let state = &*user_ptr;
-                    let _ = state.cmd_tx.send(TrayCommand::OpenUi("--folders"));
-                }
-                0
-            }
-            WM_TRAY_REFRESH if !user_ptr.is_null() => {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let user_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayWindowState;
+            if !user_ptr.is_null() {
                 let state = &*user_ptr;
-                let snap = state.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
-                let next_visual = snap.visual_state();
-                let mut new_icon: HICON = ptr::null_mut();
-                if next_visual != state.current_visual_state.get()
-                    || state.current_icon.get().is_null()
-                {
-                    new_icon = create_hicon_from_state(next_visual);
+                if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+                    // Explorer restarted and rebuilt the taskbar; re-register the tray icon.
+                    let _ = add_tray_icon_for_state(hwnd, state);
+                    return 0;
                 }
-                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-                nid.hWnd = hwnd;
-                nid.uID = TRAY_UID;
-                nid.uFlags = NIF_TIP | if !new_icon.is_null() { NIF_ICON } else { 0 };
-                if !new_icon.is_null() {
-                    nid.hIcon = new_icon;
-                }
-                write_tip_utf16(
-                    &mut nid.szTip,
-                    &format!("OpenBoxSync — {}", snap.status_line()),
-                );
-                Shell_NotifyIconW(NIM_MODIFY, &nid);
-                if !new_icon.is_null() {
-                    let old_icon = state.current_icon.replace(new_icon);
-                    state.current_visual_state.set(next_visual);
-                    if !old_icon.is_null() {
-                        DestroyIcon(old_icon);
+            }
+            match msg {
+                WM_TRAY_CALLBACK if !user_ptr.is_null() => {
+                    let event = (lparam as u32) & 0xFFFF;
+                    if event == WM_RBUTTONUP {
+                        let (snap, cmd_tx) = {
+                            let state = &*user_ptr;
+                            let snap = state.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
+                            (snap, state.cmd_tx.clone())
+                        };
+                        show_context_menu(hwnd, &snap, &cmd_tx);
+                    } else if event == WM_LBUTTONDBLCLK {
+                        let state = &*user_ptr;
+                        let _ = state.cmd_tx.send(TrayCommand::OpenUi("--folders"));
                     }
+                    0
                 }
-                0
+                WM_TRAY_REFRESH if !user_ptr.is_null() => {
+                    let state = &*user_ptr;
+                    let snap = state.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
+                    let next_visual = snap.visual_state();
+                    let mut new_icon: HICON = ptr::null_mut();
+                    if next_visual != state.current_visual_state.get()
+                        || state.current_icon.get().is_null()
+                    {
+                        new_icon = create_hicon_from_state(next_visual);
+                    }
+                    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                    nid.hWnd = hwnd;
+                    nid.uID = TRAY_UID;
+                    nid.uFlags = NIF_TIP | if !new_icon.is_null() { NIF_ICON } else { 0 };
+                    if !new_icon.is_null() {
+                        nid.hIcon = new_icon;
+                    }
+                    write_tip_utf16(
+                        &mut nid.szTip,
+                        &format!("OpenBoxSync — {}", snap.status_line()),
+                    );
+                    Shell_NotifyIconW(NIM_MODIFY, &nid);
+                    if !new_icon.is_null() {
+                        let old_icon = state.current_icon.replace(new_icon);
+                        state.current_visual_state.set(next_visual);
+                        if !old_icon.is_null() {
+                            DestroyIcon(old_icon);
+                        }
+                    }
+                    0
+                }
+                WM_CLOSE => {
+                    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                    nid.hWnd = hwnd;
+                    nid.uID = TRAY_UID;
+                    Shell_NotifyIconW(NIM_DELETE, &nid);
+                    DestroyWindow(hwnd);
+                    0
+                }
+                WM_DESTROY => {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    PostQuitMessage(0);
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
-            WM_CLOSE => {
-                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-                nid.hWnd = hwnd;
-                nid.uID = TRAY_UID;
-                Shell_NotifyIconW(NIM_DELETE, &nid);
-                DestroyWindow(hwnd);
-                0
-            }
-            WM_DESTROY => {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                PostQuitMessage(0);
-                0
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
+        }))
+        .unwrap_or(0)
     }
 
     pub fn spawn_win32_tray(
@@ -1667,11 +1708,15 @@ mod windows_tray {
 
                 let initial_visual = initial.visual_state();
                 let initial_icon = create_hicon_from_state(initial_visual);
+                let taskbar_created_w = to_wide_null("TaskbarCreated");
+                let taskbar_created_msg =
+                    unsafe { RegisterWindowMessageW(taskbar_created_w.as_ptr()) };
                 let state = Box::new(TrayWindowState {
                     snapshot: snap_for_thread,
                     cmd_tx,
                     current_icon: Cell::new(initial_icon),
                     current_visual_state: Cell::new(initial_visual),
+                    taskbar_created_msg,
                 });
                 let state_ptr = Box::into_raw(state);
                 unsafe {

@@ -45,6 +45,7 @@ base64.workspace = true
 hex.workspace = true
 openboxsync-test-support = { path = "../openboxsync-test-support" }
 proptest.workspace = true
+rusqlite.workspace = true
 sha1.workspace = true
 tempfile.workspace = true
 wiremock.workspace = true
