@@ -7,6 +7,20 @@
 
 ---
 
+## [0.8.0] — Unreleased
+
+### Highlights
+- **Local Disk Health Monitoring (`disk_health/`, `cli/disks.rs`, `views/disks.rs`):** Continuously monitors backing disks (SMART/NVMe health, remapped/pending sectors, kernel I/O errors, and rolling read-latency anomalies) across Linux and Windows (`DeviceIoControl`), surfaces warnings in CLI (`openboxsync disks`), `public-status.json`, alert emails, weekly backup reports, and the desktop UI.
+- **Opt-In Prometheus / OpenMetrics Export & File-Manager Badge Polish (`metrics.rs`, `cli/metrics.rs`, `badges/`, `integrations/`):** Added atomic textfile metrics export (`openboxsync metrics export`) for server monitoring (`node_exporter`) and polished badge/menu integration across KDE Dolphin, Nautilus, Nemo, Caja, and Thunar.
+- **Live Windows 10 Verification, DirectX 12 UI & Cross-Platform GUI Audit (`windows_cfapi/`, `openboxsync-ui/src/theme.rs`, `views/`):** Verified full Windows 10 desktop operation end to end, enabled DirectX 12 (`wgpu` + WARP) rendering for virtual displays and RDP, locked Dark/Light themes against OS theme overrides with WCAG AA contrast checks and crisp square checkboxes, hid Linux-only controls/labels on Windows, and made GUI/daemon launches console-free.
+
+### Performance & Reliability
+- **Faster Protected Missing-Folder Deletes (`reconciler/backup_chunked/missing_folder_delete.rs`, `reconciler/executor/delete_ops.rs`):** Added verified leaf-folder fast path, concurrent delete waves, and cooperative checkpoint yielding so large deleted directories in backup roots finish quickly without stalling other roots.
+- **Hardening, Modularity & Scale Sweep (`openboxsync-core`, `openboxsync-daemon`, `openboxsync-ui`):** Split oversized core/daemon/UI modules, hardened FUSE/hydration/Box API/carve-out/delete-protection/auth/badge edge cases, optimized backup rescans, FUSE hot paths, and cache eviction, and added property-based fuzzers, fault storms, 25K-item scale budgets, WAL contention, and soak regression tests.
+- **Desktop Tray & Diagnostics (`tray.rs`, `daemon/lifecycle/workers.rs`):** Added a clickable `Open OpenBoxSync` item to the Linux system tray menu (matching Windows), logged bounded `openboxsync-ui` stderr on non-zero exit instead of failing silently, and isolated daemon test suites from host desktop shortcuts.
+
+---
+
 ## [0.7.10] — Unreleased
 
 ### Highlights
