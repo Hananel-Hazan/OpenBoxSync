@@ -159,6 +159,13 @@ impl AlertIncidentKind {
     pub fn disk_key(self, disk_id: &str) -> String {
         format!("{}:{disk_id}", self.as_str())
     }
+
+    /// Returns `true` for ongoing hardware warning kinds (`DiskHealth`) that email once when a
+    /// problem first arises, then stay quiet and appear only in the weekly status report unless
+    /// the condition deteriorates or changes (or resolves).
+    pub fn alerts_only_on_change(self) -> bool {
+        matches!(self, Self::DiskHealth)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -274,6 +281,13 @@ impl AlertIncident {
         }
     }
 
+    pub fn is_quiet_until_change(&self) -> bool {
+        self.status == AlertIncidentStatus::Open
+            && self.kind.alerts_only_on_change()
+            && self.initial_notified_at.is_some()
+            && self.next_notify_at.is_none()
+    }
+
     pub fn is_due_at(&self, now: DateTime<Utc>) -> bool {
         if self.status != AlertIncidentStatus::Open || self.is_snoozed_at(now) {
             return false;
@@ -282,7 +296,7 @@ impl AlertIncident {
             Some(ts) => DateTime::parse_from_rfc3339(ts)
                 .ok()
                 .is_none_or(|due| now >= due.with_timezone(&Utc)),
-            None => true,
+            None => !self.kind.alerts_only_on_change() || self.initial_notified_at.is_none(),
         }
     }
 }
@@ -453,7 +467,11 @@ pub fn evaluate_alert_dispatch_plan(
 
     let active_unsnoozed: Vec<AlertIncident> = open_incidents
         .iter()
-        .filter(|i| i.status == AlertIncidentStatus::Open && !i.is_snoozed_at(now))
+        .filter(|i| {
+            i.status == AlertIncidentStatus::Open
+                && !i.is_snoozed_at(now)
+                && !i.is_quiet_until_change()
+        })
         .cloned()
         .collect();
 
@@ -473,7 +491,9 @@ pub fn evaluate_alert_dispatch_plan(
                 .then_with(|| a.first_opened_at.cmp(&b.first_opened_at))
                 .then_with(|| a.incident_key.cmp(&b.incident_key))
         });
-        let is_reminder = consolidated.iter().all(|i| i.initial_notified_at.is_some());
+        let is_reminder = consolidated
+            .iter()
+            .all(|i| i.initial_notified_at.is_some() && !i.kind.alerts_only_on_change());
         let overflow_note = (recent_successful_last_hour + 1 >= MAX_ALERT_EMAILS_PER_HOUR).then(|| {
             format!(
                 "Hourly alert cap ({MAX_ALERT_EMAILS_PER_HOUR} emails/hour) reached; further immediate updates will be batched into the next window or daily reminder."
@@ -721,6 +741,10 @@ pub fn compose_alert_email_message_with_mode(
     };
 
     let now_str = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let all_change_only =
+        !incidents.is_empty() && incidents.iter().all(|i| i.kind.alerts_only_on_change());
+    let any_change_only = incidents.iter().any(|i| i.kind.alerts_only_on_change());
+
     let mut body = format!(
         "OpenBoxSync Alert Summary ({prefix})\n\
          ========================================\n\
@@ -731,6 +755,21 @@ pub fn compose_alert_email_message_with_mode(
         crate::APP_VERSION,
         incidents.len()
     );
+
+    if all_change_only {
+        let any_previously_alerted = incidents.iter().any(|i| i.initial_notified_at.is_some());
+        if any_previously_alerted {
+            body.push_str(
+                "One of your local hard drives changed status or got worse since we last warned you.\n\
+                 OpenBoxSync is still running to protect your files. Details in plain English are below.\n\n",
+            );
+        } else {
+            body.push_str(
+                "OpenBoxSync noticed a health warning on one of your local hard drives.\n\
+                 Your files are still being backed up normally. Details in plain English are below.\n\n",
+            );
+        }
+    }
 
     for (idx, inc) in incidents.iter().enumerate() {
         let open_for = DateTime::parse_from_rfc3339(&inc.first_opened_at)
@@ -756,6 +795,21 @@ pub fn compose_alert_email_message_with_mode(
             inc.occurrence_count.max(1),
             clean_summary,
         ));
+        if inc.kind.alerts_only_on_change() {
+            if let Some(ref first_ts) = inc.initial_notified_at {
+                let first_label = DateTime::parse_from_rfc3339(first_ts)
+                    .ok()
+                    .map(|dt| {
+                        dt.with_timezone(&Local)
+                            .format("%a %b %-d, %Y %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| first_ts.clone());
+                body.push_str(&format!(
+                    "History:     First warned on {first_label} — alerting again because the drive status changed or got worse.\n"
+                ));
+            }
+        }
         let clean_details =
             sanitize_single_line_display(&redact_sensitive_text(inc.details.trim()));
         if !clean_details.is_empty() {
@@ -875,10 +929,19 @@ pub fn compose_alert_email_message_with_mode(
             ));
         }
     }
-    let repeat_note = format!(
-        "OpenBoxSync will repeat one consolidated reminder every {} until all open issues are resolved or explicitly acknowledged (`{admin_cmd} alerts ack <KEY> --until-changed` or `--for 7d`).",
-        format_duration_brief(config.reminder_interval_secs as i64)
-    );
+    let repeat_note = if all_change_only {
+        "How future updates work: You will NOT get daily reminder emails about this drive while its status stays the same. It will continue to appear in your regular weekly status report so you can keep track, and OpenBoxSync will email you right away if the drive gets worse, changes, or is replaced.".to_string()
+    } else if any_change_only {
+        format!(
+            "OpenBoxSync will repeat one consolidated reminder every {} for unresolved sync issues until they are fixed or explicitly acknowledged (`{admin_cmd} alerts ack <KEY> --until-changed` or `--for 7d`). Drive health warnings are not repeated daily unless the drive gets worse or changes, and otherwise appear in your weekly status report.",
+            format_duration_brief(config.reminder_interval_secs as i64)
+        )
+    } else {
+        format!(
+            "OpenBoxSync will repeat one consolidated reminder every {} until all open issues are resolved or explicitly acknowledged (`{admin_cmd} alerts ack <KEY> --until-changed` or `--for 7d`).",
+            format_duration_brief(config.reminder_interval_secs as i64)
+        )
+    };
     body.push_str(&format!(
         "- List active alert issues:   {admin_cmd} alerts incidents\n\
          - Snooze a known issue:       {admin_cmd} alerts ack <KEY> --for 7d\n\

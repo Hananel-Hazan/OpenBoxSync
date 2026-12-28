@@ -5,19 +5,19 @@
 <h1 align="center">OpenBoxSync</h1>
 
 <p align="center">
-  <b>An unofficial, lightweight, portable Rust sync client for Box on Linux.</b><br>
-  Tiny background daemon (~13 MB RAM), zero-at-rest Online-Only files, and strong guardrails so your files stay yours.
+  <b>A free, lightweight desktop and server sync app for Box on Linux and Windows.</b><br>
+  Tiny memory footprint, zero-space Online-Only cloud folders, safe backups, and clear plain-English health alerts.
 </p>
 
 <p align="center">
-  <a href="https://github.com/Hananel-Hazan/OpenBoxSync/releases/latest"><img alt="Download the AppImage" src="https://docs.appimage.org/_images/download-appimage-banner.svg" height="48"></a>
+  <a href="https://github.com/Hananel-Hazan/OpenBoxSync/releases/latest"><img alt="Download Latest Release" src="https://docs.appimage.org/_images/download-appimage-banner.svg" height="48"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Hananel-Hazan/OpenBoxSync/actions/workflows/ci.yml"><img alt="Linux CI Gate" src="https://github.com/Hananel-Hazan/OpenBoxSync/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/Hananel-Hazan/OpenBoxSync/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Hananel-Hazan/OpenBoxSync?label=release"></a>
   <a href="LICENSE"><img alt="License: AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue"></a>
-  <img alt="Linux x86_64 and aarch64" src="https://img.shields.io/badge/Linux-x86__64%20%7C%20aarch64-555555?logo=linux&logoColor=white">
-  <img alt="Daemon idle RAM ~13 MB" src="https://img.shields.io/badge/daemon%20RAM-~13%20MB-2ea44f">
+  <img alt="Linux and Windows" src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-555555">
+  <img alt="Tiny background memory" src="https://img.shields.io/badge/background%20RAM-~13%20MB-2ea44f">
   <a href="#suggestions-contributors--ai-assisted-prs"><img alt="Human-driven AI PRs welcome" src="https://img.shields.io/badge/AI--assisted%20PRs-human%20behind%20the%20wheel-ff69b4"></a>
   <a href="https://github.com/sponsors/Hananel-Hazan"><img alt="Sponsor on GitHub" src="https://img.shields.io/badge/sponsor-%E2%9D%A4-EA4AAA?logo=githubsponsors&logoColor=white"></a>
 </p>
@@ -25,107 +25,154 @@
 ---
 
 > **Heads up:** **Unofficial — not affiliated with, endorsed by, or sponsored by Box, Inc.** ("Box" is a trademark of Box, Inc.)  
-> **Provided "AS IS" without warranty of any kind** under [`AGPL-3.0-or-later`](LICENSE). See [`SECURITY.md`](SECURITY.md) for reporting vulnerabilities privately.
+> **Provided "AS IS" without warranty of any kind** under [`AGPL-3.0-or-later`](LICENSE). See [`SECURITY.md`](SECURITY.md) for reporting security issues privately.
 
-## What is it?
+## What is OpenBoxSync?
 
-Box still does not ship an official Linux desktop sync client. That usually leaves Linux users living in browser tabs, fighting WebDAV timeouts, or giving half a gigabyte of RAM to a web wrapper just to keep a few folders in sync.
+Box does not make an official Linux desktop sync app, and many cloud sync apps use a lot of memory or leave you guessing when something goes wrong.
 
-**OpenBoxSync** is a native Rust Box client built for modern Linux desktops (Wayland and X11, `x86_64` and `aarch64`) that actually respects your machine:
+**OpenBoxSync** keeps your Box folders in sync with your computer quietly, safely, and with almost no resource usage. It runs on **Linux desktops**, **Windows 10 & 11**, and **Linux servers**.
 
-- **The always-on daemon stays tiny (~13–16 MB idle RAM).** It does not even link Wayland, X11, OpenGL, Qt, GTK, or `libfuse` (CI fails the build if GUI code sneaks into it).
-- **The GUI exits when you close it.** Open the Setup Wizard or Folder Manager whenever you need it; close the window and Linux reclaims 100% of the GUI and GPU memory immediately.
-- **Zero mystery footprint.** Run it as a standard Linux app or drop a `.home` folder beside the `.AppImage` to keep 100% of its config, tokens, database, cache, and logs in one portable folder.
+- **Stays tiny in the background.** The background sync app uses only about 13–16 MB of memory while idle.
+- **Zero wasted memory when closed.** Open the settings window whenever you want to manage folders; the moment you close the window, your computer gets 100% of that window memory back.
+- **Clean and portable.** Install it normally, or keep all of its settings and cache inside one portable folder next to the app so it leaves no clutter behind.
+- **Direct and private.** Your sign-in stays on your own computer and talks straight to Box—there is no middleman server in between.
 
-## What it can do
+---
 
-- ☁️ **Four sync modes, per folder—and per subfolder.** Pick **Active** (real-time two-way sync), **Clone** (two-way sync without burning `inotify` watches—scans disk on your schedule or on demand), **Online-Only** (browse huge cloud folders at **0 bytes** on disk, stream only the chunks you open, and automatically sweep clean cache back to `0 B` when idle), or **One-Way Backup** (`backup-upload-only`, strictly read-only local -> Box archive that never modifies, downloads, renames, or deletes local files). You can even carve out individual heavy subfolders inside a synced `~/Box` folder as `0 B` **Online-Only** mounts while keeping sibling folders natively offline on disk.
-- 🖥️ **First-class Headless, SSH, Server & HPC support.** Download the standalone `openboxsync-headless-<arch>.tar.gz` single binary (zero `libfuse2`, zero GUI/D-Bus libraries), sign in over SSH via copy-paste OAuth 2.0 or unattended Box Enterprise Server Auth (Client Credentials Grant & JWT `boxAppSettings` JSON), manage every workflow from the CLI (`setup`, `ls`, `roots`, `conflicts`, `recovery`, `bandwidth`), install a self-healing `systemd --user` service, or run a hardened non-root `--system` multi-user backup service (`CAP_DAC_READ_SEARCH`).
-- 🔗 **In-place folder adoption (`0 B` zero-transfer linking).** Migrating from Windows Box Sync / Box Drive or reconnecting an existing `~/Box` folder? Run a strictly read-only pre-flight dry-run scan that pairs identical, case-renamed, and moved files via size-gated SHA-1 without re-uploading or re-downloading, highlights differences with one-click policy presets (*Smart Recommended*, *Cloud Authoritative*, *Local Authoritative*, *Safe Keep-Both*), ignores Windows/Office clutter (`desktop.ini`, `Thumbs.db`, `~$*.docx`), and detects `cp -r` bulk timestamp resets automatically.
-- 📌 **Pin what you need offline.** Keep individual files or subfolders inside an Online-Only folder permanently offline—via the GUI, CLI, extended attributes, or your file manager's right-click menu.
-- 🎒 **Portable or standard, no clutter.** Supports both self-contained `.AppImage.home/` mode and standard `~/.local/share/openboxsync`. Either way, synced files default to your real `~/Box` and launching your browser for login never opens an empty profile inside `.AppImage.home/`.
-- 🚚 **Two-lane transfers up to 8 GB.** Small files take a fast lane so an 8 GB dataset never blocks a 2 KB note. Big edits reuse unchanged chunks on Box instead of re-uploading the whole file, and interrupted downloads resume cleanly.
-- 🛡️ **Paranoid about data safety (in a good way).** Checks your machine ID, mount points, and folder markers before syncing so an unplugged USB drive never looks like *"please delete my entire cloud."* Auto-pauses if `> 50` local files disappear at once, protects your edits inside read-only shared folders instead of overwriting them, and pauses `>= 500 MB` conflicts to ask before moving gigabytes.
-- 🏷️ **Opt-in file manager badges & context menus.** Recursive folder status badges (`☁️ Online-Only`, `✅ Offline`, `⛅ Partial`, `🔄 Syncing`, `⚠️ Error`) work built-in inside `--ui --folders`, with optional, cleanly removable integrations for **KDE Plasma 6 Dolphin** (daily-tested) plus **Nautilus, Nemo, Caja, and Thunar**.
-- 🔐 **Personal, Business/Enterprise, University SSO & GovCloud.** Zero maintainer-operated auth servers in the middle—your credentials and rotating tokens stay strictly `0600` on your own machine.
-- 🌍 **Built for real Linux setups.** Handles `ext4`/`btrfs`/`xfs`/`zfs` and secondary `exFAT`/`NTFS` drives, catches Linux case-only filename collisions before Box rejects them, and includes Hebrew/RTL BiDi and Unicode font support in the UI.
+## Features OpenBoxSync Has Today
 
-## What it can't do (yet)
+### Sync your folders your way
+- ☁️ **Four sync modes, chosen folder by folder:**
+  - **Active Sync:** Keeps your computer and Box updated in both directions in real time.
+  - **Scheduled Sync:** Syncs both directions on a schedule (or whenever you click sync) without constantly watching every file.
+  - **Online-Only (Zero Disk Space):** Browse huge Box folders right inside your normal file manager while using **0 bytes** on your hard drive. Files download automatically the moment you open them, and temporary copies clear back to zero when you are done.
+  - **One-Way Backup:** Safely backs up folders from your computer to Box without ever changing, renaming, or deleting your local files.
+- 📂 **Online-Only subfolders inside synced folders:** Keep your main working folders saved on your computer while turning individual heavy subfolders into zero-space Online-Only folders.
+- 📌 **Pin files for offline work:** Right-click any Online-Only file or folder (or use the app) to always keep a local copy ready, even without internet.
+- 🔗 **Connect an existing Box folder without re-downloading:** Moving from Box Drive or reconnecting an existing folder? OpenBoxSync checks both sides safely first, shows you any differences in plain English, and links matching files without re-uploading or re-downloading everything.
 
-Stated plainly so you don't hit any of these the hard way:
+### Built right into your desktop
+- 🏷️ **File manager icons & right-click menu:** Optional status badges (online-only, saved offline, syncing, or warning) and a clean right-click menu in **Windows File Explorer**, **KDE Dolphin**, **GNOME Files**, **Cinnamon Nemo**, **MATE Caja**, and **XFCE Thunar**.
+- 📤 **One-click sharing links & open on web:** Right-click any synced file or folder (or click inside OpenBoxSync) to copy a Box sharing link or open it directly on the Box website.
+- 🌍 **Made for everyday desktops:** Works with Personal, Business, University SSO, and GovCloud Box accounts, handles secondary external drives, supports Dark and Light themes, and renders international and right-to-left (such as Hebrew) filenames cleanly.
 
-- 🔑 **First-time login takes a 2-minute trip to the Box Developer Console.** Because OpenBoxSync has no central server holding shared OAuth secrets, you create your own Box OAuth 2.0 app once (and Box requires 2FA on Personal accounts before opening the Developer Console). If your IT department locks that down, the official `@box/cli` bridge works as a fallback. Full walkthrough in [Box Auth Setup](docs/BOX-AUTH.md).
-- 🧩 **AppImages need `libfuse2` on newer distros.** Ubuntu 24.04+, Debian 13+, Fedora, and Arch ship `fuse3` by default, so launching an AppImage may ask for `libfuse2`—one package install, or run with `APPIMAGE_EXTRACT_AND_RUN=1`. *(Separately, `Online-Only` mode uses `fuse3`, which most desktops already have.)*
-- 👻 **Vanilla GNOME hides tray icons.** Install the *AppIndicator* GNOME extension, or turn on OpenBoxSync's built-in **Show in Application Menu** launcher instead.
-- 🐬 **Dolphin (KDE Plasma 6) is the daily-tested file manager.** Badges and right-click menus for GNOME Files (`Nautilus`), Cinnamon (`Nemo`), MATE (`Caja`), and XFCE (`Thunar`) are built and CI-tested, but they need more everyday users poking at them.
-- 🦾 **ARM64 (`aarch64`) builds haven't had enough real-hardware miles yet.** Every release is cross-compiled and smoke-tested under QEMU in CI, which catches a lot—just not everything a real Raspberry Pi, Asahi Mac, or ARM laptop will.
-- 📝 **Box Notes (`.boxnote`) and web links stay in the browser.** They are Box cloud-only virtual items, so OpenBoxSync leaves them untouched.
+### Fast, safe, and gentle on your computer
+- 🚚 **Big files never block small ones:** Small documents and notes use a fast lane so a giant upload never holds up your everyday work. Large edits resend only the parts that changed, and interrupted downloads pick up where they left off.
+- ⏱️ **Speed limits, schedules & battery protection:** Set upload and download speed caps, create time-of-day schedules (like slower during work hours and full speed overnight), and automatically slow down or pause on metered connections or low laptop battery.
+- 🛡️ **Strong safety guardrails:**
+  - **Safe through sudden shutdowns and power cuts:** When your computer turns back on, OpenBoxSync checks your folders and resumes cleanly.
+  - **Mass-delete protection:** Automatically pauses and asks before removing a large batch of files if an external drive is unplugged or a folder goes missing.
+  - **Protects read-only shared folders & big conflicts:** Keeps your local edits safe instead of overwriting them, and asks before moving very large conflicting files.
+- 🧹 **Smart ignore lists & noisy-folder advisor:** One-click presets skip noisy temporary files, caches, build outputs, and coding-tool scratch files while keeping your real work safe. A built-in advisor points out folders creating unnecessary uploads and offers one-click fixes.
+
+### Peace of mind: email alerts, weekly reports & hard-drive health
+- 📬 **Actionable email alerts:** Optional on desktops and required on unattended servers. Get notified by email if syncing stops, a login expires, or a folder needs attention.
+- 📊 **Weekly backup status report:** Receive a clear weekly email summarizing how much is backed up in each folder, how it grew over the past week, and whether anything needs your attention.
+- 🩺 **Automatic local hard-drive health checks:** Quietly monitors the drives holding your synced folders and warns you in plain, non-technical English if a drive starts showing wear or damage—explaining what is happening, why you are seeing it, and what to do next. It alerts you once when a problem starts, keeps you updated calmly in your weekly report, and alerts you right away again only if the drive gets worse.
+
+### Servers, huge backups & easy maintenance
+- 🖥️ **Headless & server backup mode:** A lightweight standalone server download runs on Linux servers and research clusters without a graphical desktop, with full command-line control, automatic background services, multi-user system backup mode, and optional privacy-safe metrics export for server monitoring dashboards.
+- 🧩 **Huge files & tricky filenames (optional for backups):** Optionally split backup files that exceed Box's single-file size limit into restorable pieces, and safely map filenames that Box normally rejects—then restore everything back to its exact original name and contents with one command.
+- 🔄 **One-click updates with safety rollback:** Built-in update checks let you upgrade in place and automatically roll back to the previous version if anything fails to start.
+- 🎒 **Easy migration & troubleshooting:** Export and import your settings to move to a new PC quickly, save a plain-text machine reconstruction checklist of your installed tools, or generate a privacy-cleaned diagnostic report in one click.
+
+---
+
+## What Is Coming Next (Roadmap)
+
+Here is what is planned next on the road to `v1.0.0` (see [ROADMAP.md](ROADMAP.md) for the full technical roadmap and version history):
+
+- 🤝 **Full Sharing Window:** Invite specific people by email, adjust collaborator permissions, and set link passwords or expiration dates directly from your desktop.
+- 🕰️ **File Version History & Cloud Trash Recovery:** Browse and restore older versions of your files or recover deleted items from Box Trash without opening a web browser.
+- 👥 **Multiple Box Accounts Side by Side:** Run a Personal account and a Work or University account together and switch between them easily.
+- 📦 **Native Linux System Packages:** Standard packages for Ubuntu/Debian, Fedora/openSUSE, Arch, and Flatpak alongside the portable AppImage for effortless installs.
+- 🦾 **More ARM64 Real-Hardware Testing:** Deeper everyday testing on Raspberry Pi, ARM laptops, and Apple Silicon Linux machines.
+- 🔒 **Optional Client-Side Encryption:** An opt-in privacy mode that encrypts selected folders on your own computer before uploading them to Box.
+
+---
+
+## Good to Know Before You Start
+
+A few honest notes so there are no surprises:
+
+- 🔑 **First-time login takes about 2 minutes:** Because OpenBoxSync has no central server holding shared keys, you create your own free Box app once in the Box Developer Console (Box requires two-factor login on Personal accounts). A step-by-step walkthrough is in [Box Auth Setup](docs/BOX-AUTH.md).
+- 📝 **Box Notes and Box web links stay in your browser:** They are web-only Box items, so OpenBoxSync leaves them alone.
+- 🐧 **A couple of Linux desktop quirks:** Some newer Linux systems ask for one small helper package (`libfuse2`) to open AppImage files, and standard GNOME hides tray icons unless you turn on OpenBoxSync's Application Menu launcher or the GNOME AppIndicator extension. Full instructions are in [Installation & Compatibility](docs/INSTALLATION.md).
+- 🧪 **Where testing is deepest:** KDE Dolphin and Windows File Explorer are tested every day. GNOME Files, Cinnamon Nemo, MATE Caja, XFCE Thunar, and ARM64 Linux builds are all included and tested automatically, and real-world user feedback on them is always welcome.
+
+---
 
 ## Quick Start
 
-Download `OpenBoxSync-x86_64.AppImage` (or `OpenBoxSync-aarch64.AppImage`) from [GitHub Releases](https://github.com/Hananel-Hazan/OpenBoxSync/releases/latest) and make it executable:
+Download the build for your system from [GitHub Releases](https://github.com/Hananel-Hazan/OpenBoxSync/releases/latest):
+
+### Linux Desktop (AppImage)
+
+Make the downloaded file runnable and start it:
 
 ```bash
 chmod 0755 OpenBoxSync-x86_64.AppImage
+./OpenBoxSync-x86_64.AppImage
 ```
 
-**Standard install** (stores state in `~/.local/share/openboxsync`):
+*(Want portable mode so everything stays in one folder? Create an empty folder named `OpenBoxSync-x86_64.AppImage.home` right next to the AppImage before launching it.)*
 
-```bash
-mkdir -p ~/.local/bin
-mv OpenBoxSync-x86_64.AppImage ~/.local/bin/openboxsync
-~/.local/bin/openboxsync
-```
+### Windows 10 & 11
 
-**Portable install** (zero host footprint—everything stays inside `.AppImage.home/`):
+1. Download `OpenBoxSync-windows-x86_64.zip` and extract it to any folder you like.
+2. Double-click `openboxsync.exe` (or run it from Start). No admin password or extra drivers are required.
 
-```bash
-mkdir -p ~/Applications/OpenBoxSync
-mv OpenBoxSync-x86_64.AppImage ~/Applications/OpenBoxSync/
-mkdir -m 0700 -p ~/Applications/OpenBoxSync/OpenBoxSync-x86_64.AppImage.home
-~/Applications/OpenBoxSync/OpenBoxSync-x86_64.AppImage
-```
+### First Launch
 
-On first launch, the **Setup Wizard** opens automatically to walk you through signing in to Box and picking which folders to sync. When you close the window, the daemon keeps quietly syncing in the background (tucked cleanly into your system tray).
+On first launch, the **Setup Wizard** opens automatically to walk you through signing in to Box and choosing your folders. When you close the window, OpenBoxSync keeps syncing quietly from your system tray.
 
-Need checksum verification, distro `libfuse2` commands, GNOME tray notes, or upgrading from legacy `BoxSync` (`v0.1.x`)? See [Installation & Compatibility](docs/INSTALLATION.md).
+Running on a **Linux server without a screen**? Grab `openboxsync-headless-x86_64.tar.gz` (or `aarch64`) and see [Headless Linux & Server Backup](docs/HEADLESS-LINUX.md).
 
-## Documentation
+---
 
-Everything detailed lives in `docs/` and the project guides so this page stays readable:
+## Documentation & Technical Guides
+
+Prefer deeper technical details, architecture notes, or a full version-by-version change log? Everything technical lives in these guides:
 
 | Guide | What's inside |
 | :--- | :--- |
-| [Installation & Compatibility](docs/INSTALLATION.md) | Portable vs. Standard modes, SHA-256 verification, `libfuse2` / GNOME notes, full Compatibility Matrix, upgrading from legacy `BoxSync` |
-| [Headless Linux, SSH, HPC & Backup](docs/HEADLESS-LINUX.md) | Standalone `.tar.gz` server binaries, SSH copy-paste & CCG/JWT Server Auth, full CLI lifecycle, `systemd --user`, monitoring exit codes, bandwidth throttling, and multi-user `--system` backup mode |
-| [Box Auth Setup](docs/BOX-AUTH.md) | Step-by-step Box Developer Console OAuth 2.0 setup (Personal + 2FA, University/Enterprise SSO, GovCloud), unattended CCG/JWT Server Auth, and `@box/cli` fallback |
-| [Online-Only & File Manager Badges](docs/ONLINE-ONLY-AND-BADGES.md) | `0 B` Online-Only virtual mounts, hydration cache tuning & relocation, pinning offline, thumbnailer guard, and opt-in badges (`Dolphin`, `Nautilus`, `Nemo`, `Caja`, `Thunar`) |
-| [CLI, UI & `.boxignore`](docs/CLI-AND-CONFIG.md) | All CLI & `--ui` commands, daemon flags, built-in ignore list, and `.boxignore` syntax |
-| [Building from Source](docs/BUILDING.md) | Build dependencies, tests, Clippy, multi-arch `.AppImage` packaging, workspace layout, and optional live Box sandbox tests |
-| [Architecture](ARCHITECTURE.md) | Process topology, zero-bloat daemon link gate, SQLite anti-bloat design, `/dev/fuse` internals, and safety invariants |
-| [Platform Assumptions Registry](docs/ASSUMPTIONS.md) | Empirical Box API, Linux `/dev/fuse`/desktop, SQLite WAL, and Windows platform assumptions with runtime guards & re-verification cadences |
-| [Release Notes](CHANGELOG.md) | Version-by-version highlights, performance improvements, and upgrade notes (`v0.2.0` → `v0.6.7`) |
-| [Roadmap](ROADMAP.md) | Released milestones (`v0.2.0` → `v0.6.7`) and what's planned next |
-| [Contributing](CONTRIBUTING.md) & [Security](SECURITY.md) | Development workflow, PR gates, AI-assisted PR policy, and private vulnerability reporting |
+| [Installation & Compatibility](docs/INSTALLATION.md) | Standard vs. portable install, download checksum verification, Linux helper notes, Windows setup, and upgrade steps |
+| [Box Auth Setup](docs/BOX-AUTH.md) | Step-by-step Box login guide (Personal, University/Enterprise SSO, GovCloud, unattended server auth, and fallback login) |
+| [Online-Only & File Manager Badges](docs/ONLINE-ONLY-AND-BADGES.md) | Zero-space cloud folders, cache size and idle cleanup settings, offline pinning, and file-manager badges & menus |
+| [Headless Linux & Server Backup](docs/HEADLESS-LINUX.md) | Standalone server binaries, SSH sign-in, background services, email alerts, weekly reports, and multi-user server backups |
+| [Command Line, Settings & Ignored Files](docs/CLI-AND-CONFIG.md) | Complete CLI commands, desktop flags, built-in ignore presets, and `.boxignore` rules |
+| [Roadmap](ROADMAP.md) | Detailed technical milestones (released through `v0.8.0`) and planned work ahead |
+| [Technical Changelog](CHANGELOG.md) | Detailed version-by-version technical release log and upgrade notes |
+| [Architecture](ARCHITECTURE.md) | Technical design, process separation, memory/database limits, virtual filesystem internals, and safety rules |
+| [Platform Assumptions](docs/ASSUMPTIONS.md) | Verified Box API, Linux, Windows, and database assumptions and automated checks |
+| [Building from Source](docs/BUILDING.md) | Compiling OpenBoxSync yourself, running test suites, and building packages |
+| [Contributing](CONTRIBUTING.md) & [Security](SECURITY.md) | How to contribute, AI-assisted PR guidelines, and private security reporting |
+
+---
 
 ## Suggestions, Contributors & AI-Assisted PRs
 
-Suggestions, bug reports, desktop feedback, and pull requests are all very welcome—OpenBoxSync exists because Linux Box users needed something solid, and real-world feedback is what makes it sharp.
+Suggestions, bug reports, desktop feedback, and pull requests are always welcome.
 
-**LLM / AI-assisted improvements of any kind are welcome, with one firm rule: there must be a human behind the wheel.** Use whatever model or coding assistant you like, as long as *you* read, understand, test, and stand behind every line in your PR (and mention in the PR that an AI helped). Drive-by, unreviewed AI diffs waste everyone's time; thoughtful human-steered ones are awesome.
+**AI-assisted contributions are welcome, with one firm rule: a human must be behind the wheel.** Use any tool you like, as long as *you* read, understand, test, and stand behind every line you submit (and note in your PR that an AI helped).
 
-**Where help is most useful right now:**
+**Where feedback helps most right now:**
 
-- 🦾 **Real-hardware ARM64 (`aarch64`) testing:** Try `OpenBoxSync-aarch64.AppImage` on a Raspberry Pi, Asahi Linux Mac, or ARM laptop/SBC and let us know what works—or what breaks.
-- 📂 **Non-KDE file manager badges & menus:** Daily-driver testing and distro-specific polish for GNOME Files (`Nautilus`), Cinnamon (`Nemo`), MATE (`Caja`), and XFCE (`Thunar`).
-- 🐧 **Distro, filesystem & SSO edge cases:** Unusual Wayland compositors, secondary `exFAT`/`NTFS`/network drives, HPC cluster transfer nodes, or locked-down institutional Box setups (`openboxsync health-check` output helps a ton).
-- 🗺️ **Upcoming roadmap features:** Cross-platform Windows Cloud Files API (`CfApi`) support and items tracked in [ROADMAP.md](ROADMAP.md).
+- 🦾 **ARM64 Linux hardware:** Trying OpenBoxSync on a Raspberry Pi, Asahi Linux Mac, or ARM laptop and sharing how it goes.
+- 📂 **Non-KDE Linux file managers:** Everyday feedback for GNOME Files, Cinnamon Nemo, MATE Caja, and XFCE Thunar.
+- 🪟 **Windows 10 & 11 setups:** Real-world feedback on Online-Only folders, Explorer badges, and Office/creative apps.
+- 🗺️ **Upcoming roadmap features:** Anything listed under [What Is Coming Next](#what-is-coming-next-roadmap) or in [ROADMAP.md](ROADMAP.md).
 
-Before opening a PR (human or human-driving-an-AI), please read [ARCHITECTURE.md](ARCHITECTURE.md) and [CONTRIBUTING.md](CONTRIBUTING.md)—especially the zero-bloat daemon link gate and deletion safety invariants.
+Before opening a pull request, please read [ARCHITECTURE.md](ARCHITECTURE.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Support the project
+---
 
-OpenBoxSync is free and open source, and will stay that way. If it saves you from living in browser tabs every day and you'd like to say thanks, you can [sponsor it on GitHub](https://github.com/sponsors/Hananel-Hazan). A clear bug report, a pull request, or an ARM64 / desktop test report is worth just as much.
+## Support the Project
+
+OpenBoxSync is free and open source, and will stay that way. If it saves you time every day and you would like to say thanks, you can [sponsor it on GitHub](https://github.com/Hananel-Hazan). A helpful bug report, test report, or pull request is worth just as much.
+
+---
 
 ## License & Disclaimer
 

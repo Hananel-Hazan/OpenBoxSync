@@ -1010,3 +1010,142 @@ fn test_parse_detailed_mountinfo_uses_byte_exact_octal_unescaper() {
     assert_eq!(entries[1].mount_point, Path::new("/mnt/octal\\400literal"));
     assert_eq!(entries[1].mount_source, "/dev/sdd\\777");
 }
+
+#[test]
+fn test_crucial_mx500_transient_pending_flicker_ignored_while_persistent_pending_confirms() {
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 28, 2, 28, 0).unwrap();
+    let make_mx500 = |pending: i64, smart_unix: u64| DiskProbeInput {
+        disk_id: hash_disk_id("mx500-flicker-test"),
+        display_name: "CT500MX500SSD4".to_string(),
+        bus_kind: DiskBusKind::Ata,
+        is_ssd: Some(true),
+        roles: vec![
+            "Cache".to_string(),
+            "Records".to_string(),
+            "Synced: etc".to_string(),
+            "Synced: home".to_string(),
+        ],
+        mount_points: vec!["/".to_string()],
+        smart: DiskSmartProbe::Ata(AtaSmartSnapshot {
+            smart_supported: true,
+            smart_enabled: true,
+            smart_updated_unix: Some(smart_unix),
+            smart_failing: false,
+            num_attributes_failing: 0,
+            num_attributes_failed_in_past: 0,
+            num_bad_sectors: pending,
+            power_on_seconds: Some(39_357 * 3600),
+            temperature_kelvin: Some(306.0),
+            selftest_status: Some("success".to_string()),
+            attributes: vec![
+                ata_attr(5, "reallocated-sector-count", 100, 10, 0, 3),
+                ata_attr(180, "unused-reserved-blocks", -1, 0, 36, 1),
+                ata_attr(197, "current-pending-sector", 100, 0, pending, 3),
+                ata_attr(198, "offline-uncorrectable", 100, 0, 0, 3),
+                ata_attr(202, "ta-increase-count", -1, 1, 100, 1),
+            ],
+        }),
+        fs_errors: 0,
+        read_fault_files: 0,
+        io_delta: None,
+    };
+
+    // Poll 1: normal worn MX500 (pending=0, wear=100%) -> Watch.
+    let e1 = evaluate_disk_health(&make_mx500(0, 1_798_424_880), None, &[], t0);
+    assert_eq!(e1.record.state, DiskHealthState::Watch);
+    assert_eq!(e1.alert_severity, Some(AlertIncidentSeverity::Warning));
+
+    // Poll 2: firmware flickers pending 0 -> 1 on a single SMART reading -> stays Watch (unconfirmed),
+    // does NOT poison bad_sectors_max or change the alert fingerprint!
+    let t1 = t0 + Duration::minutes(15);
+    let e2 = evaluate_disk_health(
+        &make_mx500(1, 1_798_425_780),
+        Some(&e1.record),
+        std::slice::from_ref(&e1.updated_today),
+        t1,
+    );
+    assert_eq!(e2.record.state, DiskHealthState::Watch);
+    assert_eq!(e2.record.bad_sectors_total, Some(0));
+    assert_eq!(e2.updated_today.bad_sectors_max, Some(0));
+    assert_eq!(e2.alert_fingerprint, e1.alert_fingerprint);
+    assert_eq!(e2.record.watermark.unconfirmed_pending_sectors, Some(1));
+
+    // Poll 2b: manual "Re-check Disks" 30s later with the SAME cached SMART timestamp -> still unconfirmed!
+    let e2b = evaluate_disk_health(
+        &make_mx500(1, 1_798_425_780),
+        Some(&e2.record),
+        std::slice::from_ref(&e2.updated_today),
+        t1 + Duration::seconds(30),
+    );
+    assert_eq!(e2b.record.state, DiskHealthState::Watch);
+    assert_eq!(e2b.alert_fingerprint, e1.alert_fingerprint);
+
+    // Poll 3a: blink clears back to 0 on next SMART snapshot -> stays calm Watch, tracker clears!
+    let t2 = t1 + Duration::minutes(15);
+    let e3_cleared = evaluate_disk_health(
+        &make_mx500(0, 1_798_426_680),
+        Some(&e2b.record),
+        std::slice::from_ref(&e2b.updated_today),
+        t2,
+    );
+    assert_eq!(e3_cleared.record.state, DiskHealthState::Watch);
+    assert_eq!(e3_cleared.alert_fingerprint, e1.alert_fingerprint);
+    assert_eq!(
+        e3_cleared.record.watermark.unconfirmed_pending_sectors,
+        None
+    );
+
+    // Poll 3b: if pending=1 PERSISTS onto a NEW distinct SMART snapshot -> confirmed Failing (Critical)!
+    let e3_confirmed = evaluate_disk_health(
+        &make_mx500(1, 1_798_426_680),
+        Some(&e2b.record),
+        std::slice::from_ref(&e2b.updated_today),
+        t2,
+    );
+    assert_eq!(e3_confirmed.record.state, DiskHealthState::Failing);
+    assert_eq!(
+        e3_confirmed.alert_severity,
+        Some(AlertIncidentSeverity::Critical)
+    );
+    assert_eq!(e3_confirmed.record.bad_sectors_total, Some(1));
+    assert_ne!(e3_confirmed.alert_fingerprint, e1.alert_fingerprint);
+
+    // Poll 4: if a previously poisoned Failing watermark drops cleanly back to Watch (pending=0),
+    // watermark heals back to Watch instead of staying stuck at Failing forever!
+    let e4_healed = evaluate_disk_health(
+        &make_mx500(0, 1_798_427_580),
+        Some(&e3_confirmed.record),
+        std::slice::from_ref(&e3_confirmed.updated_today),
+        t2 + Duration::minutes(15),
+    );
+    assert_eq!(e4_healed.record.state, DiskHealthState::Watch);
+    assert_eq!(
+        e4_healed.alert_severity,
+        Some(AlertIncidentSeverity::Warning)
+    );
+    assert_eq!(
+        e4_healed.record.watermark.severity,
+        Some(DiskHealthState::Watch)
+    );
+    assert_eq!(e4_healed.record.watermark.bad_sectors_max, 0);
+}
+
+#[test]
+fn test_plain_english_disk_guidance_explains_what_why_and_next_steps() {
+    let reasons = vec![DiskHealthReason {
+        code: "ssd_wear_high".to_string(),
+        severity: DiskHealthState::Watch,
+        message: "SSD has used 100% of its rated write life".to_string(),
+    }];
+    let g = explain_disk_health(
+        "CT500MX500SSD4",
+        &["Cache".to_string(), "Synced: home".to_string()],
+        DiskHealthState::Watch,
+        &reasons,
+        Some(true),
+    );
+    assert!(g.what_is_happening.contains("CT500MX500SSD4"));
+    assert!(g.what_is_happening.contains("home"));
+    assert!(g.why_you_see_this.contains("manufacturer-rated write life"));
+    assert!(!g.next_steps.is_empty());
+}

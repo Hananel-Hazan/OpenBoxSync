@@ -786,3 +786,293 @@ fn test_udisks2_outage_reuses_prior_id_and_privacy_and_timed_snooze_stay_consist
     assert!(!pub_json.contains("private/nested/subdisk"));
     assert!(pub_json.contains("Synced: SecretClientFolder (submount)"));
 }
+
+#[tokio::test]
+async fn test_disk_health_alerts_once_then_weekly_only_unless_worse_and_heals_legacy_state() {
+    use async_trait::async_trait;
+    use openboxsync_core::alerts::{
+        dispatch_due_alert_emails_with_mode, AlertDeliveryError, AlertDispatchOutcome,
+        AlertEmailMessage, AlertEmailTransport, AlertIncidentUpdate,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct MockMail {
+        sent: Mutex<Vec<AlertEmailMessage>>,
+    }
+
+    #[async_trait]
+    impl AlertEmailTransport for MockMail {
+        fn kind_label(&self) -> &'static str {
+            "mock"
+        }
+
+        async fn send_email(&self, msg: &AlertEmailMessage) -> Result<(), AlertDeliveryError> {
+            self.sent.lock().unwrap().push(msg.clone());
+            Ok(())
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("state"));
+    paths.ensure_dirs().unwrap();
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 28, 2, 28, 0).unwrap();
+    let mut cfg = AlertEmailConfig {
+        enabled: true,
+        recipients: vec!["user@example.com".to_string()],
+        from_address: "alerts@example.com".to_string(),
+        from_name: Some("OpenBoxSync Alerts".to_string()),
+        transport: openboxsync_core::alerts::AlertTransportConfig::Sendmail(
+            openboxsync_core::alerts::SendmailConfig::default(),
+        ),
+        reminder_interval_secs: 86_400,
+        preferred_digest_hour_local: None,
+        send_resolved_emails: true,
+        weekly_report: WeeklyReportSchedule::default(),
+        verified: false,
+        verified_at: None,
+        verified_transport_fingerprint: None,
+        recipient_verifications: std::collections::BTreeMap::new(),
+        pending_challenges: std::collections::BTreeMap::new(),
+    };
+    let code = cfg
+        .issue_verification_challenge("user@example.com", t0)
+        .unwrap();
+    cfg.verify_code(Some("user@example.com"), &code, t0)
+        .unwrap();
+
+    let present: HashSet<String> = ["/mnt/data0".to_string()].into_iter().collect();
+    let roles: HashSet<String> = ["Synced: data0".to_string()].into_iter().collect();
+    let mut mon = DiskHealthMonitorState::default();
+    let transport = Arc::new(MockMail::default());
+
+    // 1. Failing drive appears -> opens incident and sends ONE novice-friendly immediate email.
+    let input1 = failing_toshiba_input("RAW-SER-999", 450, 240, 316.0, 55_860);
+    let inc_key = AlertIncidentKind::DiskHealth.disk_key(&input1.disk_id);
+    reconcile_disk_health_pass(
+        &store,
+        std::slice::from_ref(&input1),
+        &present,
+        &roles,
+        t0,
+        &mut mon,
+    );
+
+    let out1 = dispatch_due_alert_emails_with_mode(
+        &store,
+        &cfg,
+        "backup-srv-01",
+        true,
+        Some(transport.clone()),
+        t0 + Duration::seconds(20),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        out1,
+        AlertDispatchOutcome::SentOpenDigest {
+            is_reminder: false,
+            ..
+        }
+    ));
+    {
+        let sent = transport.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].body_text.contains("Why you are seeing this:"));
+        assert!(sent[0].body_text.contains("What to do next:"));
+        assert!(sent[0]
+            .body_text
+            .contains("will NOT get daily reminder emails"));
+    }
+
+    // 2. At +24h and +72h with unchanged readings -> ZERO daily nag emails!
+    for hours in [24, 48, 72] {
+        reconcile_disk_health_pass(
+            &store,
+            &[failing_toshiba_input(
+                "RAW-SER-999",
+                450,
+                240,
+                317.0,
+                55_860 + hours as u64,
+            )],
+            &present,
+            &roles,
+            t0 + Duration::hours(hours),
+            &mut mon,
+        );
+        let quiet = dispatch_due_alert_emails_with_mode(
+            &store,
+            &cfg,
+            "backup-srv-01",
+            true,
+            Some(transport.clone()),
+            t0 + Duration::hours(hours) + Duration::minutes(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            quiet,
+            AlertDispatchOutcome::NothingDue,
+            "unchanged disk warning must NOT repeat daily at +{hours}h"
+        );
+    }
+    assert_eq!(transport.sent.lock().unwrap().len(), 1);
+
+    // 3. Weekly status report includes "We already warned you on ..." + plain-English explanation!
+    let est = FixedOffset::west_opt(5 * 3600).unwrap();
+    let report = build_backup_status_report(
+        &store,
+        "backup-srv-01",
+        &WeeklyReportSchedule::default(),
+        true,
+        true,
+        &(t0 + Duration::days(3)).with_timezone(&est),
+    )
+    .unwrap();
+    let plain = render_report_plain_text(&report, &est);
+    let html = render_report_html(&report, &est);
+    assert!(plain.contains("We already warned you on"));
+    assert!(plain.contains("Why you see this (TOSHIBA HDWD130):"));
+    assert!(plain.contains("What to do next (TOSHIBA HDWD130):"));
+    assert!(html.contains("Drive Health Explanation: TOSHIBA HDWD130"));
+    assert!(html.contains("We already warned you on"));
+    assert!(html.contains("Why you are seeing this:"));
+    assert!(html.contains("What to do next:"));
+
+    // 4. Drive deteriorates (690 -> 695 bad sectors) -> IMMEDIATELY sends ONE update alert (NOT Daily Reminder)!
+    let t_worse = t0 + Duration::days(4);
+    reconcile_disk_health_pass(
+        &store,
+        &[failing_toshiba_input(
+            "RAW-SER-999",
+            452,
+            243,
+            318.0,
+            55_960,
+        )],
+        &present,
+        &roles,
+        t_worse,
+        &mut mon,
+    );
+    let out_worse = dispatch_due_alert_emails_with_mode(
+        &store,
+        &cfg,
+        "backup-srv-01",
+        true,
+        Some(transport.clone()),
+        t_worse + Duration::seconds(20),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        out_worse,
+        AlertDispatchOutcome::SentOpenDigest {
+            is_reminder: false,
+            ..
+        }
+    ));
+    {
+        let sent = transport.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(!sent[1].subject.contains("Daily Reminder"));
+        assert!(sent[1].body_text.contains("First warned on"));
+        assert!(sent[1].body_text.contains("changed or got worse"));
+    }
+
+    // Quiet again 24h after the deterioration update when nothing further changes.
+    let quiet_after_update = dispatch_due_alert_emails_with_mode(
+        &store,
+        &cfg,
+        "backup-srv-01",
+        true,
+        Some(transport.clone()),
+        t_worse + Duration::hours(25),
+    )
+    .await
+    .unwrap();
+    assert_eq!(quiet_after_update, AlertDispatchOutcome::NothingDue);
+
+    // 5. Unrelated sync error resolves cleanly and sends All Clear even while disk stays quiet open.
+    let auth_key = AlertIncidentKind::AuthRequired.global_key();
+    let mut auth_upd = AlertIncidentUpdate::new(
+        auth_key.clone(),
+        AlertIncidentKind::AuthRequired,
+        None,
+        "Box sign-in expired",
+        "Sign in again",
+    );
+    auth_upd.coalesce_secs_override = Some(0);
+    store
+        .upsert_open_alert_incident(&auth_upd, t_worse + Duration::hours(26))
+        .unwrap();
+    let auth_sent = dispatch_due_alert_emails_with_mode(
+        &store,
+        &cfg,
+        "backup-srv-01",
+        true,
+        Some(transport.clone()),
+        t_worse + Duration::hours(26) + Duration::seconds(1),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        auth_sent,
+        AlertDispatchOutcome::SentOpenDigest {
+            ref incident_keys,
+            ..
+        } if incident_keys == &vec![auth_key.clone()]
+    ));
+    store
+        .resolve_alert_incident(&auth_key, t_worse + Duration::hours(27))
+        .unwrap();
+    let all_clear = dispatch_due_alert_emails_with_mode(
+        &store,
+        &cfg,
+        "backup-srv-01",
+        true,
+        Some(transport.clone()),
+        t_worse + Duration::hours(27) + Duration::seconds(1),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        all_clear,
+        AlertDispatchOutcome::SentResolvedAllClear { .. }
+    ));
+
+    // 6. Legacy 24h daily reminder timer migration clears old pre-upgrade `next_notify_at`.
+    let legacy_next = (t_worse + Duration::days(3)).to_rfc3339();
+    {
+        let conn = rusqlite::Connection::open(paths.db_path()).unwrap();
+        conn.execute(
+            "UPDATE alert_incidents SET next_notify_at = ?1 WHERE incident_key = ?2;",
+            rusqlite::params![legacy_next, inc_key],
+        )
+        .unwrap();
+    }
+    let cleared = store
+        .clear_legacy_disk_health_daily_reminders(t_worse + Duration::hours(28))
+        .unwrap();
+    assert_eq!(cleared, 1);
+    assert_eq!(
+        store
+            .clear_legacy_disk_health_daily_reminders(t_worse + Duration::hours(28))
+            .unwrap(),
+        0
+    );
+    let still_quiet = dispatch_due_alert_emails_with_mode(
+        &store,
+        &cfg,
+        "backup-srv-01",
+        true,
+        Some(transport.clone()),
+        t_worse + Duration::days(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(still_quiet, AlertDispatchOutcome::NothingDue);
+}

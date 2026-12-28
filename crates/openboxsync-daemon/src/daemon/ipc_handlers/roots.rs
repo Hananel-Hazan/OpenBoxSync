@@ -1224,6 +1224,7 @@ mod transition_rollback_tests {
     }
 
     struct RollbackFixture {
+        _server: MockServer,
         _dir: tempfile::TempDir,
         paths: openboxsync_core::paths::AppPaths,
         box_dir: PathBuf,
@@ -1458,6 +1459,7 @@ mod transition_rollback_tests {
 
         let handle = start_daemon(cfg).await.unwrap();
         RollbackFixture {
+            _server: server,
             _dir: dir,
             paths,
             box_dir,

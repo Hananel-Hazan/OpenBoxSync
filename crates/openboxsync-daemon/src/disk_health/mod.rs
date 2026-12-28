@@ -850,12 +850,18 @@ pub fn reconcile_disk_health_pass(
                     let prev_inc = prev_open_incidents.get(&incident_key);
                     if let Ok(inc) = store.upsert_open_alert_incident(&upd, now) {
                         let is_snoozed = inc.is_snoozed_at(now);
+                        let stepped_down = prev_inc.is_some_and(|p| {
+                            p.severity == openboxsync_core::alerts::AlertIncidentSeverity::Critical
+                                && inc.severity
+                                    == openboxsync_core::alerts::AlertIncidentSeverity::Warning
+                        });
                         let woke_or_new = prev_inc.is_none()
-                            || prev_inc.is_some_and(|p| {
-                                p.fingerprint != inc.fingerprint
-                                    || p.severity != inc.severity
-                                    || (p.is_snoozed_at(now) && !is_snoozed)
-                            });
+                            || (!stepped_down
+                                && prev_inc.is_some_and(|p| {
+                                    p.fingerprint != inc.fingerprint
+                                        || p.severity != inc.severity
+                                        || (p.is_snoozed_at(now) && !is_snoozed)
+                                }));
                         if woke_or_new || (!is_snoozed && inc.is_due_at(now)) {
                             alerts_changed = true;
                         }
@@ -863,7 +869,11 @@ pub fn reconcile_disk_health_pass(
                             let prev_fp = monitor_state
                                 .last_notified_fingerprints
                                 .get(&eval.record.disk_id);
-                            if prev_fp.map(String::as_str) != Some(fp.as_str()) {
+                            if stepped_down {
+                                monitor_state
+                                    .last_notified_fingerprints
+                                    .insert(eval.record.disk_id.clone(), fp);
+                            } else if prev_fp.map(String::as_str) != Some(fp.as_str()) {
                                 monitor_state
                                     .last_notified_fingerprints
                                     .insert(eval.record.disk_id.clone(), fp);

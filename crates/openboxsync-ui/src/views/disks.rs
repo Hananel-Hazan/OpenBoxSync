@@ -12,7 +12,7 @@ use crate::theme::{
     throttled_activity_indicator, Tone,
 };
 use openboxsync_core::disk_health::{
-    format_bad_sectors_count, format_bad_sectors_delta, format_power_on_hours,
+    explain_disk_health, format_bad_sectors_count, format_bad_sectors_delta, format_power_on_hours,
     format_temperature_c, DiskHealthEntryDto, DiskHealthState,
 };
 use openboxsync_core::ipc::DaemonStatus;
@@ -122,6 +122,17 @@ pub fn render_overview_disk_warning_banner(
                 });
             });
             ui.label(egui::RichText::new(bidi_display(&d.summary)).small());
+            let guidance = explain_disk_health(
+                &d.display_name,
+                &d.roles,
+                d.state,
+                &d.reasons,
+                d.is_ssd,
+            );
+            muted_text(ui, palette, &guidance.why_you_see_this);
+            if let Some(next_step) = guidance.next_steps.first() {
+                muted_text(ui, palette, format!("Next step: {next_step}"));
+            }
             ui.add_space(2.0);
         }
 
@@ -310,6 +321,16 @@ pub fn render_disk_health_card(
                         .color(text_color)
                         .small(),
                 );
+                if d.state.is_trouble() {
+                    let guidance = explain_disk_health(
+                        &d.display_name,
+                        &d.roles,
+                        d.state,
+                        &d.reasons,
+                        d.is_ssd,
+                    );
+                    muted_text(ui, palette, &guidance.why_you_see_this);
+                }
             }
         }
     });

@@ -1,5 +1,6 @@
 //! Pure deterministic disk health evaluator, slowness baseline detector, and watermark builder.
 
+use super::explain::{explain_disk_health, format_disk_alert_details_plain};
 use super::{
     AtaSmartAttribute, AtaSmartSnapshot, DiskAlertWatermark, DiskDailyHistoryRow, DiskHealthReason,
     DiskHealthRecord, DiskHealthState, DiskIoIntervalDelta, DiskIoStatCounter, DiskLoadBucket,
@@ -9,7 +10,8 @@ use super::{
     DISK_SLOWNESS_MAX_STALE_DAYS, DISK_SLOWNESS_MIN_BASELINE_DAYS, DISK_SLOWNESS_MIN_EXTRA_MS,
     DISK_SLOWNESS_MIN_READS_PER_DAY, DISK_SLOWNESS_MIN_READS_PER_INTERVAL,
     DISK_SLOWNESS_MULTIPLIER, DISK_SLOWNESS_RECENT_DAYS, DISK_SLOWNESS_RECENT_SPAN_DAYS,
-    DISK_SSD_WEAR_WATCH_PERCENT,
+    DISK_SSD_WEAR_WATCH_PERCENT, DISK_TRANSIENT_PENDING_CONFIRM_MIN_SECS,
+    DISK_TRANSIENT_PENDING_MAX_SPIKE,
 };
 use crate::alerts::{compute_alert_fingerprint, AlertIncidentSeverity};
 use crate::db::format_utc;
@@ -507,7 +509,82 @@ pub fn evaluate_disk_health(
     let today_date = now.date_naive();
     let today_str = today_date.format("%Y-%m-%d").to_string();
 
-    let smart = extract_smart_metrics(&input.smart, input.is_ssd);
+    let mut smart = extract_smart_metrics(&input.smart, input.is_ssd);
+    let prev_wm = prev_record.map(|p| &p.watermark);
+
+    // Guard against single-poll transient ATA pending-sector flickers (e.g. Crucial MX500
+    // firmware toggling SMART ID 197 `0 -> 1 -> 0` with zero reallocated sectors and zero I/O
+    // errors). Any real failure that grows reallocated/offline/reported-uncorrectable sectors,
+    // jumps pending sectors sharply (> 4 or >= 10), coincides with read/FS errors, or persists
+    // across a second distinct SMART reading still escalates to `Failing` cleanly.
+    let mut next_unconfirmed_pending: Option<u64> = None;
+    let mut next_unconfirmed_smart_ts: Option<String> = None;
+    if smart.available && smart.media_errors.is_none() {
+        let reallocated = smart.reallocated_sectors.unwrap_or(0);
+        let pending = smart.pending_sectors.unwrap_or(0);
+        let offline_unc = smart.offline_uncorrectable.unwrap_or(0);
+        let reported_unc = smart.reported_uncorrectable.unwrap_or(0);
+        let prev_reallocated = prev_record.and_then(|p| p.reallocated_sectors).unwrap_or(0);
+        let prev_pending = prev_record.and_then(|p| p.pending_sectors).unwrap_or(0);
+        let prev_offline = prev_record
+            .and_then(|p| p.offline_uncorrectable)
+            .unwrap_or(0);
+
+        let is_small_isolated_pending_spike = !smart.smart_failing
+            && !smart.selftest_failed
+            && input.fs_errors == 0
+            && input.read_fault_files == 0
+            && offline_unc == 0
+            && reported_unc == 0
+            && offline_unc <= prev_offline
+            && reallocated <= prev_reallocated
+            && pending > prev_pending
+            && pending < DISK_PENDING_OR_UNCORRECTABLE_CRITICAL_THRESHOLD
+            && (pending - prev_pending) <= DISK_TRANSIENT_PENDING_MAX_SPIKE;
+
+        if is_small_isolated_pending_spike {
+            let prev_saw_unconfirmed = prev_wm
+                .and_then(|w| w.unconfirmed_pending_sectors)
+                .is_some_and(|up| up > prev_pending);
+            let prev_ts = prev_wm.and_then(|w| w.unconfirmed_pending_smart_ts.as_deref());
+            let distinct_reading = if prev_saw_unconfirmed {
+                match (smart.smart_updated_at.as_deref(), prev_ts) {
+                    (Some(cur_ts), Some(old_ts)) => cur_ts != old_ts,
+                    _ => prev_record
+                        .and_then(|p| DateTime::parse_from_rfc3339(&p.last_checked_at).ok())
+                        .is_some_and(|prev_at| {
+                            now.signed_duration_since(prev_at.with_timezone(&Utc))
+                                .num_seconds()
+                                >= DISK_TRANSIENT_PENDING_CONFIRM_MIN_SECS
+                        }),
+                }
+            } else {
+                false
+            };
+
+            if !distinct_reading {
+                // Hold off escalating until a second fresh SMART reading confirms this pending count.
+                next_unconfirmed_pending = Some(pending);
+                next_unconfirmed_smart_ts = if prev_saw_unconfirmed {
+                    prev_ts
+                        .map(str::to_string)
+                        .or_else(|| smart.smart_updated_at.clone())
+                        .or_else(|| Some(now_str.clone()))
+                } else {
+                    smart
+                        .smart_updated_at
+                        .clone()
+                        .or_else(|| Some(now_str.clone()))
+                };
+                smart.pending_sectors = Some(prev_pending);
+                smart.bad_sectors_total = Some(
+                    reallocated
+                        .saturating_add(prev_pending)
+                        .saturating_add(offline_unc),
+                );
+            }
+        }
+    }
 
     // Update or initialize today's daily history row in-memory so evaluation includes this sample.
     let mut today_row = prior_history_asc
@@ -811,15 +888,31 @@ pub fn evaluate_disk_health(
     // Build human summary (zero serial numbers).
     let summary = build_disk_summary(state, &reasons);
 
-    // Update monotonic watermark for Acknowledge ("until changed") wake-up semantics.
-    // Reset watermark only when verified Healthy (never on Unavailable).
-    let prev_wm = prev_record.map(|p| &p.watermark);
+    // Update watermark for change detection and Acknowledge ("until changed") wake-up semantics.
+    // - Reset watermark when verified Healthy (keeping only any in-progress unconfirmed pending
+    //   tracker so a single-poll flicker never leaves stale state).
+    // - Preserve watermark across Unavailable probes.
+    // - If a disk previously in `Failing` cleanly drops back to `Watch` because every critical
+    //   reason disappeared (for example, a pre-upgrade transient pending sector cleared back to 0),
+    //   rebuild the watermark from the active `Watch` state so the disk is not locked at Failing
+    //   forever.
     let watermark = if state == DiskHealthState::Healthy {
-        DiskAlertWatermark::default()
+        DiskAlertWatermark {
+            unconfirmed_pending_sectors: next_unconfirmed_pending,
+            unconfirmed_pending_smart_ts: next_unconfirmed_smart_ts,
+            ..DiskAlertWatermark::default()
+        }
     } else if state == DiskHealthState::Unavailable {
         prev_wm.cloned().unwrap_or_default()
     } else {
-        let mut codes: BTreeSet<String> = prev_wm
+        let stepped_down_from_failing = state == DiskHealthState::Watch
+            && prev_wm.and_then(|w| w.severity) == Some(DiskHealthState::Failing);
+        let base_wm = if stepped_down_from_failing {
+            None
+        } else {
+            prev_wm
+        };
+        let mut codes: BTreeSet<String> = base_wm
             .map(|w| w.reason_codes.iter().cloned().collect())
             .unwrap_or_default();
         for r in &reasons {
@@ -827,7 +920,7 @@ pub fn evaluate_disk_health(
                 codes.insert(r.code.clone());
             }
         }
-        let prev_sev = prev_wm.and_then(|w| w.severity);
+        let prev_sev = base_wm.and_then(|w| w.severity);
         let eff_sev = match (prev_sev, state) {
             (Some(DiskHealthState::Failing), _) | (_, DiskHealthState::Failing) => {
                 DiskHealthState::Failing
@@ -835,7 +928,7 @@ pub fn evaluate_disk_health(
             _ => DiskHealthState::Watch,
         };
         let crc_grew = reasons.iter().any(|r| r.code == "cable_errors_growing");
-        let mut cw_seen: BTreeSet<String> = prev_wm
+        let mut cw_seen: BTreeSet<String> = base_wm
             .map(|w| w.critical_warnings_seen.iter().cloned().collect())
             .unwrap_or_default();
         for lbl in &smart.critical_warning_labels {
@@ -843,37 +936,39 @@ pub fn evaluate_disk_health(
         }
         DiskAlertWatermark {
             severity: Some(eff_sev),
-            smart_failing: prev_wm.is_some_and(|w| w.smart_failing)
+            smart_failing: base_wm.is_some_and(|w| w.smart_failing)
                 || smart.smart_failing
                 || smart.selftest_failed
                 || smart.critical_warning_critical,
-            bad_sectors_max: prev_wm
+            bad_sectors_max: base_wm
                 .map_or(0, |w| w.bad_sectors_max)
                 .max(smart.bad_sectors_total.unwrap_or(0)),
-            reported_uncorrectable_max: prev_wm
+            reported_uncorrectable_max: base_wm
                 .map_or(0, |w| w.reported_uncorrectable_max)
                 .max(smart.reported_uncorrectable.unwrap_or(0)),
-            media_errors_max: prev_wm
+            media_errors_max: base_wm
                 .map_or(0, |w| w.media_errors_max)
                 .max(smart.media_errors.unwrap_or(0)),
-            fs_errors_max: prev_wm.map_or(0, |w| w.fs_errors_max).max(input.fs_errors),
+            fs_errors_max: base_wm.map_or(0, |w| w.fs_errors_max).max(input.fs_errors),
             udma_crc_grew_max: if crc_grew {
-                prev_wm
+                base_wm
                     .map_or(0, |w| w.udma_crc_grew_max)
                     .max(smart.udma_crc_errors.unwrap_or(0))
             } else {
-                prev_wm.map_or(0, |w| w.udma_crc_grew_max)
+                base_wm.map_or(0, |w| w.udma_crc_grew_max)
             },
-            spare_exhausted: prev_wm.is_some_and(|w| w.spare_exhausted) || smart.spare_exhausted,
-            wear_band: prev_wm
+            spare_exhausted: base_wm.is_some_and(|w| w.spare_exhausted) || smart.spare_exhausted,
+            wear_band: base_wm
                 .map_or(0, |w| w.wear_band)
                 .max(quantize_wear_band(smart.wear_used_pct)),
-            read_fault_files_max: prev_wm
+            read_fault_files_max: base_wm
                 .map_or(0, |w| w.read_fault_files_max)
                 .max(input.read_fault_files),
-            slowness_active: prev_wm.is_some_and(|w| w.slowness_active) || slowness_active,
+            slowness_active: base_wm.is_some_and(|w| w.slowness_active) || slowness_active,
             critical_warnings_seen: cw_seen.into_iter().collect(),
             reason_codes: codes.into_iter().collect(),
+            unconfirmed_pending_sectors: next_unconfirmed_pending,
+            unconfirmed_pending_smart_ts: next_unconfirmed_smart_ts,
         }
     };
 
@@ -891,24 +986,23 @@ pub fn evaluate_disk_health(
         };
         let headline = if state == DiskHealthState::Failing {
             format!(
-                "Disk '{}' ({roles_txt}) shows signs of failure: {summary}",
+                "Drive '{}' ({roles_txt}) shows signs of failure: {summary}",
                 input.display_name
             )
         } else {
             format!(
-                "Disk '{}' ({roles_txt}) needs attention: {summary}",
+                "Drive '{}' ({roles_txt}) needs attention: {summary}",
                 input.display_name
             )
         };
-        let advice = if state == DiskHealthState::Failing {
-            "Backups keep running to protect your files. Verify your Box copies and plan to replace this disk soon."
-        } else {
-            "Syncing continues normally. Keep an eye on this disk and check cables or wear."
-        };
-        let details = format!(
-            "State: {} | Used for: {roles_txt} | Findings: {summary}. {advice}",
-            state.display_label()
+        let guidance = explain_disk_health(
+            &input.display_name,
+            &input.roles,
+            state,
+            &reasons,
+            input.is_ssd,
         );
+        let details = format_disk_alert_details_plain(&guidance);
         (Some(fp), Some(sev), Some(headline), Some(details))
     } else {
         (None, None, None, None)

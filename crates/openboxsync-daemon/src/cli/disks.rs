@@ -10,7 +10,7 @@ use openboxsync_core::alerts::{
 };
 use openboxsync_core::db::StateStore;
 use openboxsync_core::disk_health::{
-    format_bad_sectors_count, format_bad_sectors_delta, format_power_on_hours,
+    explain_disk_health, format_bad_sectors_count, format_bad_sectors_delta, format_power_on_hours,
     format_temperature_c, DiskHealthSnapshotDto, DiskHealthState,
 };
 use openboxsync_core::ipc::{is_socket_alive, IpcClient, IpcPayload, IpcRequest, IpcResponse};
@@ -350,9 +350,22 @@ pub fn print_disks_snapshot(snap: &DiskHealthSnapshotDto, system_mode: bool) {
                 println!();
                 printed_notes = true;
             }
+            let guidance =
+                explain_disk_health(&d.display_name, &d.roles, d.state, &d.reasons, d.is_ssd);
             println!("  * {} [{}]: {}", d.display_name, d.state_label, d.summary);
-            if d.state.is_trouble() && !d.acknowledged {
-                println!("    Acknowledge until worse: `{ack_prefix} {}`", d.disk_id);
+            println!("    Why: {}", guidance.why_you_see_this);
+            if !guidance.next_steps.is_empty() {
+                println!("    Next: {}", guidance.next_steps.join(" "));
+            }
+            if d.state.is_trouble() {
+                if d.acknowledged {
+                    println!("    Alerts: Acknowledged (included in weekly report; emails again only if the drive gets worse).");
+                } else {
+                    println!(
+                        "    Alerts: Emails once when a problem starts or worsens, and appears in your weekly status report."
+                    );
+                    println!("    Mark seen / quiet notice: `{ack_prefix} {}`", d.disk_id);
+                }
             }
         }
     }

@@ -8,7 +8,7 @@ use super::transport::{build_transport, AlertEmailMessage, AlertEmailTransport};
 use super::{local_hostname_label, sanitize_single_line, sanitize_single_line_display};
 use crate::db::{format_utc, DbError, RootReportAggregate, StateStore, SyncMode};
 use crate::disk_health::{
-    format_bad_sectors_count, format_bad_sectors_delta, format_power_on_hours,
+    explain_disk_health, format_bad_sectors_count, format_bad_sectors_delta, format_power_on_hours,
     format_temperature_c, DiskHealthState,
 };
 use crate::ipc::load_circuit_breaker_reports;
@@ -114,6 +114,13 @@ pub struct ReportOpenIssueSummary {
     pub summary: String,
     pub open_for: String,
     pub snoozed: bool,
+    /// RFC-3339 timestamp when this issue was first alerted (or first opened if not yet emailed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_alerted_at: Option<String>,
+    /// True for ongoing hardware warnings (`DiskHealth`) that only re-alert on change and appear
+    /// here in the weekly report for visibility.
+    #[serde(default)]
+    pub alerts_only_on_change: bool,
 }
 
 /// Compact serial-free disk row included in the "Disks" section of every status report email.
@@ -139,6 +146,21 @@ pub struct DiskStatusReportRow {
     pub power_on_hours: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// RFC-3339 UTC timestamp when OpenBoxSync first alerted the user about this disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_alerted_at: Option<String>,
+    /// RFC-3339 UTC timestamp of the most recent alert email sent about this disk (if updated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_alerted_at: Option<String>,
+    /// Novice-friendly plain-English summary of what is happening on this drive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub what_is_happening: Option<String>,
+    /// Novice-friendly plain-English explanation of why the user is seeing this warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why_you_see_this: Option<String>,
+    /// Actionable plain-English next steps for a non-technical user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +435,20 @@ pub fn build_backup_status_report<Tz: TimeZone>(
     let paused_cb_ids: HashSet<i64> = active_cbs.iter().map(|c| c.sync_root_id).collect();
 
     let open_incidents: Vec<AlertIncident> = store.list_open_alert_incidents().unwrap_or_default();
+    let disk_alert_times: HashMap<String, (Option<String>, Option<String>)> = open_incidents
+        .iter()
+        .filter(|inc| inc.kind == super::incidents::AlertIncidentKind::DiskHealth)
+        .map(|inc| {
+            let first = inc
+                .initial_notified_at
+                .clone()
+                .or_else(|| Some(inc.first_opened_at.clone()));
+            (
+                inc.incident_key.clone(),
+                (first, inc.last_notified_at.clone()),
+            )
+        })
+        .collect();
     let open_issues: Vec<ReportOpenIssueSummary> = open_incidents
         .iter()
         .map(|inc| {
@@ -425,6 +461,11 @@ pub fn build_backup_status_report<Tz: TimeZone>(
                 summary: sanitize_single_line_display(&inc.summary),
                 open_for: format_duration_brief(open_secs),
                 snoozed: inc.is_snoozed_at(now_utc),
+                first_alerted_at: inc
+                    .initial_notified_at
+                    .clone()
+                    .or_else(|| Some(inc.first_opened_at.clone())),
+                alerts_only_on_change: inc.kind.alerts_only_on_change(),
             }
         })
         .collect();
@@ -708,16 +749,33 @@ pub fn build_backup_status_report<Tz: TimeZone>(
         .disks
         .into_iter()
         .map(|d| {
+            let clean_name = sanitize_single_line(&d.display_name, 64);
+            let clean_roles: Vec<String> = d
+                .roles
+                .into_iter()
+                .map(|r| sanitize_single_line(&r, 48))
+                .collect();
             let note = (d.state != DiskHealthState::Healthy && !d.summary.is_empty())
                 .then(|| sanitize_single_line_display(&d.summary));
+            let (first_alerted_at, last_alerted_at) = disk_alert_times
+                .get(&d.incident_key)
+                .cloned()
+                .unwrap_or((None, None));
+            let (what_is_happening, why_you_see_this, next_steps) = if d.state.is_trouble() {
+                let g =
+                    explain_disk_health(&clean_name, &clean_roles, d.state, &d.reasons, d.is_ssd);
+                (
+                    Some(g.what_is_happening),
+                    Some(g.why_you_see_this),
+                    g.next_steps,
+                )
+            } else {
+                (None, None, Vec::new())
+            };
             DiskStatusReportRow {
                 disk_id: d.disk_id,
-                display_name: sanitize_single_line(&d.display_name, 64),
-                roles: d
-                    .roles
-                    .into_iter()
-                    .map(|r| sanitize_single_line(&r, 48))
-                    .collect(),
+                display_name: clean_name,
+                roles: clean_roles,
                 state: d.state,
                 state_label: d.state_label,
                 acknowledged: d.acknowledged,
@@ -727,6 +785,11 @@ pub fn build_backup_status_report<Tz: TimeZone>(
                 temperature_c: d.temperature_c,
                 power_on_hours: d.power_on_hours,
                 note,
+                first_alerted_at,
+                last_alerted_at,
+                what_is_happening,
+                why_you_see_this,
+                next_steps,
             }
         })
         .collect();
@@ -1186,6 +1249,38 @@ where
             if let Some(ref note) = d.note {
                 out.push_str(&format!("  Note ({}): {note}\n", d.display_name));
             }
+            if d.state.is_trouble() {
+                if let Some(ref first_ts) = d.first_alerted_at {
+                    let first_lbl = format_local_datetime_short(first_ts, tz);
+                    let updated_note = match d.last_alerted_at.as_deref() {
+                        Some(last_ts) if last_ts != first_ts => format!(
+                            " (last updated {})",
+                            format_local_datetime_short(last_ts, tz)
+                        ),
+                        _ => String::new(),
+                    };
+                    out.push_str(&format!(
+                        "  History ({}): We already warned you on {first_lbl}{updated_note}. \
+                         Shown here in your weekly report so you can keep track; you will only get an immediate alert if it gets worse or changes.\n",
+                        d.display_name
+                    ));
+                }
+                if let Some(ref what) = d.what_is_happening {
+                    out.push_str(&format!(
+                        "  What is happening ({}): {what}\n",
+                        d.display_name
+                    ));
+                }
+                if let Some(ref why) = d.why_you_see_this {
+                    out.push_str(&format!("  Why you see this ({}): {why}\n", d.display_name));
+                }
+                if !d.next_steps.is_empty() {
+                    out.push_str(&format!("  What to do next ({}):\n", d.display_name));
+                    for (step_idx, step) in d.next_steps.iter().enumerate() {
+                        out.push_str(&format!("    {}. {step}\n", step_idx + 1));
+                    }
+                }
+            }
         }
     }
 
@@ -1193,8 +1288,18 @@ where
         out.push_str("\nOpen Issues:\n");
         for (idx, issue) in report.open_issues.iter().enumerate() {
             let snooze_note = if issue.snoozed { " [acknowledged]" } else { "" };
+            let cadence_note = if issue.alerts_only_on_change {
+                " [weekly report only unless worse]"
+            } else {
+                ""
+            };
+            let first_note = issue
+                .first_alerted_at
+                .as_deref()
+                .map(|ts| format!("first warned {}, ", format_local_datetime_short(ts, tz)))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "  {}. [{}] {} (open {}){snooze_note}: {}\n",
+                "  {}. [{}] {} ({first_note}open {}){snooze_note}{cadence_note}: {}\n",
                 idx + 1,
                 issue.severity.to_ascii_uppercase(),
                 issue.title,
@@ -1464,6 +1569,64 @@ where
             ));
         }
         disks_html.push_str("</tbody></table>");
+        for d in &report.disks {
+            if !d.state.is_trouble() {
+                continue;
+            }
+            let (card_bg, card_border, card_title_fg) = if d.state == DiskHealthState::Failing {
+                ("#fef2f2", "#fecaca", "#991b1b")
+            } else {
+                ("#fffbeb", "#fde68a", "#92400e")
+            };
+            let mut details_block = String::new();
+            if let Some(ref first_ts) = d.first_alerted_at {
+                let first_lbl = format_local_datetime_short(first_ts, tz);
+                let updated_note = match d.last_alerted_at.as_deref() {
+                    Some(last_ts) if last_ts != first_ts => format!(
+                        " (last updated {})",
+                        format_local_datetime_short(last_ts, tz)
+                    ),
+                    _ => String::new(),
+                };
+                details_block.push_str(&format!(
+                    "<p style=\"margin:4px 0;font-size:12px;color:#475569;\"><strong>History:</strong> We already warned you on {}{}. Shown here in your weekly status report so you can keep track; you will only receive an immediate alert if it gets worse or changes.</p>",
+                    html_escape(&first_lbl),
+                    html_escape(&updated_note),
+                ));
+            }
+            if let Some(ref what) = d.what_is_happening {
+                details_block.push_str(&format!(
+                    "<p style=\"margin:4px 0;font-size:13px;color:#1e293b;\"><strong>What is happening:</strong> {}</p>",
+                    html_escape(what),
+                ));
+            }
+            if let Some(ref why) = d.why_you_see_this {
+                details_block.push_str(&format!(
+                    "<p style=\"margin:4px 0;font-size:13px;color:#334155;\"><strong>Why you are seeing this:</strong> {}</p>",
+                    html_escape(why),
+                ));
+            }
+            if !d.next_steps.is_empty() {
+                details_block.push_str(
+                    "<p style=\"margin:6px 0 2px 0;font-size:13px;color:#1e293b;\"><strong>What to do next:</strong></p>\
+                     <ol style=\"margin:0;padding-left:20px;font-size:13px;color:#334155;line-height:1.5;\">",
+                );
+                for step in &d.next_steps {
+                    details_block.push_str(&format!("<li>{}</li>", html_escape(step)));
+                }
+                details_block.push_str("</ol>");
+            }
+            if !details_block.is_empty() {
+                disks_html.push_str(&format!(
+                    "<div style=\"margin-top:10px;padding:12px 14px;background:{card_bg};border:1px solid {card_border};border-radius:6px;\">\
+                     <div style=\"font-weight:700;font-size:13px;color:{card_title_fg};margin-bottom:4px;\">Drive Health Explanation: {} ({})</div>\
+                     {details_block}\
+                     </div>",
+                    html_escape(&d.display_name),
+                    html_escape(&d.state_label),
+                ));
+            }
+        }
     }
     disks_html.push_str("</div>");
 
@@ -1476,8 +1639,23 @@ where
         );
         for issue in &report.open_issues {
             let snooze_tag = if issue.snoozed { " (acknowledged)" } else { "" };
+            let cadence_tag = if issue.alerts_only_on_change {
+                " (weekly report only unless worse)"
+            } else {
+                ""
+            };
+            let first_tag = issue
+                .first_alerted_at
+                .as_deref()
+                .map(|ts| {
+                    format!(
+                        "first warned {}, ",
+                        html_escape(&format_local_datetime_short(ts, tz))
+                    )
+                })
+                .unwrap_or_default();
             issues_html.push_str(&format!(
-                "<li><strong>[{}] {}</strong> (open {}){snooze_tag}: {}</li>",
+                "<li><strong>[{}] {}</strong> ({first_tag}open {}){snooze_tag}{cadence_tag}: {}</li>",
                 html_escape(&issue.severity.to_ascii_uppercase()),
                 html_escape(&issue.title),
                 html_escape(&issue.open_for),
@@ -2339,6 +2517,8 @@ mod tests {
                 summary: "2 unreadable files".to_string(),
                 open_for: "3d".to_string(),
                 snoozed: true,
+                first_alerted_at: None,
+                alerts_only_on_change: false,
             }],
             paused_roots_count: 0,
         };

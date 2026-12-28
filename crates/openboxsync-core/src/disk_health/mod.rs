@@ -6,8 +6,14 @@
 //! numbers in logs, emails, IPC, UI, or diagnostic bundles.
 
 pub mod evaluate;
+pub mod explain;
 pub mod linux_sysfs;
 pub mod windows_probe;
+
+pub use explain::{
+    explain_disk_health, format_disk_alert_details_plain, format_roles_for_humans,
+    DiskHealthGuidance,
+};
 
 #[cfg(test)]
 mod tests;
@@ -61,6 +67,16 @@ pub const DISK_BAD_SECTORS_CRITICAL_THRESHOLD: u64 = 50;
 /// Number of pending (waiting) or uncorrectable sectors on first check that immediately
 /// classifies a disk as `Failing`.
 pub const DISK_PENDING_OR_UNCORRECTABLE_CRITICAL_THRESHOLD: u64 = 10;
+
+/// Maximum small isolated pending-sector spike (`1..=4`) that waits for a second distinct SMART
+/// reading before escalating to `Failing`, filtering out well-known single-poll SSD firmware
+/// flickers (such as Crucial MX500 `Current_Pending_Sector` toggling `0 -> 1 -> 0`) without
+/// delaying real multi-sector or reallocated-sector failures.
+pub const DISK_TRANSIENT_PENDING_MAX_SPIKE: u64 = 4;
+
+/// Minimum elapsed seconds between probes required to confirm a small isolated pending-sector
+/// spike when the OS does not provide a SMART update timestamp (`10` minutes).
+pub const DISK_TRANSIENT_PENDING_CONFIRM_MIN_SECS: i64 = 10 * 60;
 
 /// Number of NVMe media/integrity errors on first check that immediately classifies a disk as
 /// `Failing`.
@@ -311,6 +327,16 @@ pub struct DiskAlertWatermark {
     #[serde(default)]
     pub critical_warnings_seen: Vec<String>,
     pub reason_codes: Vec<String>,
+    /// Pending-sector reading seen on one unconfirmed poll (guards against single-poll SSD
+    /// firmware flickers like `0 -> 1 -> 0`). Deliberately excluded from watermark fingerprints so
+    /// unconfirmed flickers never wake alerts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_pending_sectors: Option<u64>,
+    /// SMART update timestamp (or probe timestamp) recorded when `unconfirmed_pending_sectors` was
+    /// first seen, ensuring rapid re-checks against the same cached SMART snapshot cannot falsely
+    /// confirm a flicker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_pending_smart_ts: Option<String>,
 }
 
 /// Capped daily history record stored in SQLite `disk_health_daily` (max 90 days/disk).

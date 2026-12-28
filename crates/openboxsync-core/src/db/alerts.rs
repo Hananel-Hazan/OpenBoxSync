@@ -74,12 +74,13 @@ impl StateStore {
             occurrence_count: i64,
             snoozed_until: Option<String>,
             fingerprint: Option<String>,
+            initial_notified_at: Option<String>,
             last_notified_at: Option<String>,
         }
 
         let existing: Option<ExistingAlertIncidentRow> = conn
             .query_row(
-                "SELECT kind, status, severity, sync_root_id, summary, details, occurrence_count, snoozed_until, fingerprint, last_notified_at
+                "SELECT kind, status, severity, sync_root_id, summary, details, occurrence_count, snoozed_until, fingerprint, initial_notified_at, last_notified_at
                  FROM alert_incidents WHERE incident_key = ?1;",
                 params![update.incident_key],
                 |r| {
@@ -93,7 +94,8 @@ impl StateStore {
                         occurrence_count: r.get(6)?,
                         snoozed_until: r.get(7)?,
                         fingerprint: r.get(8)?,
-                        last_notified_at: r.get(9)?,
+                        initial_notified_at: r.get(9)?,
+                        last_notified_at: r.get(10)?,
                     })
                 },
             )
@@ -101,30 +103,52 @@ impl StateStore {
 
         match existing {
             Some(ref prev) if prev.status == "open" => {
-                let effective_sev = if prev.severity == "critical"
+                // For `DiskHealth`, the freshly evaluated state (`Failing` -> Critical, `Watch` ->
+                // Warning) is authoritative so a drive that genuinely drops from Failing back to
+                // Watch (for example after a pre-upgrade transient pending-sector flicker clears)
+                // does not stay locked at Critical forever.
+                let effective_sev = if update.kind == AlertIncidentKind::DiskHealth {
+                    update.severity
+                } else if prev.severity == "critical"
                     || update.severity == AlertIncidentSeverity::Critical
                 {
                     AlertIncidentSeverity::Critical
                 } else {
                     AlertIncidentSeverity::Warning
                 };
-                // Semantic change check for `--until-changed` acknowledgements:
+                // Semantic change check for `--until-changed` acknowledgements and change-only
+                // hardware alerts (`DiskHealth`):
                 // - When both existing and incoming rows carry a canonical semantic `fingerprint`
-                //   (e.g. SHA-256 over sorted rejected paths), compare fingerprints directly so app
-                //   upgrades changing wording/sorting never spuriously re-alert.
+                //   (e.g. SHA-256 over sorted rejected paths or disk watermark), compare
+                //   fingerprints directly so app upgrades changing wording/sorting never spuriously
+                //   re-alert.
                 // - When backfilling a `fingerprint` onto a pre-upgrade `--until-changed` row
                 //   (`prev.fingerprint IS NULL` -> `Some(fp)`), preserve the acknowledgement quietly
                 //   without waking on prose changes.
                 // - Otherwise fall back to comparing `summary` / `details`.
                 let is_until_changed = prev.snoozed_until.as_deref()
                     == Some(crate::alerts::ALERT_SNOOZE_UNTIL_CHANGED);
+                let is_timed_snooze = prev.snoozed_until.as_deref().is_some_and(|s| {
+                    s != crate::alerts::ALERT_SNOOZE_UNTIL_CHANGED
+                        && DateTime::parse_from_rfc3339(s)
+                            .ok()
+                            .is_some_and(|until| now < until.with_timezone(&Utc))
+                });
                 let semantic_changed =
                     match (prev.fingerprint.as_deref(), update.fingerprint.as_deref()) {
                         (Some(old_fp), Some(new_fp)) => old_fp != new_fp,
                         (None, Some(_)) if is_until_changed => false,
                         _ => prev.summary != update.summary || prev.details != update.details,
                     };
-                let wake_until_changed = is_until_changed && semantic_changed;
+                let stepped_down = update.kind == AlertIncidentKind::DiskHealth
+                    && prev.severity == "critical"
+                    && effective_sev == AlertIncidentSeverity::Warning;
+                let wake_until_changed = (is_until_changed && semantic_changed && !stepped_down)
+                    || (update.kind.alerts_only_on_change()
+                        && semantic_changed
+                        && !stepped_down
+                        && !is_timed_snooze
+                        && prev.initial_notified_at.is_some());
                 let fingerprint_unchanged = match (&prev.fingerprint, &update.fingerprint) {
                     (Some(old_fp), Some(new_fp)) => old_fp == new_fp,
                     (None, None) | (Some(_), None) => true,
@@ -639,7 +663,10 @@ impl StateStore {
                 "UPDATE alert_incidents
                  SET initial_notified_at = COALESCE(initial_notified_at, ?2),
                      last_notified_at = ?2,
-                     next_notify_at = ?3,
+                     next_notify_at = CASE
+                         WHEN kind = 'disk_health' THEN NULL
+                         ELSE ?3
+                     END,
                      resolved_notified_at = NULL,
                      retry_count = 0,
                      last_delivery_error = NULL,
@@ -689,6 +716,71 @@ impl StateStore {
             refresh_alert_hint_under_writer_lock(&conn, self.hint(TableHint::OpenAlertIncidents));
         }
         Ok(changed)
+    }
+
+    /// One-shot idempotent startup migration clearing pre-existing 24-hour daily reminder timers
+    /// on already-alerted `disk_health` incidents (`next_notify_at > last_notified_at + 1h` with
+    /// `retry_count = 0`) so disk warnings stay quiet until they deteriorate/change and appear
+    /// only in the weekly status report. Preserves pending 10s deterioration wakeups and
+    /// failed-delivery retry backoffs (`retry_count > 0`).
+    pub fn clear_legacy_disk_health_daily_reminders(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<usize, DbError> {
+        if !self.may_have(TableHint::OpenAlertIncidents) {
+            return Ok(0);
+        }
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT incident_key, last_notified_at, next_notify_at
+             FROM alert_incidents
+             WHERE status = 'open'
+               AND kind = 'disk_health'
+               AND initial_notified_at IS NOT NULL
+               AND next_notify_at IS NOT NULL
+               AND retry_count = 0;",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut to_clear = Vec::new();
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let last_raw: Option<String> = row.get(1)?;
+            let next_raw: Option<String> = row.get(2)?;
+            let is_legacy_daily = match (last_raw.as_deref(), next_raw.as_deref()) {
+                (Some(l), Some(n)) => match (
+                    DateTime::parse_from_rfc3339(l).ok(),
+                    DateTime::parse_from_rfc3339(n).ok(),
+                ) {
+                    (Some(ldt), Some(ndt)) => ndt.signed_duration_since(ldt).num_seconds() > 3600,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if is_legacy_daily {
+                to_clear.push(key);
+            }
+        }
+        drop(rows);
+        drop(stmt);
+
+        if to_clear.is_empty() {
+            return Ok(0);
+        }
+        let now_str = format_utc(now);
+        let mut cleared = 0usize;
+        for key in &to_clear {
+            cleared += conn.execute(
+                "UPDATE alert_incidents
+                 SET next_notify_at = NULL,
+                     updated_at = ?2
+                 WHERE incident_key = ?1 AND status = 'open' AND kind = 'disk_health';",
+                params![key, now_str],
+            )?;
+        }
+        if cleared > 0 {
+            refresh_alert_hint_under_writer_lock(&conn, self.hint(TableHint::OpenAlertIncidents));
+        }
+        Ok(cleared)
     }
 
     /// Records a failed alert email delivery attempt without advancing `initial_notified_at` /

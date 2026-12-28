@@ -142,6 +142,14 @@ async fn run_startup_alert_and_rejection_hygiene(controller: &Arc<DaemonControll
                 );
             }
         }
+        if let Ok(cleared_disk_daily) = store_boot.clear_legacy_disk_health_daily_reminders(now) {
+            if cleared_disk_daily > 0 {
+                tracing::info!(
+                    cleared_disk_daily,
+                    "switched pre-existing open disk health alert(s) to weekly-report-only mode until readings change or worsen"
+                );
+            }
+        }
         cleared_waf
     })
     .await
