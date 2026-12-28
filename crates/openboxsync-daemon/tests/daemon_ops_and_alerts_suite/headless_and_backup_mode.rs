@@ -1512,7 +1512,7 @@ async fn test_cli_verified_restore_and_roots_set_priority_end_to_end() {
 
     let server = MockServer::start().await;
     let mock_uri = server.uri();
-    let payload = b"hostname=backup-srv-01\n";
+    let payload = b"hostname=LabServer\n";
     let payload_sha1 = sha1_hex(payload);
 
     Mock::given(method("POST"))

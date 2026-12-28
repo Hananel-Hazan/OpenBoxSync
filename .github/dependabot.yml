@@ -1,0 +1,37 @@
+version: 2
+
+updates:
+  # Rust crate dependencies, resolved through Cargo.lock.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+    # Touch Cargo.toml only when a new version falls outside the declared range,
+    # keeping routine minor/patch updates inside Cargo.lock as one grouped PR.
+    versioning-strategy: increase-if-necessary
+    groups:
+      rust-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Keep the SHA-pinned GitHub Actions used by CI current. Action versions are
+  # a supply-chain surface of their own.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

@@ -280,7 +280,7 @@ fn test_cumulative_streaming_circuit_breaker_stays_active_and_emits_system_mode_
         pending_challenges: std::collections::BTreeMap::new(),
     };
     let msg =
-        compose_alert_email_message_with_mode(&cfg, "backup-srv-01", &open, false, None, true, now);
+        compose_alert_email_message_with_mode(&cfg, "LabServer", &open, false, None, true, now);
     assert!(msg.subject.contains("Mass Deletion Safety Guard Triggered"));
     assert!(msg.body_text.contains("openboxsync --system status"));
     assert!(msg

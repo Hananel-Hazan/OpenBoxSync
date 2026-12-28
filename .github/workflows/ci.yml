@@ -1,8 +1,10 @@
 name: Cross-Platform CI Gate
 
-# Automated cross-platform Linux, KF6, and Windows checks run on `v*` release tags
-# in `release.yml`. Run this workflow manually on demand when needed.
+# Automated cross-platform Linux, KF6, and Windows checks run on pull requests
+# targeting `main`, on `v*` release tags in `release.yml`, and on demand.
 on:
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 concurrency:
@@ -19,10 +21,13 @@ jobs:
   test-clippy-appimage:
     name: Test, Clippy & Multi-Arch AppImage Gate (Ubuntu 22.04 / glibc 2.35)
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Linux build, cross-compile, and AppImage packaging dependencies
         run: |
@@ -50,13 +55,13 @@ jobs:
             libxcb-xfixes0-dev
 
       - name: Install Rust stable toolchain with clippy, rustfmt, and aarch64 target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
           targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
 
       - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check Rust formatting across workspace
         run: cargo fmt --all -- --check
@@ -165,6 +170,7 @@ jobs:
   dolphin-kf6-plugin:
     name: KDE Frameworks 6 Dolphin Overlay Plugin CMake Gate
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     container:
       image: fedora:41
 
@@ -183,7 +189,9 @@ jobs:
             qt6-qtbase-devel
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Build openboxsync-dolphin-badges.so with -Werror and verify Qt6 plugin symbols
         run: |
@@ -201,18 +209,21 @@ jobs:
   windows-test-clippy:
     name: Windows Test, Clippy & Headless Smoke Gate (windows-latest)
     runs-on: windows-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable toolchain with clippy and rustfmt
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
 
       - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check Rust formatting across workspace
         run: cargo fmt --all -- --check

@@ -2,14 +2,29 @@
 
 [← Back to README](README.md) · [Building from Source](docs/BUILDING.md) · [Architecture](ARCHITECTURE.md) · [Security](SECURITY.md)
 
-Thank you for contributing to **OpenBoxSync**! Suggestions, bug reports, real-hardware ARM64 (`aarch64`) and non-KDE file-manager test reports, and pull requests are all very welcome.
+Thank you for contributing to **OpenBoxSync**! Suggestions, bug reports, Linux/Windows/ARM64 test reports, and pull requests are all very welcome.
 
 > **Unofficial — not affiliated with Box, Inc.** "Box" is a trademark of Box, Inc.  
 > **Provided "AS IS" without warranty** of any kind under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** (see [`LICENSE`](LICENSE)).
 
 ---
 
-## 1. Cloning & Setting Up Your Development Environment
+## 1. AI-Assisted Contributions
+
+You are welcome to use AI tools to find bugs in OpenBoxSync and to improve it. A person must stay responsible for the work:
+
+- **You are the author.** The person who opens the pull request answers for every line in it, whoever or whatever wrote it.
+- **Read it and run it yourself.** Before you open the pull request, read every changed line, run the tests on your own machine, and make sure you can explain the change in your own words.
+- **No autonomous agents.** An AI agent may not open pull requests, push commits, or post comments on its own. A pull request stating that no human has reviewed the code is put on hold until its author has.
+- **Say what you used.** Fill in the `## AI assistance` section of the pull request template: which tools, and for which parts. A CI check (`ai-statement`) makes sure the section is filled in.
+- **Answer review questions yourself.** The maintainer may ask you about the design of the change. Please answer in your own words, not with AI-generated text (translation and grammar help are fine).
+- **Point your tool at the invariants.** Have your coding assistant read [`ARCHITECTURE.md`](ARCHITECTURE.md) and Section 4 below before editing code.
+
+This follows the policies of [NumPy](https://numpy.org/devdocs/dev/ai_policy.html) and [LLVM](https://llvm.org/docs/AIToolPolicy.html).
+
+---
+
+## 2. Cloning & Setting Up Your Development Environment
 
 To clone this project locally, issue:
 
@@ -25,7 +40,7 @@ rustup toolchain install stable
 rustup component add clippy rustfmt
 ```
 
-On Ubuntu / Debian Linux, install the system headers, `fuse3` test support, and packaging tools required to build, test, and package the portable `.AppImage` (see [`docs/BUILDING.md`](docs/BUILDING.md) for optional KF6 Dolphin plugin and `aarch64` cross-compile dependencies):
+On **Ubuntu / Debian Linux**, install the system headers, `fuse3` test support, and packaging tools required to build, test, and package the portable `.AppImage` (see [`docs/BUILDING.md`](docs/BUILDING.md) for optional KF6 Dolphin plugin, `aarch64` cross-compile, and **Windows 10/11 MSVC** build instructions):
 
 ```shell
 sudo apt-get update && sudo apt-get install -y \
@@ -40,13 +55,15 @@ Verify that formatting, static analysis, and all workspace unit and integration 
 ./scripts/run-tests.sh
 ```
 
-*(Optional: run `./scripts/run-tests.sh --install-git-hook` once to install a local `.git/hooks/pre-push` check so broken changes can never be pushed accidentally.)*
+*(Optional: run `./scripts/run-tests.sh --install-git-hook` once to install a local `.git/hooks/pre-push` check so broken changes are caught before pushing.)*
+
+Notable user-visible changes are recorded in [`CHANGELOG.md`](CHANGELOG.md) (and headline features in [`README.md`](README.md)); please update them in your pull request when appropriate.
 
 ---
 
-## 2. Branching & Git Workflow
+## 3. Branching, Signed Commits & Git Workflow
 
-All development must take place on a feature or bugfix branch separate from `main`.
+All development takes place on a branch separate from `main`. Direct pushes, force-pushes, and branch deletions are blocked on protected branches, and commits reaching `main` must be signed (SSH or GPG).
 
 1. **Create and switch to a branch:**
    ```shell
@@ -54,23 +71,24 @@ All development must take place on a feature or bugfix branch separate from `mai
    ```
    Use a concise, descriptive branch name (e.g., `fix-403-readonly` or `feat-govcloud-preset`).
 
-2. **Check modified files and format your code:**
+2. **Format your code and check modified files:**
    ```shell
-   git status
    cargo fmt --all
+   git status
    ```
 
 3. **Run all mandatory verification gates before committing:**
    ```shell
-   cargo test --workspace
+   cargo fmt --all -- --check
    cargo clippy --workspace --all-targets -- -D warnings
-   ./scripts/build-appimage.sh
+   cargo test --workspace
+   ./scripts/build-appimage.sh   # on Linux
    ```
 
-4. **Commit with a clear, descriptive message:**
+4. **Commit with a signed, clear, descriptive message:**
    ```shell
-   git add -A
-   git commit -m "Short, descriptive summary of changes"
+   git add <files>
+   git commit -S -m "Short, descriptive summary of changes"
    ```
 
 5. **Sync with `main` before opening a Pull Request:**
@@ -78,48 +96,42 @@ All development must take place on a feature or bugfix branch separate from `mai
    git fetch origin
    git rebase origin/main
    ```
-   Resolve any conflicts, re-run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`, and push your branch:
+   Resolve any conflicts, re-run the checks above, and push your branch:
    ```shell
    git push -u origin <branch-name>
    ```
 
 6. **Open a Pull Request against `main`:**
-   Open a pull request on [GitHub](https://github.com/Hananel-Hazan/OpenBoxSync/pulls), complete the PR checklist, and request maintainer review. Code review is required for all changes merged into `main`.
+   Open a pull request on [GitHub](https://github.com/Hananel-Hazan/OpenBoxSync/pulls), complete the PR checklist and the `## AI assistance` section, and request maintainer review. Code review is required for all changes merged into `main`, and files listed in [`.github/CODEOWNERS`](.github/CODEOWNERS) require a code owner's approval.
 
 ---
 
-## 3. Non-Negotiable Architectural & Regression Invariants
+## 4. Non-Negotiable Architectural & Test-Guard Invariants
 
 Every pull request is reviewed and gated against OpenBoxSync's core invariants (documented in [`ARCHITECTURE.md`](ARCHITECTURE.md)):
 
-1. **Strict Regression Discipline (Never Weaken Existing Tests):**
+1. **Strict Regression Discipline (`weakened-tests` guard):**
    - **Never delete, disable, or weaken existing unit or integration tests** to make a change pass.
    - Every bug fix or new feature must include deterministic unit tests or `wiremock` integration tests reproducing the scenario.
+   - The `weakened-tests` CI check (`.github/scripts/weakened_tests.py`) flags deleted tests, newly added `#[ignore]` / `#[cfg(...)]` skips, reduced assertion counts, early returns before assertions, and edits to test/build/link-gate scripts (`scripts/run-tests.sh`, `scripts/build-*.sh`, `Cargo.toml`, `crates/*/build.rs`). You can run it locally:
+     ```shell
+     python3 .github/scripts/weakened_tests.py --base origin/main --head HEAD
+     ```
+   - If a legitimate refactor requires editing an existing test or build file, explain each flagged item in the pull request description; a maintainer reviews it and adds the `tests-changed-ok` label.
 2. **Zero GUI / GPU / `libfuse` Bloat in the Daemon (`openboxsync`):**
-   - Never link Wayland, X11, OpenGL, Vulkan, GTK, Qt, `libdbus`, OpenSSL, or `libfuse` into `openboxsync`. All GUI code lives strictly inside the short-lived `openboxsync-ui` helper binary so closing the window releases 100% of GUI/GPU RAM, and `OnlineOnly` mounts speak `/dev/fuse` natively in Rust.
+   - Never link Wayland, X11, OpenGL, Vulkan, GTK, Qt, `libdbus`, OpenSSL, or `libfuse` into `openboxsync`. All GUI code lives strictly inside the short-lived `openboxsync-ui` helper binary so closing the window releases 100% of GUI/GPU RAM, and `OnlineOnly` mounts speak `/dev/fuse` natively in Rust on Linux (and `CfApi` on Windows).
    - `./scripts/build-appimage.sh` enforces this invariant automatically via `readelf -d` (and native `ldd`).
 3. **Zero Unselected & Unpinned SQLite Bloat:**
    - Never store unselected remote Box folders/files or unpinned clean `OnlineOnly` items in SQLite.
    - Preserve `journal_mode = WAL`, `auto_vacuum = INCREMENTAL`, the 1,000-row `activity_log` ring-buffer trigger, `PRAGMA incremental_vacuum` on deselect, and the `2 × 5 MB` rotating log cap.
-4. **Strict `.AppImage.home`, Host Subprocess & Opt-In Badge Isolation:**
-   - All config, auth tokens (`0600`), SQLite DB, Unix socket (`run.sock`, `0600`), default hydration cache, temp files, and logs live inside the configured state directory (`.AppImage.home` in portable mode or `~/.local/share/openboxsync` in standard mode).
-   - Always resolve the real OS user home via `/etc/passwd` (`RealUserHome::resolve()`) for default `~/Box` sync paths, strictly opt-in `.desktop` and file-manager badge files, and `sanitize_host_command_env` when spawning host desktop utilities (`xdg-open`, `kdialog`, `zenity`, `fusermount3`).
+4. **Strict Portable State, Host Subprocess & Opt-In Badge Isolation:**
+   - All config, auth tokens (`0600` / NTFS owner-only ACL + DPAPI), SQLite DB, IPC socket/pipe, default hydration cache, temp files, and logs live inside the configured state directory (`.AppImage.home` / `<exe>.home` in portable mode or standard per-user app data dir).
+   - Always resolve the real OS user home via `/etc/passwd` (`RealUserHome::resolve()`) on Linux (or Known Folders on Windows) for default `~/Box` sync paths, strictly opt-in launchers/badges, and `sanitize_host_command_env` when spawning host desktop utilities.
 5. **Data, Read-Only & Deletion Safety:**
    - Never move remotely-deleted files to `$HOME/.local/share/Trash`; unlink clean synced copies directly on Linux.
-   - Always preserve `/etc/machine-id`, mount presence, `.openboxsync-root` (and legacy `.boxsync-root`) UUID marker checks, the `> 50` local delete circuit breaker, and non-destructive `403` read-only local copy preservation.
+   - Always preserve machine ID, mount presence, `.openboxsync-root` (and legacy `.boxsync-root`) UUID marker checks, the `> 50` local delete circuit breaker, and non-destructive `403` read-only local copy preservation.
    - Never evict dirty unsynced `OnlineOnly` edits from hydration staging before Box confirms upload.
-   - Never log or print raw OAuth `client_secret`, `access_token`, or `refresh_token` values.
-
----
-
-## 4. AI-Assisted Contributions
-
-LLM and AI-assisted improvements of all kinds are welcome—**provided there is a human behind the wheel**:
-
-- **Read, understand, and own the diff:** You must understand what every changed line does, why it is safe for users' files, and be able to explain and maintain it during review. Unreviewed drive-by AI PRs will be closed.
-- **Run the real gates locally:** Verify `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `./scripts/build-appimage.sh` yourself before opening the PR.
-- **Be transparent:** Mention in your PR description that an AI tool assisted (commit trailers like `Co-Authored-By:` are welcome). Disclosure is helpful review context, not a penalty.
-- **Point your tool at the invariants:** Have your coding assistant read [`ARCHITECTURE.md`](ARCHITECTURE.md) and Section 3 above before editing code.
+   - Never log or print raw OAuth `client_secret`, `access_token`, `refresh_token`, or alert email passwords.
 
 ---
 

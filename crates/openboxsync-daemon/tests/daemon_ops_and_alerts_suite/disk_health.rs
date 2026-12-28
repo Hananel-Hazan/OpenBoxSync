@@ -863,7 +863,7 @@ async fn test_disk_health_alerts_once_then_weekly_only_unless_worse_and_heals_le
     let out1 = dispatch_due_alert_emails_with_mode(
         &store,
         &cfg,
-        "backup-srv-01",
+        "LabServer",
         true,
         Some(transport.clone()),
         t0 + Duration::seconds(20),
@@ -906,7 +906,7 @@ async fn test_disk_health_alerts_once_then_weekly_only_unless_worse_and_heals_le
         let quiet = dispatch_due_alert_emails_with_mode(
             &store,
             &cfg,
-            "backup-srv-01",
+            "LabServer",
             true,
             Some(transport.clone()),
             t0 + Duration::hours(hours) + Duration::minutes(1),
@@ -925,7 +925,7 @@ async fn test_disk_health_alerts_once_then_weekly_only_unless_worse_and_heals_le
     let est = FixedOffset::west_opt(5 * 3600).unwrap();
     let report = build_backup_status_report(
         &store,
-        "backup-srv-01",
+        "LabServer",
         &WeeklyReportSchedule::default(),
         true,
         true,
@@ -961,7 +961,7 @@ async fn test_disk_health_alerts_once_then_weekly_only_unless_worse_and_heals_le
     let out_worse = dispatch_due_alert_emails_with_mode(
         &store,
         &cfg,
-        "backup-srv-01",
+        "LabServer",
         true,
         Some(transport.clone()),
         t_worse + Duration::seconds(20),
@@ -987,7 +987,7 @@ async fn test_disk_health_alerts_once_then_weekly_only_unless_worse_and_heals_le
     let quiet_after_update = dispatch_due_alert_emails_with_mode(
         &store,
         &cfg,
-        "backup-srv-01",
+        "LabServer",
         true,
         Some(transport.clone()),
         t_worse + Duration::hours(25),
@@ -1012,7 +1012,7 @@ async fn test_disk_health_alerts_once_then_weekly_only_unless_worse_and_heals_le
     let auth_sent = dispatch_due_alert_emails_with_mode(
         &store,
         &cfg,
-        "backup-srv-01",
+        "LabServer",
         true,
         Some(transport.clone()),
         t_worse + Duration::hours(26) + Duration::seconds(1),
@@ -1032,7 +1032,7 @@ async fn test_disk_health_alerts_once_then_weekly_only_unless_worse_and_heals_le
     let all_clear = dispatch_due_alert_emails_with_mode(
         &store,
         &cfg,
-        "backup-srv-01",
+        "LabServer",
         true,
         Some(transport.clone()),
         t_worse + Duration::hours(27) + Duration::seconds(1),
@@ -1067,7 +1067,7 @@ async fn test_disk_health_alerts_once_then_weekly_only_unless_worse_and_heals_le
     let still_quiet = dispatch_due_alert_emails_with_mode(
         &store,
         &cfg,
-        "backup-srv-01",
+        "LabServer",
         true,
         Some(transport.clone()),
         t_worse + Duration::days(5),

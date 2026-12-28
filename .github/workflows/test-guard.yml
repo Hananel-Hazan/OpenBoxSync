@@ -1,0 +1,41 @@
+# Guards against pull requests that pass by removing or weakening tests, or by
+# modifying test/release/link-gate runners without maintainer review.
+# Maintainer override label: tests-changed-ok (only maintainers can add labels;
+# adding or removing a label re-runs the check).
+name: Test guard
+
+on:
+  pull_request:
+    branches: [ main ]
+    types: [ opened, synchronize, reopened, labeled, unlabeled ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+
+jobs:
+  weakened-tests:
+    name: weakened-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # HEAD is the test merge; HEAD^1 is main it merges into
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Compare tests and gates with base
+        run: |
+          python3 .github/scripts/weakened_tests.py \
+            --base "$(git rev-parse HEAD^1)" \
+            --head "$(git rev-parse HEAD)" \
+            --labels "$LABELS" \
+            --summary "$GITHUB_STEP_SUMMARY"

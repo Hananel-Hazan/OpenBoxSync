@@ -1,0 +1,20 @@
+# Pull requests that touch these files need a maintainer's approval (branch
+# protection: "Require review from Code Owners"). They hold the CI workflows,
+# test/release/link-gate scripts, dependency/build hooks, integration tests,
+# packaging/plugin glue, and project security/contribution policies. A pull
+# request must not weaken checks or inject build/editor hooks to make itself pass.
+/.github/                  @Hananel-Hazan
+/scripts/                  @Hananel-Hazan
+/packaging/                @Hananel-Hazan
+/integrations/             @Hananel-Hazan
+/Cargo.toml                @Hananel-Hazan
+/Cargo.lock                @Hananel-Hazan
+crates/*/Cargo.toml        @Hananel-Hazan
+crates/*/build.rs          @Hananel-Hazan
+crates/*/tests/            @Hananel-Hazan
+/.vscode/                  @Hananel-Hazan
+/.devcontainer/            @Hananel-Hazan
+/SECURITY.md               @Hananel-Hazan
+/CONTRIBUTING.md           @Hananel-Hazan
+/ARCHITECTURE.md           @Hananel-Hazan
+/LICENSE                   @Hananel-Hazan
