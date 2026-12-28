@@ -1441,6 +1441,8 @@ mod transition_rollback_tests {
         };
 
         let mut env = StartupEnvironment::from_host(paths.clone()).unwrap();
+        env.real_user_home =
+            openboxsync_core::paths::RealUserHome::from_path(dir.path().join("real-home"));
         env.mount_table = mounts;
         env.machine_id = "roots-rollback-test".to_string();
         let mut cfg = DaemonConfig::new(paths.clone(), env);

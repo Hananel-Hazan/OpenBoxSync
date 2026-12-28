@@ -917,6 +917,8 @@ mod coordinator_and_health_regression_tests {
         let paths = AppPaths::from_root(base.join("state"));
         paths.ensure_dirs().unwrap();
         let mut env = StartupEnvironment::from_host(paths.clone()).unwrap();
+        env.real_user_home =
+            openboxsync_core::paths::RealUserHome::from_path(base.join("real-home"));
         env.mount_table = mounts;
         env.machine_id = "test-machine-stage3".to_string();
         let mut cfg = DaemonConfig::new(paths, env);

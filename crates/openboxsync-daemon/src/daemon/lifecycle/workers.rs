@@ -1320,7 +1320,7 @@ impl DaemonController {
             .arg(&self.upload_base_url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         for token_var in ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
             if let Some(val) = std::env::var_os(token_var).filter(|v| !v.is_empty()) {
                 cmd.env(token_var, val);
@@ -1328,8 +1328,61 @@ impl DaemonController {
         }
         match cmd.spawn() {
             Ok(mut child) => {
+                let stderr_pipe = child.stderr.take();
                 tokio::spawn(async move {
-                    let _ = child.wait().await;
+                    let mut stderr_task = tokio::spawn(async move {
+                        let mut captured = Vec::new();
+                        if let Some(mut pipe) = stderr_pipe {
+                            use tokio::io::AsyncReadExt;
+                            let mut buf = [0u8; 1024];
+                            const MAX_CAPTURE_BYTES: usize = 4096;
+                            while let Ok(n) = pipe.read(&mut buf).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                let remain = MAX_CAPTURE_BYTES.saturating_sub(captured.len());
+                                if remain > 0 {
+                                    captured.extend_from_slice(&buf[..n.min(remain)]);
+                                }
+                            }
+                        }
+                        String::from_utf8_lossy(&captured).trim().to_string()
+                    });
+                    match child.wait().await {
+                        Ok(status) if !status.success() => {
+                            let stderr_snippet = match tokio::time::timeout(
+                                Duration::from_millis(250),
+                                &mut stderr_task,
+                            )
+                            .await
+                            {
+                                Ok(Ok(s)) => s,
+                                _ => {
+                                    stderr_task.abort();
+                                    String::new()
+                                }
+                            };
+                            tracing::warn!(
+                                bin = %ui_bin.display(),
+                                flag,
+                                status = %status,
+                                stderr = %stderr_snippet,
+                                "openboxsync-ui helper exited with error"
+                            );
+                        }
+                        Ok(_) => {
+                            stderr_task.abort();
+                        }
+                        Err(err) => {
+                            stderr_task.abort();
+                            tracing::warn!(
+                                bin = %ui_bin.display(),
+                                flag,
+                                error = %err,
+                                "failed waiting on openboxsync-ui helper"
+                            );
+                        }
+                    }
                 });
             }
             Err(err) => {
@@ -1378,6 +1431,8 @@ mod refusal_retry_lock_tests {
             store.set_machine_id("poison-mutex-test").unwrap();
         }
         let mut env = StartupEnvironment::from_host(paths.clone()).unwrap();
+        env.real_user_home =
+            openboxsync_core::paths::RealUserHome::from_path(dir.path().join("home"));
         env.mount_table = MountTable::from_mount_points(["/"]);
         env.machine_id = "poison-mutex-test".to_string();
         let mut cfg = DaemonConfig::new(paths, env);

@@ -92,6 +92,8 @@ fn make_isolated_daemon_cfg(
     transport: Option<Arc<dyn AlertEmailTransport>>,
 ) -> DaemonConfig {
     let mut env = StartupEnvironment::from_host(paths.clone()).unwrap();
+    env.real_user_home =
+        openboxsync_core::paths::RealUserHome::from_path(paths.root().join("real-home"));
     env.machine_id = machine_id.to_string();
     env.mount_table = MountTable::from_mount_points(std::iter::empty::<PathBuf>());
     let mut cfg = DaemonConfig::new(paths, env);

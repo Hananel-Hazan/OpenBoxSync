@@ -1915,6 +1915,8 @@ mod remote_event_coalesce_tests {
         };
 
         let mut env = StartupEnvironment::from_host(paths.clone()).unwrap();
+        env.real_user_home =
+            openboxsync_core::paths::RealUserHome::from_path(paths.root().join("real-home"));
         env.mount_table = mounts;
         env.machine_id = "ancestor-heal-refresh-test".to_string();
         let mut cfg = DaemonConfig::new(paths.clone(), env);
@@ -2261,6 +2263,8 @@ mod remote_event_coalesce_tests {
         };
 
         let mut env = StartupEnvironment::from_host(paths.clone()).unwrap();
+        env.real_user_home =
+            openboxsync_core::paths::RealUserHome::from_path(paths.root().join("real-home"));
         env.mount_table = mounts;
         env.machine_id = "deferred-rename-sibling-test".to_string();
         let mut cfg = DaemonConfig::new(paths.clone(), env);

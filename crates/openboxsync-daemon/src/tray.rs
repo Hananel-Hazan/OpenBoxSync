@@ -504,6 +504,16 @@ impl Tray for OpenBoxSyncTray {
             .into(),
         );
 
+        items.push(
+            StandardItem {
+                label: "Open OpenBoxSync".to_string(),
+                icon_name: "window-new".to_string(),
+                activate: Box::new(|this: &mut Self| this.send_cmd(TrayCommand::OpenUi(""))),
+                ..Default::default()
+            }
+            .into(),
+        );
+
         // Show live active uploads/downloads inline right below the status line.
         if !self.snapshot.active_transfers.is_empty() {
             for active in self
@@ -1942,6 +1952,7 @@ mod tests {
             "OpenBoxSync v{} — ",
             openboxsync_core::APP_VERSION
         ))));
+        assert!(labels.iter().any(|l| l == "Open OpenBoxSync"));
         assert!(labels.iter().any(|l| l == "Resume Sync"));
         assert!(labels.iter().any(|l| l == "Resolve Conflicts (2)..."));
         assert!(labels.iter().any(|l| l == "Open Recovery..."));
@@ -1950,6 +1961,18 @@ mod tests {
         assert!(labels.iter().any(|l| l == "Pin Icon to Panel"));
         assert!(labels.iter().any(|l| l == "Quit OpenBoxSync"));
         assert!(!labels.iter().any(|l| l.contains("KDE")));
+
+        // Verify clicking "Open OpenBoxSync" launches the default UI view.
+        let open_item = menu
+            .iter_mut()
+            .find_map(|item| match item {
+                MenuItem::Standard(s) if s.label == "Open OpenBoxSync" => Some(s),
+                _ => None,
+            })
+            .expect("Open OpenBoxSync item");
+        assert!(open_item.enabled);
+        (open_item.activate)(&mut tray);
+        assert_eq!(rx.try_recv().ok(), Some(TrayCommand::OpenUi("")));
 
         // Verify clicking "Pin Icon to Panel" toggles state and emits SetPinTrayIcon(true)
         let pin_item = menu

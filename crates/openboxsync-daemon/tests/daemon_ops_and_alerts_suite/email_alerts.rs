@@ -412,6 +412,8 @@ async fn test_daemon_ipc_6_digit_verification_and_credential_reset() {
     let mock_transport = RecordingTransport::default();
 
     let mut env = StartupEnvironment::from_host(paths.clone()).unwrap();
+    env.real_user_home =
+        openboxsync_core::paths::RealUserHome::from_path(tmp.path().join("real-home"));
     env.machine_id = "test-machine-alerts".to_string();
     let mut cfg = DaemonConfig::new(paths.clone(), env);
     cfg.enable_tray = false;
@@ -1268,6 +1270,8 @@ async fn test_weekly_backup_report_live_daemon_ipc_schedule_and_cli() {
 
     let mock_transport = RecordingTransport::default();
     let mut env = StartupEnvironment::from_host(paths.clone()).unwrap();
+    env.real_user_home =
+        openboxsync_core::paths::RealUserHome::from_path(tmp.path().join("real-home"));
     env.machine_id = "machine-report-test".to_string();
     let mut dcfg = DaemonConfig::new(paths.clone(), env);
     dcfg.headless_mode = true;
