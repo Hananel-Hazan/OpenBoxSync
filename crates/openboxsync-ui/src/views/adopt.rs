@@ -1078,7 +1078,7 @@ fn render_step_post_adopt(
         "Optional: Free Local Disk Space by Converting Heavy Subfolders to Online-Only (0 B)",
     );
     ui.label(
-        "Keep working folders natively offline on disk while converting heavy archives or media subfolders into 0 B on-demand FUSE mounts:",
+        "Keep working folders natively offline on disk while converting heavy archives or media subfolders into 0 B on-demand Online-Only folders:",
     );
     ui.add_space(4.0);
 
@@ -1140,7 +1140,7 @@ fn render_step_post_adopt(
                                 .on_hover_text(if fuse_available {
                                     "Verifies zero unsynced edits, frees clean local copies, and mounts this subfolder on demand at 0 B."
                                 } else {
-                                    "Requires /dev/fuse + fusermount3 (`fuse3` package) on the host."
+                                    crate::theme::online_only_unavailable_hint()
                                 })
                                 .clicked()
                             {
@@ -1193,7 +1193,7 @@ fn render_rename_online_only_modal(
     .open(&mut keep_open)
     .show(ctx, |ui| {
         ui.label(
-            "Renames or moves this Online-Only FUSE folder atomically: unmounts cleanly, updates Box, renames the mountpoint & parent exclusions, and remounts.",
+            "Renames or moves this Online-Only folder atomically: unmounts cleanly, updates Box, renames the folder & parent exclusions, and reconnects.",
         );
         ui.add_space(6.0);
         ui.label(format!(

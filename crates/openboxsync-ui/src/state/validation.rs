@@ -217,8 +217,13 @@ pub fn describe_recovery_issue(issue: &RecoveryIssue) -> (&'static str, String) 
         RecoveryIssue::MachineIdChanged { stored, current } => (
             "New Machine Detected",
             format!(
-                "Portable .AppImage.home moved from machine `{stored}` to `{current}`. \
-                 Syncing is paused until you confirm this machine."
+                "Portable {} moved from machine `{stored}` to `{current}`. \
+                 Syncing is paused until you confirm this machine.",
+                if cfg!(windows) {
+                    "state folder"
+                } else {
+                    ".AppImage.home"
+                }
             ),
         ),
         RecoveryIssue::SyncRootMissing { root_id, path } => (

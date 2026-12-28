@@ -707,9 +707,11 @@ fn render_offline_card(ui: &mut egui::Ui, state: &UiAppState, bridge: &IpcBridge
         ui.set_min_width(ui.available_width());
         section_title(ui, density, "Background sync is not running");
         ui.add_space(4.0);
-        ui.label(
-            "OpenBoxSync couldn't connect to its background sync service yet. Launch OpenBoxSync from your Application Menu (or run the AppImage normally) to start syncing in the background.",
-        );
+        ui.label(if cfg!(windows) {
+            "OpenBoxSync couldn't connect to its background sync service yet. Click Start Background Sync in the sidebar or launch openboxsync.exe to start syncing in the background."
+        } else {
+            "OpenBoxSync couldn't connect to its background sync service yet. Launch OpenBoxSync from your Application Menu (or run the AppImage normally) to start syncing in the background."
+        });
         ui.add_space(8.0);
         if ui.button("Try Reconnecting").clicked() {
             bridge.refresh_all();
@@ -882,9 +884,11 @@ pub fn render_update_available_callout(
                 if !upd.can_self_update_in_place {
                     ui.add_space(2.0);
                     ui.label(
-                        egui::RichText::new(
-                            "In-place upgrade is available when running from a writable `.AppImage` file (or via `openboxsync update --appimage-path <FILE>`).",
-                        )
+                        egui::RichText::new(if cfg!(windows) {
+                            "Download the latest Windows release from Release Notes to update."
+                        } else {
+                            "In-place upgrade is available when running from a writable `.AppImage` file (or via `openboxsync update --appimage-path <FILE>`)."
+                        })
                         .color(palette.text_muted)
                         .small(),
                     );
@@ -920,9 +924,11 @@ pub fn render_update_available_callout(
                         upd.can_self_update_in_place && !state.self_update_in_flight,
                         primary_button(palette, upgrade_lbl),
                     )
-                    .on_hover_text(
-                        "Downloads the matching AppImage, verifies its SHA-256 checksum and ELF/AppImage header, swaps it atomically, and restarts OpenBoxSync.",
-                    )
+                    .on_hover_text(if cfg!(windows) {
+                        "Downloads the latest release, verifies its SHA-256 checksum, and restarts OpenBoxSync."
+                    } else {
+                        "Downloads the matching AppImage, verifies its SHA-256 checksum and ELF/AppImage header, swaps it atomically, and restarts OpenBoxSync."
+                    })
                     .clicked()
                 {
                     state.self_update_in_flight = true;

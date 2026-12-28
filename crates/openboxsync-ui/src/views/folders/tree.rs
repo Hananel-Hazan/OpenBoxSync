@@ -1090,7 +1090,7 @@ fn render_file_row(
                         ui.label(egui::RichText::new("ℹ").color(palette.text_muted).small())
                             .on_hover_text(
                                 "Why can't a single file here be set to Online-Only (0 B)?\n\n\
-                                 This parent folder uses normal local disk sync, and Linux Online-Only mounts work at the folder level.\n\
+                                 This parent folder uses normal local disk sync, and Online-Only virtual folders work at the folder level.\n\
                                  • Click 'Skip on This PC' to remove it locally (stays safe in Box).\n\
                                  • Or switch this folder to Online-Only in My Folders (or move files into an Online-Only subfolder) to stream individual files on demand.",
                             );
@@ -1628,7 +1628,7 @@ fn render_unselected_folder_controls(
         .on_hover_text(if fuse_available {
             friendly_sync_mode_tooltip(SyncMode::OnlineOnly)
         } else {
-            "Requires Linux fuse3 (/dev/fuse + fusermount3)."
+            crate::theme::online_only_unavailable_hint()
         })
         .clicked()
     {

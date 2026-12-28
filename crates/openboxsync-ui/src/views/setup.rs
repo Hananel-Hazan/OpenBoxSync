@@ -2,8 +2,9 @@ use crate::fonts::bidi_display;
 use crate::ipc_bridge::{DirPickTarget, IpcBridge, StatusActionSpec};
 use crate::state::{path_action_key, AdoptionModalState, AuthMethodTab, UiAppState};
 use crate::theme::{
-    callout_frame, card_frame, muted_text, primary_button, section_title, status_pill,
-    throttled_activity_indicator, Tone,
+    callout_frame, card_frame, muted_text, online_only_missing_pill, online_only_unavailable_hint,
+    primary_button, section_title, status_pill, storage_mode_label, throttled_activity_indicator,
+    Tone,
 };
 use openboxsync_core::auth::box_cli::{BoxCliCompatibilityStatus, TESTED_BOX_CLI_VERSION};
 use openboxsync_core::auth::{probe_loopback_redirect_uri, BoxCloudPreset};
@@ -82,16 +83,18 @@ fn render_step_system(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
                 if sys.fuse_available {
                     status_pill(ui, palette, Tone::Success, "✔ Online-Only Folders Ready");
                 } else {
-                    status_pill(ui, palette, Tone::Warning, "⚠ Online-Only Needs fuse3");
+                    status_pill(ui, palette, Tone::Warning, online_only_missing_pill());
                 }
             });
 
             if !sys.tray_watcher_available {
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(
-                        "Tip: Your desktop doesn't show a system tray icon by default. Enable \"Show in Application Menu\" below so you can open OpenBoxSync anytime.",
-                    )
+                    egui::RichText::new(if cfg!(windows) {
+                        "Tip: Pin OpenBoxSync in your Windows taskbar overflow area so you can open it anytime."
+                    } else {
+                        "Tip: Your desktop doesn't show a system tray icon by default. Enable \"Show in Application Menu\" below so you can open OpenBoxSync anytime."
+                    })
                     .color(palette.warning),
                 );
             }
@@ -100,7 +103,10 @@ fn render_step_system(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
                 muted_text(
                     ui,
                     palette,
-                    "Note: Regular local syncing works right away. Install the Linux `fuse3` package later if you also want 0 B Online-Only folders.",
+                    format!(
+                        "Note: Regular local syncing works right away. {}",
+                        online_only_unavailable_hint()
+                    ),
                 );
             }
             if let Some(w) = sys.inotify_max_user_watches {
@@ -129,11 +135,7 @@ fn render_step_system(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
                             ui.end_row();
 
                             ui.strong("Storage Mode:");
-                            ui.label(if sys.is_portable_appimage {
-                                "Portable (.AppImage.home)"
-                            } else {
-                                "Standard (~/.local/share/openboxsync)"
-                            });
+                            ui.label(storage_mode_label(sys.is_portable_appimage));
                             ui.end_row();
 
                             ui.strong("Home Directory:");
@@ -148,20 +150,34 @@ fn render_step_system(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
                             ui.monospace(&sys.machine_id);
                             ui.end_row();
 
-                            ui.strong("File Watch Limit (inotify):");
-                            match sys.inotify_max_user_watches {
-                                Some(w) => ui.label(format!("{w}")),
-                                None => ui.label("Unavailable"),
-                            };
-                            ui.end_row();
+                            if cfg!(windows) {
+                                ui.strong("File Watcher:");
+                                ui.label("Windows ReadDirectoryChangesW");
+                                ui.end_row();
 
-                            ui.strong("FUSE (/dev/fuse):");
-                            ui.label(if sys.fuse_available {
-                                "Available (/dev/fuse + fusermount3)"
+                                ui.strong("Online-Only Engine:");
+                                ui.label(if sys.fuse_available {
+                                    "Available (Windows Cloud Files / CfApi)"
+                                } else {
+                                    "Not detected"
+                                });
+                                ui.end_row();
                             } else {
-                                "Not detected"
-                            });
-                            ui.end_row();
+                                ui.strong("File Watch Limit (inotify):");
+                                match sys.inotify_max_user_watches {
+                                    Some(w) => ui.label(format!("{w}")),
+                                    None => ui.label("Unavailable"),
+                                };
+                                ui.end_row();
+
+                                ui.strong("FUSE (/dev/fuse):");
+                                ui.label(if sys.fuse_available {
+                                    "Available (/dev/fuse + fusermount3)"
+                                } else {
+                                    "Not detected"
+                                });
+                                ui.end_row();
+                            }
                         });
                 });
         } else {
@@ -180,25 +196,39 @@ fn render_step_system(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBri
     // Optional desktop shortcuts card
     card_frame(palette, density).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        section_title(ui, density, "Desktop Shortcuts (Optional)");
+        section_title(
+            ui,
+            density,
+            if cfg!(windows) {
+                "Startup Option (Optional)"
+            } else {
+                "Desktop Shortcuts (Optional)"
+            },
+        );
         muted_text(
             ui,
             palette,
-            "Choose whether to add OpenBoxSync to your Application Menu or start syncing automatically when you log in.",
+            if cfg!(windows) {
+                "Choose whether OpenBoxSync starts automatically when you sign in to Windows."
+            } else {
+                "Choose whether to add OpenBoxSync to your Application Menu or start syncing automatically when you log in."
+            },
         );
         ui.add_space(density.row_gap());
 
-        let mut shortcut_on = state
-            .daemon_status
-            .as_ref()
-            .map(|s| s.desktop_shortcut_enabled)
-            .unwrap_or(state.setup.enable_desktop_shortcut);
-        if ui
-            .checkbox(&mut shortcut_on, "Show OpenBoxSync in Application Menu")
-            .changed()
-        {
-            state.setup.enable_desktop_shortcut = shortcut_on;
-            bridge.set_desktop_shortcut(shortcut_on);
+        if cfg!(not(windows)) {
+            let mut shortcut_on = state
+                .daemon_status
+                .as_ref()
+                .map(|s| s.desktop_shortcut_enabled)
+                .unwrap_or(state.setup.enable_desktop_shortcut);
+            if ui
+                .checkbox(&mut shortcut_on, "Show OpenBoxSync in Application Menu")
+                .changed()
+            {
+                state.setup.enable_desktop_shortcut = shortcut_on;
+                bridge.set_desktop_shortcut(shortcut_on);
+            }
         }
 
         let mut autostart_on = state
@@ -653,7 +683,12 @@ fn render_box_cli_section(
         ui,
         palette,
         format!(
-            "Uses the official Box CLI (`box login -d`, v4.6.0+ required, tested up to v{TESTED_BOX_CLI_VERSION}) with isolated `.AppImage.home` credential storage."
+            "Uses the official Box CLI (`box login -d`, v4.6.0+ required, tested up to v{TESTED_BOX_CLI_VERSION}) with isolated {} credential storage.",
+            if cfg!(windows) {
+                "local"
+            } else {
+                "`.AppImage.home`"
+            }
         ),
     );
     ui.add_space(4.0);
@@ -829,12 +864,13 @@ fn render_step_folders_finish(ui: &mut egui::Ui, state: &mut UiAppState, bridge:
         {
             bridge.set_autostart(state.setup.enable_autostart);
         }
-        if ui
-            .checkbox(
-                &mut state.setup.enable_desktop_shortcut,
-                "Show OpenBoxSync in Application Menu",
-            )
-            .changed()
+        if cfg!(not(windows))
+            && ui
+                .checkbox(
+                    &mut state.setup.enable_desktop_shortcut,
+                    "Show OpenBoxSync in Application Menu",
+                )
+                .changed()
         {
             bridge.set_desktop_shortcut(state.setup.enable_desktop_shortcut);
         }

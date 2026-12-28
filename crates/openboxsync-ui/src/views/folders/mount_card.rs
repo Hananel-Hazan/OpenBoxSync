@@ -356,11 +356,24 @@ fn render_mount_card_path_metadata(ui: &mut egui::Ui, card: &MountCardComputed<'
         }
         if card.show_tech {
             let tech_str = if card.is_online {
-                format!("• Box ID: {} • FUSE mount", root.box_folder_id)
+                format!(
+                    "• Box ID: {} • {}",
+                    root.box_folder_id,
+                    if cfg!(windows) {
+                        "Cloud Files"
+                    } else {
+                        "FUSE mount"
+                    }
+                )
             } else {
                 format!(
-                    "• Box ID: {} • inotify: {}",
+                    "• Box ID: {} • {}: {}",
                     root.box_folder_id,
+                    if cfg!(windows) {
+                        "Live watch"
+                    } else {
+                        "inotify"
+                    },
                     if root.watched_by_inotify { "on" } else { "off" }
                 )
             };
@@ -400,7 +413,7 @@ fn render_mount_card_sync_mode_row(
                     || ((fuse_available || card.is_online)
                         && root.sync_mode != SyncMode::BackupUploadOnly));
             let tip = if mode == SyncMode::OnlineOnly && !fuse_available {
-                "Online-Only requires Linux fuse3 (/dev/fuse + fusermount3)."
+                crate::theme::online_only_unavailable_hint()
             } else if mode == SyncMode::OnlineOnly && root.sync_mode == SyncMode::BackupUploadOnly {
                 "Switch out of read-only One-Way Backup before dehydrating local files to Online-Only."
             } else {

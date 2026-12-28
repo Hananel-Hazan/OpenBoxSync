@@ -157,18 +157,21 @@ pub struct ThemePalette {
     pub card_bg: egui::Color32,
     pub card_subtle_bg: egui::Color32,
     pub card_border: egui::Color32,
+    pub control_border: egui::Color32,
     pub text_primary: egui::Color32,
     pub text_muted: egui::Color32,
     pub accent: egui::Color32,
     pub accent_hover: egui::Color32,
     pub accent_soft: egui::Color32,
     pub accent_text: egui::Color32,
+    pub primary_button_bg: egui::Color32,
     pub success: egui::Color32,
     pub success_soft: egui::Color32,
     pub warning: egui::Color32,
     pub warning_soft: egui::Color32,
     pub danger: egui::Color32,
     pub danger_soft: egui::Color32,
+    pub danger_button_bg: egui::Color32,
     pub purple: egui::Color32,
     pub input_bg: egui::Color32,
     pub button_bg: egui::Color32,
@@ -187,18 +190,21 @@ impl ThemePalette {
                 card_bg: egui::Color32::from_rgb(28, 34, 46),
                 card_subtle_bg: egui::Color32::from_rgb(24, 29, 40),
                 card_border: egui::Color32::from_rgb(44, 53, 69),
+                control_border: egui::Color32::from_rgb(88, 104, 130),
                 text_primary: egui::Color32::from_rgb(237, 242, 247),
                 text_muted: egui::Color32::from_rgb(148, 163, 184),
                 accent: egui::Color32::from_rgb(59, 130, 246),
-                accent_hover: egui::Color32::from_rgb(37, 99, 235),
+                accent_hover: egui::Color32::from_rgb(29, 78, 216),
                 accent_soft: egui::Color32::from_rgb(30, 52, 86),
                 accent_text: egui::Color32::from_rgb(147, 197, 253),
+                primary_button_bg: egui::Color32::from_rgb(37, 99, 235),
                 success: egui::Color32::from_rgb(52, 211, 153),
                 success_soft: egui::Color32::from_rgb(19, 46, 38),
                 warning: egui::Color32::from_rgb(251, 191, 36),
                 warning_soft: egui::Color32::from_rgb(51, 39, 19),
                 danger: egui::Color32::from_rgb(248, 113, 113),
                 danger_soft: egui::Color32::from_rgb(56, 25, 30),
+                danger_button_bg: egui::Color32::from_rgb(185, 28, 28),
                 purple: egui::Color32::from_rgb(192, 132, 252),
                 input_bg: egui::Color32::from_rgb(18, 22, 30),
                 button_bg: egui::Color32::from_rgb(38, 46, 61),
@@ -213,18 +219,21 @@ impl ThemePalette {
                 card_bg: egui::Color32::from_rgb(255, 255, 255),
                 card_subtle_bg: egui::Color32::from_rgb(248, 250, 252),
                 card_border: egui::Color32::from_rgb(218, 225, 235),
+                control_border: egui::Color32::from_rgb(156, 170, 191),
                 text_primary: egui::Color32::from_rgb(23, 31, 44),
                 text_muted: egui::Color32::from_rgb(91, 103, 122),
                 accent: egui::Color32::from_rgb(37, 99, 235),
                 accent_hover: egui::Color32::from_rgb(29, 78, 216),
                 accent_soft: egui::Color32::from_rgb(219, 234, 254),
                 accent_text: egui::Color32::from_rgb(29, 78, 216),
+                primary_button_bg: egui::Color32::from_rgb(37, 99, 235),
                 success: egui::Color32::from_rgb(21, 128, 61),
                 success_soft: egui::Color32::from_rgb(220, 252, 231),
                 warning: egui::Color32::from_rgb(180, 83, 9),
                 warning_soft: egui::Color32::from_rgb(254, 243, 199),
-                danger: egui::Color32::from_rgb(220, 38, 38),
+                danger: egui::Color32::from_rgb(185, 28, 28),
                 danger_soft: egui::Color32::from_rgb(254, 226, 226),
+                danger_button_bg: egui::Color32::from_rgb(185, 28, 28),
                 purple: egui::Color32::from_rgb(124, 58, 237),
                 input_bg: egui::Color32::from_rgb(255, 255, 255),
                 button_bg: egui::Color32::from_rgb(236, 241, 248),
@@ -269,7 +278,9 @@ pub fn apply_preferences(ctx: &egui::Context, prefs: &UiPreferences) {
     visuals.warn_fg_color = p.warning;
     visuals.error_fg_color = p.danger;
 
-    let btn_radius = egui::CornerRadius::same(7);
+    // Keep interactive widget corner radius <= 4 px so 14x14 checkboxes stay unmistakable
+    // rounded squares rather than circular dots, and outline them with `control_border`.
+    let btn_radius = egui::CornerRadius::same(4);
     visuals.widgets.noninteractive.bg_fill = p.card_bg;
     visuals.widgets.noninteractive.weak_bg_fill = p.card_subtle_bg;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.card_border);
@@ -278,7 +289,7 @@ pub fn apply_preferences(ctx: &egui::Context, prefs: &UiPreferences) {
 
     visuals.widgets.inactive.bg_fill = p.button_bg;
     visuals.widgets.inactive.weak_bg_fill = p.button_bg;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.card_border);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.control_border);
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.inactive.corner_radius = btn_radius;
 
@@ -412,9 +423,42 @@ pub fn primary_button(palette: ThemePalette, text: impl Into<String>) -> egui::B
             .color(egui::Color32::WHITE)
             .strong(),
     )
-    .fill(palette.accent)
+    .fill(palette.primary_button_bg)
     .stroke(egui::Stroke::new(1.0_f32, palette.accent_hover))
-    .corner_radius(egui::CornerRadius::same(7))
+    .corner_radius(egui::CornerRadius::same(6))
+}
+
+/// Platform-appropriate tooltip when Online-Only virtual folders are unavailable on this host.
+pub fn online_only_unavailable_hint() -> &'static str {
+    if cfg!(windows) {
+        "Online-Only requires Windows 10 (1709+) Cloud Files support on an NTFS drive."
+    } else {
+        "Online-Only requires Linux fuse3 (/dev/fuse and fusermount3)."
+    }
+}
+
+/// Platform-appropriate readiness pill when Online-Only virtual folders are unavailable.
+pub fn online_only_missing_pill() -> &'static str {
+    if cfg!(windows) {
+        "⚠ Online-Only Needs Cloud Files"
+    } else {
+        "⚠ Online-Only Needs fuse3"
+    }
+}
+
+/// Platform-appropriate storage mode summary shown in Technical System Details.
+pub fn storage_mode_label(is_portable: bool) -> &'static str {
+    if cfg!(windows) {
+        if is_portable {
+            "Portable (next to openboxsync.exe)"
+        } else {
+            "Standard (%LOCALAPPDATA%\\OpenBoxSync)"
+        }
+    } else if is_portable {
+        "Portable (.AppImage.home)"
+    } else {
+        "Standard (~/.local/share/openboxsync)"
+    }
 }
 
 /// Renders a bold section heading inside a card.
@@ -876,6 +920,88 @@ mod tests {
             light_fg.r() < 60 && light_fg.g() < 60 && light_fg.b() < 60,
             "Light theme primary text must remain dark on light backgrounds, got {light_fg:?}"
         );
+    }
+
+    #[test]
+    fn test_dark_and_light_palettes_meet_wcag_aa_contrast_and_square_checkbox_geometry() {
+        fn channel_lin(c: u8) -> f64 {
+            let s = c as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(c: egui::Color32) -> f64 {
+            0.2126 * channel_lin(c.r()) + 0.7152 * channel_lin(c.g()) + 0.0722 * channel_lin(c.b())
+        }
+        fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
+            let (l1, l2) = {
+                let la = luminance(a);
+                let lb = luminance(b);
+                if la >= lb {
+                    (la, lb)
+                } else {
+                    (lb, la)
+                }
+            };
+            (l1 + 0.05) / (l2 + 0.05)
+        }
+
+        for theme in [UiTheme::Dark, UiTheme::Light] {
+            let p = ThemePalette::for_theme(theme);
+            let pairs = [
+                ("text_primary on canvas_bg", p.text_primary, p.canvas_bg),
+                ("text_primary on sidebar_bg", p.text_primary, p.sidebar_bg),
+                ("text_primary on header_bg", p.text_primary, p.header_bg),
+                ("text_primary on card_bg", p.text_primary, p.card_bg),
+                ("text_primary on input_bg", p.text_primary, p.input_bg),
+                ("text_primary on button_bg", p.text_primary, p.button_bg),
+                ("text_primary on accent_soft", p.text_primary, p.accent_soft),
+                ("text_muted on card_bg", p.text_muted, p.card_bg),
+                ("text_muted on canvas_bg", p.text_muted, p.canvas_bg),
+                ("accent_text on accent_soft", p.accent_text, p.accent_soft),
+                ("success on success_soft", p.success, p.success_soft),
+                ("warning on warning_soft", p.warning, p.warning_soft),
+                ("danger on danger_soft", p.danger, p.danger_soft),
+                (
+                    "WHITE on primary_button_bg",
+                    egui::Color32::WHITE,
+                    p.primary_button_bg,
+                ),
+                (
+                    "WHITE on danger_button_bg",
+                    egui::Color32::WHITE,
+                    p.danger_button_bg,
+                ),
+            ];
+            for (name, fg, bg) in pairs {
+                let ratio = contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{theme:?} {name} contrast ratio {ratio:.2} is below WCAG AA 4.5:1 (fg={fg:?}, bg={bg:?})"
+                );
+            }
+            assert!(
+                contrast_ratio(p.control_border, p.card_bg)
+                    > contrast_ratio(p.card_border, p.card_bg),
+                "{theme:?} control_border must be more distinct against card_bg than card_border"
+            );
+
+            let ctx = egui::Context::default();
+            apply_preferences(
+                &ctx,
+                &UiPreferences {
+                    theme,
+                    ..Default::default()
+                },
+            );
+            let radius = ctx.style().visuals.widgets.inactive.corner_radius;
+            assert!(
+                radius.nw <= 5 && radius.ne <= 5 && radius.sw <= 5 && radius.se <= 5,
+                "{theme:?} widget corner_radius ({radius:?}) must stay <= 5 px so checkboxes stay square"
+            );
+        }
     }
 
     #[test]

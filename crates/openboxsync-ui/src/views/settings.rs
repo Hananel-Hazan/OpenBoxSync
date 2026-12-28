@@ -72,7 +72,7 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                         "Show technical details (Box IDs, file-watcher status, system paths)",
                     )
                     .on_hover_text(
-                        "Off by default to keep screens simple. Turn on if you want to inspect Box folder IDs, inotify status, FUSE mount details, and internal paths.",
+                        "Off by default to keep screens simple. Turn on if you want to inspect Box folder IDs, file-watcher status, online-only mount details, and internal paths.",
                     )
                     .changed()
                 {
@@ -89,7 +89,11 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                 muted_text(
                     ui,
                     palette,
-                    "Optional shortcuts and file-manager integration on your Linux desktop.",
+                    if cfg!(windows) {
+                        "Optional startup and Windows File Explorer integration."
+                    } else {
+                        "Optional shortcuts and file-manager integration on your Linux desktop."
+                    },
                 );
                 ui.add_space(density.row_gap());
 
@@ -109,20 +113,22 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                     bridge.set_autostart(autostart);
                 }
 
-                let mut shortcut = state
-                    .daemon_status
-                    .as_ref()
-                    .map(|s| s.desktop_shortcut_enabled)
-                    .unwrap_or(state.setup.enable_desktop_shortcut);
-                if ui
-                    .checkbox(&mut shortcut, "Show OpenBoxSync in Application Menu")
-                    .on_hover_text(
-                        "Adds an OpenBoxSync launcher icon to your desktop Start / Application Menu. Unchecking removes it cleanly.",
-                    )
-                    .changed()
-                {
-                    state.setup.enable_desktop_shortcut = shortcut;
-                    bridge.set_desktop_shortcut(shortcut);
+                if cfg!(not(windows)) {
+                    let mut shortcut = state
+                        .daemon_status
+                        .as_ref()
+                        .map(|s| s.desktop_shortcut_enabled)
+                        .unwrap_or(state.setup.enable_desktop_shortcut);
+                    if ui
+                        .checkbox(&mut shortcut, "Show OpenBoxSync in Application Menu")
+                        .on_hover_text(
+                            "Adds an OpenBoxSync launcher icon to your desktop Start / Application Menu. Unchecking removes it cleanly.",
+                        )
+                        .changed()
+                    {
+                        state.setup.enable_desktop_shortcut = shortcut;
+                        bridge.set_desktop_shortcut(shortcut);
+                    }
                 }
 
                 ui.add_space(4.0);
@@ -145,9 +151,11 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                                 "Show sync badges & right-click menu in file manager",
                             ),
                         )
-                        .on_hover_text(
-                            "Adds sync status icons and 'Always Keep Offline / Make Online-Only' right-click actions to supported Linux file managers (Dolphin, Nautilus, Nemo, Caja, Thunar). Unchecking removes all installed plugin files cleanly.",
-                        )
+                        .on_hover_text(if cfg!(windows) {
+                            "Adds OpenBoxSync right-click actions to Windows File Explorer. Unchecking removes all registered Explorer menu entries cleanly."
+                        } else {
+                            "Adds sync status icons and 'Always Keep Offline / Make Online-Only' right-click actions to supported Linux file managers (Dolphin, Nautilus, Nemo, Caja, Thunar). Unchecking removes all installed plugin files cleanly."
+                        })
                         .changed()
                     {
                         state.badges_action_in_flight = true;
@@ -372,7 +380,11 @@ pub fn render(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBridge) {
                             ui,
                             palette,
                             if sys.is_portable_appimage {
-                                "• Portable mode (settings stored beside AppImage)"
+                                if cfg!(windows) {
+                                    "• Portable mode (settings stored beside openboxsync.exe)"
+                                } else {
+                                    "• Portable mode (settings stored beside AppImage)"
+                                }
                             } else {
                                 "• Standard installation"
                             },
@@ -429,7 +441,11 @@ fn render_updates_card(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBr
                         state.daemon_status.is_some() && !state.update_check_in_flight,
                         egui::Button::new(check_lbl),
                     )
-                    .on_hover_text("Check GitHub Releases now for a newer OpenBoxSync AppImage.")
+                    .on_hover_text(if cfg!(windows) {
+                        "Check GitHub Releases now for a newer OpenBoxSync release."
+                    } else {
+                        "Check GitHub Releases now for a newer OpenBoxSync AppImage."
+                    })
                     .clicked()
                 {
                     state.update_check_in_flight = true;
@@ -440,7 +456,11 @@ fn render_updates_card(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBr
         muted_text(
             ui,
             palette,
-            "OpenBoxSync never downloads or installs updates without your confirmation. Upgrades verify SHA-256 checksums and AppImage headers before replacing the binary.",
+            if cfg!(windows) {
+                "OpenBoxSync never downloads or installs updates without your confirmation."
+            } else {
+                "OpenBoxSync never downloads or installs updates without your confirmation. Upgrades verify SHA-256 checksums and AppImage headers before replacing the binary."
+            },
         );
         ui.add_space(density.row_gap());
 
@@ -486,7 +506,15 @@ fn render_updates_card(ui: &mut egui::Ui, state: &mut UiAppState, bridge: &IpcBr
                 if let Some(ref appimage) = upd.appimage_path {
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
-                        muted_text(ui, palette, "AppImage target:");
+                        muted_text(
+                            ui,
+                            palette,
+                            if cfg!(windows) {
+                                "Install target:"
+                            } else {
+                                "AppImage target:"
+                            },
+                        );
                         ui.monospace(appimage);
                     });
                 }

@@ -437,7 +437,7 @@ fn render_circuit_breaker_panel(
                     .color(egui::Color32::WHITE)
                     .strong(),
                 )
-                .fill(palette.danger);
+                .fill(palette.danger_button_bg);
                 if ui.add(confirm_btn).clicked() {
                     state.disarm_cb_delete_for(cb.sync_root_id);
                     state.cb_action_in_flight_roots.insert(cb.sync_root_id);

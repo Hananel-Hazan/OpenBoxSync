@@ -325,7 +325,7 @@ pub fn friendly_action_error(code: Option<&str>, raw_error: &str, show_technical
             "This folder is already in that sync state."
         }
         Some("not_on_box") => "Not uploaded to Box yet — wait for syncing to finish, then retry.",
-        Some("fuse_unavailable") => "Online-Only requires Linux fuse3 (/dev/fuse and fusermount3).",
+        Some("fuse_unavailable") => crate::theme::online_only_unavailable_hint(),
         Some("use_restore_local") => {
             "This subfolder is Online-Only — use Restore to Local Sync instead."
         }
