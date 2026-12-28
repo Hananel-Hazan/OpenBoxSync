@@ -17,17 +17,21 @@ fi
 
 MODE="full"
 INSTALL_HOOK=0
+BENCH_BASE=""
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/run-tests.sh [--quick | --full | --with-appimage | --release-gate] [--install-git-hook]
+Usage: ./scripts/run-tests.sh [--quick | --full | --with-appimage | --merge-gate | --release-gate] [--bench-base <REF>] [--install-git-hook]
 
-Runs OpenBoxSync's automated regression test & lint suite (equivalent to pytest + ruff/mypy):
-  --quick             Fast check: rustfmt, clippy (-D warnings), and all Rust unit/integration/query-plan tests
-  --full              Default: --quick + Python file-manager extension syntax check + KF6 Dolphin C++ plugin build (if installed)
+Runs OpenBoxSync's automated regression test, policy & resource gate suite:
+  --quick             Fast check: policy guard, rustfmt, clippy (-D warnings), and all Rust unit/integration/query-plan tests
+  --full              Default: --quick + Python file-manager extension syntax check
   --with-appimage     Full gate including native AppImage build + readelf/ldd minimal-glibc daemon link gate + UI smoke test
-  --release-gate      Mandatory pre-release gate: fail-closed real-seam tests (FUSE, D-Bus, GLib/Gio launcher parsing),
-                      full lint/tests, native AppImage + standalone headless tarball builds, and isolated smoke checks
+  --merge-gate        Full PR merge gate: policy/license/privacy guard, fmt, clippy, all tests (including real-daemon leak/CPU
+                      & golden compat tests), AppImage + headless builds, release size & idle RAM/CPU/FD budgets
+                      (pass --bench-base <REF> to also run the A/B release speed comparison)
+  --release-gate      Mandatory pre-release gate: --merge-gate + fail-closed real-seam prerequisites (FUSE, D-Bus, GLib/Gio)
+  --bench-base <REF>  Run alternating release-mode A/B speed check against git ref <REF> (e.g. origin/main or HEAD~1)
   --install-git-hook  Install an opt-in local .git/hooks/pre-push hook that runs --quick before every git push
   -h, --help          Show this help message
 EOF
@@ -47,9 +51,21 @@ while [ $# -gt 0 ]; do
       MODE="appimage"
       shift
       ;;
+    --merge-gate)
+      MODE="merge"
+      shift
+      ;;
     --release-gate)
       MODE="release"
       shift
+      ;;
+    --bench-base)
+      if [ $# -lt 2 ]; then
+        echo "ERROR: --bench-base requires a git ref argument" >&2
+        exit 1
+      fi
+      BENCH_BASE="$2"
+      shift 2
       ;;
     --install-git-hook)
       INSTALL_HOOK=1
@@ -103,6 +119,11 @@ if [ "$MODE" = "release" ]; then
   fi
 fi
 
+if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT_DIR/.github/scripts/check_repo_policies.py" ]; then
+  echo "==> [0/3] Running repository architecture, AGPL-3.0 license, and hygiene policy guard..."
+  PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT_DIR/.github/scripts/check_repo_policies.py"
+fi
+
 echo "==> [1/3] Checking Rust formatting (cargo fmt --check)..."
 cargo fmt --all -- --check
 
@@ -112,10 +133,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "==> [3/3] Running all workspace unit, integration, FUSE, UI, and SQLite query-plan tests..."
 cargo test --workspace -- --test-threads="${OPENBOXSYNC_TEST_THREADS:-8}"
 
-if [ "$MODE" = "full" ] || [ "$MODE" = "appimage" ] || [ "$MODE" = "release" ]; then
+if [ "$MODE" = "full" ] || [ "$MODE" = "appimage" ] || [ "$MODE" = "merge" ] || [ "$MODE" = "release" ]; then
   if command -v python3 >/dev/null 2>&1; then
-    echo "==> Verifying Python file-manager badge extension syntax..."
-    PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile integrations/filemanager-python/openboxsync_badges.py
+    echo "==> Verifying Python file-manager badge extension & CI guard script syntax..."
+    PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile \
+      integrations/filemanager-python/openboxsync_badges.py \
+      .github/scripts/weakened_tests.py \
+      .github/scripts/fails_before_fix.py \
+      .github/scripts/bench_ab.py \
+      .github/scripts/check_repo_policies.py \
+      .github/scripts/check_release_budgets.py
   fi
 fi
 
@@ -127,7 +154,7 @@ cleanup_test_temp() {
 }
 trap cleanup_test_temp EXIT
 
-if [ "$MODE" = "appimage" ] || [ "$MODE" = "release" ]; then
+if [ "$MODE" = "appimage" ] || [ "$MODE" = "merge" ] || [ "$MODE" = "release" ]; then
   echo "==> Building AppImage and verifying minimal-glibc daemon link gate + UI smoke-check..."
   ./scripts/build-appimage.sh
   STAGE_SMOKE="$(mktemp -d)"
@@ -139,13 +166,35 @@ if [ "$MODE" = "appimage" ] || [ "$MODE" = "release" ]; then
   "./dist/OpenBoxSync-${ARCH}.AppImage" --version
   "./dist/OpenBoxSync-${ARCH}.AppImage" --smoke-check
   "./dist/OpenBoxSync-${ARCH}.AppImage" --home "$STAGE_SMOKE/smoke.home" --ui --smoke-check
-  if [ "$MODE" = "release" ]; then
+  if [ "$MODE" = "merge" ] || [ "$MODE" = "release" ]; then
     echo "==> Building standalone headless tarball and verifying zero-GUI smoke-check..."
     ./scripts/build-headless-tarball.sh --arch "$ARCH"
     tar -xzf "./dist/openboxsync-headless-${ARCH}.tar.gz" -C "$STAGE_SMOKE"
     DISPLAY="" WAYLAND_DISPLAY="" DBUS_SESSION_BUS_ADDRESS="" \
       "$STAGE_SMOKE/openboxsync-headless-${ARCH}/openboxsync" --headless --home "$STAGE_SMOKE/headless.home" health-check
+    if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT_DIR/.github/scripts/check_release_budgets.py" ]; then
+      echo "==> Verifying release binary sizes and real-process idle RAM/CPU/FD budgets..."
+      PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT_DIR/.github/scripts/check_release_budgets.py" \
+        --spawn-daemon "$ROOT_DIR/target/release/openboxsync" \
+        --require-artifacts
+    fi
   fi
+fi
+
+if [ -n "$BENCH_BASE" ]; then
+  echo "==> Running alternating release-mode A/B speed check against $BENCH_BASE..."
+  BENCH_OUT="$STAGE_SMOKE/bench-out"
+  if [ -z "$STAGE_SMOKE" ]; then
+    STAGE_SMOKE="$(mktemp -d)"
+    BENCH_OUT="$STAGE_SMOKE/bench-out"
+  fi
+  PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT_DIR/.github/scripts/bench_ab.py" \
+    --base "$BENCH_BASE" \
+    --head-tree "$ROOT_DIR" \
+    --rounds 3 \
+    --min-seconds 0.30 \
+    --fail-above 2.0 \
+    --out "$BENCH_OUT"
 fi
 
 if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT_DIR/scripts/prune-build-cache.py" ]; then

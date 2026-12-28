@@ -110,14 +110,16 @@ All development takes place on a branch separate from `main`. Direct pushes, for
 
 Every pull request is reviewed and gated against OpenBoxSync's core invariants (documented in [`ARCHITECTURE.md`](ARCHITECTURE.md)):
 
-1. **Strict Regression Discipline (`weakened-tests` guard):**
-   - **Never delete, disable, or weaken existing unit or integration tests** to make a change pass.
-   - Every bug fix or new feature must include deterministic unit tests or `wiremock` integration tests reproducing the scenario.
-   - The `weakened-tests` CI check (`.github/scripts/weakened_tests.py`) flags deleted tests, newly added `#[ignore]` / `#[cfg(...)]` skips, reduced assertion counts, early returns before assertions, and edits to test/build/link-gate scripts (`scripts/run-tests.sh`, `scripts/build-*.sh`, `Cargo.toml`, `crates/*/build.rs`). You can run it locally:
+1. **Strict Regression, Compatibility & Speed Discipline (`weakened-tests`, `bug-test`, `bench`, `policy-guard`):**
+   - **Never delete, disable, or weaken existing unit or integration tests** (or silently rewrite frozen compatibility fixtures under `crates/openboxsync-core/tests/fixtures/compat/`) to make a change pass.
+   - **Bug fixes need a failing-before-fix test (`bug-test`):** When production Rust code under `crates/*/src/` changes, `.github/scripts/fails_before_fix.py` runs your added/changed tests on `main`'s code and on your change and requires at least one to fail on `main` and pass with your fix. For pure refactors, speed-ups, or new features, a maintainer adds the `no-bug-test` label after review.
+   - **No weakened tests or unreviewed gate edits (`weakened-tests`):** `.github/scripts/weakened_tests.py` flags deleted tests, newly added `#[ignore]` / `#[cfg(...)]` skips, reduced assertion counts, early returns before assertions, changed golden compatibility fixtures, and edits to test/build/link-gate scripts (`scripts/run-tests.sh`, `scripts/build-*.sh`, `Cargo.toml`, `crates/*/build.rs`). Run locally:
      ```shell
      python3 .github/scripts/weakened_tests.py --base origin/main --head HEAD
      ```
-   - If a legitimate refactor requires editing an existing test or build file, explain each flagged item in the pull request description; a maintainer reviews it and adds the `tests-changed-ok` label.
+     If a legitimate change triggers a finding, explain each item in the PR description; a maintainer reviews it and adds `tests-changed-ok`.
+   - **Performance, memory-leak & resource budgets (`bench` + real-process leak/CPU gate):** Every PR runs alternating release-mode A/B hot-path benchmarks (`.github/scripts/bench_ab.py`, failing on clear `> 2x` slowdowns), live multi-cycle real-daemon memory/FD/SQLite/idle-CPU leak checks, and release artifact size + standalone idle RAM/CPU checks (`.github/scripts/check_release_budgets.py`). Run the full merge gate locally with `./scripts/run-tests.sh --merge-gate`.
+   - **License, architecture & privacy policy (`policy-guard`):** `.github/scripts/check_repo_policies.py` verifies `openboxsync-core` and `openboxsync-daemon` stay free of GUI/GPU/OpenSSL/`libfuse`/`libdbus` crates, every resolved crate license is `AGPL-3.0-or-later` compatible, and zero secrets or editor auto-run hooks enter tracked files.
 2. **Zero GUI / GPU / `libfuse` Bloat in the Daemon (`openboxsync`):**
    - Never link Wayland, X11, OpenGL, Vulkan, GTK, Qt, `libdbus`, OpenSSL, or `libfuse` into `openboxsync`. All GUI code lives strictly inside the short-lived `openboxsync-ui` helper binary so closing the window releases 100% of GUI/GPU RAM, and `OnlineOnly` mounts speak `/dev/fuse` natively in Rust on Linux (and `CfApi` on Windows).
    - `./scripts/build-appimage.sh` enforces this invariant automatically via `readelf -d` (and native `ldd`).

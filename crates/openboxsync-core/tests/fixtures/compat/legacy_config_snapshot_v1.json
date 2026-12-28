@@ -1,0 +1,50 @@
+{
+  "snapshot_version": 1,
+  "app_version": "0.5.25",
+  "exported_at": "2026-12-01T12:00:00Z",
+  "autostart_enabled": false,
+  "desktop_shortcut_enabled": true,
+  "file_manager_badges_enabled": true,
+  "pin_tray_icon": false,
+  "notification_mode": "quiet_tray_only",
+  "systemd_service_enabled": false,
+  "auto_update_check_enabled": true,
+  "skipped_update_version": null,
+  "transfer_settings": {
+    "max_upload_kbps": 2048,
+    "max_download_kbps": 0,
+    "low_freq_scan_interval_secs": 86400
+  },
+  "hydration": {
+    "custom_cache_dir": null,
+    "max_cache_bytes": 5368709120,
+    "idle_evict_secs": 1800,
+    "thumbnailer_guard_bytes": 2097152
+  },
+  "enabled_ignore_presets": [
+    "env_and_system_caches",
+    "ide_metadata"
+  ],
+  "global_ignore_patterns": [
+    "*.tmp",
+    "build-out/"
+  ],
+  "roots": [
+    {
+      "box_folder_id": "10001",
+      "name": "Projects",
+      "sync_mode": "active_two_way",
+      "local_path": "~/Box/Projects",
+      "local_override_path": null,
+      "enabled": true,
+      "scan_priority": "normal",
+      "backup_delete_policy": "mirror_with_guard",
+      "exclusion_rules": [
+        {
+          "rule_type": "rel_path",
+          "pattern": "HeavyArchive"
+        }
+      ]
+    }
+  ]
+}

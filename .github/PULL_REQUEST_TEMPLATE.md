@@ -4,10 +4,10 @@
 
 ## Verification & Invariant Checklist
 
-- [ ] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` pass locally.
-- [ ] `./scripts/build-appimage.sh` (on Linux) succeeds, including the `readelf -d` + `ldd` zero-GUI/GPU/Qt/GTK/`libdbus`/OpenSSL/`libfuse` link gate on `openboxsync`.
-- [ ] New unit or `wiremock` integration tests cover the added or fixed behavior.
-- [ ] I did not remove tests, weaken assertions, or add `#[ignore]` / `#[cfg(...)]` skips. If I changed an existing test or build script, I explain each one below (the `weakened-tests` check lists them).
+- [ ] `./scripts/run-tests.sh --merge-gate` (or `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`) passes locally.
+- [ ] `./scripts/build-appimage.sh` (on Linux) succeeds, including the `readelf -d` + `ldd` zero-GUI/GPU/Qt/GTK/`libdbus`/OpenSSL/`libfuse` link gate on `openboxsync` and release idle RAM/CPU/size budgets.
+- [ ] If I fixed a bug, my added or updated test fails on `main` and passes with my change (checked by `bug-test`; if this is a refactor, speed-up, or feature, explain why so a maintainer can add `no-bug-test`).
+- [ ] I did not remove tests, weaken assertions, add `#[ignore]` / `#[cfg(...)]` skips, or alter frozen compatibility fixtures without explaining each change below (checked by `weakened-tests`; maintainer label `tests-changed-ok`).
 - [ ] Unselected Box folders/files and unpinned clean `OnlineOnly` items are never stored in SQLite (`WAL` + `auto_vacuum = INCREMENTAL` preserved).
 - [ ] Portable `.home` isolation, real-home host-subprocess sanitization, and strictly opt-in badge boundaries are preserved.
 - [ ] Deletion, mount, `machine_id`, `.openboxsync-root` / `.boxsync-root`, `403` read-only, and dirty-edit lock safety invariants are preserved.

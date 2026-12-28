@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "app_version": "0.7.0",
+  "original_name": "archive-snapshot.bin",
+  "total_size": 224,
+  "part_size": 128,
+  "whole_file_sha256": "3cb46bbc8d2a9831ac5c78320e5cd92de5381c682b0063434a9968361c2e0f2c",
+  "whole_file_sha1": "4ba8b8d2e4146ddd3ae49222e3043057aefd7bd3",
+  "content_modified_at": "2026-12-18T10:30:00Z",
+  "created_at": "2026-12-18T10:35:00Z",
+  "parts": [
+    {
+      "index": 1,
+      "name": "part_0001.bin",
+      "offset": 0,
+      "size": 128,
+      "sha256": "ba579bc76ada0a96c1f9f68d8efe7c70694bb8fad1bb930ef3d7f73bd0b2950d"
+    },
+    {
+      "index": 2,
+      "name": "part_0002.bin",
+      "offset": 128,
+      "size": 96,
+      "sha256": "a296c0af93fbe4b4e7c3b9a677bffe3817d217dd8c9c09d4ce4a47b701fd6aac"
+    }
+  ]
+}

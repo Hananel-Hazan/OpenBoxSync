@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "app_version": "0.7.5",
+  "updated_at": "2026-12-20T00:00:00Z",
+  "entries": {
+    "trailing space.obs-name-9800ff0d": {
+      "original_name": "trailing space ",
+      "item_type": "file",
+      "reason": "invalid_name",
+      "sha256_tag": "9800ff0d"
+    },
+    "Report.obs-name-b3f857f6.pdf": {
+      "original_name": "Report.pdf",
+      "item_type": "file",
+      "reason": "case_collision",
+      "sha256_tag": "b3f857f6"
+    },
+    "script.obs-waf-116b4e2b.sh.gz": {
+      "original_name": "script.sh",
+      "item_type": "file",
+      "reason": "security_filter",
+      "sha256_tag": "116b4e2b",
+      "content_encoding": "gzip",
+      "original_size": 21,
+      "original_sha256": "54d6f49e8a33a81e7f55a60df77e45f6430164a79f44d8f289566e270f963700",
+      "original_sha1": "24f5080f9b5e76a9d821c07479b6f0f0f8f7e6c1"
+    }
+  }
+}

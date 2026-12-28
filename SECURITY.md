@@ -36,7 +36,7 @@ Security fixes are applied to the `main` branch and to the latest published rele
 OpenBoxSync handles users' cloud files and credentials, so its git history and build pipeline are part of its trust boundary. We enforce the following repository controls:
 
 - **No history rewrites:** Force-pushes and branch deletions are blocked on protected branches.
-- **Signed, reviewed changes to `main`:** Changes reach `main` through pull requests with signed commits, maintainer review covering the latest push, code-owner review for sensitive paths in [`.github/CODEOWNERS`](.github/CODEOWNERS), and passing formatting, Clippy, test, test-guard, AI-statement, and dependency-review checks.
+- **Signed, reviewed changes to `main`:** Changes reach `main` through pull requests with signed commits, maintainer review covering the latest push, code-owner review for sensitive paths in [`.github/CODEOWNERS`](.github/CODEOWNERS), and passing formatting, Clippy, test, memory/leak & compatibility, speed-comparison, test-guard, policy/license-guard, AI-statement, and dependency-review checks.
 - **Hardened CI:** Workflows run with read-only permissions by default, external-contributor pull requests wait for maintainer approval before CI runs, all GitHub Actions are pinned to exact commit SHAs, and workflow files are audited with `zizmor` and `actionlint`.
 - **Verifiable downloads:** Every GitHub Release publishes `SHA256SUMS.txt` covering all Linux AppImages, standalone server archives, and Windows portable bundles.
 

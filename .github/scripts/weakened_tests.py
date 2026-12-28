@@ -338,6 +338,8 @@ def is_protected_gate_file(path: str) -> bool:
         return True
     if path.startswith("crates/") and path.endswith("/build.rs"):
         return True
+    if path.startswith("crates/") and "/tests/fixtures/" in path:
+        return True
     return False
 
 

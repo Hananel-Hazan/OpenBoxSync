@@ -1,0 +1,17 @@
+{
+  "severity": "failing",
+  "smart_failing": false,
+  "bad_sectors_max": 690,
+  "reported_uncorrectable_max": 0,
+  "media_errors_max": 0,
+  "fs_errors_max": 0,
+  "udma_crc_grew_max": 0,
+  "spare_exhausted": false,
+  "wear_band": 0,
+  "read_fault_files_max": 0,
+  "slowness_active": false,
+  "critical_warnings_seen": [],
+  "reason_codes": [
+    "bad_sectors_many"
+  ]
+}
