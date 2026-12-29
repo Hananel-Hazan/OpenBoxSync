@@ -1,6 +1,6 @@
 use super::rate_limit::{
-    backoff_delay, parse_retry_after, rate_limit_bucket_for_request, rate_limit_jitter,
-    RateLimitBucket,
+    backoff_delay, is_chunked_upload_part_request, parse_retry_after,
+    rate_limit_bucket_for_request, rate_limit_jitter, RateLimitBucket,
 };
 use super::redact::{
     format_reqwest_error, parse_box_request_id, redact_token, sanitize_url_for_diagnostics,
@@ -453,6 +453,8 @@ impl BoxApiClient {
                 .build()
                 .map_err(|e| BoxApiError::Http(format_reqwest_error(&e, &token)))?;
             let bucket = rate_limit_bucket_for_request(built_req.method(), built_req.url());
+            let is_chunked_part =
+                is_chunked_upload_part_request(built_req.method(), built_req.url());
             if !self
                 .wait_for_rate_limit_cooldown_in_bucket(bucket, None)
                 .await
@@ -463,6 +465,9 @@ impl BoxApiClient {
                 && !self.wait_for_upload_write_pacing_slot().await
             {
                 return Err(BoxApiError::Cancelled);
+            }
+            if is_chunked_part {
+                self.record_active_upload_transfer_activity();
             }
             let diag_method = built_req.method().as_str().to_string();
             let diag_endpoint = sanitize_url_for_diagnostics(built_req.url());
@@ -516,6 +521,9 @@ impl BoxApiClient {
             if status.is_success()
                 || (policy.allow_416 && status == StatusCode::RANGE_NOT_SATISFIABLE)
             {
+                if is_chunked_part {
+                    self.record_active_upload_transfer_activity();
+                }
                 self.telemetry
                     .box_responses_total
                     .fetch_add(1, Ordering::Relaxed);

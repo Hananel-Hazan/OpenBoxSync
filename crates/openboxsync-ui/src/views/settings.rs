@@ -884,13 +884,21 @@ fn render_system_backup_status_card_if_present(
                 format!("Active: {root_prefix}{stage_label}{count_suffix}{unit_suffix}"),
             );
         }
-        if let Some(pacing) = sys_status.upload_pacing_interval_ms.and_then(|ms| {
-            openboxsync_core::box_api::format_box_upload_pacing_summary(
-                ms,
-                sys_status.upload_pacing_multi_host.unwrap_or(false),
-            )
-        }) {
-            muted_text(ui, palette, format!("Upload pacing: {pacing}"));
+        if let Some(ms) = sys_status.upload_pacing_interval_ms {
+            let multi_host = sys_status.upload_pacing_multi_host.unwrap_or(false);
+            if let Some(pacing) =
+                openboxsync_core::box_api::format_box_upload_pacing_summary(ms, multi_host)
+            {
+                muted_text(ui, palette, format!("Upload pacing: {pacing}"));
+                if let Some(note) = openboxsync_core::box_api::format_box_small_file_cap_note(
+                    ms,
+                    multi_host,
+                    sys_status.upload_bytes_per_sec,
+                    sys_status.heavy_in_flight,
+                ) {
+                    muted_text(ui, palette, note);
+                }
+            }
         }
         if let Some(ref reasons) = sys_status.rejected_uploads_by_reason {
             let mut parts: Vec<String> = reasons

@@ -25,6 +25,9 @@ pub(super) struct LargeUnitStreamRequest<'a> {
     pub(super) checkpoint: &'a mut BackupScanCheckpoint,
     pub(super) ckpt_key: Option<&'a str>,
     pub(super) remaining_delete_budget: &'a mut StreamingDeleteBudget,
+    /// Optional pass-wide heavy pipeline shared across consecutive top-level units so giant
+    /// files draining at the tail of one unit never stall fast-lane small files in the next unit.
+    pub(super) shared_pipeline: Option<&'a mut BackupHeavyTransferPipeline>,
 }
 
 enum CoalesceSubtreeStep {
@@ -669,7 +672,7 @@ impl SyncEngine {
                     initial_case_collisions: dir_case_collisions,
                     planned_ckpt: &mut ctx.planned_ckpt,
                     ckpt_key: ctx.ckpt_key,
-                    pipeline: &mut ctx.pipeline,
+                    pipeline: ctx.pipeline,
                     final_dir_cursor: Some(post_dir_files_ckpt.clone()),
                     remaining_delete_budget: ctx.remaining_delete_budget,
                 })
@@ -753,6 +756,7 @@ impl SyncEngine {
                 checkpoint,
                 ckpt_key,
                 remaining_delete_budget,
+                shared_pipeline,
             } = req;
             let root = pass.root;
             let root_dir = pass.root_dir;
@@ -774,6 +778,15 @@ impl SyncEngine {
                             .and_then(|e| e.remote_name)
                     })
                 };
+            let is_shared_pipeline = shared_pipeline.is_some();
+            let mut local_pipeline = (!is_shared_pipeline)
+                .then(|| BackupHeavyTransferPipeline::new(self, pass, checkpoint.clone()));
+            let pipeline = match shared_pipeline {
+                Some(p) => p,
+                None => local_pipeline
+                    .as_mut()
+                    .expect("local pipeline initialized when shared_pipeline is None"),
+            };
             if checkpoint.active_unit.as_deref() != Some(top_dir) {
                 checkpoint.active_unit = Some(top_dir.to_string());
                 checkpoint.active_unit_dir_cursor = None;
@@ -781,7 +794,9 @@ impl SyncEngine {
                 checkpoint.active_flat_dir = None;
                 checkpoint.active_flat_file_cursor = None;
                 checkpoint.active_unit_uploads = 0;
-                self.save_backup_checkpoint(ckpt_key, checkpoint)?;
+                if !pipeline.has_pending_work() {
+                    self.save_backup_checkpoint(ckpt_key, checkpoint)?;
+                }
             }
 
             tracing::info!(
@@ -810,7 +825,7 @@ impl SyncEngine {
                     uploads_at_last_unit_hb: 0,
                     upload_bytes_at_last_unit_hb: self.client.upload_bytes_total(),
                 },
-                pipeline: BackupHeavyTransferPipeline::new(self, pass, checkpoint.clone()),
+                pipeline,
                 remaining_delete_budget,
             };
             let cached_mapped_rel_names: Option<Arc<HashMap<String, String>>> =
@@ -964,7 +979,9 @@ impl SyncEngine {
                 }
             }
 
-            let final_flush_res = self.flush_coalesced_small_subtrees(&mut ctx, true).await;
+            let final_flush_res = self
+                .flush_coalesced_small_subtrees(&mut ctx, !is_shared_pipeline)
+                .await;
             match final_flush_res {
                 Ok(Some(breaker)) => {
                     ctx.pipeline
@@ -982,20 +999,32 @@ impl SyncEngine {
                     return Err(err);
                 }
             }
-            if let Err(err) = ctx
-                .pipeline
-                .drain_all(self, ckpt_key, pass.cancel, pass.progress)
-                .await
-            {
+            if is_shared_pipeline {
+                // Keep any tail heavy uploads running in the shared pass-wide pipeline so the
+                // next top-level folder's small files flow immediately; `dispatch.rs` enqueues
+                // this unit's completion boundary behind those heavy uploads in strict FIFO order.
+                ctx.pipeline.take_totals_into(
+                    &mut ctx.stream_state.totals,
+                    &mut ctx.stream_state.root_may_have_rejected,
+                );
+                *checkpoint = ctx.planned_ckpt;
+                Ok(ctx.stream_state.totals.into_report())
+            } else {
+                if let Err(err) = ctx
+                    .pipeline
+                    .drain_all(self, ckpt_key, pass.cancel, pass.progress)
+                    .await
+                {
+                    *checkpoint = ctx.pipeline.durable_ckpt().clone();
+                    return Err(err);
+                }
+                ctx.pipeline.take_totals_into(
+                    &mut ctx.stream_state.totals,
+                    &mut ctx.stream_state.root_may_have_rejected,
+                );
                 *checkpoint = ctx.pipeline.durable_ckpt().clone();
-                return Err(err);
+                Ok(ctx.stream_state.totals.into_report())
             }
-            ctx.pipeline.take_totals_into(
-                &mut ctx.stream_state.totals,
-                &mut ctx.stream_state.root_may_have_rejected,
-            );
-            *checkpoint = ctx.pipeline.durable_ckpt().clone();
-            Ok(ctx.stream_state.totals.into_report())
         })
         .await
     }

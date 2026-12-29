@@ -2577,3 +2577,198 @@ async fn test_missing_folder_and_executor_batch_split_backup_deletes() {
     assert!(st.folders.is_empty());
     assert!(st.files.is_empty());
 }
+
+#[tokio::test]
+async fn test_cross_unit_heavy_pipeline_overlaps_next_unit_small_files_with_fifo_checkpoint() {
+    use crate::auth::{AuthError, AuthProvider};
+    use crate::box_api::BoxApiConfig;
+    use crate::db::NewSyncRoot;
+    use crate::queue::QueueConfig;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    struct StaticAuth;
+    #[async_trait]
+    impl AuthProvider for StaticAuth {
+        fn provider_name(&self) -> &'static str {
+            "StaticAuth"
+        }
+        async fn access_token(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+        async fn force_refresh(&self) -> Result<String, AuthError> {
+            Ok("tok".to_string())
+        }
+        async fn is_authenticated(&self) -> bool {
+            true
+        }
+    }
+
+    struct CrossUnitBoxMock {
+        next_id: Mutex<u64>,
+        unit_a_heavy_completed: Arc<AtomicBool>,
+        unit_b_before_unit_a_done: Arc<AtomicBool>,
+    }
+
+    impl Respond for CrossUnitBoxMock {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let p = req.url.path();
+            if req.method == wiremock::http::Method::POST && p == "/2.0/folders" {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                let name = body["name"].as_str().unwrap_or("dir");
+                let parent = body["parent"]["id"].as_str().unwrap_or("root-1");
+                let mut n = self.next_id.lock().unwrap();
+                *n += 1;
+                let id = format!("fld-{}", *n);
+                return ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "id": id,
+                    "type": "folder",
+                    "name": name,
+                    "etag": "0",
+                    "parent": { "id": parent, "type": "folder", "name": "p" }
+                }));
+            }
+            if req.method == wiremock::http::Method::POST && p == "/api/2.0/files/content" {
+                let raw = String::from_utf8_lossy(&req.body);
+                let is_heavy_a = raw.contains("giant_a.bin");
+                let is_small_b = raw.contains("small_b.txt");
+                if is_heavy_a {
+                    // Hold unit_a's heavy upload open until unit_b's small file arrives (or 1.5s
+                    // fallback): if unit_a drained before starting unit_b, unit_b could never
+                    // arrive before `unit_a_heavy_completed` flips to true.
+                    let start = std::time::Instant::now();
+                    while !self.unit_b_before_unit_a_done.load(Ordering::SeqCst)
+                        && start.elapsed() < Duration::from_millis(1500)
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    self.unit_a_heavy_completed.store(true, Ordering::SeqCst);
+                } else if is_small_b && !self.unit_a_heavy_completed.load(Ordering::SeqCst) {
+                    self.unit_b_before_unit_a_done.store(true, Ordering::SeqCst);
+                }
+                let mut n = self.next_id.lock().unwrap();
+                *n += 1;
+                let id = format!("file-{}", *n);
+                let fname = if is_heavy_a {
+                    "giant_a.bin"
+                } else if is_small_b {
+                    "small_b.txt"
+                } else {
+                    "other.txt"
+                };
+                let size = if is_heavy_a { 4096 } else { 16 };
+                return ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                    "entries": [{
+                        "id": id,
+                        "type": "file",
+                        "name": fname,
+                        "size": size,
+                        "sha1": "0000000000000000000000000000000000000000",
+                        "etag": "0",
+                        "modified_at": "2026-12-29T00:00:00Z",
+                        "parent": { "id": "root-1", "type": "folder", "name": "root" }
+                    }]
+                }));
+            }
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [],
+                "total_count": 0
+            }))
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root_dir = tmp.path().join("backup_root");
+    std::fs::create_dir_all(root_dir.join("unit_a")).unwrap();
+    std::fs::create_dir_all(root_dir.join("unit_b")).unwrap();
+    std::fs::write(root_dir.join("unit_a/giant_a.bin"), vec![b'A'; 4096]).unwrap();
+    std::fs::write(root_dir.join("unit_b/small_b.txt"), b"hello-unit-b-123").unwrap();
+
+    let unit_a_heavy_completed = Arc::new(AtomicBool::new(false));
+    let unit_b_before_unit_a_done = Arc::new(AtomicBool::new(false));
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(CrossUnitBoxMock {
+            next_id: Mutex::new(100),
+            unit_a_heavy_completed: Arc::clone(&unit_a_heavy_completed),
+            unit_b_before_unit_a_done: Arc::clone(&unit_b_before_unit_a_done),
+        })
+        .mount(&server)
+        .await;
+
+    let store = Arc::new(StateStore::open(&tmp.path().join("state.sqlite")).unwrap());
+    let root = store
+        .insert_sync_root(&NewSyncRoot {
+            box_folder_id: "root-1".to_string(),
+            name: "CrossUnit".to_string(),
+            sync_mode: SyncMode::BackupUploadOnly,
+            local_path: root_dir.to_string_lossy().into_owned(),
+            local_override_path: None,
+            root_marker_uuid: "uuid-cross-unit".to_string(),
+            expected_mount_point: None,
+            expected_device_id: None,
+            enabled: true,
+        })
+        .unwrap();
+    crate::startup::write_root_marker(&root_dir, &crate::startup::RootMarker::of(&root)).unwrap();
+
+    let client = BoxApiClient::new(
+        Arc::new(StaticAuth),
+        BoxApiConfig {
+            api_base_url: server.uri(),
+            upload_base_url: server.uri(),
+            ..BoxApiConfig::default()
+        },
+    )
+    .unwrap();
+    let engine = SyncEngine::new(
+        client,
+        Arc::clone(&store),
+        TwoLaneExecutor::new(QueueConfig {
+            fast_lane_workers: 4,
+            heavy_lane_workers: 2,
+            // Treat >= 2048 bytes as heavy so `giant_a.bin` (4096 B) uses the heavy pipeline
+            // while `small_b.txt` (16 B) uses the fast lane!
+            heavy_threshold_bytes: 2048,
+        }),
+        TransferConfig::default(),
+        ReconcilePolicy::default(),
+    )
+    .with_backup_streaming_window_size(16);
+
+    let rep = engine
+        .reconcile_whole_root_with_hooks(&root, None, None, None)
+        .await
+        .expect("cross-unit backup pass should succeed")
+        .report;
+    assert!(matches!(rep, SyncRunReport::Completed { uploads: 2, .. }));
+    assert!(
+        unit_b_before_unit_a_done.load(Ordering::SeqCst),
+        "unit_b fast-lane small files must run before unit_a's heavy upload finishes"
+    );
+    assert!(
+        store
+            .get_tracked_item_by_rel_path(root.id, "unit_a/giant_a.bin")
+            .unwrap()
+            .is_some(),
+        "unit_a heavy upload must be durably tracked before pass finishes"
+    );
+    assert!(
+        store
+            .get_tracked_item_by_rel_path(root.id, "unit_b/small_b.txt")
+            .unwrap()
+            .is_some(),
+        "unit_b small upload must be durably tracked before pass finishes"
+    );
+    assert!(
+        store
+            .get_meta(&backup_checkpoint_meta_key(root.id))
+            .unwrap()
+            .is_none(),
+        "checkpoint must be cleared once all cross-unit heavy uploads finish"
+    );
+}

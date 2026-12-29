@@ -7,6 +7,12 @@ use tokio::task::JoinSet;
 pub const DEFAULT_FAST_LANE_WORKERS: usize = 8;
 pub const DEFAULT_HEAVY_LANE_WORKERS: usize = 4;
 pub const DEFAULT_HEAVY_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
+/// Multi-gigabyte (`>= 1 GiB`) heavy transfers take 2 heavy-lane permits (at most 2 concurrent on
+/// the default 4 heavy workers), and giant (`>= 4 GiB`) transfers take 3 permits (1 giant file at
+/// a time on default 4 workers, leaving 1 permit free so a sub-1 GiB heavy file can overlap),
+/// finishing each multi-GB file sooner instead of splitting bandwidth four ways.
+pub const HEAVY_MULTI_GIB_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024;
+pub const HEAVY_GIANT_FILE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Thread-safe cooperative cancellation signal usable in both async (`tokio::select!`)
 /// and synchronous `spawn_blocking` loops.
@@ -121,6 +127,20 @@ impl TwoLaneExecutor {
         }
     }
 
+    /// Returns the number of heavy-lane permits a transfer of `size_bytes` should acquire,
+    /// always clamped to `1..=heavy_lane_workers` so it can never deadlock even with 1 worker.
+    pub fn heavy_permits_for_size(&self, size_bytes: u64) -> u32 {
+        let max_permits = self.config.heavy_lane_workers.max(1) as u32;
+        let desired = if size_bytes >= HEAVY_GIANT_FILE_THRESHOLD_BYTES {
+            3
+        } else if size_bytes >= HEAVY_MULTI_GIB_THRESHOLD_BYTES {
+            2
+        } else {
+            1
+        };
+        desired.min(max_permits)
+    }
+
     pub fn pause(&self) {
         self.paused.store(true, Ordering::SeqCst);
     }
@@ -230,10 +250,32 @@ impl TwoLaneExecutor {
         F: Future<Output = Result<T, E>>,
         C: FnOnce() -> E,
     {
-        let sem = match lane {
-            TransferLane::Fast => &self.fast_sem,
-            TransferLane::Heavy => &self.heavy_sem,
+        self.run_in_lane_weighted_cancellable(lane, 1, cancel, on_cancelled, fut)
+            .await
+    }
+
+    /// Runs `fut` in `lane` while acquiring `permits` semaphore slots (clamped to `1..=lane_cap`),
+    /// allowing multi-gigabyte heavy transfers to cap parallel giant-file contention cleanly.
+    pub async fn run_in_lane_weighted_cancellable<F, T, E, C>(
+        &self,
+        lane: TransferLane,
+        permits: u32,
+        cancel: Option<&CancelSignal>,
+        on_cancelled: C,
+        fut: F,
+    ) -> Result<T, E>
+    where
+        F: Future<Output = Result<T, E>>,
+        C: FnOnce() -> E,
+    {
+        let (sem, lane_cap) = match lane {
+            TransferLane::Fast => (&self.fast_sem, self.config.fast_lane_workers.max(1) as u32),
+            TransferLane::Heavy => (
+                &self.heavy_sem,
+                self.config.heavy_lane_workers.max(1) as u32,
+            ),
         };
+        let eff_permits = permits.clamp(1, lane_cap);
         let _permit = loop {
             if !self.wait_if_paused_cancellable(cancel).await {
                 return Err(on_cancelled());
@@ -242,10 +284,12 @@ impl TwoLaneExecutor {
                 tokio::select! {
                     biased;
                     _ = sig.cancelled() => return Err(on_cancelled()),
-                    p = sem.acquire() => p.expect("lane semaphore never closes"),
+                    p = sem.acquire_many(eff_permits) => p.expect("lane semaphore never closes"),
                 }
             } else {
-                sem.acquire().await.expect("lane semaphore never closes")
+                sem.acquire_many(eff_permits)
+                    .await
+                    .expect("lane semaphore never closes")
             };
             if cancel.is_some_and(CancelSignal::is_cancelled) {
                 return Err(on_cancelled());
@@ -475,7 +519,7 @@ impl TwoLaneExecutor {
     {
         let on_cancel_join = on_cancelled.clone();
         self.execute_all_lazy_streaming_inner(
-            items,
+            items.into_iter().map(|(lane, item)| (lane, 1u32, item)),
             make_fut,
             cancel,
             on_cancelled,
@@ -492,7 +536,10 @@ impl TwoLaneExecutor {
 
     /// Executes a lazy streaming batch across both lanes, converting any spawned worker task
     /// panic via `on_panic` instead of masquerading it as cancellation or unwinding the caller.
-    pub async fn execute_all_lazy_streaming_cancellable_with_panic<
+    /// Variant of [`Self::execute_all_lazy_streaming_cancellable_with_panic`] supporting per-item
+    /// lane permit weights (`(lane, permits, item)`) so multi-gigabyte heavy transfers cap
+    /// concurrent giant uploads cleanly without changing small-file or sub-1 GiB concurrency.
+    pub async fn execute_all_lazy_streaming_weighted_cancellable_with_panic<
         I,
         Item,
         MakeFut,
@@ -511,7 +558,7 @@ impl TwoLaneExecutor {
         mut on_panic: P,
         on_result: R,
     ) where
-        I: IntoIterator<Item = (TransferLane, Item)>,
+        I: IntoIterator<Item = (TransferLane, u32, Item)>,
         MakeFut: FnMut(Item) -> F,
         F: Future<Output = Result<T, E>> + Send + 'static,
         T: Send + 'static,
@@ -538,6 +585,45 @@ impl TwoLaneExecutor {
         .await;
     }
 
+    pub async fn execute_all_lazy_streaming_cancellable_with_panic<
+        I,
+        Item,
+        MakeFut,
+        F,
+        T,
+        E,
+        C,
+        P,
+        R,
+    >(
+        &self,
+        items: I,
+        make_fut: MakeFut,
+        cancel: Option<&CancelSignal>,
+        on_cancelled: C,
+        on_panic: P,
+        on_result: R,
+    ) where
+        I: IntoIterator<Item = (TransferLane, Item)>,
+        MakeFut: FnMut(Item) -> F,
+        F: Future<Output = Result<T, E>> + Send + 'static,
+        T: Send + 'static,
+        E: Send + 'static,
+        C: Fn() -> E + Send + Sync + Clone + 'static,
+        P: FnMut(String) -> E,
+        R: FnMut(Result<T, E>),
+    {
+        self.execute_all_lazy_streaming_weighted_cancellable_with_panic(
+            items.into_iter().map(|(lane, item)| (lane, 1u32, item)),
+            make_fut,
+            cancel,
+            on_cancelled,
+            on_panic,
+            on_result,
+        )
+        .await;
+    }
+
     async fn execute_all_lazy_streaming_inner<I, Item, MakeFut, F, T, E, C, J, R>(
         &self,
         items: I,
@@ -547,7 +633,7 @@ impl TwoLaneExecutor {
         mut on_join_err: J,
         mut on_result: R,
     ) where
-        I: IntoIterator<Item = (TransferLane, Item)>,
+        I: IntoIterator<Item = (TransferLane, u32, Item)>,
         MakeFut: FnMut(Item) -> F,
         F: Future<Output = Result<T, E>> + Send + 'static,
         T: Send + 'static,
@@ -558,10 +644,10 @@ impl TwoLaneExecutor {
     {
         let mut fast_pending = std::collections::VecDeque::new();
         let mut heavy_pending = std::collections::VecDeque::new();
-        for (lane, item) in items {
+        for (lane, permits, item) in items {
             match lane {
-                TransferLane::Fast => fast_pending.push_back(item),
-                TransferLane::Heavy => heavy_pending.push_back(item),
+                TransferLane::Fast => fast_pending.push_back((permits, item)),
+                TransferLane::Heavy => heavy_pending.push_back((permits, item)),
             }
         }
         if fast_pending.is_empty() && heavy_pending.is_empty() {
@@ -586,7 +672,7 @@ impl TwoLaneExecutor {
                 }
             } else {
                 while fast_spawned.load(Ordering::SeqCst) < max_fast_window {
-                    let Some(item) = fast_pending.pop_front() else {
+                    let Some((permits, item)) = fast_pending.pop_front() else {
                         break;
                     };
                     popped_since_shrink += 1;
@@ -598,8 +684,9 @@ impl TwoLaneExecutor {
                     let on_cancel = on_cancelled.clone();
                     set.spawn(async move {
                         let _lane_guard = lane_guard;
-                        exec.run_in_lane_cancellable(
+                        exec.run_in_lane_weighted_cancellable(
                             TransferLane::Fast,
+                            permits,
                             cancel_opt.as_ref(),
                             on_cancel,
                             fut,
@@ -608,7 +695,7 @@ impl TwoLaneExecutor {
                     });
                 }
                 while heavy_spawned.load(Ordering::SeqCst) < max_heavy_window {
-                    let Some(item) = heavy_pending.pop_front() else {
+                    let Some((permits, item)) = heavy_pending.pop_front() else {
                         break;
                     };
                     popped_since_shrink += 1;
@@ -620,8 +707,9 @@ impl TwoLaneExecutor {
                     let on_cancel = on_cancelled.clone();
                     set.spawn(async move {
                         let _lane_guard = lane_guard;
-                        exec.run_in_lane_cancellable(
+                        exec.run_in_lane_weighted_cancellable(
                             TransferLane::Heavy,
+                            permits,
                             cancel_opt.as_ref(),
                             on_cancel,
                             fut,
@@ -996,5 +1084,90 @@ mod tests {
         assert_eq!(ok_values.len(), 10);
         assert_eq!(exec.metrics().fast_in_flight, 0);
         assert_eq!(exec.metrics().heavy_in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn test_size_weighted_heavy_permits_cap_giant_file_concurrency_without_deadlock() {
+        let exec = TwoLaneExecutor::new(QueueConfig::default()); // 4 heavy workers
+        assert_eq!(exec.heavy_permits_for_size(100 * 1024 * 1024), 1);
+        assert_eq!(
+            exec.heavy_permits_for_size(HEAVY_MULTI_GIB_THRESHOLD_BYTES),
+            2
+        );
+        assert_eq!(
+            exec.heavy_permits_for_size(HEAVY_GIANT_FILE_THRESHOLD_BYTES),
+            3
+        );
+
+        // Single-worker config clamps giant permit request down to 1 (never deadlocks).
+        let single = TwoLaneExecutor::new(QueueConfig {
+            fast_lane_workers: 2,
+            heavy_lane_workers: 1,
+            heavy_threshold_bytes: DEFAULT_HEAVY_THRESHOLD_BYTES,
+        });
+        assert_eq!(single.heavy_permits_for_size(14 * 1024 * 1024 * 1024), 1);
+        assert_eq!(
+            single
+                .run_in_lane_weighted_cancellable(
+                    TransferLane::Heavy,
+                    3,
+                    None,
+                    || "cancelled",
+                    async { Ok::<&str, &str>("ok") },
+                )
+                .await,
+            Ok("ok")
+        );
+
+        // Four giant (>= 4 GiB, 3 permits each) transfers on 4 workers must run at most 1 giant
+        // file concurrently, while a sub-1 GiB heavy transfer (1 permit) can still overlap!
+        let active_giants = Arc::new(AtomicUsize::new(0));
+        let peak_giants = Arc::new(AtomicUsize::new(0));
+        let overlapped_medium = Arc::new(AtomicBool::new(false));
+        let items = vec![
+            (TransferLane::Heavy, 3u32, (true, 0usize)),
+            (TransferLane::Heavy, 3u32, (true, 1usize)),
+            (TransferLane::Heavy, 1u32, (false, 2usize)),
+            (TransferLane::Heavy, 3u32, (true, 3usize)),
+        ];
+        let mut results = Vec::new();
+        exec.execute_all_lazy_streaming_weighted_cancellable_with_panic(
+            items,
+            |(is_giant, id)| {
+                let active_g = Arc::clone(&active_giants);
+                let peak_g = Arc::clone(&peak_giants);
+                let overlap = Arc::clone(&overlapped_medium);
+                async move {
+                    if is_giant {
+                        let cur = active_g.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak_g.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        active_g.fetch_sub(1, Ordering::SeqCst);
+                    } else {
+                        if active_g.load(Ordering::SeqCst) >= 1 {
+                            overlap.store(true, Ordering::SeqCst);
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Ok::<usize, &str>(id)
+                }
+            },
+            None,
+            || "cancelled",
+            |_| "panic",
+            |r| results.push(r.unwrap()),
+        )
+        .await;
+
+        assert_eq!(results.len(), 4);
+        assert_eq!(
+            peak_giants.load(Ordering::SeqCst),
+            1,
+            "giant (>= 4 GiB) files must cap at 1 concurrent on default 4 heavy workers"
+        );
+        assert!(
+            overlapped_medium.load(Ordering::SeqCst),
+            "sub-1 GiB heavy file (1 permit) should overlap with an active giant file (3 permits)"
+        );
     }
 }

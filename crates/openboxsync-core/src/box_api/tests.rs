@@ -1620,6 +1620,18 @@ fn test_telemetry_snapshot_reports_upload_pacing_and_formatter() {
     let multi_txt = format_box_upload_pacing_summary(600, true).unwrap();
     assert!(multi_txt.contains("600 ms"));
     assert!(multi_txt.contains("shared-account / multi-host pacing"));
+    assert!(format_box_small_file_cap_note(0, false, Some(100_000), 0).is_none());
+    assert!(format_box_small_file_cap_note(360, true, Some(100_000), 1).is_none());
+    assert!(
+        format_box_small_file_cap_note(360, true, Some(20 * 1024 * 1024), 0).is_none(),
+        "high MB/s should not show small-file cap note"
+    );
+    let single_cap = format_box_small_file_cap_note(260, false, Some(120_000), 0).unwrap();
+    assert!(single_cap.contains("file-count limit"));
+    assert!(single_cap.contains("3.8 files/s"));
+    let multi_cap = format_box_small_file_cap_note(600, true, Some(50_000), 0).unwrap();
+    assert!(multi_cap.contains("shared with another machine"));
+    assert!(multi_cap.contains("1.7 files/s"));
 
     let client = BoxApiClient::new(
         Arc::new(StaticTestAuth::new("tok", "tok")),
@@ -1664,4 +1676,233 @@ fn test_telemetry_snapshot_reports_upload_pacing_and_formatter() {
     let idle = client.telemetry_snapshot_at(future_now);
     assert_eq!(idle.upload_pacing_interval_ms, 0);
     assert!(!idle.upload_pacing_multi_host);
+}
+
+#[tokio::test]
+async fn test_chunked_upload_parts_prevent_false_idle_reset_of_learned_pacing() {
+    let server = MockServer::start().await;
+    let auth = Arc::new(StaticTestAuth::new("tok", "tok"));
+    let client = test_client(&server, auth);
+
+    // Seed a learned multi-host pacing floor (500 ms = 2 files/s) whose last small-file POST
+    // was 25 minutes ago, then upload a chunked part PUT.
+    let now_secs = chrono::Utc::now().timestamp();
+    assert!(client.restore_upload_write_pacing_snapshot(
+        &UploadWritePacingSnapshot {
+            learned_floor_ms: 500,
+            min_interval_ms: 500,
+            probe_backoff_mult: 2,
+            saved_at_unix_secs: now_secs,
+        },
+        now_secs,
+    ));
+    {
+        let mut guard = client.rate_limit_state.lock().unwrap();
+        guard.last_upload_write_request_at = Some(
+            tokio::time::Instant::now()
+                .checked_sub(Duration::from_secs(1500))
+                .unwrap_or_else(tokio::time::Instant::now),
+        );
+    }
+
+    Mock::given(method("PUT"))
+        .and(path("/api/2.0/files/upload_sessions/sess-keepalive"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "part": {
+                "part_id": "p1",
+                "offset": 0,
+                "size": 4,
+                "sha1": "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3"
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    client
+        .upload_session_part(
+            &format!(
+                "{}/api/2.0/files/upload_sessions/sess-keepalive",
+                server.uri()
+            ),
+            0,
+            4,
+            "qUqP5cyxm6YcTAhz05Hph5gvu9M=",
+            Bytes::from_static(b"test"),
+        )
+        .await
+        .expect("chunked part upload should succeed");
+
+    // The chunked PUT must have refreshed the upload-activity clock so the learned 500 ms
+    // multi-host floor survives and is NOT wiped when small-file uploads resume.
+    {
+        let mut guard = client.rate_limit_state.lock().unwrap();
+        guard.next_upload_write_slot = None;
+        let since_last = tokio::time::Instant::now()
+            .saturating_duration_since(guard.last_upload_write_request_at.unwrap());
+        assert!(
+            since_last < Duration::from_secs(10),
+            "chunked part PUT must refresh upload activity timestamp (got {since_last:?})"
+        );
+    }
+    assert!(client.wait_for_upload_write_pacing_slot().await);
+    let snap = client.telemetry_snapshot();
+    assert_eq!(snap.upload_pacing_interval_ms, 500);
+    assert!(snap.upload_pacing_multi_host);
+}
+
+#[tokio::test]
+async fn test_two_host_pacing_rebalances_from_severe_asymmetry_without_starvation() {
+    // Reproduce the real-world asymmetric lock-in (fast host at 350 ms vs starved host at 1000 ms)
+    // through the full BoxApiClient state machine: probe rejections in contention must preserve
+    // net AIMD progress on the starved host and cap deep-starvation backoff at 4x (2h) while
+    // back-to-back 429s never compound off an already-inflated temporary min_interval.
+    let fast = BoxApiClient::new(
+        Arc::new(StaticTestAuth::new("tok", "tok")),
+        BoxApiConfig::default(),
+    )
+    .unwrap();
+    let slow = BoxApiClient::new(
+        Arc::new(StaticTestAuth::new("tok", "tok")),
+        BoxApiConfig::default(),
+    )
+    .unwrap();
+    let now_secs = chrono::Utc::now().timestamp();
+    assert!(fast.restore_upload_write_pacing_snapshot(
+        &UploadWritePacingSnapshot {
+            learned_floor_ms: 350,
+            min_interval_ms: 350,
+            probe_backoff_mult: 1,
+            saved_at_unix_secs: now_secs,
+        },
+        now_secs,
+    ));
+    assert!(slow.restore_upload_write_pacing_snapshot(
+        &UploadWritePacingSnapshot {
+            learned_floor_ms: 1000,
+            min_interval_ms: 1000,
+            probe_backoff_mult: 4,
+            saved_at_unix_secs: now_secs,
+        },
+        now_secs,
+    ));
+
+    // Simulate 15 quiet probe rounds where min_interval settles to learned_floor during each quiet
+    // period and combined rate > 4.0 req/s triggers 429 on both hosts.
+    for _ in 0..15 {
+        for client in [&fast, &slow] {
+            {
+                let mut g = client.rate_limit_state.lock().unwrap();
+                g.upload_write_cooldown_until = None;
+                g.next_upload_write_slot = None;
+                // Over > 4.5h of quiet continuous traffic, temporary min_interval relaxes down to
+                // learned_floor well before the probe triggers.
+                g.upload_write_min_interval = g.upload_write_learned_floor;
+                let past = tokio::time::Instant::now()
+                    .checked_sub(Duration::from_secs(17_000))
+                    .unwrap_or_else(tokio::time::Instant::now);
+                g.last_upload_write_429_at = Some(past);
+                g.last_upload_write_floor_probe_at = Some(past);
+                g.last_upload_write_relax_at = Some(past);
+                g.last_upload_write_request_at = Some(tokio::time::Instant::now());
+            }
+            assert!(client.wait_for_upload_write_pacing_slot().await);
+            // Let min_interval finish relaxing to the newly probed learned_floor as real traffic
+            // does within a few minutes of a probe.
+            let mut g = client.rate_limit_state.lock().unwrap();
+            g.upload_write_min_interval = g.upload_write_learned_floor;
+        }
+
+        let fast_ms = fast.telemetry_snapshot().upload_pacing_interval_ms.max(1);
+        let slow_ms = slow.telemetry_snapshot().upload_pacing_interval_ms.max(1);
+        let combined = 1000.0 / (fast_ms as f64) + 1000.0 / (slow_ms as f64);
+        if combined > 4.0 {
+            for client in [&fast, &slow] {
+                {
+                    let mut g = client.rate_limit_state.lock().unwrap();
+                    g.last_upload_write_step_up_at = Some(
+                        tokio::time::Instant::now()
+                            .checked_sub(Duration::from_secs(30))
+                            .unwrap_or_else(tokio::time::Instant::now),
+                    );
+                }
+                client.record_rate_limit_cooldown_in_bucket(
+                    RateLimitBucket::UploadWrite,
+                    Duration::from_millis(10),
+                    Some(12),
+                );
+            }
+        }
+    }
+
+    let (fast_floor, slow_floor, slow_backoff) = {
+        let fg = fast.rate_limit_state.lock().unwrap();
+        let sg = slow.rate_limit_state.lock().unwrap();
+        (
+            fg.upload_write_learned_floor.as_millis() as u64,
+            sg.upload_write_learned_floor.as_millis() as u64,
+            sg.upload_write_probe_backoff_mult,
+        )
+    };
+    assert!(
+        slow_floor < 650,
+        "starved host must climb well off 1000 ms ceiling (got fast={fast_floor}ms slow={slow_floor}ms)"
+    );
+    assert!(
+        fast_floor > 400,
+        "dominant host must yield share above 400 ms (got fast={fast_floor}ms slow={slow_floor}ms)"
+    );
+    let ratio = (slow_floor.max(fast_floor) as f64) / (slow_floor.min(fast_floor).max(1) as f64);
+    assert!(
+        ratio < 1.30,
+        "asymmetric hosts must rebalance cleanly toward fair share (got fast={fast_floor}ms slow={slow_floor}ms ratio={ratio:.2})"
+    );
+    if slow_floor > 600 {
+        assert!(
+            slow_backoff <= 4,
+            "deeply starved host backoff must cap at 4x (2h), got {slow_backoff}"
+        );
+    }
+
+    // Back-to-back 429s in contention must step cleanly from learned_floor (~+10%), NOT compound
+    // off inflated min_interval (+24.5%/hit).
+    let burst = BoxApiClient::new(
+        Arc::new(StaticTestAuth::new("tok", "tok")),
+        BoxApiConfig::default(),
+    )
+    .unwrap();
+    assert!(burst.restore_upload_write_pacing_snapshot(
+        &UploadWritePacingSnapshot {
+            learned_floor_ms: 500,
+            min_interval_ms: 500,
+            probe_backoff_mult: 1,
+            saved_at_unix_secs: now_secs,
+        },
+        now_secs,
+    ));
+    for _ in 0..3 {
+        {
+            let mut g = burst.rate_limit_state.lock().unwrap();
+            g.last_upload_write_step_up_at = Some(
+                tokio::time::Instant::now()
+                    .checked_sub(Duration::from_secs(30))
+                    .unwrap_or_else(tokio::time::Instant::now),
+            );
+        }
+        burst.record_rate_limit_cooldown_in_bucket(
+            RateLimitBucket::UploadWrite,
+            Duration::from_millis(10),
+            Some(12),
+        );
+    }
+    let burst_floor = burst
+        .rate_limit_state
+        .lock()
+        .unwrap()
+        .upload_write_learned_floor
+        .as_millis() as u64;
+    assert!(
+        (640..=680).contains(&burst_floor),
+        "3 back-to-back contention 429s from 500 ms should step ~+10% each (~665 ms), not compound to >715 ms (got {burst_floor} ms)"
+    );
 }

@@ -22,7 +22,7 @@ pub(crate) use self::redact::redact_urls_and_tokens;
 pub use self::redact::{sanitize_reqwest_error, sanitize_url_for_diagnostics};
 pub(crate) use self::types::deserialize_opt_nonneg_u64;
 pub use self::types::{
-    format_box_upload_pacing_summary, is_legacy_html_error_message,
+    format_box_small_file_cap_note, format_box_upload_pacing_summary, is_legacy_html_error_message,
     is_waf_upload_rejection_after_wrap_message, is_waf_upload_rejection_message,
     load_cached_user_account_limits, sanitize_multipart_filename, save_cached_user_account_limits,
     validate_box_item_name, BoxApiConfig, BoxApiError, BoxApiTelemetrySnapshot, BoxConflictItem,
@@ -34,7 +34,8 @@ pub use self::types::{
     DEFAULT_BOX_UPLOAD_BASE_URL, DEFAULT_FOLDER_ITEM_FIELDS, DEFAULT_LONG_POLL_TIMEOUT,
     MAX_BOX_ERROR_BODY_BYTES, MAX_BOX_ITEM_NAME_CHARS, MAX_BOX_JSON_RESPONSE_BYTES,
     MAX_RATE_LIMIT_COOLDOWN, META_BOX_USER_ACCOUNT_LIMITS_JSON,
-    UPLOAD_WRITE_PACING_SNAPSHOT_MAX_AGE_SECS, UPLOAD_WRITE_PACING_STATE_META_KEY,
+    SMALL_FILE_CAP_BANDWIDTH_THRESHOLD_BPS, UPLOAD_WRITE_PACING_SNAPSHOT_MAX_AGE_SECS,
+    UPLOAD_WRITE_PACING_STATE_META_KEY,
 };
 #[cfg(test)]
 pub(crate) use self::types::{map_error_status, map_error_status_with_request_id};

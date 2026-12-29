@@ -82,7 +82,7 @@ pub(super) struct BackupStreamCtx<'a> {
     pub(super) ckpt_key: Option<&'a str>,
     pub(super) planned_ckpt: BackupScanCheckpoint,
     pub(super) stream_state: StreamingUnitProgressState,
-    pub(super) pipeline: BackupHeavyTransferPipeline,
+    pub(super) pipeline: &'a mut BackupHeavyTransferPipeline,
     pub(super) remaining_delete_budget: &'a mut StreamingDeleteBudget,
 }
 

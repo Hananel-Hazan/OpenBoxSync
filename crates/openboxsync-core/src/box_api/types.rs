@@ -149,6 +149,10 @@ pub struct BoxApiTelemetrySnapshot {
     pub upload_pacing_multi_host: bool,
 }
 
+/// Bandwidth threshold (`2 MiB/s`) below which active upload-write pacing with zero heavy-lane
+/// transfers indicates Box's files-per-minute quota (not network bandwidth) is capping speed.
+pub const SMALL_FILE_CAP_BANDWIDTH_THRESHOLD_BPS: u64 = 2 * 1024 * 1024;
+
 /// Formats active Box adaptive upload pacing for CLI and UI status displays (`None` when unthrottled).
 pub fn format_box_upload_pacing_summary(interval_ms: u64, multi_host: bool) -> Option<String> {
     if interval_ms == 0 {
@@ -164,6 +168,33 @@ pub fn format_box_upload_pacing_summary(interval_ms: u64, multi_host: bool) -> O
     Some(format!(
         "~{files_per_sec:.1} files/s (~{files_per_min}/min, {interval_ms} ms spacing; {mode})"
     ))
+}
+
+/// Returns a plain-English note when small-file uploads are paced by Box's files-per-minute
+/// limit rather than internet bandwidth (`None` when unthrottled, when large files dominate the
+/// heavy lane, or when throughput is already `>= 2 MiB/s`).
+pub fn format_box_small_file_cap_note(
+    interval_ms: u64,
+    multi_host: bool,
+    bytes_per_sec: Option<u64>,
+    heavy_in_flight: usize,
+) -> Option<String> {
+    if interval_ms == 0 || heavy_in_flight > 0 {
+        return None;
+    }
+    if bytes_per_sec.is_some_and(|bps| bps >= SMALL_FILE_CAP_BANDWIDTH_THRESHOLD_BPS) {
+        return None;
+    }
+    let files_per_sec = 1000.0 / (interval_ms as f64);
+    if multi_host {
+        Some(format!(
+            "Speed is capped by Box's file-count limit shared with another machine (~{files_per_sec:.1} files/s on small files), not your internet speed."
+        ))
+    } else {
+        Some(format!(
+            "Speed is capped by Box's file-count limit (~{files_per_sec:.1} files/s on small files), not your internet speed."
+        ))
+    }
 }
 
 #[derive(Debug, Default)]

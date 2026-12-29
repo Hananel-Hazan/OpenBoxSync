@@ -501,11 +501,28 @@ impl SyncEngine {
             }
         };
 
-        let mut lane_items: Vec<(TransferLane, SyncAction)> =
+        let mut lane_items: Vec<(TransferLane, u32, SyncAction)> =
             Vec::with_capacity(runnable_transfers.len());
+        let action_size = |action: &SyncAction| -> u64 {
+            match action {
+                SyncAction::UploadNewFile { local, .. }
+                | SyncAction::UploadFileVersion { local, .. } => local.size,
+                SyncAction::DownloadFile { remote }
+                | SyncAction::ResolveSmallConflict { remote, .. }
+                | SyncAction::SettleOwnUpload { remote, .. } => remote.size,
+                _ => 0,
+            }
+        };
+        let permits_for = |lane: TransferLane, size: u64| -> u32 {
+            match lane {
+                TransferLane::Fast => 1,
+                TransferLane::Heavy => self.executor.heavy_permits_for_size(size),
+            }
+        };
         match deferred_heavy_sink {
             Some(sink) if can_defer_heavy => {
                 for action in runnable_transfers {
+                    let size = action_size(&action);
                     let lane = match &action {
                         SyncAction::UploadNewFile { local, .. }
                         | SyncAction::UploadFileVersion { local, .. } => {
@@ -532,12 +549,13 @@ impl SyncEngine {
                             rejected_file_rels: Arc::clone(&existing_rejected_file_rels),
                         });
                     } else {
-                        lane_items.push((lane, action));
+                        lane_items.push((lane, permits_for(lane, size), action));
                     }
                 }
             }
             _ => {
                 for action in runnable_transfers {
+                    let size = action_size(&action);
                     let lane = match &action {
                         SyncAction::UploadNewFile { local, .. }
                         | SyncAction::UploadFileVersion { local, .. } => {
@@ -552,7 +570,7 @@ impl SyncEngine {
                         }
                         _ => TransferLane::Fast,
                     };
-                    lane_items.push((lane, action));
+                    lane_items.push((lane, permits_for(lane, size), action));
                 }
             }
         }
@@ -610,7 +628,7 @@ impl SyncEngine {
         let progress = ctx.progress;
 
         self.executor
-            .execute_all_lazy_streaming_cancellable_with_panic(
+            .execute_all_lazy_streaming_weighted_cancellable_with_panic(
                 lane_items,
                 |action| {
                     let action_label = match &action {

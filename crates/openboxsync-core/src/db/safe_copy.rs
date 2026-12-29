@@ -6,13 +6,23 @@ use super::{format_utc, ActivityLevel, DbError, NewActivityEntry, StateStore};
 use crate::alerts::{AlertIncidentKind, AlertIncidentUpdate};
 use crate::platform::{free_bytes, rename_with_lock_retry, sync_dir, to_os_fs_path};
 use chrono::{DateTime, Utc};
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use rusqlite::{Connection, OpenFlags};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-const COPY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const SMALL_DB_COPY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const MEDIUM_DB_COPY_AGE: Duration = Duration::from_secs(72 * 60 * 60);
+const LARGE_DB_COPY_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Databases at or above `64 MiB` store a fast-gzipped safety copy (`state.sqlite.copy.gz`) and
+/// refresh less frequently when setup has not changed, cutting disk space ~3–5× and daily SSD
+/// write amplification up to 7× on multi-million-file libraries.
+pub const SAFE_COPY_COMPRESS_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+pub const SAFE_COPY_LARGE_DB_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 /// Consecutive safe-copy failures before opening a persistent alert incident.
 pub const SAFE_COPY_ALERT_FAILURE_THRESHOLD: u32 = 2;
@@ -39,6 +49,37 @@ fn beside(db_path: &Path, suffix: &str) -> PathBuf {
 
 fn copy_path(db_path: &Path) -> PathBuf {
     beside(db_path, ".copy")
+}
+
+fn compressed_copy_path(db_path: &Path) -> PathBuf {
+    beside(db_path, ".copy.gz")
+}
+
+/// Computes the steady-state safety-copy `(max_age, use_gzip)` policy for a database of `db_bytes`.
+/// Setup changes (sync roots, ignore rules, policies) always trigger an immediate refresh regardless
+/// of age.
+pub(crate) fn safe_copy_policy_for_db_bytes(db_bytes: u64) -> (Duration, bool) {
+    if db_bytes >= SAFE_COPY_LARGE_DB_THRESHOLD_BYTES {
+        (LARGE_DB_COPY_AGE, true)
+    } else if db_bytes >= SAFE_COPY_COMPRESS_THRESHOLD_BYTES {
+        (MEDIUM_DB_COPY_AGE, true)
+    } else {
+        (SMALL_DB_COPY_AGE, false)
+    }
+}
+
+fn existing_safe_copies_newest_first(db_path: &Path) -> Vec<(PathBuf, bool, SystemTime)> {
+    let mut found = Vec::new();
+    for (path, is_gzip) in [
+        (compressed_copy_path(db_path), true),
+        (copy_path(db_path), false),
+    ] {
+        if let Ok(made) = fs::metadata(to_os_fs_path(&path)).and_then(|m| m.modified()) {
+            found.push((path, is_gzip, made));
+        }
+    }
+    found.sort_by_key(|a| std::cmp::Reverse(a.2));
+    found
 }
 
 fn check(conn: &Connection) -> Result<(), DbError> {
@@ -81,18 +122,33 @@ impl DbError {
 }
 
 impl StateStore {
-    /// Makes the copy if the last one is older than a day, or if folders or rules changed since:
-    /// an older copy would bring back a folder that was disconnected. Returns whether it did.
+    /// Makes the copy if the last one is older than the size-adaptive refresh interval (daily for
+    /// small DBs, every 3 days for `64–512 MiB`, weekly for `>= 512 MiB`), or immediately if
+    /// folders or rules changed since: an older copy would bring back a folder that was
+    /// disconnected. Returns whether it did.
     pub fn refresh_safe_copy(&self) -> Result<bool, DbError> {
         let Some(db_path) = &self.db_path else {
             return Ok(false);
         };
-        let made = fs::metadata(to_os_fs_path(&copy_path(db_path))).and_then(|m| m.modified());
-        // A time in the future (the clock was wrong) must not stop the copies.
-        let is_fresh = made.is_ok_and(|t| {
+        let db_size = fs::metadata(to_os_fs_path(db_path))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let (max_age, want_gzip) = safe_copy_policy_for_db_bytes(db_size);
+        let latest = existing_safe_copies_newest_first(db_path)
+            .into_iter()
+            .next();
+        let is_fresh = latest.is_some_and(|(_, is_gzip, made)| {
+            // If an existing large server still has only a legacy uncompressed `.copy`, keep the
+            // 24h cadence once so it upgrades promptly to compressed `.copy.gz` and reclaims space.
+            let effective_max_age = if want_gzip && !is_gzip {
+                SMALL_DB_COPY_AGE
+            } else {
+                max_age
+            };
+            // A time in the future (the clock was wrong) must not stop the copies.
             SystemTime::now()
-                .duration_since(t)
-                .is_ok_and(|age| age < COPY_AGE)
+                .duration_since(made)
+                .is_ok_and(|age| age < effective_max_age)
         });
         if is_fresh && self.get_meta(META_COPIED_SETUP)? == Some(self.setup()?) {
             return Ok(false);
@@ -145,9 +201,21 @@ impl StateStore {
         let Some(db_path) = &self.db_path else {
             return Ok(false);
         };
+        let db_size = fs::metadata(to_os_fs_path(db_path))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let (_, use_gzip) = safe_copy_policy_for_db_bytes(db_size);
+        self.make_safe_copy_with_mode(use_gzip)
+    }
+
+    pub(crate) fn make_safe_copy_with_mode(&self, use_gzip: bool) -> Result<bool, DbError> {
+        let Some(db_path) = &self.db_path else {
+            return Ok(false);
+        };
         if !self.is_initialized()? {
             return Ok(false);
         }
+        let started = Instant::now();
         let dir = db_path.parent().unwrap_or(Path::new("."));
         let db_size = fs::metadata(to_os_fs_path(db_path))?.len();
         let wal_size = fs::metadata(to_os_fs_path(&beside(db_path, "-wal")))
@@ -171,6 +239,7 @@ impl StateStore {
         }
         let _stage_guard = StageDirGuard(stage_dir.clone());
         let unfinished = stage_dir.join("state.sqlite.copy.part");
+        let unfinished_gz = stage_dir.join("state.sqlite.copy.gz.part");
 
         let made = (|| {
             // Its own connection: the others stay free for the running program.
@@ -182,17 +251,45 @@ impl StateStore {
             // Damaged records must not take the place of a good copy.
             check(&conn)?;
             conn.execute("VACUUM INTO ?1;", [unfinished.to_string_lossy()])?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&unfinished, fs::Permissions::from_mode(0o600))?;
-            }
-            put_in_place(&unfinished, &copy_path(db_path))?;
+            let copy_bytes = if use_gzip {
+                compress_file_private_0600(&unfinished, &unfinished_gz)?;
+                let _ = fs::remove_file(to_os_fs_path(&unfinished));
+                let sz = fs::metadata(to_os_fs_path(&unfinished_gz))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                put_in_place(&unfinished_gz, &compressed_copy_path(db_path))?;
+                // Remove any legacy uncompressed `.copy` once `.copy.gz` is safely durable.
+                let _ = fs::remove_file(to_os_fs_path(&copy_path(db_path)));
+                sz
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&unfinished, fs::Permissions::from_mode(0o600))?;
+                }
+                let sz = fs::metadata(to_os_fs_path(&unfinished))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                put_in_place(&unfinished, &copy_path(db_path))?;
+                // Remove any stale compressed `.copy.gz` if the DB shrank back under threshold.
+                let _ = fs::remove_file(to_os_fs_path(&compressed_copy_path(db_path)));
+                sz
+            };
             self.set_meta(META_COPIED_SETUP, &setup)?;
+            let (next_age, _) = safe_copy_policy_for_db_bytes(db_size);
+            tracing::info!(
+                db_bytes = db_size,
+                copy_bytes,
+                compressed = use_gzip,
+                refresh_hours = next_age.as_secs() / 3600,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "saved safety copy of local OpenBoxSync records"
+            );
             Ok(true)
         })();
         if made.is_err() {
             let _ = fs::remove_file(to_os_fs_path(&unfinished));
+            let _ = fs::remove_file(to_os_fs_path(&unfinished_gz));
         }
         made
     }
@@ -268,8 +365,7 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_file_private_0600(src: &Path, dst: &Path) -> io::Result<()> {
-    let mut reader = File::open(to_os_fs_path(src))?;
+fn create_private_file_0600(dst: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -277,10 +373,51 @@ fn copy_file_private_0600(src: &Path, dst: &Path) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut writer = opts.open(to_os_fs_path(dst))?;
+    opts.open(to_os_fs_path(dst))
+}
+
+fn copy_file_private_0600(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut reader = File::open(to_os_fs_path(src))?;
+    let mut writer = create_private_file_0600(dst)?;
     io::copy(&mut reader, &mut writer)?;
     writer.sync_all()?;
     Ok(())
+}
+
+fn compress_file_private_0600(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut reader = File::open(to_os_fs_path(src))?;
+    let writer = create_private_file_0600(dst)?;
+    let mut encoder = GzEncoder::new(writer, Compression::fast());
+    io::copy(&mut reader, &mut encoder)?;
+    let mut writer = encoder.finish()?;
+    writer.flush()?;
+    writer.sync_all()?;
+    Ok(())
+}
+
+fn decompress_gzip_file_private_0600(src: &Path, dst: &Path) -> Result<(), DbError> {
+    let reader = File::open(to_os_fs_path(src))?;
+    let mut decoder = GzDecoder::new(reader);
+    let mut writer = create_private_file_0600(dst)?;
+    match io::copy(&mut decoder, &mut writer) {
+        Ok(_) => {
+            writer.sync_all()?;
+            Ok(())
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::InvalidInput
+                    | io::ErrorKind::InvalidData
+                    | io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            Err(DbError::IntegrityFailed(vec![format!(
+                "corrupt compressed safety copy: {err}"
+            )]))
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn put_in_place(from: &Path, to: &Path) -> Result<(), DbError> {
@@ -310,7 +447,9 @@ fn is_copy_corrupt(err: &DbError) -> bool {
 /// A power cut can leave an empty file, or a valid one without anything that was still in its write
 /// log. Going on with it would start new records and hide that the old ones are lost.
 pub(super) fn refuse_blank_records(conn: &Connection, db_path: &Path) -> Result<(), DbError> {
-    if !to_os_fs_path(&copy_path(db_path)).exists() {
+    if !to_os_fs_path(&copy_path(db_path)).exists()
+        && !to_os_fs_path(&compressed_copy_path(db_path)).exists()
+    {
         return Ok(());
     }
     let has_settings: bool = conn.query_row(
@@ -334,56 +473,65 @@ pub(super) fn refuse_blank_records(conn: &Connection, db_path: &Path) -> Result<
     }
 }
 
-/// Puts the last good copy in the place of damaged records, which stay beside it. Nobody may have
-/// them open. Returns the time of the copy, or `None` if there is no usable one.
+/// Puts the last good copy (compressed `.copy.gz` or legacy `.copy`) in the place of damaged
+/// records, which stay beside it. Nobody may have them open. Returns the time of the copy, or
+/// `None` if there is no usable one.
 pub fn restore_safe_copy(db_path: &Path) -> Result<Option<DateTime<Utc>>, DbError> {
-    let copy = copy_path(db_path);
-    let Ok(made) = fs::metadata(to_os_fs_path(&copy)).and_then(|m| m.modified()) else {
+    let candidates = existing_safe_copies_newest_first(db_path);
+    if candidates.is_empty() {
         return Ok(None);
-    };
-    let made = DateTime::<Utc>::from(made);
-    let prepared = beside(db_path, ".restored");
-    // Remove stale staging files and sidecars left by an interrupted earlier restore attempt.
-    for suffix in ["", "-journal", "-wal", "-shm"] {
-        let _ = fs::remove_file(to_os_fs_path(&beside(&prepared, suffix)));
     }
-    copy_file_private_0600(&copy, &prepared)?;
-    if let Err(err) = prepare(&prepared, made) {
+    let prepared = beside(db_path, ".restored");
+    for (copy, is_gzip, made_sys) in candidates {
+        let made = DateTime::<Utc>::from(made_sys);
+        // Remove stale staging files and sidecars left by an interrupted earlier restore attempt.
         for suffix in ["", "-journal", "-wal", "-shm"] {
             let _ = fs::remove_file(to_os_fs_path(&beside(&prepared, suffix)));
         }
-        if !is_copy_corrupt(&err) {
-            // Transient I/O error on `.restored`: never destroy the `.copy` backup!
-            return Err(err);
+        let stage_res = if is_gzip {
+            decompress_gzip_file_private_0600(&copy, &prepared)
+        } else {
+            copy_file_private_0600(&copy, &prepared).map_err(DbError::from)
+        };
+        let prep_res = stage_res.and_then(|()| prepare(&prepared, made));
+        if let Err(err) = prep_res {
+            for suffix in ["", "-journal", "-wal", "-shm"] {
+                let _ = fs::remove_file(to_os_fs_path(&beside(&prepared, suffix)));
+            }
+            if !is_copy_corrupt(&err) {
+                // Transient I/O error on `.restored`: never destroy the safety copy!
+                return Err(err);
+            }
+            // As long as it is there, empty records count as lost and nobody could set up again.
+            rename_with_lock_retry(&copy, &beside(&copy, ".damaged"))?;
+            continue;
         }
-        // As long as it is there, empty records count as lost and nobody could set up again.
-        rename_with_lock_retry(&copy, &beside(&copy, ".damaged"))?;
-        return Ok(None);
-    }
-    // Preserve damaged originals beside the DB WITHOUT stripping live `-wal`/`-shm` before
-    // `put_in_place` succeeds, so a failed replacement leaves the original DB untouched.
-    // Because `prepare()` sets `PRAGMA journal_mode = DELETE`, SQLite will ignore any stale
-    // `-wal` on the replaced file even if power is cut before `-wal`/`-shm` are removed below.
-    let damaged = beside(db_path, ".damaged");
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = fs::remove_file(to_os_fs_path(&beside(&damaged, suffix)));
-        let src = beside(db_path, suffix);
-        if fs::symlink_metadata(to_os_fs_path(&src)).is_ok() {
-            let dst = beside(&damaged, suffix);
-            if fs::hard_link(to_os_fs_path(&src), to_os_fs_path(&dst)).is_err() {
-                let _ = copy_file_private_0600(&src, &dst);
+        // Preserve damaged originals beside the DB WITHOUT stripping live `-wal`/`-shm` before
+        // `put_in_place` succeeds, so a failed replacement leaves the original DB untouched.
+        // Because `prepare()` sets `PRAGMA journal_mode = DELETE`, SQLite will ignore any stale
+        // `-wal` on the replaced file even if power is cut before `-wal`/`-shm` are removed below.
+        let damaged = beside(db_path, ".damaged");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(to_os_fs_path(&beside(&damaged, suffix)));
+            let src = beside(db_path, suffix);
+            if fs::symlink_metadata(to_os_fs_path(&src)).is_ok() {
+                let dst = beside(&damaged, suffix);
+                if fs::hard_link(to_os_fs_path(&src), to_os_fs_path(&dst)).is_err() {
+                    let _ = copy_file_private_0600(&src, &dst);
+                }
             }
         }
-    }
-    put_in_place(&prepared, db_path)?;
-    for log in ["-wal", "-shm"] {
-        let stale = beside(db_path, log);
-        if fs::symlink_metadata(to_os_fs_path(&stale)).is_ok() {
-            let _ = fs::remove_file(to_os_fs_path(&stale));
+        put_in_place(&prepared, db_path)?;
+        for log in ["-wal", "-shm"] {
+            let stale = beside(db_path, log);
+            if fs::symlink_metadata(to_os_fs_path(&stale)).is_ok() {
+                let _ = fs::remove_file(to_os_fs_path(&stale));
+            }
         }
+        sync_dir(db_path.parent().unwrap_or(Path::new(".")));
+        return Ok(Some(made));
     }
-    sync_dir(db_path.parent().unwrap_or(Path::new(".")));
-    Ok(Some(made))
+    Ok(None)
 }
 
 fn prepare(path: &Path, made: DateTime<Utc>) -> Result<(), DbError> {
@@ -523,5 +671,88 @@ mod tests {
         let roots = reopened.list_sync_roots().unwrap();
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].name, "Work");
+    }
+
+    #[test]
+    fn test_safe_copy_size_adaptive_policy_and_compressed_roundtrip_with_fallback() {
+        assert_eq!(
+            safe_copy_policy_for_db_bytes(10 * 1024 * 1024),
+            (SMALL_DB_COPY_AGE, false)
+        );
+        assert_eq!(
+            safe_copy_policy_for_db_bytes(SAFE_COPY_COMPRESS_THRESHOLD_BYTES),
+            (MEDIUM_DB_COPY_AGE, true)
+        );
+        assert_eq!(
+            safe_copy_policy_for_db_bytes(SAFE_COPY_LARGE_DB_THRESHOLD_BYTES),
+            (LARGE_DB_COPY_AGE, true)
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.sqlite");
+        let store = StateStore::open(&db_path).unwrap();
+        store.set_initialized(true).unwrap();
+        store
+            .insert_sync_root(&NewSyncRoot {
+                box_folder_id: "300".to_string(),
+                name: "Archive".to_string(),
+                sync_mode: SyncMode::BackupUploadOnly,
+                local_path: tmp.path().join("Archive").to_string_lossy().into_owned(),
+                local_override_path: None,
+                root_marker_uuid: "uuid-3".to_string(),
+                expected_mount_point: None,
+                expected_device_id: None,
+                enabled: true,
+            })
+            .unwrap();
+
+        // Create legacy uncompressed copy first, then upgrade to compressed `.copy.gz`:
+        // the legacy uncompressed `.copy` must be removed to reclaim space immediately.
+        assert!(store.make_safe_copy_with_mode(false).unwrap());
+        assert!(copy_path(&db_path).exists());
+        assert!(store.make_safe_copy_with_mode(true).unwrap());
+        assert!(compressed_copy_path(&db_path).exists());
+        assert!(!copy_path(&db_path).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(compressed_copy_path(&db_path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "compressed safe copy must be created 0o600");
+        }
+        drop(store);
+
+        // Damage primary DB and verify `.copy.gz` restores cleanly.
+        fs::write(&db_path, b"corrupt-primary").unwrap();
+        assert!(restore_safe_copy(&db_path).unwrap().is_some());
+        let reopened = StateStore::open(&db_path).unwrap();
+        let roots = reopened.list_sync_roots().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].name, "Archive");
+
+        // Blank DB must still be refused when only `.copy.gz` exists.
+        drop(reopened);
+        fs::remove_file(&db_path).unwrap();
+        let Err(err) = StateStore::open(&db_path) else {
+            panic!("blank DB with .copy.gz must be refused");
+        };
+        assert!(err.is_damage(), "blank DB with .copy.gz must be refused");
+
+        // If `.copy.gz` is corrupt while an older uncompressed `.copy` exists, restore must
+        // quarantine `.copy.gz.damaged` and fall back cleanly to `.copy`.
+        assert!(restore_safe_copy(&db_path).unwrap().is_some());
+        let restored_store = StateStore::open(&db_path).unwrap();
+        restored_store.set_initialized(true).unwrap();
+        assert!(restored_store.make_safe_copy_with_mode(false).unwrap());
+        drop(restored_store);
+        fs::write(compressed_copy_path(&db_path), b"not-valid-gzip").unwrap();
+        fs::write(&db_path, b"corrupt-again").unwrap();
+        assert!(restore_safe_copy(&db_path).unwrap().is_some());
+        assert!(beside(&compressed_copy_path(&db_path), ".damaged").exists());
+        let final_store = StateStore::open(&db_path).unwrap();
+        assert_eq!(final_store.list_sync_roots().unwrap().len(), 1);
     }
 }

@@ -77,6 +77,14 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
         )
     }) {
         println!("  Upload Pacing:    {pacing}");
+        if let Some(note) = openboxsync_core::box_api::format_box_small_file_cap_note(
+            pub_status.upload_pacing_interval_ms.unwrap_or(0),
+            pub_status.upload_pacing_multi_host.unwrap_or(false),
+            pub_status.upload_bytes_per_sec,
+            pub_status.heavy_in_flight,
+        ) {
+            println!("  Pacing Note:      {note}");
+        }
     }
     if let Some(max_bytes) = pub_status.max_upload_size_bytes.filter(|&b| b > 0) {
         println!(
@@ -86,10 +94,18 @@ pub fn print_public_system_status(pub_status: &SystemBackupPublicStatus, note: O
     }
     if let Some(uploaded) = pub_status.upload_bytes_total.filter(|&b| b > 0) {
         let rate_suffix = match pub_status.upload_bytes_per_sec.filter(|&bps| bps > 0) {
-            Some(bps) => format!(
-                " ({}/s)",
-                openboxsync_core::transfers::format_human_bytes(bps)
-            ),
+            Some(bps) => {
+                let bytes_rate = openboxsync_core::transfers::format_human_bytes(bps);
+                if let Some(ms) = pub_status
+                    .upload_pacing_interval_ms
+                    .filter(|&ms| ms > 0 && pub_status.heavy_in_flight == 0)
+                {
+                    let fps = 1000.0 / (ms as f64);
+                    format!(" ({bytes_rate}/s) [~{fps:.1} files/s]")
+                } else {
+                    format!(" ({bytes_rate}/s)")
+                }
+            }
             None => String::new(),
         };
         println!(
@@ -639,6 +655,16 @@ pub fn print_status(status: &DaemonStatus) {
             tel.upload_pacing_multi_host,
         ) {
             println!("  Upload Pacing:    {pacing}");
+            if status.queue.fast_in_flight > 0 {
+                if let Some(note) = openboxsync_core::box_api::format_box_small_file_cap_note(
+                    tel.upload_pacing_interval_ms,
+                    tel.upload_pacing_multi_host,
+                    None,
+                    status.queue.heavy_in_flight,
+                ) {
+                    println!("  Pacing Note:      {note}");
+                }
+            }
         }
     }
     if let Some(max_bytes) = status.max_upload_size_bytes.filter(|&b| b > 0) {

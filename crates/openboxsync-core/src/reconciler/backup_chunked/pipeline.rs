@@ -1,7 +1,8 @@
 use super::checkpoint::{
     save_backup_checkpoint_with_store, BackupScanCheckpoint,
     BACKUP_CHECKPOINT_SAVE_ACTION_THRESHOLD, BACKUP_CHECKPOINT_SAVE_INTERVAL,
-    LAST_SYNC_CHECKPOINT_REFRESH_INTERVAL, MAX_QUEUED_HEAVY_TRANSFERS,
+    CROSS_UNIT_LONG_HEAVY_OVERLAP_MIN_BYTES, LAST_SYNC_CHECKPOINT_REFRESH_INTERVAL,
+    MAX_QUEUED_HEAVY_TRANSFERS,
 };
 use super::context::{BackupPassContext, PipelineEnqueueSlice};
 use crate::reconciler::executor::{
@@ -17,6 +18,23 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 const PIPELINE_BACKGROUND_FLUSH_TICK: Duration = Duration::from_secs(5);
+
+fn is_long_heavy_task(task: &DeferredHeavyUploadTask) -> bool {
+    match &task.action {
+        SyncAction::UploadNewFile { local } | SyncAction::UploadFileVersion { local, .. } => {
+            local.size >= CROSS_UNIT_LONG_HEAVY_OVERLAP_MIN_BYTES
+        }
+        _ => false,
+    }
+}
+
+struct LongHeavyPendingGuard(Arc<AtomicUsize>);
+
+impl Drop for LongHeavyPendingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 pub(super) struct PendingCheckpointSlice {
     pub(super) slice_id: u64,
@@ -74,6 +92,7 @@ pub(super) struct PipelineWorkerState {
     max_heavy_spawned: usize,
     heavy_enqueued: Arc<AtomicUsize>,
     heavy_completed: Arc<AtomicUsize>,
+    long_heavy_pending: Arc<AtomicUsize>,
     had_active_heavy_since_pool_trim: bool,
     pub(super) agg: TransferOutcomeAggregator,
     dirty_namemap_parents: DirtyNameMapTracker,
@@ -164,6 +183,7 @@ pub(super) struct BackupHeavyTransferPipeline {
     backend: PipelineBackend,
     cached_totals: SyncRunTotals,
     cached_saw_rejected: bool,
+    long_heavy_pending: Arc<AtomicUsize>,
 }
 
 impl BackupHeavyTransferPipeline {
@@ -172,13 +192,27 @@ impl BackupHeavyTransferPipeline {
         pass: BackupPassContext<'_>,
         initial_ckpt: BackupScanCheckpoint,
     ) -> Self {
-        let state = Box::new(PipelineWorkerState::new(engine, pass, initial_ckpt));
+        let long_heavy_pending = Arc::new(AtomicUsize::new(0));
+        let state = Box::new(PipelineWorkerState::new(
+            engine,
+            pass,
+            initial_ckpt,
+            Arc::clone(&long_heavy_pending),
+        ));
         Self {
             yield_probe: pass.yield_probe.cloned(),
             backend: PipelineBackend::Inline(state),
             cached_totals: SyncRunTotals::default(),
             cached_saw_rejected: false,
+            long_heavy_pending,
         }
+    }
+
+    /// Returns `true` when at least one `>= 100 MiB` heavy upload is currently queued or in flight
+    /// in this pipeline, signaling that carrying it across a top-level unit boundary avoids a
+    /// multi-minute fast-lane stall.
+    pub(super) fn has_long_heavy_pending(&self) -> bool {
+        self.long_heavy_pending.load(Ordering::Acquire) > 0
     }
 
     pub(super) fn durable_ckpt(&self) -> &BackupScanCheckpoint {
@@ -186,6 +220,21 @@ impl BackupHeavyTransferPipeline {
             PipelineBackend::Inline(state) => &state.durable_ckpt,
             PipelineBackend::Background(bg) => &bg.last_durable_ckpt,
             PipelineBackend::Closed(ckpt) => ckpt,
+        }
+    }
+
+    /// Returns `true` while heavy transfers or unadvanced checkpoint slices are still pending in
+    /// the pipeline, so callers must route checkpoint updates through `enqueue_slice` rather than
+    /// overwriting SQLite directly ahead of in-flight heavy uploads.
+    pub(super) fn has_pending_work(&self) -> bool {
+        match &self.backend {
+            PipelineBackend::Inline(state) => {
+                !state.pending_slices.is_empty()
+                    || !state.queued_heavy.is_empty()
+                    || !state.in_flight.is_empty()
+            }
+            PipelineBackend::Background(_) => true,
+            PipelineBackend::Closed(_) => false,
         }
     }
 
@@ -733,6 +782,7 @@ impl PipelineWorkerState {
         engine: &SyncEngine,
         pass: BackupPassContext<'_>,
         initial_ckpt: BackupScanCheckpoint,
+        long_heavy_pending: Arc<AtomicUsize>,
     ) -> Self {
         let root = pass.root;
         let oversized_policy = if root.sync_mode == SyncMode::BackupUploadOnly {
@@ -805,6 +855,7 @@ impl PipelineWorkerState {
             max_heavy_spawned,
             heavy_enqueued: Arc::new(AtomicUsize::new(0)),
             heavy_completed: Arc::new(AtomicUsize::new(0)),
+            long_heavy_pending,
             had_active_heavy_since_pool_trim: false,
             agg: {
                 let mut agg = TransferOutcomeAggregator::default();
@@ -847,8 +898,17 @@ impl PipelineWorkerState {
     fn clear_unstarted_queued_heavy(&mut self) {
         let dropped = self.queued_heavy.len();
         if dropped > 0 {
+            let dropped_long = self
+                .queued_heavy
+                .iter()
+                .filter(|(_, task)| is_long_heavy_task(task))
+                .count();
             self.queued_heavy.clear();
             self.heavy_enqueued.fetch_sub(dropped, Ordering::Relaxed);
+            if dropped_long > 0 {
+                self.long_heavy_pending
+                    .fetch_sub(dropped_long, Ordering::Release);
+            }
         }
     }
 
@@ -879,13 +939,14 @@ impl PipelineWorkerState {
                 break;
             };
             self.had_active_heavy_since_pool_trim = true;
-            let action_label = match &task.action {
+            let (action_label, heavy_size_bytes) = match &task.action {
                 SyncAction::UploadNewFile { local }
                 | SyncAction::UploadFileVersion { local, .. } => {
-                    format!("Uploading {}", local.rel_path)
+                    (format!("Uploading {}", local.rel_path), local.size)
                 }
-                _ => "Uploading large file".to_string(),
+                _ => ("Uploading large file".to_string(), 0),
             };
+            let heavy_permits = handles.executor.heavy_permits_for_size(heavy_size_bytes);
             let exec = handles.executor.clone();
             let client = handles.client.clone();
             let store = Arc::clone(&handles.store);
@@ -905,12 +966,16 @@ impl PipelineWorkerState {
             let progress_c = self.progress.clone();
             let heavy_enq_c = Arc::clone(&self.heavy_enqueued);
             let heavy_done_c = Arc::clone(&self.heavy_completed);
+            let long_heavy_guard = is_long_heavy_task(&task)
+                .then(|| LongHeavyPendingGuard(Arc::clone(&self.long_heavy_pending)));
 
             self.in_flight.spawn(async move {
+                let _long_heavy_guard = long_heavy_guard;
                 let cancel_for_lane = cancel_c.clone();
                 let res = exec
-                    .run_in_lane_cancellable(
+                    .run_in_lane_weighted_cancellable(
                         TransferLane::Heavy,
+                        heavy_permits,
                         Some(&cancel_for_lane),
                         || ReconcileError::Cancelled,
                         async move {
@@ -1092,6 +1157,7 @@ impl PipelineWorkerState {
             }
             Ok(kind) => {
                 self.consecutive_outage_errors = 0;
+                let mut completed_in_active_unit = true;
                 if !matches!(kind, TransferOutcomeKind::YieldedSplitBackup) {
                     if let Ok(idx) = self
                         .pending_slices
@@ -1099,13 +1165,18 @@ impl PipelineWorkerState {
                     {
                         self.pending_slices[idx].remaining_heavy =
                             self.pending_slices[idx].remaining_heavy.saturating_sub(1);
+                        completed_in_active_unit =
+                            self.pending_slices[idx].cursor_after.active_unit
+                                == self.durable_ckpt.active_unit;
                     }
                 }
                 let flags = self
                     .agg
                     .record(&handles.store, &mut self.dirty_namemap_parents, kind);
                 if flags.uploaded {
-                    self.committed_heavy_uploads += 1;
+                    if completed_in_active_unit {
+                        self.committed_heavy_uploads += 1;
+                    }
                     self.actions_since_ckpt += 1;
                     if self.durable_ckpt.active_unit.is_some() {
                         self.ckpt_dirty = true;
@@ -1210,9 +1281,17 @@ impl PipelineWorkerState {
             .is_some_and(|front| front.remaining_heavy == 0)
         {
             if let Some(done) = self.pending_slices.pop_front() {
-                self.committed_fast_uploads = self
-                    .committed_fast_uploads
-                    .saturating_add(done.fast_uploads);
+                if self.durable_ckpt.active_unit != done.cursor_after.active_unit {
+                    // Crossing a top-level unit boundary inside a shared pass-wide pipeline:
+                    // reset per-unit upload counters so earlier units never bleed into the next.
+                    self.initial_active_unit_uploads = done.cursor_after.active_unit_uploads;
+                    self.committed_fast_uploads = 0;
+                    self.committed_heavy_uploads = 0;
+                } else {
+                    self.committed_fast_uploads = self
+                        .committed_fast_uploads
+                        .saturating_add(done.fast_uploads);
+                }
                 self.durable_ckpt = done.cursor_after;
                 self.sync_durable_ckpt_uploads();
                 advanced = true;
@@ -1367,6 +1446,9 @@ impl PipelineWorkerState {
                 .fetch_add(heavy_count, Ordering::Relaxed);
         }
         for task in tasks {
+            if is_long_heavy_task(&task) {
+                self.long_heavy_pending.fetch_add(1, Ordering::Release);
+            }
             self.queued_heavy.push_back((slice_id, task));
         }
         if let Some(cursor) = cursor_after {

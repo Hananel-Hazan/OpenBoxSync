@@ -4,6 +4,12 @@ use crate::reconciler::*;
 use std::collections::VecDeque;
 
 pub(in crate::reconciler) const BACKUP_CHECKPOINT_ROOT_FILES_UNIT: &str = "__root_files__";
+/// Minimum heavy upload size (`100 MiB`) that stays overlapped across top-level backup units when
+/// a cooperative `BackupYieldProbe` is active. Smaller heavy files (`20–99 MiB`) drain cleanly in
+/// seconds at unit boundaries so per-unit checkpoints and time-slice yields stay exact, while
+/// multi-hundred-MB / multi-GB files keep running in the background so fast-lane small files in
+/// the next folder never sit idle for tens of minutes.
+pub(in crate::reconciler) const CROSS_UNIT_LONG_HEAVY_OVERLAP_MIN_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Persistent SQLite `meta` key storing incremental top-level subtree completion progress
 /// for large `BackupUploadOnly` roots so restarts skip already-completed subtrees cleanly.

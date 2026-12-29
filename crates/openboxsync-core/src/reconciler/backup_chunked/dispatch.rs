@@ -4,11 +4,12 @@ use super::checkpoint::{
     LAST_SYNC_CHECKPOINT_REFRESH_INTERVAL,
 };
 use super::context::{
-    BackupChunkedRunRequest, BackupPassContext, BackupSliceRequest, WindowedDirFilesRequest,
+    BackupChunkedRunRequest, BackupPassContext, BackupSliceRequest, PipelineEnqueueSlice,
+    WindowedDirFilesRequest,
 };
 use super::pipeline::BackupHeavyTransferPipeline;
 use super::streaming::LargeUnitStreamRequest;
-use crate::reconciler::executor::{FolderMapScope, RejectedScope};
+use crate::reconciler::executor::{DeferredHeavySliceSink, FolderMapScope, RejectedScope};
 use crate::reconciler::planner::{coalesce_rel_prefixes, normalize_local_rel_path, parent_rel_of};
 use crate::reconciler::scanner::{
     extract_dev_ino, ignore_for_rel_prefix, probe_subtree_exceeds_limit,
@@ -30,6 +31,7 @@ struct RootFilesUnitRun<'a> {
     last_unit_sync_refresh: &'a mut Option<std::time::Instant>,
     has_pending_top_dirs: bool,
     total_units: usize,
+    pipeline: &'a mut BackupHeavyTransferPipeline,
 }
 
 impl SyncEngine {
@@ -101,6 +103,7 @@ impl SyncEngine {
             last_unit_sync_refresh,
             has_pending_top_dirs,
             total_units,
+            pipeline,
         } = run;
         check_cancelled(pass.cancel)?;
         emit_progress(
@@ -112,7 +115,6 @@ impl SyncEngine {
             None,
             None,
         );
-        let mut root_pipeline = BackupHeavyTransferPipeline::new(self, pass, checkpoint.clone());
         let rep_res = self
             .reconcile_backup_dir_files_windowed(WindowedDirFilesRequest {
                 pass,
@@ -124,7 +126,7 @@ impl SyncEngine {
                 initial_case_collisions: 0,
                 planned_ckpt: checkpoint,
                 ckpt_key: Some(ckpt_key),
-                pipeline: &mut root_pipeline,
+                pipeline,
                 final_dir_cursor: None,
                 remaining_delete_budget,
             })
@@ -132,7 +134,7 @@ impl SyncEngine {
         let rep = match rep_res {
             Ok(r) => r,
             Err(err) => {
-                root_pipeline
+                pipeline
                     .abort_and_flush_best_effort(self, Some(ckpt_key), pass.cancel)
                     .await;
                 return Err(err);
@@ -140,23 +142,26 @@ impl SyncEngine {
         };
         if pass.yield_probe.is_some_and(BackupYieldProbe::did_yield) {
             let mut ignored_flag = false;
-            root_pipeline.take_totals_into(totals, &mut ignored_flag);
+            pipeline.take_totals_into(totals, &mut ignored_flag);
             if let Some(breaker) = totals.add_completed(rep) {
                 return Ok(Some(breaker));
             }
             trim_allocator_heap_with_store(Some(&self.store));
             return Ok(Some(std::mem::take(totals).into_report()));
         }
-        root_pipeline
-            .drain_all(self, Some(ckpt_key), pass.cancel, pass.progress)
-            .await?;
         let mut ignored_flag = false;
-        root_pipeline.take_totals_into(totals, &mut ignored_flag);
-        *checkpoint = root_pipeline.durable_ckpt().clone();
+        pipeline.take_totals_into(totals, &mut ignored_flag);
         if let Some(breaker) = totals.add_completed(rep) {
+            pipeline
+                .abort_and_flush_best_effort(self, Some(ckpt_key), pass.cancel)
+                .await;
             return Ok(Some(breaker));
         }
         if pass.yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+            pipeline
+                .yield_and_drain_in_flight(self, Some(ckpt_key), pass.cancel)
+                .await?;
+            pipeline.take_totals_into(totals, &mut ignored_flag);
             trim_allocator_heap_with_store(Some(&self.store));
             return Ok(Some(std::mem::take(totals).into_report()));
         }
@@ -171,7 +176,28 @@ impl SyncEngine {
         if checkpoint.active_unit.is_none() {
             checkpoint.active_unit_uploads = 0;
         }
-        self.save_backup_checkpoint(Some(ckpt_key), checkpoint)?;
+        if let Err(err) = pipeline
+            .enqueue_slice(
+                self,
+                Some(ckpt_key),
+                PipelineEnqueueSlice {
+                    tasks: Vec::new(),
+                    cursor_after: Some(checkpoint.clone()),
+                    fast_actions_in_slice: 0,
+                    fast_uploads_in_slice: 0,
+                    force_save: true,
+                },
+                pass.cancel,
+                pass.progress,
+            )
+            .await
+        {
+            pipeline
+                .abort_and_flush_best_effort(self, Some(ckpt_key), pass.cancel)
+                .await;
+            return Err(err);
+        }
+        pipeline.take_totals_into(totals, &mut ignored_flag);
         if totals.actions_executed > *actions_at_last_unit_sync_refresh {
             let now_ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             let _ = self.store.set_persisted_last_sync_at(&now_ts);
@@ -180,6 +206,10 @@ impl SyncEngine {
         }
         trim_allocator_heap_with_store(Some(&self.store));
         if has_pending_top_dirs && pass.yield_probe.is_some_and(BackupYieldProbe::should_yield) {
+            pipeline
+                .yield_and_drain_in_flight(self, Some(ckpt_key), pass.cancel)
+                .await?;
+            pipeline.take_totals_into(totals, &mut ignored_flag);
             if let Some(p) = pass.yield_probe {
                 p.mark_yielded();
             }
@@ -190,6 +220,19 @@ impl SyncEngine {
                 "yielding backup time-slice after root-files checkpoint so queued sibling roots can sync"
             );
             return Ok(Some(std::mem::take(totals).into_report()));
+        }
+        if pipeline.has_pending_work()
+            && pass.yield_probe.is_some()
+            && !pipeline.has_long_heavy_pending()
+        {
+            pipeline
+                .drain_all(self, Some(ckpt_key), pass.cancel, pass.progress)
+                .await?;
+            pipeline.take_totals_into(totals, &mut ignored_flag);
+            if pass.yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                trim_allocator_heap_with_store(Some(&self.store));
+                return Ok(Some(std::mem::take(totals).into_report()));
+            }
         }
         Ok(None)
     }
@@ -377,6 +420,19 @@ impl SyncEngine {
                 }
             }
 
+            // Pass-wide heavy-lane upload pipeline shared across root files and all top-level
+            // folder units so tail multi-gigabyte uploads in one unit never leave fast-lane small
+            // file uploads idle while advancing into the next unit, while keeping SQLite
+            // checkpoints strictly FIFO-ordered behind every in-flight heavy transfer.
+            let mut shared_pipeline =
+                BackupHeavyTransferPipeline::new(self, pass, checkpoint.clone());
+            let mut shared_pipeline_saw_rejected = false;
+            let root_oversized_split = self
+                .store
+                .get_root_oversized_file_policy(root.id)
+                .unwrap_or_default()
+                .is_split();
+
             // 1. Root-level regular files unit (streamed in rolling windows of `backup_streaming_window_size`
             //    so even flat roots with hundreds of thousands of loose files stay O(window) in RAM).
             if !completed_set.contains(BACKUP_CHECKPOINT_ROOT_FILES_UNIT) {
@@ -395,6 +451,7 @@ impl SyncEngine {
                         last_unit_sync_refresh: &mut last_unit_sync_refresh,
                         has_pending_top_dirs,
                         total_units,
+                        pipeline: &mut shared_pipeline,
                     })
                     .await?
                 {
@@ -414,7 +471,10 @@ impl SyncEngine {
                 let total_top_dirs = pending_top_dirs.len();
                 for (idx, top_dir) in pending_top_dirs.iter().enumerate() {
                     if let Err(err) = check_cancelled(cancel) {
-                        if unsaved_unchanged_units > 0 {
+                        shared_pipeline
+                            .abort_and_flush_best_effort(self, Some(&ckpt_key), cancel)
+                            .await;
+                        if unsaved_unchanged_units > 0 && !shared_pipeline.has_pending_work() {
                             let _ = self.save_backup_checkpoint(Some(&ckpt_key), &checkpoint);
                         }
                         return Err(err);
@@ -442,25 +502,47 @@ impl SyncEngine {
                     let resuming_this_unit =
                         checkpoint.active_unit.as_deref() == Some(top_dir.as_str());
                     let window_limit = self.backup_streaming_window_size.max(1);
+                    let mut small_unit_heavy_sink = DeferredHeavySliceSink::default();
 
-                    let unit_report = if !top_exists_as_dir {
+                    let unit_report_res = if !top_exists_as_dir {
+                        if shared_pipeline.has_pending_work() {
+                            shared_pipeline
+                                .drain_all(self, Some(&ckpt_key), cancel, progress)
+                                .await?;
+                            shared_pipeline
+                                .take_totals_into(&mut totals, &mut shared_pipeline_saw_rejected);
+                            if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                                trim_allocator_heap_with_store(Some(&self.store));
+                                return Ok(totals.into_report());
+                            }
+                        }
                         self.reconcile_missing_backup_folder(
                             pass,
                             top_dir,
                             &mut remaining_delete_budget,
                         )
-                        .await?
+                        .await
                     } else {
                         let exceeds_window = if resuming_this_unit {
                             true
                         } else {
-                            self.probe_backup_dir_exceeds_window(
-                                pass,
-                                top_dir,
-                                window_limit,
-                                "backup unit vanished during size probe; skipping transient churn",
-                            )
-                            .await?
+                            match self
+                                .probe_backup_dir_exceeds_window(
+                                    pass,
+                                    top_dir,
+                                    window_limit,
+                                    "backup unit vanished during size probe; skipping transient churn",
+                                )
+                                .await
+                            {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    shared_pipeline
+                                        .abort_and_flush_best_effort(self, Some(&ckpt_key), cancel)
+                                        .await;
+                                    return Err(err);
+                                }
+                            }
                         };
 
                         if exceeds_window {
@@ -471,18 +553,35 @@ impl SyncEngine {
                                 checkpoint: &mut checkpoint,
                                 ckpt_key: Some(&ckpt_key),
                                 remaining_delete_budget: &mut remaining_delete_budget,
+                                shared_pipeline: Some(&mut shared_pipeline),
                             })
-                            .await?
+                            .await
                         } else {
+                            // Keep small oneshot units synchronous when split-backup mode is
+                            // enabled so between-part cooperative yields pause strictly before
+                            // later top-level units start.
+                            let small_sink = (!root_oversized_split)
+                                .then_some(&mut small_unit_heavy_sink);
                             self.reconcile_backup_small_subtree_oneshot(
                                 pass,
                                 top_dir,
                                 &mut remaining_delete_budget,
+                                small_sink,
                             )
-                            .await?
+                            .await
+                        }
+                    };
+                    let unit_report = match unit_report_res {
+                        Ok(r) => r,
+                        Err(err) => {
+                            shared_pipeline
+                                .abort_and_flush_best_effort(self, Some(&ckpt_key), cancel)
+                                .await;
+                            return Err(err);
                         }
                     };
 
+                    let unit_has_heavy = !small_unit_heavy_sink.tasks.is_empty();
                     let unit_actions = match &unit_report {
                         SyncRunReport::Completed {
                             actions_executed,
@@ -493,14 +592,22 @@ impl SyncEngine {
                         SyncRunReport::CircuitBreakerTripped { .. } => 0,
                     };
                     if let Some(breaker) = totals.add_completed(unit_report) {
-                        if unsaved_unchanged_units > 0 {
+                        shared_pipeline
+                            .abort_and_flush_best_effort(self, Some(&ckpt_key), cancel)
+                            .await;
+                        if unsaved_unchanged_units > 0 && !shared_pipeline.has_pending_work() {
                             let _ = self.save_backup_checkpoint(Some(&ckpt_key), &checkpoint);
                         }
                         return Ok(breaker);
                     }
 
                     if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
-                        if unsaved_unchanged_units > 0 {
+                        shared_pipeline
+                            .yield_and_drain_in_flight(self, Some(&ckpt_key), cancel)
+                            .await?;
+                        shared_pipeline
+                            .take_totals_into(&mut totals, &mut shared_pipeline_saw_rejected);
+                        if unsaved_unchanged_units > 0 && !shared_pipeline.has_pending_work() {
                             let _ = self.save_backup_checkpoint(Some(&ckpt_key), &checkpoint);
                         }
                         trim_allocator_heap_with_store(Some(&self.store));
@@ -521,22 +628,46 @@ impl SyncEngine {
                     let more_units_in_round = pending_top_dirs[idx + 1..]
                         .iter()
                         .any(|d| !completed_set.contains(d));
-                    let should_yield_now = more_units_in_round
+                    let pre_drain_should_yield = more_units_in_round
                         && yield_probe.is_some_and(BackupYieldProbe::should_yield);
                     let should_persist_now = unit_actions > 0
+                        || unit_has_heavy
                         || resuming_this_unit
-                        || should_yield_now
+                        || pre_drain_should_yield
                         || !more_units_in_round
                         || unsaved_unchanged_units + 1 >= BACKUP_UNCHANGED_TOP_UNIT_CHECKPOINT_BATCH
                         || last_top_ckpt_save.elapsed() >= BACKUP_CHECKPOINT_SAVE_INTERVAL;
 
                     if should_persist_now {
-                        self.save_backup_checkpoint(Some(&ckpt_key), &checkpoint)?;
-                        let batched_unchanged = if unit_actions == 0 && !resuming_this_unit {
-                            unsaved_unchanged_units + 1
-                        } else {
-                            unsaved_unchanged_units
-                        };
+                        if let Err(err) = shared_pipeline
+                            .enqueue_slice(
+                                self,
+                                Some(&ckpt_key),
+                                PipelineEnqueueSlice {
+                                    tasks: small_unit_heavy_sink.tasks,
+                                    cursor_after: Some(checkpoint.clone()),
+                                    fast_actions_in_slice: 0,
+                                    fast_uploads_in_slice: 0,
+                                    force_save: true,
+                                },
+                                cancel,
+                                progress,
+                            )
+                            .await
+                        {
+                            shared_pipeline
+                                .abort_and_flush_best_effort(self, Some(&ckpt_key), cancel)
+                                .await;
+                            return Err(err);
+                        }
+                        shared_pipeline
+                            .take_totals_into(&mut totals, &mut shared_pipeline_saw_rejected);
+                        let batched_unchanged =
+                            if unit_actions == 0 && !unit_has_heavy && !resuming_this_unit {
+                                unsaved_unchanged_units + 1
+                            } else {
+                                unsaved_unchanged_units
+                            };
                         unsaved_unchanged_units = 0;
                         last_top_ckpt_save = std::time::Instant::now();
                         if totals.actions_executed > actions_at_last_unit_sync_refresh
@@ -550,7 +681,7 @@ impl SyncEngine {
                             actions_at_last_unit_sync_refresh = totals.actions_executed;
                             last_unit_sync_refresh = Some(std::time::Instant::now());
                         }
-                        if batched_unchanged > 1 && unit_actions == 0 {
+                        if batched_unchanged > 1 && unit_actions == 0 && !unit_has_heavy {
                             tracing::info!(
                                 root = %root.name,
                                 unit = %top_dir,
@@ -580,7 +711,34 @@ impl SyncEngine {
                         );
                     }
 
+                    // Carry heavy transfers across top-level unit boundaries ONLY when no yield
+                    // is due and either no yield probe is active or at least one long-running
+                    // (`>= 100 MiB`) transfer is still running; shorter heavy transfers drain
+                    // cleanly right here so per-unit checkpoints and cooperative yields stay exact.
+                    let keep_overlapping_heavy = !pre_drain_should_yield
+                        && more_units_in_round
+                        && (yield_probe.is_none() || shared_pipeline.has_long_heavy_pending());
+                    if shared_pipeline.has_pending_work() && !keep_overlapping_heavy {
+                        shared_pipeline
+                            .drain_all(self, Some(&ckpt_key), cancel, progress)
+                            .await?;
+                        shared_pipeline
+                            .take_totals_into(&mut totals, &mut shared_pipeline_saw_rejected);
+                        if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                            trim_allocator_heap_with_store(Some(&self.store));
+                            return Ok(totals.into_report());
+                        }
+                    }
+
+                    let should_yield_now = pre_drain_should_yield
+                        || (more_units_in_round
+                            && yield_probe.is_some_and(BackupYieldProbe::should_yield));
                     if should_yield_now {
+                        shared_pipeline
+                            .yield_and_drain_in_flight(self, Some(&ckpt_key), cancel)
+                            .await?;
+                        shared_pipeline
+                            .take_totals_into(&mut totals, &mut shared_pipeline_saw_rejected);
                         if let Some(p) = yield_probe {
                             p.mark_yielded();
                         }
@@ -600,11 +758,25 @@ impl SyncEngine {
                 }
                 // Fast `< 1 ms` top-level re-check to catch any brand-new top-level folders created
                 // while earlier subtrees were uploading before finalizing the pass.
-                check_cancelled(cancel)?;
+                if let Err(err) = check_cancelled(cancel) {
+                    shared_pipeline
+                        .abort_and_flush_best_effort(self, Some(&ckpt_key), cancel)
+                        .await;
+                    return Err(err);
+                }
                 let refresh_name_cfg = self.backup_scan_name_config(root);
-                let (_, refreshed) = self
+                let (_, refreshed) = match self
                     .scan_backup_direct_children_async(pass, "", refresh_name_cfg)
-                    .await?;
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        shared_pipeline
+                            .abort_and_flush_best_effort(self, Some(&ckpt_key), cancel)
+                            .await;
+                        return Err(err);
+                    }
+                };
                 let mut newly_appeared: Vec<String> = Vec::new();
                 for entry in refreshed.entries {
                     if entry.item_type == ItemType::Folder
@@ -627,6 +799,17 @@ impl SyncEngine {
                     "detected new top-level folder(s) created during checkpointed backup; backing up before finalizing"
                 );
                 pending_top_dirs = newly_appeared;
+            }
+
+            // Drain any remaining pass-wide background heavy uploads before finalizing the full
+            // backup pass and clearing the persisted checkpoint.
+            shared_pipeline
+                .drain_all(self, Some(&ckpt_key), cancel, progress)
+                .await?;
+            shared_pipeline.take_totals_into(&mut totals, &mut shared_pipeline_saw_rejected);
+            if yield_probe.is_some_and(BackupYieldProbe::did_yield) {
+                trim_allocator_heap_with_store(Some(&self.store));
+                return Ok(totals.into_report());
             }
 
             let _ = self.store.delete_meta(&ckpt_key)?;
@@ -653,6 +836,7 @@ impl SyncEngine {
         pass: BackupPassContext<'_>,
         dir_rel: &str,
         remaining_delete_budget: &mut StreamingDeleteBudget,
+        deferred_heavy_sink: Option<&mut DeferredHeavySliceSink>,
     ) -> Result<SyncRunReport, ReconcileError> {
         Box::pin(async move {
             let root = pass.root;
@@ -818,7 +1002,7 @@ impl SyncEngine {
                     rejected_scope: RejectedScope::Prefix(dir_rel),
                     case_collisions_skipped: unit_case_collisions,
                     remaining_delete_budget,
-                    deferred_heavy_sink: None,
+                    deferred_heavy_sink,
                 })
                 .await?;
             if let Some(breaker) = totals.add_completed(rep) {
@@ -995,6 +1179,7 @@ impl SyncEngine {
                 checkpoint: &mut ephemeral_ckpt,
                 ckpt_key: None,
                 remaining_delete_budget,
+                shared_pipeline: None,
             })
             .await?
         } else {
@@ -1002,6 +1187,7 @@ impl SyncEngine {
                 pass.without_yield(),
                 pfx,
                 remaining_delete_budget,
+                None,
             )
             .await?
         };
