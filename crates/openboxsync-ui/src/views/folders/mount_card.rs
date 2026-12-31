@@ -10,8 +10,8 @@ use crate::state::{
     RenameOnlineOnlyModal, UiAppState,
 };
 use crate::theme::{
-    card_frame, friendly_sync_mode_label, friendly_sync_mode_tooltip, muted_text, status_pill,
-    ThemePalette, Tone, UiDensity,
+    card_frame, friendly_sync_mode_label, friendly_sync_mode_tooltip, header_row_with_actions_ctx,
+    muted_text, status_pill, ThemePalette, Tone, UiDensity,
 };
 use crate::views::overview::format_with_commas;
 use openboxsync_core::db::SyncMode;
@@ -108,85 +108,98 @@ fn render_mount_card_header(
     let root = card.ctx.root;
     let palette = card.palette;
     let density = card.density;
-    let mut root_busy = false;
+    let mut root_busy = state
+        .action_queue
+        .active_for_target(&card.root_key)
+        .is_some();
 
-    ui.horizontal_wrapped(|ui| {
-        let expand_arrow = if card.is_mount_expanded { "v" } else { "▶" };
-        if ui
-            .small_button(expand_arrow)
-            .on_hover_text(if card.is_mount_expanded {
-                "Collapse this mount point's folder tree."
-            } else {
-                "Expand to browse and manage subfolders and files inside this mount point."
-            })
-            .clicked()
-        {
-            if card.is_mount_expanded {
-                state.expanded_mount_points.remove(&root.id);
-            } else {
-                state.expanded_mount_points.insert(root.id);
-                state.expanded_folders.insert(root.box_folder_id.clone());
-                if card.ctx.auth_ok
-                    && matches!(
-                        state.folder_cache.state_for(&root.box_folder_id),
-                        FolderChildrenState::NotLoaded
-                    )
-                {
-                    state.folder_cache.set_loading(&root.box_folder_id);
-                    bridge.load_box_folder(root.box_folder_id.clone(), None, false);
+    header_row_with_actions_ctx(
+        ui,
+        185.0,
+        state,
+        |ui, state| {
+            let expand_arrow = if card.is_mount_expanded { "v" } else { "▶" };
+            if ui
+                .small_button(expand_arrow)
+                .on_hover_text(if card.is_mount_expanded {
+                    "Collapse this mount point's folder tree."
+                } else {
+                    "Expand to browse and manage subfolders and files inside this mount point."
+                })
+                .clicked()
+            {
+                if card.is_mount_expanded {
+                    state.expanded_mount_points.remove(&root.id);
+                } else {
+                    state.expanded_mount_points.insert(root.id);
+                    state.expanded_folders.insert(root.box_folder_id.clone());
+                    if card.ctx.auth_ok
+                        && matches!(
+                            state.folder_cache.state_for(&root.box_folder_id),
+                            FolderChildrenState::NotLoaded
+                        )
+                    {
+                        state.folder_cache.set_loading(&root.box_folder_id);
+                        bridge.load_box_folder(root.box_folder_id.clone(), None, false);
+                    }
                 }
             }
-        }
 
-        let icon = if card.is_online { "☁" } else { "📁" };
-        ui.label(
-            egui::RichText::new(format!("{icon} {}", bidi_display(&root.name)))
-                .size(density.section_title_size())
-                .strong(),
-        );
+            let icon = if card.is_online { "☁" } else { "📁" };
+            ui.label(
+                egui::RichText::new(format!("{icon} {}", bidi_display(&root.name)))
+                    .size(density.section_title_size())
+                    .strong(),
+            );
 
-        root_busy = render_row_action_indicator(ui, state, bridge, palette, &card.root_key);
+            root_busy = render_row_action_indicator(ui, state, bridge, palette, &card.root_key);
 
-        if !root_busy {
-            if let Some(ref b) = card.badge_opt {
-                render_inline_badge_pill(ui, palette, b);
-            } else {
-                let mode_tone = if card.is_online {
-                    Tone::Info
+            if !root_busy {
+                if let Some(ref b) = card.badge_opt {
+                    render_inline_badge_pill(ui, palette, b);
                 } else {
-                    Tone::Success
-                };
-                status_pill(
-                    ui,
-                    palette,
-                    mode_tone,
-                    friendly_sync_mode_label(root.sync_mode),
-                );
+                    let mode_tone = if card.is_online {
+                        Tone::Info
+                    } else {
+                        Tone::Success
+                    };
+                    status_pill(
+                        ui,
+                        palette,
+                        mode_tone,
+                        friendly_sync_mode_label(root.sync_mode),
+                    );
+                }
             }
-        }
 
-        if !card.child_online.is_empty()
-            && ui
-                .small_button(format!("☁ {} Online-Only", card.child_online.len()))
-                .on_hover_text(
-                    "Click to view all Online-Only (0 B) subfolders inside this mount point.",
-                )
-                .clicked()
-        {
-            state.open_mount_tree(root.id, &root.box_folder_id, MountTreeFilter::OnlineOnly);
-        }
+            if !card.child_online.is_empty()
+                && ui
+                    .small_button(format!("☁ {} Online-Only", card.child_online.len()))
+                    .on_hover_text(
+                        "Click to view all Online-Only (0 B) subfolders inside this mount point.",
+                    )
+                    .clicked()
+            {
+                state.open_mount_tree(root.id, &root.box_folder_id, MountTreeFilter::OnlineOnly);
+            }
 
-        if !root.excluded_rel_paths.is_empty()
-            && ui
-                .small_button(format!("{} Skipped", root.excluded_rel_paths.len()))
-                .on_hover_text("Click to view all skipped folders & files inside this mount point.")
-                .clicked()
-        {
-            state.open_mount_tree(root.id, &root.box_folder_id, MountTreeFilter::Skipped);
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_enabled_ui(!root_busy, |ui| {
+            if !root.excluded_rel_paths.is_empty()
+                && ui
+                    .small_button(format!("{} Skipped", root.excluded_rel_paths.len()))
+                    .on_hover_text(
+                        "Click to view all skipped folders & files inside this mount point.",
+                    )
+                    .clicked()
+            {
+                state.open_mount_tree(root.id, &root.box_folder_id, MountTreeFilter::Skipped);
+            }
+        },
+        |ui, state| {
+            let busy_now = state
+                .action_queue
+                .active_for_target(&card.root_key)
+                .is_some();
+            ui.add_enabled_ui(!busy_now, |ui| {
                 render_mount_card_more_menu(ui, state, bridge, card);
             });
 
@@ -202,8 +215,8 @@ fn render_mount_card_header(
                     state.banner = Some((true, format!("Could not open folder: {err}")));
                 }
             }
-        });
-    });
+        },
+    );
 
     root_busy
 }

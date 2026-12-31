@@ -8,8 +8,8 @@ use crate::fonts::bidi_display;
 use crate::ipc_bridge::IpcBridge;
 use crate::state::UiAppState;
 use crate::theme::{
-    callout_frame, card_frame, format_friendly_timestamp, muted_text, section_title, status_pill,
-    throttled_activity_indicator, Tone,
+    callout_frame, card_frame, format_friendly_timestamp, header_row_with_actions, muted_text,
+    section_title, status_pill, throttled_activity_indicator, Tone,
 };
 use openboxsync_core::disk_health::{
     explain_disk_health, format_bad_sectors_count, format_bad_sectors_delta, format_power_on_hours,
@@ -98,18 +98,22 @@ pub fn render_overview_disk_warning_banner(
 
         ui.add_space(4.0);
         for d in &unacked {
-            ui.horizontal_wrapped(|ui| {
-                let pill_tone = if d.state == DiskHealthState::Failing {
-                    Tone::Danger
-                } else {
-                    Tone::Warning
-                };
-                status_pill(ui, palette, pill_tone, &d.state_label);
-                ui.strong(bidi_display(&d.display_name));
-                if !d.roles.is_empty() {
-                    muted_text(ui, palette, format!("({})", d.roles.join(", ")));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            header_row_with_actions(
+                ui,
+                115.0,
+                |ui| {
+                    let pill_tone = if d.state == DiskHealthState::Failing {
+                        Tone::Danger
+                    } else {
+                        Tone::Warning
+                    };
+                    status_pill(ui, palette, pill_tone, &d.state_label);
+                    ui.strong(bidi_display(&d.display_name));
+                    if !d.roles.is_empty() {
+                        muted_text(ui, palette, format!("({})", d.roles.join(", ")));
+                    }
+                },
+                |ui| {
                     if ui
                         .small_button("Acknowledge")
                         .on_hover_text(
@@ -119,8 +123,8 @@ pub fn render_overview_disk_warning_banner(
                     {
                         bridge.acknowledge_alert_incident_until_changed(d.incident_key.clone());
                     }
-                });
-            });
+                },
+            );
             ui.label(egui::RichText::new(bidi_display(&d.summary)).small());
             let guidance = explain_disk_health(
                 &d.display_name,
@@ -252,19 +256,22 @@ pub fn render_disk_health_card(
                 DiskHealthState::Healthy => Tone::Success,
             };
 
-            ui.horizontal_wrapped(|ui| {
-                status_pill(ui, palette, state_tone, &d.state_label);
-                ui.strong(bidi_display(&d.display_name));
-                if d.acknowledged && d.state.is_trouble() {
-                    status_pill(ui, palette, Tone::Neutral, "Acknowledged");
-                } else if d.snoozed && d.state.is_trouble() {
-                    status_pill(ui, palette, Tone::Neutral, "Snoozed");
-                }
-                if !d.roles.is_empty() {
-                    muted_text(ui, palette, format!("• {}", d.roles.join(", ")));
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            header_row_with_actions(
+                ui,
+                115.0,
+                |ui| {
+                    status_pill(ui, palette, state_tone, &d.state_label);
+                    ui.strong(bidi_display(&d.display_name));
+                    if d.acknowledged && d.state.is_trouble() {
+                        status_pill(ui, palette, Tone::Neutral, "Acknowledged");
+                    } else if d.snoozed && d.state.is_trouble() {
+                        status_pill(ui, palette, Tone::Neutral, "Snoozed");
+                    }
+                    if !d.roles.is_empty() {
+                        muted_text(ui, palette, format!("• {}", d.roles.join(", ")));
+                    }
+                },
+                |ui| {
                     if d.state.is_trouble()
                         && ui
                             .add_enabled(!d.acknowledged, egui::Button::new("Acknowledge").small())
@@ -275,8 +282,8 @@ pub fn render_disk_health_card(
                     {
                         bridge.acknowledge_alert_incident_until_changed(d.incident_key.clone());
                     }
-                });
-            });
+                },
+            );
 
             let mut metrics = Vec::new();
             if d.bad_sectors.is_some() {

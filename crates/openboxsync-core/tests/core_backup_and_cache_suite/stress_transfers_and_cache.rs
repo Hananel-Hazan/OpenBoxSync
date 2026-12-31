@@ -1628,6 +1628,33 @@ async fn test_redirect_url_cache_api_call_budget_and_zero_idle_cache_and_fd_budg
 async fn test_continuous_churn_soak_flat_rss_fds_and_bounded_sqlite_wal() {
     use openboxsync_core::db::{ActivityLevel, NewActivityEntry};
 
+    // This soak asserts strict process-wide `/proc/self/status` VmRSS and `/proc/self/fd` bounds.
+    // Run it inside an isolated single-test child invocation of this test binary so parallel
+    // sibling tests in `core_backup_and_cache_suite` never contaminate process-wide RSS/FD counts.
+    if std::env::var_os("OPENBOXSYNC_SOAK_CHILD").is_none() {
+        let exe = std::env::current_exe().expect("current test executable path");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "stress_transfers_and_cache::test_continuous_churn_soak_flat_rss_fds_and_bounded_sqlite_wal",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("OPENBOXSYNC_SOAK_CHILD", "1")
+            .output()
+            .expect("spawn isolated soak test child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "isolated soak child failed (status={}):\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            stdout,
+            stderr,
+        );
+        return;
+    }
+
     let tmp = TempDir::new().unwrap();
     let app_paths = AppPaths::from_root(tmp.path().join("OpenBoxSync.AppImage.home"));
     app_paths.ensure_dirs().unwrap();

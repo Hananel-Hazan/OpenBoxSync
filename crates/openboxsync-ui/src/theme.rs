@@ -450,6 +450,59 @@ pub fn status_pill(
     response
 }
 
+/// Renders a card or callout header row with wrapping left-hand content (titles, pills, counts)
+/// and right-aligned action buttons that never overlap left-hand items at narrow window widths.
+///
+/// When the available width comfortably fits both columns, right-side actions are allocated first
+/// from the right edge and the remaining left-hand width wraps cleanly inside its own bounded box.
+/// On very narrow widths, actions stack cleanly onto a second row below the left-hand content.
+pub fn header_row_with_actions_ctx<C>(
+    ui: &mut egui::Ui,
+    estimated_actions_width: f32,
+    ctx: &mut C,
+    add_left: impl FnOnce(&mut egui::Ui, &mut C),
+    add_right: impl FnOnce(&mut egui::Ui, &mut C),
+) {
+    const MIN_LEFT_COLUMN_WIDTH: f32 = 240.0;
+    let total_w = ui.available_width();
+    if total_w >= estimated_actions_width + MIN_LEFT_COLUMN_WIDTH {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            add_right(ui, ctx);
+            let left_w = ui.available_width().max(120.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, 0.0),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                |ui| add_left(ui, ctx),
+            );
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| add_left(ui, ctx));
+        ui.horizontal_wrapped(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                add_right(ui, ctx)
+            });
+        });
+    }
+}
+
+/// Convenience wrapper around [`header_row_with_actions_ctx`] when left and right closures do not
+/// need shared mutable context.
+pub fn header_row_with_actions(
+    ui: &mut egui::Ui,
+    estimated_actions_width: f32,
+    add_left: impl FnOnce(&mut egui::Ui),
+    add_right: impl FnOnce(&mut egui::Ui),
+) {
+    let mut unit = ();
+    header_row_with_actions_ctx(
+        ui,
+        estimated_actions_width,
+        &mut unit,
+        |ui, ()| add_left(ui),
+        |ui, ()| add_right(ui),
+    );
+}
+
 /// Primary accented call-to-action button.
 pub fn primary_button(palette: ThemePalette, text: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(
@@ -1129,6 +1182,69 @@ mod tests {
             assert!(
                 container_rect.height() <= max_container_h,
                 "callout banner stretched excessively at width={width}: container={container_rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_header_row_with_actions_never_overlaps_long_titles_and_pills_at_any_width() {
+        let ctx = egui::Context::default();
+        let prefs = UiPreferences::default();
+        apply_preferences(&ctx, &prefs);
+        let palette = ThemePalette::for_theme(prefs.theme);
+        let long_folder =
+            "📁 2026-12-10 Annual Research Conference Slides and Dataset Presentations";
+
+        for width in [360.0_f32, 520.0, 760.0, 814.0, 1024.0] {
+            let mut left_rect = egui::Rect::NOTHING;
+            let mut right_rect = egui::Rect::NOTHING;
+            let mut container_rect = egui::Rect::NOTHING;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width, 900.0),
+                )),
+                ..Default::default()
+            };
+
+            for _ in 0..2 {
+                let _ = ctx.run(raw.clone(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let outer = card_frame(palette, prefs.density).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            header_row_with_actions(
+                                ui,
+                                185.0,
+                                |ui| {
+                                    let r1 = ui.strong(long_folder).rect;
+                                    let r2 =
+                                        status_pill(ui, palette, Tone::Info, "☁ Online-Only (0 B)")
+                                            .rect;
+                                    left_rect = r1.union(r2);
+                                },
+                                |ui| {
+                                    let b1 = ui.button("More...").rect;
+                                    let b2 = ui.button("Open Folder").rect;
+                                    right_rect = b1.union(b2);
+                                },
+                            );
+                        });
+                        container_rect = outer.response.rect;
+                    });
+                });
+            }
+
+            assert!(
+                !left_rect.intersects(right_rect),
+                "header_row_with_actions overlapped at width={width}: left={left_rect:?}, right={right_rect:?}"
+            );
+            assert!(
+                right_rect.right() <= container_rect.right() + 2.0,
+                "right actions overflowed card at width={width}: right={right_rect:?}, card={container_rect:?}"
+            );
+            assert!(
+                container_rect.height() <= 140.0,
+                "card header stretched excessively at width={width}: card={container_rect:?}"
             );
         }
     }

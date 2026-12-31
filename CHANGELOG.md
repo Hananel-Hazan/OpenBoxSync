@@ -7,17 +7,17 @@
 
 ---
 
-## [0.8.1] — Unreleased
+## [0.8.1] — 2026-12-31
 
 ### Fixes & Reliability
 - **Calm Plain-English Disk Alerts, Flicker Guard & Weekly-Only Disk Reminders (`disk_health/`, `alerts/`, `db/alerts.rs`, `cli/disks.rs`, `views/disks.rs`):** Switched ongoing local disk-health warnings to email once when a problem starts and then appear calmly in the weekly status report unless the drive worsens, changes, or resolves, with automatic startup cleanup of pre-existing daily disk-reminder timers. Added plain-English what/why/next-step guidance across emails, weekly reports, CLI, and UI, plus a two-reading ATA pending-sector flicker guard and automatic `Failing` to `Watch` recovery when transient glitches clear.
-- **Single-Line Status Badges & Compact Non-Overlapping Activity Strip (`openboxsync-ui/src/theme.rs`, `openboxsync-ui/src/app.rs`):** Replaced nested-frame status pills with atomic single-line bounded pills so long labels inside wrapped layouts never collapse into one-character-wide vertical columns. Rebuilt the non-Overview sync activity strip and status-change summary bar into compact two-row layouts with middle-elided operation paths (full path shown on hover) and zero text overlap at all window widths.
+- **Single-Line Status Badges & Compact Non-Overlapping Activity Strip (`openboxsync-ui/src/theme.rs`, `openboxsync-ui/src/app.rs`, `views/`):** Replaced nested-frame status pills with atomic single-line bounded pills so long labels inside wrapped layouts never collapse into one-character-wide vertical columns. Rebuilt the non-Overview sync activity strip, status-change summary bar, and Folders/Disks/Alert-Email card headers into compact non-overlapping layouts with middle-elided paths (full path shown on hover) at all window widths.
 - **Multi-Host Upload Fairness, Compressed Large-DB Safety Copies, Giant-File Concurrency & Small-File Pacing Clarity (`box_api/rate_limit.rs`, `db/safe_copy.rs`, `queue.rs`, `reconciler/backup_chunked/`, `cli/status.rs`, `openboxsync-ui`):** Kept active chunked uploads from triggering false 30-minute upload-pacing idle resets, stopped back-to-back multi-host `429` hits from compounding off temporary intervals, and let starved hosts retain AIMD probe progress; added size-adaptive refresh cadence and fast gzip compression (`.copy.gz`) for `>= 64 MiB` local SQLite safety copies with automatic fallback restore; capped multi-gigabyte (`>= 1 GiB` / `>= 4 GiB`) heavy-lane concurrency and shared the heavy upload pipeline across consecutive backup top-level units so small files keep flowing; surfaced plain-English Box file-count limit explanations in CLI and desktop status views.
 - **Repository Integrity & Automated Merge-Gate Suite (`.github/scripts/`, `.github/workflows/`, `scripts/run-tests.sh`):** Added automated dependency/AGPL-3.0/privacy policy guards, weakened-test detection, golden compatibility fixtures, real-daemon leak/idle-CPU gates, release binary/idle-budget checks, and alternating release-mode A/B speed benchmarks.
 
 ---
 
-## [0.8.0] — Unreleased
+## [0.8.0] — 2026-12-27
 
 ### Highlights
 - **Local Disk Health Monitoring (`disk_health/`, `cli/disks.rs`, `views/disks.rs`):** Continuously monitors backing disks (SMART/NVMe health, remapped/pending sectors, kernel I/O errors, and rolling read-latency anomalies) across Linux and Windows (`DeviceIoControl`), surfaces warnings in CLI (`openboxsync disks`), `public-status.json`, alert emails, weekly backup reports, and the desktop UI.
@@ -31,7 +31,7 @@
 
 ---
 
-## [0.7.10] — Unreleased
+## [0.7.10] — 2026-12-25
 
 ### Highlights
 - **Safe to Kill at Any Moment:** The computer may crash, lose power or shut down while OpenBoxSync is working, without anyone quitting it first. At the next start it finishes or repeats what was cut off, compares every two-way folder with the disk, asks Box what changed meanwhile, and continues alone. It also recovers by itself from what happens in daily use: no network, a full account, missing or failing disks, a lost sign-in, damaged records. New tests kill the real program at random moments, start it again and require that nothing is lost, doubled or undone (`tests/sudden_stop.rs`, `tests/interrupted_transfers.rs`).
@@ -87,14 +87,14 @@
 
 ---
 
-## [0.7.9] — Unreleased
+## [0.7.9] — 2026-12-24
 
 ### Fixes
 - **Source Files Named `core.*` Are No Longer Skipped (`ignore.rs`):** The optional *Logs, Backups & Temp Files* ignore preset (also part of the `developer` profile) used `core.*` to skip crash dumps, which silently hid ordinary files such as `core.py`, `core.c` and `core.js` from sync and from online-only folders. It now matches only `core.<PID>` with a 4 to 7 digit process ID, plus `systemd/coredump/` folders. Online-only folders show such files right away, local files skipped earlier are uploaded by the next full local scan, and files that exist only on Box appear in two-way folders after a refresh of their folder.
 
 ---
 
-## [0.7.8] — Unreleased
+## [0.7.8] — 2026-12-24
 
 ### Fixes
 - **Partial or Empty Folders in Large Online-Only Mounts (`virtual_fs/{meta_cache,node_pins}.rs`, `fuse_mount/ops/{lookup_read,write_io,write_rename,file_read,xattr_stat,mod}.rs`, `fuse_mount/manager.rs`):** When a mount's folder tree outgrew its in-memory metadata budget, loading a folder evicted that folder's own new entries one by one while still marking the listing complete, so folders appeared partly or completely empty and existing items returned "No such file or directory". Data on Box was never affected. Listings are now committed as one unit (`MetadataTable::commit_folder_listing`) and trimmed once afterwards from older entries, folders and nodes in active use are protected by reference-counted `NodePins`, and evicted node IDs answer `ESTALE` so the kernel resolves the path again instead of reporting an existing item as missing.
@@ -103,7 +103,7 @@
 
 ---
 
-## [0.7.7] — Unreleased
+## [0.7.7] — 2026-12-24
 
 ### Highlights
 - **Continuous Background Heavy-Lane Pipeline, Tighter Backlog & Periodic Idle Buffer Eviction (`reconciler/backup_chunked/{pipeline,checkpoint,context,streaming,dispatch,tests}.rs`, `reconciler/executor/namemap_ops.rs`, `reconciler/mod.rs`, `transfers/pool.rs`):** Upgraded `BackupHeavyTransferPipeline` with a lazily spawned background Tokio driver (`PipelineBackend::Inline` -> `PipelineBackend::Background`) that continuously drains `in_flight` completions, pumps `queued_heavy`, flushes completed `tracked_items` on a 5-second cadence, and advances durable `BackupScanCheckpoint` + monotonic `active_unit_uploads` in real time even during multi-minute small-file flat-directory fast-lane windows — eliminating heavy-lane burst starvation while preserving zero-overhead inline execution on all-small-file runs and strict crash-safe error unwinding (`abort_and_flush_best_effort`, `Drop` cancellation, and failure-safe checkpoint gating). Tightened `MAX_QUEUED_HEAVY_TRANSFERS` from `512` to `32` to keep queued backlog memory bounded, and wired `maybe_periodic_active_memory_trim` to evict `>= 30s` idle pooled chunk buffers immediately before shrinking SQLite and allocator arenas.
@@ -112,7 +112,7 @@
 
 ---
 
-## [0.7.6] — Unreleased
+## [0.7.6] — 2026-12-23
 
 ### Highlights
 - **Unified "Queue-First, Verify-Before-All-Clear" Rejection Recovery & Incremental Checkpoint Yield (`daemon/{mod,alerts,ops_tools,scheduler,ipc_handlers/roots,lifecycle/workers}.rs`, `ops.rs`, `cli_split.rs`):** Generalized rejection clearing across every code path (startup upgrade sweeps, live and offline `safe-map` / `split` policy opt-in, manual Retry Failed Items, and local file modifications detected by the 5-minute periodic stale-rejection sweeper) through one unified `schedule_cleared_rejection_retries` mechanism. Clearing retryable rejected uploads now immediately queues a priority-2 targeted `LocalWatchSync` for just the affected paths (persisted in SQLite even on offline CLI toggles, and run on startup before background scans claim their first job) and holds open `rejected_uploads:root:<id>` alerts via a bounded verify-before-all-clear guard until the targeted retry actually verifies the upload on Box — eliminating premature `[Resolved] All Clear` emails while still resolving immediately when rejected files are deleted locally. Also updated `BackupYieldProbe` so long-running bulk backup slices yield cleanly at their next checkpoint boundary whenever strictly higher-priority incremental work (`LocalWatchSync`, `RemoteEventsSync`, `FlushOnlineDirty`, or targeted retries) is waiting instead of blocking lightweight updates for up to 45 minutes.
@@ -121,7 +121,7 @@
 
 ---
 
-## [0.7.5] — Unreleased
+## [0.7.5] — 2026-12-23
 
 ### Highlights
 - **Opt-In `BackupUploadOnly` Reactive `403 Security Filter` (WAF) Gzip Wrapping & SQLite-Free Restore (`safe_namemap.rs`, `db/{schema,wrapped_backups,alerts,tracked,mod}.rs`, `reconciler/{executor/{transfer_waf,transfer_upload,namemap_ops,remote_moves},planner/{step3b_verify,local_diff}}.rs`, `restore.rs`, `daemon/{lifecycle/workers,ipc_handlers/roots}.rs`, `cli_split.rs`, `alerts/incidents.rs`, `openboxsync-ui/src/views/folders/mount_card.rs`):** Closed the Box edge security-filter (`403` HTML WAF) blind spot for opt-in `BackupUploadOnly` roots with `SafeMap` enabled (`IncompatibleNamePolicy::Skip` remains the zero-overhead default everywhere). When Box's edge WAF rejects a legitimate source or text upload with an HTML `403 Forbidden` (strictly distinguished from genuine read-only shared-folder permission denials), OpenBoxSync streams the file through standard `gzip` compression into a private RAII-guarded `<state_root>/tmp/` file, enforces an RFC 1951 Fixed-Huffman (`BTYPE=01`) fallback whenever `flate2`/`miniz_oxide` would emit an uncompressed DEFLATE stored block on tiny/incompressible inputs (preventing plaintext WAF triggers from leaking inside `.gz`), uploads it deterministically as `<sanitized>.obs-waf-<8hex>.gz` with crash-safe `409` adoption, records sparse integrity metadata (`original_size`, `original_sha256`, `original_sha1`) in SQLite `wrapped_backup_items` (`ON DELETE CASCADE`, lock-free `AtomicTableNonEmptyHint`, zero extra RAM on `TrackedItem`), and writes backward-compatible `content_encoding: "gzip"` fields into the parent `.openboxsync-namemap.json` sidecar. Handles full edit, normal-to-wrapped promotion (trashing the replaced normal Box ID), rename/move, local mirror-delete (projecting logical uncompressed `size`/`sha1` on remote probes), `SafeMap -> Skip` in-place preservation, bounded anti-loop rejection if even wrapped upload is blocked, and automatic startup/opt-in clearing of retryable legacy pre-wrap WAF rejections with targeted checkpoint invalidation. `openboxsync restore` (including `--prefix` and `--verify-only`) automatically decompresses, verifies SHA-256/SHA-1 + decompression-bomb ceilings, restores mtime, and strips `.gz` on Windows/NTFS fallback names with zero SQLite dependency.
@@ -129,7 +129,7 @@
 
 ---
 
-## [0.7.4] — Unreleased
+## [0.7.4] — 2026-12-23
 
 ### Highlights
 - **Idle Desktop Shared-Account `/2.0/events` Churn Elimination (`daemon/{events,scheduler,alerts,lifecycle/status}.rs`, `reconciler/events.rs`, `fuse_mount/{manager,ops/events_inval}.rs`, `hydration/cache.rs`):** Filtered `heal_remote_renamed_online_only_roots` strictly to matching tracked ancestors and non-excluded unresolved paths (eliminating per-batch sequential `GET /2.0/folders/{id}` storms across carved-out `OnlineOnly` mounts on unrelated sibling-host folder renames); upgraded sustained untouched-batch coalescing to `3s -> 6s -> 15s -> 30s` with direct `/2.0/events` polling that skips wasted `OPTIONS` + instant-firing long-poll calls and snaps back immediately to `0s` realtime long-poll on any empty or matching batch; kept zero-work remote-event cycles completely quiet (deferring `Syncing` tray transitions via `apply_fetched_remote_events_with_work_signal` so idle desktops avoid tray flicker, `last_sync_at` WAL writes, alert reconciles, and `PRAGMA shrink_memory` thrash); added fast sub-full live-tip stopping and off-Tokio batch-memoized event classification; and deduplicated shared `HydrationCacheManager` invalidation with an `O(1)` `file_clean_bytes` check in `MountManager::apply_remote_events` (cutting multi-mount lock churn from tens of thousands of locks per batch to near zero).
@@ -138,7 +138,7 @@
 
 ---
 
-## [0.7.3] — Unreleased
+## [0.7.3] — 2026-12-23
 
 ### Highlights
 - **Core Sync Engine, Adoption, Transfer & Hydration Modularization (`openboxsync-core`):** Decomposed the largest single-file core modules into focused, single-purpose submodules (`reconciler/executor/`, `reconciler/backup_chunked/`, `reconciler/planner/`, `adopt/`, `transfers/`, and `hydration/`), keeping every newly built production submodule under `1,500` lines and replacing oversized multi-thousand-line orchestration functions with clean stage helpers and typed request/context structs (`ReconcileExecCtx`, `BackupStreamCtx`, `ExecutePlanRequest`, `RemoteCrawlOptions`, `ChunkedSessionContext`). Deduplicated the shared local-vs-baseline diff and missing-folder remote probe between the standard planner and rolling-window chunked backups into `reconciler/local_diff_shared.rs` with strictly zero behavior changes.
@@ -146,7 +146,7 @@
 
 ---
 
-## [0.7.2] — Unreleased
+## [0.7.2] — 2026-12-23
 
 ### Highlights
 - **Sync, Backup, Deletion & Rename Data-Safety Hardening (`reconciler/{planner,executor,backup_chunked,events,scanner}.rs`, `safe_namemap.rs`, `split_backup.rs`, `transfers.rs`, `box_api.rs`, `queue.rs`, `restore.rs`):** Fixed local folder deletions so deselected, excluded, or remote-only Box subtrees are never recursively trashed (enforcing non-recursive per-item folder deletes, `ProtectedDeleteRules` propagation, and `400 folder_not_empty` handling across both standard sync and chunked backups); resolved remote rename/move collisions, local-delete races, and chained renames safely inside the three-way planner with fixed-point vacating-path pruning and wave-ordered cyclic swap breaking (`A <-> B`) across both local and remote folder/file moves; prevented chunked backup checkpoints from advancing past failed `tracked_items` SQLite flushes; fixed scoped remote-event delete fallbacks to run full remote+local reconciliation and preserve `InvalidName` warnings; replaced blind `412` sidecar retries in `.openboxsync-namemap.json` sync with bounded re-list/re-merge ETag retries; added split-backup cancel responsiveness and fallback per-part SHA-256 verification before committing `MANIFEST.json`; hardened worker-thread and task-lane panic handling (`scanner.rs`, `queue.rs`, `executor.rs`, `backup_chunked.rs`); fixed RFC 9110 quoted `If-Range` headers in `download_file_range`; unified Box filename pre-flight validation and secondary upload retry classification; and routed Windows long paths and hostname detection consistently through `to_os_fs_path` / `COMPUTERNAME`.
@@ -155,7 +155,7 @@
 
 ---
 
-## [0.7.1] — Unreleased
+## [0.7.1] — 2026-12-22
 
 ### Highlights
 - **Opt-In Backup-Only Safe Filename Mapping (`safe_namemap.rs`, `db/{schema,mod,tracked,config_snapshot}.rs`, `platform/fs_safety.rs`, `reconciler/{scanner,planner,executor,backup_chunked}.rs`, `transfers.rs`):** Added strictly opt-in, `BackupUploadOnly`-only safe filename mapping (`IncompatibleNamePolicy::Skip` default everywhere vs. `IncompatibleNamePolicy::SafeMap`, persisted in SQLite `meta` and round-tripped in `AppConfigSnapshot` with strict rejection on non-backup roots). Deterministically maps Linux/POSIX filenames and folders rejected by Box naming or case-insensitivity rules (trailing/leading whitespace, embedded newlines/control characters, literal POSIX backslashes `\`, `> 255`-character UTF-8 names, and mixed-case siblings) onto human-readable, Box- and Windows-safe `<sanitized_stem>.obs-name-<8hex>[.<ext>]` Box names (`<= 255` UTF-8 chars & bytes, guarding Windows reserved device stems), tracking the remote Box name in a nullable `tracked_items.remote_name` column indexed by a sparse partial index (`idx_tracked_items_remote_name`) + lock-free `AtomicTableNonEmptyHint` (`0` rows touched and zero overhead on `Skip` roots, verified by a `10,000`-file benchmark). Maintains a compact per-folder `.openboxsync-namemap.json` (`schema_version: 1`) sidecar on Box strictly in folders containing mapped children, with crash-safe `pending_namemap_parents` persistence, optimistic `If-Match` / `409` concurrency recovery, active-Box entry preservation under `KeepOnBox` / `.boxignore`, automatic sidecar trash when empty (`0` count toward delete budgets or mass-deletion circuit breakers), bidirectional local/remote non-sidecar anti-clobber protection, winner-deletion stability, `SafeMap -> Skip` tracked preservation, literal POSIX backslash preservation without synthetic folder splitting, and seamless composition with oversized split backups (`<mapped>.openboxsync-split/`). Intentionally leaves content-based Box `403 Security Filter` WAF blocks untouched.
@@ -163,7 +163,7 @@
 
 ---
 
-## [0.7.0] — Unreleased
+## [0.7.0] — 2026-12-22
 
 ### Highlights
 - **Opt-In Backup-Only Oversized-File Splitter (`split_backup.rs`, `transfers.rs`, `db/split_backups.rs`, `db/schema.rs`, `reconciler/{planner,executor,backup_chunked}.rs`):** Added strictly opt-in, `BackupUploadOnly`-only splitting (`OversizedFilePolicy::Skip` default everywhere vs. `OversizedFilePolicy::Split { part_size_bytes }`, persisted compactly in SQLite `meta` and round-tripped in `AppConfigSnapshot` with strict rejection on non-backup roots). Adaptive part sizing automatically computes safe parts (`<= 50%` of each account's live `max_upload_size`, bounded `[64 MiB, 25 GiB]`, user-overridable per root clamped `<= 80%`) and steps down dynamically if a shared-folder owner enforces a tighter HTTP `413` cap. Streams every byte range directly from the open local FD (`0 B` local temp disk, reusing `CHUNK_BUFFER_POOL`, the global chunk RAM semaphore, `POSIX_FADV_DONTNEED`, and chunked `UploadPartConflict` recovery) into a self-describing `<name>.openboxsync-split/` Box folder containing `part_0001.bin`..`part_NNNN.bin`, plain-text `RESTORE.txt` rejoin instructions, and `MANIFEST.json` (`schema_version: 1`) uploaded **last** as an atomic commit marker. Supports per-part SQLite checkpointing, cooperative backup time-slice yielding between parts without advancing `backup_scan_checkpoint`, 1-byte incremental per-part SHA-256 diffing (reusing unchanged parts with `0 B` uploaded), seamless shrink-below-cap and grow-above-cap transitions, 1-call recursive mirror delete counted as **1** logical file in `StreamingDeleteBudget` / circuit breakers, `KeepOnBox` preservation, split file & parent folder moves/renames, bidirectional local/Box `.openboxsync-split` collision protection, safe automatic cleanup + `BoxItemId` exclusion when switching a backup root to two-way sync, and zero SQLite/API overhead on default `Skip` roots (`10,000`-file steady-state scan benchmark verified).
@@ -171,7 +171,7 @@
 
 ---
 
-## [0.6.9] — Unreleased
+## [0.6.9] — 2026-12-22
 
 ### Highlights
 - **Chunked Mid-Upload `HTTP 409` Recovery & Empty-Body Conflict Hardening (`box_api.rs`, `transfers.rs`, `reconciler/executor.rs`, `adopt.rs`, `hydration.rs`):** Added a type-safe `BoxApiError::UploadPartConflict` variant for chunked part `PUT` `HTTP 409` responses so mid-stream part conflicts can never be misclassified as `[409 Name Conflict]` or discard multi-gigabyte upload progress. On a part `409`, the uploader verifies the local file has not mutated, queries `list_upload_session_parts` to adopt already-stored parts without re-uploading completed chunks (`<= 3` recoveries/session), retries a single missing part range if needed, and falls back at most once (`<= 1`) to a fresh session before surfacing a retryable error. Tightened `is_item_name_in_use()` and `is_non_retried_transfer_rejection()` across `UploadNewFile`, `UploadFileVersion`, `commit_upload_session`, folder adoption, and Online-Only dirty flushes so transient empty-body `409` responses preserve uploaded session parts and retry cleanly unless an actual conflicting sibling exists on Box.
@@ -181,7 +181,7 @@
 
 ---
 
-## [0.6.8] — Unreleased
+## [0.6.8] — 2026-12-20
 
 ### Highlights
 - **One-Click `Copy Box Link` & `Open on Box Website` Across File Managers, CLI & GUI (`sharing.rs`, `daemon/sharing.rs`, `cli_share.rs`, `badges.rs`, `badges_windows.rs`, `openboxsync_badges.py`, `openboxsync-ui/src/views/{folders,settings}.rs`):** Added one-click **Copy Box Link** and **Open on Box Website** across all six supported file managers (KDE Plasma 6 Dolphin, GNOME Files/Nautilus, Cinnamon Nemo, MATE Caja, XFCE Thunar, and Windows File Explorer — upgrading menus from 6 to 8 items with automatic menu self-heal on launch), inside GUI **My Folders** and **Unsynced Box Folders Here**, and via CLI (`openboxsync share-link`, `openboxsync open-web`, `openboxsync share default-access`).

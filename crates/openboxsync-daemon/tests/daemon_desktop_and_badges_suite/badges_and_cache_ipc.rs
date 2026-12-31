@@ -3556,7 +3556,11 @@ async fn test_single_flat_folder_25k_badge_query_scaling_disk_and_online_only() 
     let settle_deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let st = daemon.status().await;
-        if st.phase == DaemonPhase::Idle && st.queued_operations_total == 0 {
+        if st.phase == DaemonPhase::Idle
+            && st.active_operation.is_none()
+            && st.queued_operations_total == 0
+            && st.last_sync_at.is_some()
+        {
             break;
         }
         assert!(

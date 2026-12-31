@@ -1,8 +1,8 @@
 use crate::ipc_bridge::IpcBridge;
 use crate::state::{AlertTransportUiTab, UiAppState};
 use crate::theme::{
-    callout_frame, card_frame, muted_text, primary_button, section_title, status_pill,
-    throttled_activity_indicator, Tone,
+    callout_frame, card_frame, header_row_with_actions, muted_text, primary_button, section_title,
+    status_pill, throttled_activity_indicator, Tone,
 };
 use openboxsync_core::alerts::{
     format_duration_brief, HttpEmailProvider, ReportWeekday, SmtpProviderPreset, SmtpSecurityMode,
@@ -649,16 +649,22 @@ fn render_active_incidents_panel(ui: &mut egui::Ui, state: &mut UiAppState, brid
         };
         callout_frame(palette, density, tone).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(&inc.title);
-                let is_acknowledged = inc.snoozed_until.as_deref()
-                    == Some(openboxsync_core::alerts::ALERT_SNOOZE_UNTIL_CHANGED);
-                if is_acknowledged {
-                    status_pill(ui, palette, Tone::Neutral, "Acknowledged");
-                } else if inc.snoozed {
-                    status_pill(ui, palette, Tone::Neutral, "Snoozed");
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            header_row_with_actions(
+                ui,
+                265.0,
+                |ui| {
+                    ui.strong(&inc.title);
+                    let is_acknowledged = inc.snoozed_until.as_deref()
+                        == Some(openboxsync_core::alerts::ALERT_SNOOZE_UNTIL_CHANGED);
+                    if is_acknowledged {
+                        status_pill(ui, palette, Tone::Neutral, "Acknowledged");
+                    } else if inc.snoozed {
+                        status_pill(ui, palette, Tone::Neutral, "Snoozed");
+                    }
+                },
+                |ui| {
+                    let is_acknowledged = inc.snoozed_until.as_deref()
+                        == Some(openboxsync_core::alerts::ALERT_SNOOZE_UNTIL_CHANGED);
                     if ui
                         .small_button("Snooze 7d")
                         .on_hover_text("Pause reminder emails for this issue for 7 days")
@@ -682,8 +688,8 @@ fn render_active_incidents_panel(ui: &mut egui::Ui, state: &mut UiAppState, brid
                     {
                         bridge.acknowledge_alert_incident_until_changed(inc.incident_key.clone());
                     }
-                });
-            });
+                },
+            );
             ui.label(&inc.summary);
             if let Some(ref err) = inc.last_delivery_error {
                 muted_text(ui, palette, format!("Last email error: {err}"));
