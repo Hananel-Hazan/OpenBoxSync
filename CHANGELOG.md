@@ -7,6 +7,16 @@
 
 ---
 
+## [0.8.1] — Unreleased
+
+### Fixes & Reliability
+- **Calm Plain-English Disk Alerts, Flicker Guard & Weekly-Only Disk Reminders (`disk_health/`, `alerts/`, `db/alerts.rs`, `cli/disks.rs`, `views/disks.rs`):** Switched ongoing local disk-health warnings to email once when a problem starts and then appear calmly in the weekly status report unless the drive worsens, changes, or resolves, with automatic startup cleanup of pre-existing daily disk-reminder timers. Added plain-English what/why/next-step guidance across emails, weekly reports, CLI, and UI, plus a two-reading ATA pending-sector flicker guard and automatic `Failing` to `Watch` recovery when transient glitches clear.
+- **Single-Line Status Badges & Compact Non-Overlapping Activity Strip (`openboxsync-ui/src/theme.rs`, `openboxsync-ui/src/app.rs`):** Replaced nested-frame status pills with atomic single-line bounded pills so long labels inside wrapped layouts never collapse into one-character-wide vertical columns. Rebuilt the non-Overview sync activity strip and status-change summary bar into compact two-row layouts with middle-elided operation paths (full path shown on hover) and zero text overlap at all window widths.
+- **Multi-Host Upload Fairness, Compressed Large-DB Safety Copies, Giant-File Concurrency & Small-File Pacing Clarity (`box_api/rate_limit.rs`, `db/safe_copy.rs`, `queue.rs`, `reconciler/backup_chunked/`, `cli/status.rs`, `openboxsync-ui`):** Kept active chunked uploads from triggering false 30-minute upload-pacing idle resets, stopped back-to-back multi-host `429` hits from compounding off temporary intervals, and let starved hosts retain AIMD probe progress; added size-adaptive refresh cadence and fast gzip compression (`.copy.gz`) for `>= 64 MiB` local SQLite safety copies with automatic fallback restore; capped multi-gigabyte (`>= 1 GiB` / `>= 4 GiB`) heavy-lane concurrency and shared the heavy upload pipeline across consecutive backup top-level units so small files keep flowing; surfaced plain-English Box file-count limit explanations in CLI and desktop status views.
+- **Repository Integrity & Automated Merge-Gate Suite (`.github/scripts/`, `.github/workflows/`, `scripts/run-tests.sh`):** Added automated dependency/AGPL-3.0/privacy policy guards, weakened-test detection, golden compatibility fixtures, real-daemon leak/idle-CPU gates, release binary/idle-budget checks, and alternating release-mode A/B speed benchmarks.
+
+---
+
 ## [0.8.0] — Unreleased
 
 ### Highlights
@@ -15,7 +25,6 @@
 - **Live Windows 10 Verification, DirectX 12 UI & Cross-Platform GUI Audit (`windows_cfapi/`, `openboxsync-ui/src/theme.rs`, `views/`):** Verified full Windows 10 desktop operation end to end, enabled DirectX 12 (`wgpu` + WARP) rendering for virtual displays and RDP, locked Dark/Light themes against OS theme overrides with WCAG AA contrast checks and crisp square checkboxes, hid Linux-only controls/labels on Windows, and made GUI/daemon launches console-free.
 
 ### Performance & Reliability
-- **Multi-Host Upload Fairness, Compressed Large-DB Safety Copies, Giant-File Concurrency & Small-File Pacing Clarity (`box_api/rate_limit.rs`, `db/safe_copy.rs`, `queue.rs`, `reconciler/backup_chunked/`, `cli/status.rs`, `openboxsync-ui`):** Kept active chunked uploads from triggering false 30-minute upload-pacing idle resets, stopped back-to-back multi-host `429` hits from compounding off temporary intervals, and let starved hosts retain AIMD probe progress; added size-adaptive refresh cadence and fast gzip compression (`.copy.gz`) for `>= 64 MiB` local SQLite safety copies with automatic fallback restore; capped multi-gigabyte (`>= 1 GiB` / `>= 4 GiB`) heavy-lane concurrency and shared the heavy upload pipeline across consecutive backup top-level units so small files keep flowing; surfaced plain-English Box file-count limit explanations in CLI and desktop status views.
 - **Faster Protected Missing-Folder Deletes (`reconciler/backup_chunked/missing_folder_delete.rs`, `reconciler/executor/delete_ops.rs`):** Added verified leaf-folder fast path, concurrent delete waves, and cooperative checkpoint yielding so large deleted directories in backup roots finish quickly without stalling other roots.
 - **Hardening, Modularity & Scale Sweep (`openboxsync-core`, `openboxsync-daemon`, `openboxsync-ui`):** Split oversized core/daemon/UI modules, hardened FUSE/hydration/Box API/carve-out/delete-protection/auth/badge edge cases, optimized backup rescans, FUSE hot paths, and cache eviction, and added property-based fuzzers, fault storms, 25K-item scale budgets, WAL contention, and soak regression tests.
 - **Desktop Tray & Diagnostics (`tray.rs`, `daemon/lifecycle/workers.rs`):** Added a clickable `Open OpenBoxSync` item to the Linux system tray menu (matching Windows), logged bounded `openboxsync-ui` stderr on non-zero exit instead of failing silently, and isolated daemon test suites from host desktop shortcuts.

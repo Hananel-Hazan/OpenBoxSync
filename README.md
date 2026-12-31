@@ -142,7 +142,7 @@ Prefer deeper technical details, architecture notes, or a full version-by-versio
 | [Online-Only & File Manager Badges](docs/ONLINE-ONLY-AND-BADGES.md) | Zero-space cloud folders, cache size and idle cleanup settings, offline pinning, and file-manager badges & menus |
 | [Headless Linux & Server Backup](docs/HEADLESS-LINUX.md) | Standalone server binaries, SSH sign-in, background services, email alerts, weekly reports, and multi-user server backups |
 | [Command Line, Settings & Ignored Files](docs/CLI-AND-CONFIG.md) | Complete CLI commands, desktop flags, built-in ignore presets, and `.boxignore` rules |
-| [Roadmap](ROADMAP.md) | Detailed technical milestones (released through `v0.8.0`) and planned work ahead |
+| [Roadmap](ROADMAP.md) | Detailed technical milestones (released through `v0.8.1`) and planned work ahead |
 | [Technical Changelog](CHANGELOG.md) | Detailed version-by-version technical release log and upgrade notes |
 | [Architecture](ARCHITECTURE.md) | Technical design, process separation, memory/database limits, virtual filesystem internals, and safety rules |
 | [Platform Assumptions](docs/ASSUMPTIONS.md) | Verified Box API, Linux, Windows, and database assumptions and automated checks |
