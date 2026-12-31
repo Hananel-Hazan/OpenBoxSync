@@ -97,93 +97,10 @@ impl OpenBoxSyncUiApp {
         (pill_text, standalone_text, tooltip)
     }
 
-    /// Compact 1-line strip shown outside Overview whenever the daemon coordinator is running or
+    /// Compact status strip shown outside Overview whenever the daemon coordinator is running or
     /// holding queued background operations (local file deletes/edits, Online-Only uploads, etc.).
     fn render_daemon_activity_strip(&mut self, ui: &mut egui::Ui) {
-        if self.state.active_tab == ActiveTab::Overview {
-            return;
-        }
-        let Some(ref status) = self.state.daemon_status else {
-            return;
-        };
-        if status.active_operation.is_none() && status.queued_operations_total == 0 {
-            return;
-        }
-        // Avoid duplicating a single interactive UI action already highlighted in the Status Changes bar.
-        if self.state.action_queue.has_active()
-            && status.queued_operations_total == 0
-            && status
-                .active_operation
-                .as_ref()
-                .is_some_and(|op| op.priority == 1)
-        {
-            return;
-        }
-
-        let palette = self.state.palette();
-        let density = self.state.density();
-        let active_summary = status.active_operation.as_ref().map(|op| {
-            let detail = op
-                .detail
-                .as_deref()
-                .filter(|d| !d.is_empty() && *d != op.label.as_str());
-            match detail {
-                Some(d) => format!("{} — {}", bidi_display(&op.label), bidi_display(d)),
-                None => bidi_display(&op.label).into_owned(),
-            }
-        });
-        let queued_total = status.queued_operations_total;
-        let (pill_text, standalone_text, tooltip_text) =
-            Self::format_queued_operations_summary(&status.queued_operations, queued_total);
-        let mut go_to_overview = false;
-
-        callout_frame(palette, density, Tone::Info).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                if active_summary.is_some() {
-                    throttled_activity_indicator(ui, palette);
-                }
-                if let Some(ref line) = active_summary {
-                    ui.label(egui::RichText::new(line).color(palette.text_primary));
-                } else {
-                    let resp = ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&standalone_text).color(palette.text_primary),
-                        )
-                        .sense(egui::Sense::click()),
-                    );
-                    if resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(&tooltip_text)
-                        .clicked()
-                    {
-                        go_to_overview = true;
-                    }
-                }
-                if active_summary.is_some() && queued_total > 0 {
-                    let pill_resp = status_pill(ui, palette, Tone::Neutral, pill_text)
-                        .interact(egui::Sense::click());
-                    if pill_resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(&tooltip_text)
-                        .clicked()
-                    {
-                        go_to_overview = true;
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new("Interactive clicks take priority automatically")
-                            .color(palette.text_muted)
-                            .small(),
-                    );
-                });
-            });
-        });
-        if go_to_overview {
-            self.state.active_tab = ActiveTab::Overview;
-        }
-        ui.add_space(density.row_gap());
+        let _ = render_daemon_activity_strip_for_state(ui, &mut self.state);
     }
 
     fn render_action_queue_panel(&mut self, ui: &mut egui::Ui) {
@@ -245,114 +162,7 @@ impl OpenBoxSyncUiApp {
         counts: &ActionQueueCounts,
         clicks: &mut ActionQueueUiClicks,
     ) {
-        // Summary bar: always shows what is currently running + exact counts of done / queued / needs choice / failed.
-        ui.horizontal_wrapped(|ui| {
-            if let Some(running) = self.state.action_queue.current_running() {
-                let step_num = (counts.completed() + 1).min(counts.total());
-                let detail_suffix = match &running.state {
-                    StatusActionState::Running { detail: Some(d) } => format!(" — {d}"),
-                    _ => String::new(),
-                };
-                ui.label(
-                    egui::RichText::new(format!(
-                        "↻ Working ({step_num}/{}): {} \"{}\"{detail_suffix}",
-                        counts.total(),
-                        running.action_label,
-                        bidi_display(&running.item_label),
-                    ))
-                    .color(fg)
-                    .strong(),
-                );
-            } else if counts.queued > 0 {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "↻ Starting {} queued change{}...",
-                        counts.queued,
-                        if counts.queued == 1 { "" } else { "s" }
-                    ))
-                    .color(fg)
-                    .strong(),
-                );
-            } else {
-                let headline = if counts.failed > 0 || counts.needs_decision > 0 {
-                    "Status changes finished with items needing attention"
-                } else {
-                    "Status changes completed"
-                };
-                ui.label(egui::RichText::new(headline).color(fg).strong());
-            }
-
-            if counts.succeeded > 0 {
-                status_pill(
-                    ui,
-                    palette,
-                    Tone::Success,
-                    format!("✔ {} done", counts.succeeded),
-                );
-            }
-            if counts.queued > 0 {
-                status_pill(
-                    ui,
-                    palette,
-                    Tone::Neutral,
-                    format!("• {} queued", counts.queued),
-                );
-            }
-            if counts.needs_decision > 0 {
-                status_pill(
-                    ui,
-                    palette,
-                    Tone::Warning,
-                    format!("⚠ {} needs choice", counts.needs_decision),
-                );
-            }
-            if counts.failed > 0 {
-                status_pill(
-                    ui,
-                    palette,
-                    Tone::Danger,
-                    format!("⚠ {} failed", counts.failed),
-                );
-            }
-            if counts.cancelled > 0 {
-                status_pill(
-                    ui,
-                    palette,
-                    Tone::Neutral,
-                    format!("{} cancelled", counts.cancelled),
-                );
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if counts.completed() > 0 {
-                    let clear_lbl = if counts.active() > 0 {
-                        "Clear Done"
-                    } else {
-                        "Dismiss"
-                    };
-                    if ui.small_button(clear_lbl).clicked() {
-                        clicks.clear_finished = true;
-                    }
-                }
-                if counts.queued > 0 && ui.small_button("Cancel Queued").clicked() {
-                    clicks.cancel_all_queued = true;
-                }
-                if counts.failed > 0 && ui.small_button("Retry Failed").clicked() {
-                    clicks.retry_all_failed = true;
-                }
-                let details_lbl = if self.state.action_queue.expanded {
-                    "Hide Details"
-                } else {
-                    "Show Details"
-                };
-                if ui
-                    .small_button(format!("{details_lbl} ({})", counts.total()))
-                    .clicked()
-                {
-                    clicks.toggle_expanded = true;
-                }
-            });
-        });
+        render_action_queue_summary_bar_for_state(ui, &self.state, palette, fg, counts, clicks);
     }
 
     fn render_action_queue_details_list(
@@ -1205,5 +1015,609 @@ pub(crate) fn compute_next_repaint_delay(
         )
     } else {
         None
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+struct ActivityStripLayoutMetrics {
+    banner_rect: egui::Rect,
+    pill_rect: Option<egui::Rect>,
+    hint_rect: egui::Rect,
+}
+
+/// Compactly shortens a long active operation detail (such as a deeply nested upload path) so the
+/// top activity strip stays strictly single-line while keeping both the action prefix and the
+/// filename + progress counter (`(3121/4158)`) readable at a glance. Full text is shown on hover.
+pub(crate) fn compact_operation_detail_for_strip(detail: &str, max_chars: usize) -> String {
+    let char_count = detail.chars().count();
+    if char_count <= max_chars || max_chars < 24 {
+        return detail.to_string();
+    }
+    // Split off a trailing progress counter like " (3121/4158)" before searching for path slashes,
+    // because the counter itself contains '/'.
+    let (body, counter_suffix) = match detail.rfind(" (") {
+        Some(idx) if detail.ends_with(')') => {
+            let inner = &detail[idx + 2..detail.len() - 1];
+            if inner.contains('/') && inner.chars().all(|c| c.is_ascii_digit() || c == '/') {
+                (&detail[..idx], &detail[idx..])
+            } else {
+                (detail, "")
+            }
+        }
+        _ => (detail, ""),
+    };
+
+    if let Some(last_slash) = body.rfind('/') {
+        let prefix = match body.find(' ') {
+            Some(sp) if sp < last_slash && sp <= 24 => &body[..=sp],
+            _ => "",
+        };
+        let filename = &body[last_slash + 1..];
+        let candidate = format!("{prefix}…/{filename}{counter_suffix}");
+        if candidate.chars().count() <= max_chars {
+            return candidate;
+        }
+        // Filename itself is very long: keep prefix + elided filename tail + full counter suffix.
+        let fixed_len = prefix.chars().count() + 2 + counter_suffix.chars().count();
+        let keep_name = max_chars.saturating_sub(fixed_len).max(12);
+        let name_chars: Vec<char> = filename.chars().collect();
+        if name_chars.len() > keep_name {
+            let suffix: String = name_chars[name_chars.len() - keep_name..].iter().collect();
+            return format!("{prefix}…/{suffix}{counter_suffix}");
+        }
+        return candidate;
+    }
+    let fixed_len = 1 + counter_suffix.chars().count();
+    let keep_head = max_chars.saturating_sub(fixed_len).max(12);
+    let head: String = body.chars().take(keep_head).collect();
+    format!("{head}…{counter_suffix}")
+}
+
+fn render_daemon_activity_strip_for_state(
+    ui: &mut egui::Ui,
+    state: &mut UiAppState,
+) -> Option<ActivityStripLayoutMetrics> {
+    if state.active_tab == ActiveTab::Overview {
+        return None;
+    }
+    let status = state.daemon_status.as_ref()?;
+    if status.active_operation.is_none() && status.queued_operations_total == 0 {
+        return None;
+    }
+    // Avoid duplicating a single interactive UI action already highlighted in the Status Changes bar.
+    if state.action_queue.has_active()
+        && status.queued_operations_total == 0
+        && status
+            .active_operation
+            .as_ref()
+            .is_some_and(|op| op.priority == 1)
+    {
+        return None;
+    }
+
+    let palette = state.palette();
+    let density = state.density();
+    let active_lines = status.active_operation.as_ref().map(|op| {
+        let detail = op
+            .detail
+            .as_deref()
+            .filter(|d| !d.is_empty() && *d != op.label.as_str());
+        match detail {
+            Some(d) => {
+                let compact_d = compact_operation_detail_for_strip(d, 72);
+                let display = format!("{} — {}", bidi_display(&op.label), bidi_display(&compact_d));
+                let full = format!("{} — {}", bidi_display(&op.label), bidi_display(d));
+                (display, full)
+            }
+            None => {
+                let s = bidi_display(&op.label).into_owned();
+                (s.clone(), s)
+            }
+        }
+    });
+    let queued_total = status.queued_operations_total;
+    let (pill_text, standalone_text, tooltip_text) =
+        OpenBoxSyncUiApp::format_queued_operations_summary(&status.queued_operations, queued_total);
+    let mut go_to_overview = false;
+    let mut pill_rect = None;
+    let mut hint_rect = egui::Rect::NOTHING;
+
+    let frame_resp = callout_frame(palette, density, Tone::Info).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+
+        // Row 1: strictly single-line active operation (middle-elided path + truncate with full
+        // path on hover) so deep folder paths never expand the strip across the window.
+        ui.horizontal(|ui| {
+            if active_lines.is_some() {
+                throttled_activity_indicator(ui, palette);
+            }
+            if let Some((ref display_line, ref full_line)) = active_lines {
+                let resp = ui.add(
+                    egui::Label::new(egui::RichText::new(display_line).color(palette.text_primary))
+                        .truncate(),
+                );
+                if display_line != full_line || full_line.chars().count() > 64 {
+                    resp.on_hover_text(full_line);
+                }
+            } else {
+                let resp = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&standalone_text).color(palette.text_primary),
+                    )
+                    .truncate()
+                    .sense(egui::Sense::click()),
+                );
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(&tooltip_text)
+                    .clicked()
+                {
+                    go_to_overview = true;
+                }
+            }
+        });
+
+        // Row 2: queued summary pill (atomic single-line) + priority note cleanly side-by-side
+        // when both fit, or cleanly stacked onto the next line when narrow — never overlapping
+        // and never splitting the hint phrase awkwardly around the pill.
+        let hint_text = "Interactive clicks take priority automatically";
+        let hint_rich = egui::RichText::new(hint_text)
+            .color(palette.text_muted)
+            .small();
+        let hint_galley = egui::WidgetText::from(hint_rich.clone()).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Small,
+        );
+        let hint_needed_w = hint_galley.size().x + ui.spacing().item_spacing.x;
+
+        let mut render_hint_below = false;
+        ui.horizontal(|ui| {
+            if active_lines.is_some() && queued_total > 0 {
+                let pill_resp = status_pill(ui, palette, Tone::Neutral, pill_text)
+                    .interact(egui::Sense::click());
+                pill_rect = Some(pill_resp.rect);
+                if pill_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(&tooltip_text)
+                    .clicked()
+                {
+                    go_to_overview = true;
+                }
+            }
+            if ui.available_width() >= hint_needed_w {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    hint_rect = ui.add(egui::Label::new(hint_rich.clone()).truncate()).rect;
+                });
+            } else {
+                render_hint_below = true;
+            }
+        });
+        if render_hint_below {
+            hint_rect = ui.add(egui::Label::new(hint_rich).wrap()).rect;
+        }
+    });
+
+    if go_to_overview {
+        state.active_tab = ActiveTab::Overview;
+    }
+    ui.add_space(density.row_gap());
+
+    Some(ActivityStripLayoutMetrics {
+        banner_rect: frame_resp.response.rect,
+        pill_rect,
+        hint_rect,
+    })
+}
+
+fn render_action_queue_summary_bar_for_state(
+    ui: &mut egui::Ui,
+    state: &UiAppState,
+    palette: ThemePalette,
+    fg: egui::Color32,
+    counts: &ActionQueueCounts,
+    clicks: &mut ActionQueueUiClicks,
+) {
+    // Row 1: compact single-line headline (full path/detail on hover) so long item names never
+    // stretch the banner across the folder list or collide with pills/buttons.
+    if let Some(running) = state.action_queue.current_running() {
+        let step_num = (counts.completed() + 1).min(counts.total());
+        let detail_suffix = match &running.state {
+            StatusActionState::Running { detail: Some(d) } => format!(" — {d}"),
+            _ => String::new(),
+        };
+        let compact_item = compact_operation_detail_for_strip(&running.item_label, 48);
+        let display = format!(
+            "↻ Working ({step_num}/{}): {} \"{}\"{detail_suffix}",
+            counts.total(),
+            running.action_label,
+            bidi_display(&compact_item),
+        );
+        let full = format!(
+            "↻ Working ({step_num}/{}): {} \"{}\"{detail_suffix}",
+            counts.total(),
+            running.action_label,
+            bidi_display(&running.item_label),
+        );
+        let resp =
+            ui.add(egui::Label::new(egui::RichText::new(&display).color(fg).strong()).truncate());
+        if display != full || full.chars().count() > 64 {
+            resp.on_hover_text(full);
+        }
+    } else if counts.queued > 0 {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "↻ Starting {} queued change{}...",
+                    counts.queued,
+                    if counts.queued == 1 { "" } else { "s" }
+                ))
+                .color(fg)
+                .strong(),
+            )
+            .truncate(),
+        );
+    } else {
+        let headline = if counts.failed > 0 || counts.needs_decision > 0 {
+            "Status changes finished with items needing attention"
+        } else {
+            "Status changes completed"
+        };
+        ui.add(egui::Label::new(egui::RichText::new(headline).color(fg).strong()).truncate());
+    }
+
+    // Row 2: compact atomic status pills and action buttons flowing cleanly without RTL overlap.
+    ui.horizontal_wrapped(|ui| {
+        if counts.succeeded > 0 {
+            status_pill(
+                ui,
+                palette,
+                Tone::Success,
+                format!("✔ {} done", counts.succeeded),
+            );
+        }
+        if counts.queued > 0 {
+            status_pill(
+                ui,
+                palette,
+                Tone::Neutral,
+                format!("• {} queued", counts.queued),
+            );
+        }
+        if counts.needs_decision > 0 {
+            status_pill(
+                ui,
+                palette,
+                Tone::Warning,
+                format!("⚠ {} needs choice", counts.needs_decision),
+            );
+        }
+        if counts.failed > 0 {
+            status_pill(
+                ui,
+                palette,
+                Tone::Danger,
+                format!("⚠ {} failed", counts.failed),
+            );
+        }
+        if counts.cancelled > 0 {
+            status_pill(
+                ui,
+                palette,
+                Tone::Neutral,
+                format!("{} cancelled", counts.cancelled),
+            );
+        }
+
+        let details_lbl = if state.action_queue.expanded {
+            "Hide Details"
+        } else {
+            "Show Details"
+        };
+        if ui
+            .small_button(format!("{details_lbl} ({})", counts.total()))
+            .clicked()
+        {
+            clicks.toggle_expanded = true;
+        }
+        if counts.failed > 0 && ui.small_button("Retry Failed").clicked() {
+            clicks.retry_all_failed = true;
+        }
+        if counts.queued > 0 && ui.small_button("Cancel Queued").clicked() {
+            clicks.cancel_all_queued = true;
+        }
+        if counts.completed() > 0 {
+            let clear_lbl = if counts.active() > 0 {
+                "Clear Done"
+            } else {
+                "Dismiss"
+            };
+            if ui.small_button(clear_lbl).clicked() {
+                clicks.clear_finished = true;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc_bridge::StatusActionSpec;
+    use openboxsync_core::ipc::{DaemonOperationSummary, DaemonStatus};
+    use openboxsync_core::paths::AppPaths;
+
+    fn sample_busy_daemon_status() -> DaemonStatus {
+        DaemonStatus {
+            pid: 1234,
+            version: Some(openboxsync_core::APP_VERSION.to_string()),
+            uptime_secs: 30,
+            state_root: std::env::temp_dir()
+                .join("obs-ui-test")
+                .display()
+                .to_string(),
+            phase: DaemonPhase::Syncing,
+            paused: false,
+            headless_mode: false,
+            system_mode: false,
+            autostart_enabled: false,
+            desktop_shortcut_enabled: false,
+            badges_enabled: false,
+            notification_mode: openboxsync_core::ipc::NotificationMode::default(),
+            default_shared_link_access: openboxsync_core::sharing::SharedLinkAccess::default(),
+            allowed_shared_link_access_levels: Vec::new(),
+            auth_configured: true,
+            auth_health: openboxsync_core::startup::AuthHealth::Healthy,
+            watched_roots_count: 1,
+            roots: Vec::new(),
+            queue: openboxsync_core::ipc::QueueMetricsDto::default(),
+            active_transfers: Vec::new(),
+            recent_transfers: Vec::new(),
+            active_operation: Some(DaemonOperationSummary {
+                id: 1,
+                op_kind: "local_sync".to_string(),
+                priority: 2,
+                label: "Sync local changes in 'Box'".to_string(),
+                status: "running".to_string(),
+                detail: Some(
+                    "Uploading Personal Files/Research/2026/Department Admin/topics/T09_onboarding_materials/files/2026-12-10_Project_Summary_Sample_Document.pdf (3121/4158)"
+                        .to_string(),
+                ),
+                completed: Some(3121),
+                total: Some(4158),
+                attempts: 0,
+                last_error: None,
+            }),
+            queued_operations: vec![
+                DaemonOperationSummary {
+                    id: 2,
+                    op_kind: "remote_events".to_string(),
+                    priority: 2,
+                    label: "Sync remote Box updates".to_string(),
+                    status: "queued".to_string(),
+                    detail: None,
+                    completed: None,
+                    total: None,
+                    attempts: 0,
+                    last_error: None,
+                },
+                DaemonOperationSummary {
+                    id: 3,
+                    op_kind: "local_sync".to_string(),
+                    priority: 2,
+                    label: "Sync local changes in 'Box'".to_string(),
+                    status: "queued".to_string(),
+                    detail: None,
+                    completed: None,
+                    total: None,
+                    attempts: 0,
+                    last_error: None,
+                },
+            ],
+            queued_operations_total: 2,
+            pending_conflicts: 0,
+            rejected_uploads_count: 0,
+            warnings: Vec::new(),
+            recovery_issues: Vec::new(),
+            circuit_breaker: None,
+            waiting_folders: Vec::new(),
+            circuit_breakers: Vec::new(),
+            move_rejections: Vec::new(),
+            update_status: None,
+            transfer_settings: None,
+            api_telemetry: None,
+            alert_email: None,
+            disk_health: None,
+            max_upload_size_bytes: None,
+            last_sync_at: None,
+            last_error: None,
+        }
+    }
+
+    fn test_state_with_busy_sync() -> UiAppState {
+        let mut state = UiAppState::new(
+            AppPaths::from_root(std::env::temp_dir().join("obs-ui-test")),
+            ActiveTab::Folders,
+        );
+        state.daemon_status = Some(sample_busy_daemon_status());
+        state
+    }
+
+    #[test]
+    fn test_daemon_activity_strip_stays_compact_and_non_overlapping_with_long_paths() {
+        let ctx = egui::Context::default();
+        let mut state = test_state_with_busy_sync();
+        apply_preferences(&ctx, &state.prefs);
+
+        for width in [520.0_f32, 760.0, 814.0, 1280.0] {
+            let mut metrics: Option<ActivityStripLayoutMetrics> = None;
+            let mut panel_rect = egui::Rect::NOTHING;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width, 900.0),
+                )),
+                ..Default::default()
+            };
+
+            for _ in 0..2 {
+                let _ = ctx.run(raw.clone(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        panel_rect = ui.max_rect();
+                        metrics = render_daemon_activity_strip_for_state(ui, &mut state);
+                    });
+                });
+            }
+
+            let m = metrics.expect("activity strip must render on My Folders tab while syncing");
+            let pill = m
+                .pill_rect
+                .expect("queued pill must render when 2 ops are queued");
+            assert!(
+                pill.height() <= 34.0,
+                "queued pill must stay single-line at width={width}, got {pill:?}"
+            );
+            let max_banner_h = if width < 640.0 { 110.0 } else { 85.0 };
+            assert!(
+                m.banner_rect.height() <= max_banner_h,
+                "activity strip must remain compact (<= {max_banner_h}px) at width={width}, got {:?}",
+                m.banner_rect
+            );
+            assert!(
+                m.banner_rect.right() <= panel_rect.right() + 2.0,
+                "activity strip overflowed panel horizontally at width={width}: banner={:?}, panel={panel_rect:?}",
+                m.banner_rect
+            );
+            assert!(
+                !pill.intersects(m.hint_rect),
+                "queued pill and priority hint must not overlap at width={width}: pill={pill:?}, hint={:?}",
+                m.hint_rect
+            );
+        }
+    }
+
+    #[test]
+    fn test_action_queue_summary_bar_stays_compact_with_long_item_and_all_pills() {
+        let ctx = egui::Context::default();
+        let mut state = UiAppState::new(
+            AppPaths::from_root(std::env::temp_dir().join("obs-ui-test-queue")),
+            ActiveTab::Folders,
+        );
+        apply_preferences(&ctx, &state.prefs);
+        let dummy_spec = |name: &str| StatusActionSpec::MakeSubtreeOnlineOnly {
+            path: std::env::temp_dir().join(name).display().to_string(),
+        };
+        let id = state
+            .action_queue
+            .enqueue(
+                "k1".to_string(),
+                "Personal Files/Research/2026/Department Admin/topics/T09_onboarding_materials/files/2026-12-10_Project_Summary_Sample_Document.pdf".to_string(),
+                "Make Online-Only",
+                "Switching",
+                dummy_spec("k1"),
+            )
+            .expect("k1 enqueued");
+        state.action_queue.mark_started(id);
+        state.action_queue.mark_progress(
+            id,
+            "Checking local changes across nested folders before switching".to_string(),
+        );
+        let id2 = state
+            .action_queue
+            .enqueue(
+                "k2".to_string(),
+                "Done Folder".to_string(),
+                "Keep Local",
+                "Keeping",
+                dummy_spec("k2"),
+            )
+            .expect("k2 enqueued");
+        state.action_queue.mark_succeeded(id2, "Done".to_string());
+        let _id3 = state
+            .action_queue
+            .enqueue(
+                "k3".to_string(),
+                "Queued Folder".to_string(),
+                "Skip",
+                "Skipping",
+                dummy_spec("k3"),
+            )
+            .expect("k3 enqueued");
+        let id4 = state
+            .action_queue
+            .enqueue(
+                "k4".to_string(),
+                "Failed Folder".to_string(),
+                "Keep Local",
+                "Keeping",
+                dummy_spec("k4"),
+            )
+            .expect("k4 enqueued");
+        state
+            .action_queue
+            .mark_failed(id4, "Network error".to_string(), "raw".to_string());
+
+        let palette = state.palette();
+        let density = state.density();
+        let (fg, _) = palette.tone_colors(Tone::Info);
+        let counts = state.action_queue.counts();
+
+        for width in [520.0_f32, 814.0] {
+            let mut banner_rect = egui::Rect::NOTHING;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width, 900.0),
+                )),
+                ..Default::default()
+            };
+
+            for _ in 0..2 {
+                let _ = ctx.run(raw.clone(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let outer = callout_frame(palette, density, Tone::Info).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let mut clicks = ActionQueueUiClicks::default();
+                            render_action_queue_summary_bar_for_state(
+                                ui,
+                                &state,
+                                palette,
+                                fg,
+                                &counts,
+                                &mut clicks,
+                            );
+                        });
+                        banner_rect = outer.response.rect;
+                    });
+                });
+            }
+
+            let max_h = if width < 640.0 { 125.0 } else { 95.0 };
+            assert!(
+                banner_rect.height() <= max_h,
+                "action queue summary bar stretched excessively (<= {max_h}px) at width={width}: {banner_rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compact_operation_detail_preserves_prefix_filename_and_counter() {
+        let raw = "Uploading Personal Files/Research/2026/Department Admin/topics/T09_onboarding_materials/files/2026-12-10_Project_Summary_Sample_Document.pdf (3121/4158)";
+        let compact = compact_operation_detail_for_strip(raw, 72);
+        assert!(compact.starts_with("Uploading …/"), "got: {compact}");
+        assert!(
+            compact.contains("2026-12-10_Project_Summary_Sample_Document.pdf"),
+            "got: {compact}"
+        );
+        assert!(compact.ends_with("(3121/4158)"), "got: {compact}");
+        assert!(
+            compact.chars().count() <= 72,
+            "got len {}: {compact}",
+            compact.chars().count()
+        );
+
+        let short = "Uploading report.pdf (1/3)";
+        assert_eq!(compact_operation_detail_for_strip(short, 72), short);
     }
 }

@@ -397,7 +397,11 @@ pub fn callout_frame(palette: ThemePalette, density: UiDensity, tone: Tone) -> e
         .inner_margin(margin)
 }
 
-/// Renders a rounded semantic status pill badge.
+/// Renders a compact, single-line rounded semantic status pill badge.
+///
+/// Allocates atomically using its measured single-line width (truncated with `…` only if wider
+/// than the full container line) so `ui.horizontal_wrapped(...)` wraps the whole pill onto the
+/// next line cleanly instead of squishing its text into a 1-character-wide vertical column.
 pub fn status_pill(
     ui: &mut egui::Ui,
     palette: ThemePalette,
@@ -405,15 +409,45 @@ pub fn status_pill(
     text: impl Into<String>,
 ) -> egui::Response {
     let (fg, bg) = palette.tone_colors(tone);
-    egui::Frame::NONE
-        .fill(bg)
-        .stroke(egui::Stroke::new(1.0_f32, fg.linear_multiply(0.45)))
-        .corner_radius(egui::CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(9, 3))
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new(text.into()).color(fg).small().strong())
-        })
-        .response
+    let label_text = text.into();
+    let pad = egui::vec2(9.0, 3.0);
+    let container_width = ui.max_rect().width().max(ui.available_width());
+    let max_inner_width = if container_width.is_finite() {
+        (container_width - pad.x * 2.0).max(24.0)
+    } else {
+        f32::INFINITY
+    };
+    let widget_text: egui::WidgetText = egui::RichText::new(&label_text)
+        .color(fg)
+        .small()
+        .strong()
+        .into();
+    let galley = widget_text.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_inner_width,
+        egui::TextStyle::Small,
+    );
+    let desired_size = egui::vec2(
+        (galley.size().x + pad.x * 2.0).ceil(),
+        (galley.size().y + pad.y * 2.0).ceil(),
+    );
+    let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), label_text.clone())
+    });
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(12),
+            bg,
+            egui::Stroke::new(1.0_f32, fg.linear_multiply(0.45)),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(rect.left() + pad.x, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, fg);
+    }
+    response
 }
 
 /// Primary accented call-to-action button.
@@ -1038,5 +1072,64 @@ mod tests {
             offenders.is_empty(),
             "found unthrottled 60-FPS `.spinner()` widget(s) in UI render code: {offenders:?}"
         );
+    }
+
+    #[test]
+    fn test_status_pill_in_horizontal_wrapped_stays_single_line_after_long_text() {
+        let ctx = egui::Context::default();
+        let prefs = UiPreferences::default();
+        apply_preferences(&ctx, &prefs);
+        let palette = ThemePalette::for_theme(prefs.theme);
+
+        // Reproduce the exact geometry where a long wrapped file path leaves only ~20-30 px
+        // remaining on the right side of the line before a long status pill is drawn.
+        let long_path = "Sync local changes in 'Box' — Uploading Personal Files/Research/2026/Department Admin/topics/T09_onboarding_materials/files/2026-12-10_Project_Summary_Sample_Document.pdf (3121/4158)";
+        let pill_text = "+2 queued: Sync remote Box updates, Sync local changes in 'Box'";
+
+        for width in [280.0_f32, 520.0, 760.0, 814.0, 1024.0] {
+            let mut pill_rect = egui::Rect::NOTHING;
+            let mut container_rect = egui::Rect::NOTHING;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width, 900.0),
+                )),
+                ..Default::default()
+            };
+
+            // Run 2 frames so egui layout converges completely.
+            for _ in 0..2 {
+                let _ = ctx.run(raw.clone(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let outer =
+                            callout_frame(palette, prefs.density, Tone::Info).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(long_path).color(palette.text_primary),
+                                    );
+                                    pill_rect =
+                                        status_pill(ui, palette, Tone::Neutral, pill_text).rect;
+                                });
+                            });
+                        container_rect = outer.response.rect;
+                    });
+                });
+            }
+
+            assert!(
+                pill_rect.height() <= 34.0,
+                "status_pill collapsed vertically at width={width}: pill_rect={pill_rect:?} (container={container_rect:?})"
+            );
+            assert!(
+                pill_rect.right() <= container_rect.right() + 2.0,
+                "status_pill overflowed container at width={width}: pill_rect={pill_rect:?}, container={container_rect:?}"
+            );
+            let max_container_h = if width < 400.0 { 220.0 } else { 140.0 };
+            assert!(
+                container_rect.height() <= max_container_h,
+                "callout banner stretched excessively at width={width}: container={container_rect:?}"
+            );
+        }
     }
 }
