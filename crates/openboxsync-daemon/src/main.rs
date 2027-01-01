@@ -896,6 +896,11 @@ async fn run_daemon_entrypoint(
     cfg.initial_max_upload_kbps = cli.max_upload_kbps;
     cfg.initial_max_download_kbps = cli.max_download_kbps;
     cfg.initial_low_freq_scan_interval_secs = cli.low_freq_interval_secs;
+    if let Some(secs) = cli.low_freq_interval_secs {
+        cfg.low_freq_check_interval = cfg
+            .low_freq_check_interval
+            .min(Duration::from_secs(secs.max(1)));
+    }
     cfg.api_base_url = cli.api_base_url.clone();
     cfg.upload_base_url = cli.upload_base_url.clone();
 

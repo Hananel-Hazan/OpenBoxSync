@@ -68,6 +68,7 @@ struct Bench {
     paths: AppPaths,
     server: MockServer,
     state: Arc<Mutex<LiveMockBoxState>>,
+    has_backup: bool,
 }
 
 impl Bench {
@@ -119,11 +120,15 @@ impl Bench {
             fs::create_dir_all(&dir).unwrap();
             initialize_sync_root(&store, &mounts, id, name, *mode, &dir, None).unwrap();
         }
+        let has_backup = roots
+            .iter()
+            .any(|(_, _, mode)| *mode == SyncMode::BackupUploadOnly);
         Self {
             tmp,
             paths,
             server,
             state,
+            has_backup,
         }
     }
 
@@ -161,12 +166,18 @@ impl Bench {
         for (key, value) in env {
             cmd.env(key, value);
         }
+        let low_freq_secs = if self.has_backup { "3" } else { "3600" };
         cmd.args(options)
             .arg("--home")
             .arg(self.paths.root())
             .args(["--api-base-url", &self.server.uri()])
             .args(["--upload-base-url", &self.server.uri()])
-            .args(["--debounce-ms", "100", "--low-freq-interval-secs", "3"])
+            .args([
+                "--debounce-ms",
+                "100",
+                "--low-freq-interval-secs",
+                low_freq_secs,
+            ])
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log);

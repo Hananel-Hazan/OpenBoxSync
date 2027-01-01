@@ -174,9 +174,9 @@ if [ "$ARCH" != "$HOST_ARCH" ]; then
   fi
 fi
 
-CARGO_BUILD_ARGS=(--release -p openboxsync-daemon -p openboxsync-ui)
+CARGO_TARGET_ARGS=()
 if [ -n "$TARGET" ]; then
-  CARGO_BUILD_ARGS+=(--target "$TARGET")
+  CARGO_TARGET_ARGS+=(--target "$TARGET")
   BIN_DIR="$ROOT_DIR/target/$TARGET/release"
   echo "==> Building release binaries for arch=$ARCH (target=$TARGET)..."
 else
@@ -184,7 +184,11 @@ else
   echo "==> Building native release binaries for arch=$ARCH..."
 fi
 
-cargo build "${CARGO_BUILD_ARGS[@]}"
+# Build UI first and daemon second in separate Cargo invocations so the daemon binary never
+# inherits unified GUI crate features and stays the newest cached generation for
+# `scripts/build-headless-tarball.sh` (avoiding a duplicate full LTO rebuild).
+cargo build --release "${CARGO_TARGET_ARGS[@]}" -p openboxsync-ui --bin openboxsync-ui
+cargo build --release "${CARGO_TARGET_ARGS[@]}" -p openboxsync-daemon --bin openboxsync
 
 DAEMON_BIN="$BIN_DIR/openboxsync"
 UI_BIN="$BIN_DIR/openboxsync-ui"

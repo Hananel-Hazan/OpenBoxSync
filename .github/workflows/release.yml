@@ -17,15 +17,78 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  linux-test-clippy:
+    name: Linux Mandatory Test, Real-Seam & Clippy Gate (Ubuntu 22.04)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify release tag matches Cargo.toml workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER="$(python3 -c 'import re, pathlib; m = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text()); assert m; raw = m.group(1); print(re.sub(r"\+(\d+)$", r".\1", raw))')"
+          if [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "ERROR: tag '${GITHUB_REF_NAME}' (version '${TAG_VER}') does not match Cargo.toml version '${CARGO_VER}'" >&2
+            exit 1
+          fi
+
+      - name: Install Ubuntu 22.04 test and real-seam dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dbus \
+            fuse3 \
+            gir1.2-glib-2.0 \
+            pkg-config \
+            python3 \
+            python3-gi \
+            libgl1-mesa-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-linux-tests
+
+      - name: Run mandatory policy, format, Clippy, and real-seam test gates
+        env:
+          OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS: "1"
+        run: |
+          set -euo pipefail
+          command -v dbus-run-session >/dev/null
+          test -c /dev/fuse
+          python3 -c 'import gi; gi.require_version("GLib", "2.0"); gi.require_version("Gio", "2.0"); from gi.repository import GLib, Gio'
+          python3 .github/scripts/check_repo_policies.py
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
   build:
     name: Build & Smoke-Test (${{ matrix.arch }}, Ubuntu 22.04 / glibc 2.35)
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 35
     env:
       ARCH: ${{ matrix.arch }}
       TARGET: ${{ matrix.target }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - arch: x86_64
@@ -61,12 +124,8 @@ jobs:
             binutils \
             cmake \
             curl \
-            dbus \
-            fuse3 \
-            gir1.2-glib-2.0 \
             pkg-config \
             python3 \
-            python3-gi \
             squashfs-tools \
             libgl1-mesa-dev \
             libwayland-dev \
@@ -80,26 +139,12 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: clippy, rustfmt
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: release-${{ matrix.arch }}
-
-      - name: Run mandatory release test, real-seam & Clippy gates (x86_64)
-        if: matrix.arch == 'x86_64'
-        env:
-          OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS: "1"
-        run: |
-          set -euo pipefail
-          command -v dbus-run-session >/dev/null
-          test -c /dev/fuse
-          python3 -c 'import gi; gi.require_version("GLib", "2.0"); gi.require_version("Gio", "2.0"); from gi.repository import GLib, Gio'
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
+          shared-key: release-build-${{ matrix.arch }}
 
       - name: Build OpenBoxSync-${{ matrix.arch }}.AppImage and verify daemon link gate
         run: ./scripts/build-appimage.sh --arch "$ARCH" --target "$TARGET"
@@ -230,9 +275,9 @@ jobs:
           nm -D "$SO_PATH" | grep -Fq "qt_plugin_query_metadata_v2"
 
   windows-test-clippy:
-    name: Windows Mandatory Release Test, Clippy & Smoke Gate (windows-latest)
+    name: Windows Mandatory Test & Clippy Gate (windows-latest)
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -247,6 +292,8 @@ jobs:
 
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-windows-tests
 
       - name: Check Rust formatting across workspace
         run: cargo fmt --all -- --check
@@ -259,6 +306,25 @@ jobs:
           OPENBOXSYNC_DISABLE_DPAPI: "1"
           OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS: "1"
         run: cargo test --workspace --no-fail-fast -- --test-threads=4
+
+  windows-package:
+    name: Build & Smoke-Test Windows Portable Zip (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-windows-package
 
       - name: Build Windows portable zip package and run isolated smoke tests
         shell: pwsh
@@ -283,7 +349,7 @@ jobs:
 
   publish:
     name: Assemble SHA256SUMS.txt & Publish GitHub Release
-    needs: [build, dolphin-kf6-plugin, windows-test-clippy]
+    needs: [linux-test-clippy, build, dolphin-kf6-plugin, windows-test-clippy, windows-package]
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:

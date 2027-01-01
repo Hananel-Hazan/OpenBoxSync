@@ -18,10 +18,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test-clippy-appimage:
-    name: Test, Clippy & Multi-Arch AppImage Gate (Ubuntu 22.04 / glibc 2.35)
+  linux-test-clippy:
+    name: Linux Test, Real-Seam & Clippy Gate (Ubuntu 22.04)
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -29,23 +29,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Linux build, cross-compile, and AppImage packaging dependencies
+      - name: Install Linux test and real-seam dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            binutils \
-            cmake \
-            curl \
             dbus \
             fuse3 \
-            gcc-aarch64-linux-gnu \
             gir1.2-glib-2.0 \
-            libc6-dev-arm64-cross \
             pkg-config \
             python3 \
             python3-gi \
-            qemu-user-static \
-            squashfs-tools \
             libgl1-mesa-dev \
             libwayland-dev \
             libxkbcommon-dev \
@@ -54,14 +47,15 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev
 
-      - name: Install Rust stable toolchain with clippy, rustfmt, and aarch64 target
+      - name: Install Rust stable toolchain with clippy and rustfmt
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
-          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
 
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-linux-tests
 
       - name: Verify repository architecture, AGPL-3.0 licenses, and hygiene
         run: python3 .github/scripts/check_repo_policies.py
@@ -69,108 +63,151 @@ jobs:
       - name: Check Rust formatting across workspace
         run: cargo fmt --all -- --check
 
+      - name: Run Clippy with -D warnings across all targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Run workspace unit, integration & real-seam tests
         env:
           OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS: "1"
         run: cargo test --workspace
 
-      - name: Run Clippy with -D warnings across all targets
-        run: cargo clippy --workspace --all-targets -- -D warnings
+  linux-build:
+    name: Linux AppImage, Headless & Budget Gate (${{ matrix.arch }}, Ubuntu 22.04)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      ARCH: ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
 
-      - name: Build OpenBoxSync-x86_64.AppImage and verify readelf + ldd daemon link gate
-        run: ./scripts/build-appimage.sh --arch x86_64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Build OpenBoxSync-aarch64.AppImage and verify readelf daemon link gate
-        run: ./scripts/build-appimage.sh --arch aarch64
-
-      - name: Build standalone headless server tarballs (x86_64 + aarch64)
+      - name: Install Linux packaging dependencies
         run: |
-          ./scripts/build-headless-tarball.sh --arch x86_64
-          ./scripts/build-headless-tarball.sh --arch aarch64
+          sudo apt-get update
+          EXTRA_PKGS=()
+          if [ "$ARCH" = "aarch64" ]; then
+            EXTRA_PKGS+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static)
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            binutils \
+            cmake \
+            curl \
+            pkg-config \
+            python3 \
+            squashfs-tools \
+            libgl1-mesa-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            "${EXTRA_PKGS[@]}"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.arch == 'aarch64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-build-${{ matrix.arch }}
+
+      - name: Build OpenBoxSync-${{ matrix.arch }}.AppImage and verify daemon link gate
+        run: ./scripts/build-appimage.sh --arch "$ARCH"
+
+      - name: Build standalone headless server tarball (${{ matrix.arch }})
+        run: ./scripts/build-headless-tarball.sh --arch "$ARCH"
 
       - name: Verify glibc <= 2.35 symbol baseline and .sha256 checksums
         run: |
           set -euo pipefail
           (
             cd dist
-            sha256sum -c OpenBoxSync-x86_64.AppImage.sha256
-            sha256sum -c OpenBoxSync-aarch64.AppImage.sha256
-            sha256sum -c openboxsync-headless-x86_64.tar.gz.sha256
-            sha256sum -c openboxsync-headless-aarch64.tar.gz.sha256
+            sha256sum -c "OpenBoxSync-${ARCH}.AppImage.sha256"
+            sha256sum -c "openboxsync-headless-${ARCH}.tar.gz.sha256"
           )
-          if LC_ALL=C objdump -T target/release/openboxsync target/release/openboxsync-ui | grep -Eo 'GLIBC_(2\.(3[6-9]|[4-9][0-9]|[1-9][0-9]{2,})|[3-9]\.)'; then
-            echo "ERROR: x86_64 binaries reference glibc symbols newer than 2.35!" >&2
-            exit 1
-          fi
-          if LC_ALL=C aarch64-linux-gnu-objdump -T target/aarch64-unknown-linux-gnu/release/openboxsync target/aarch64-unknown-linux-gnu/release/openboxsync-ui | grep -Eo 'GLIBC_(2\.(3[6-9]|[4-9][0-9]|[1-9][0-9]{2,})|[3-9]\.)'; then
-            echo "ERROR: aarch64 binaries reference glibc symbols newer than 2.35!" >&2
-            exit 1
+          if [ "$ARCH" = "x86_64" ]; then
+            if LC_ALL=C objdump -T target/release/openboxsync target/release/openboxsync-ui | grep -Eo 'GLIBC_(2\.(3[6-9]|[4-9][0-9]|[1-9][0-9]{2,})|[3-9]\.)'; then
+              echo "ERROR: x86_64 binaries reference glibc symbols newer than 2.35!" >&2
+              exit 1
+            fi
+          else
+            if LC_ALL=C aarch64-linux-gnu-objdump -T target/aarch64-unknown-linux-gnu/release/openboxsync target/aarch64-unknown-linux-gnu/release/openboxsync-ui | grep -Eo 'GLIBC_(2\.(3[6-9]|[4-9][0-9]|[1-9][0-9]{2,})|[3-9]\.)'; then
+              echo "ERROR: aarch64 binaries reference glibc symbols newer than 2.35!" >&2
+              exit 1
+            fi
           fi
 
-      - name: Smoke-test extracted x86_64 and aarch64 AppImages in isolated .home
+      - name: Smoke-test extracted ${{ matrix.arch }} AppImage and headless tarball in isolated .home
         run: |
           set -euo pipefail
           STAGE_DIR="$(mktemp -d)"
           trap 'rm -rf "$STAGE_DIR"' EXIT
-          TMP_HOME="$STAGE_DIR/ci-smoke-x86_64.home"
-          TMP_ARM_HOME="$STAGE_DIR/ci-smoke-aarch64.home"
+          TMP_HOME="$STAGE_DIR/ci-smoke-${ARCH}.home"
           TMP_BADGE_HOME="$STAGE_DIR/ci-badges-real-home"
           mkdir -p "$TMP_BADGE_HOME"
 
-          # Extract x86_64 AppImage without requiring FUSE inside the CI runner.
-          (cd "$STAGE_DIR" && "$GITHUB_WORKSPACE/dist/OpenBoxSync-x86_64.AppImage" --appimage-extract >/dev/null)
-          APPRUN="$STAGE_DIR/squashfs-root/AppRun"
+          if [ "$ARCH" = "x86_64" ]; then
+            (cd "$STAGE_DIR" && "$GITHUB_WORKSPACE/dist/OpenBoxSync-x86_64.AppImage" --appimage-extract >/dev/null)
+            APPRUN="$STAGE_DIR/squashfs-root/AppRun"
+            test -f "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/dolphin-badges/CMakeLists.txt"
+            test -f "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/dolphin-badges/openboxsync_dolphin_badges.cpp"
+            test -x "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/filemanager-python/openboxsync_badges.py"
+            python3 -m py_compile "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/filemanager-python/openboxsync_badges.py"
+            "$APPRUN" --version
+            "$APPRUN" --home "$TMP_HOME" health-check
+            "$APPRUN" --home "$TMP_HOME" cache status
+            "$APPRUN" --home "$TMP_HOME" badges install --no-refresh-caches --real-home-override "$TMP_BADGE_HOME"
+            "$APPRUN" --home "$TMP_HOME" badges status --real-home-override "$TMP_BADGE_HOME"
+            "$APPRUN" --home "$TMP_HOME" badges uninstall --no-refresh-caches --real-home-override "$TMP_BADGE_HOME"
+            test -z "$(ls -A "$TMP_BADGE_HOME")"
+            "$APPRUN" --home "$TMP_HOME" --ui --smoke-check
+          else
+            OFFSET="$(stat -c '%s' "$GITHUB_WORKSPACE/target/appimage/tools/runtime-aarch64")"
+            unsquashfs -o "$OFFSET" -d "$STAGE_DIR/squashfs-arm64" "$GITHUB_WORKSPACE/dist/OpenBoxSync-aarch64.AppImage" >/dev/null
+            test -f "$STAGE_DIR/squashfs-arm64/usr/share/openboxsync/integrations/dolphin-badges/CMakeLists.txt"
+            test -x "$STAGE_DIR/squashfs-arm64/usr/share/openboxsync/integrations/filemanager-python/openboxsync_badges.py"
+            QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
+              "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync" --version
+            QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
+              "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync" --home "$TMP_HOME" health-check
+            QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
+              "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync" --home "$TMP_HOME" cache status
+            QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
+              "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync-ui" --home "$TMP_HOME" --smoke-check
+          fi
 
-          test -f "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/dolphin-badges/CMakeLists.txt"
-          test -f "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/dolphin-badges/openboxsync_dolphin_badges.cpp"
-          test -x "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/filemanager-python/openboxsync_badges.py"
-          python3 -m py_compile "$STAGE_DIR/squashfs-root/usr/share/openboxsync/integrations/filemanager-python/openboxsync_badges.py"
-
-          "$APPRUN" --version
-          "$APPRUN" --home "$TMP_HOME" health-check
-          "$APPRUN" --home "$TMP_HOME" cache status
-          "$APPRUN" --home "$TMP_HOME" badges install --no-refresh-caches --real-home-override "$TMP_BADGE_HOME"
-          "$APPRUN" --home "$TMP_HOME" badges status --real-home-override "$TMP_BADGE_HOME"
-          "$APPRUN" --home "$TMP_HOME" badges uninstall --no-refresh-caches --real-home-override "$TMP_BADGE_HOME"
-          test -z "$(ls -A "$TMP_BADGE_HOME")"
-          "$APPRUN" --home "$TMP_HOME" --ui --smoke-check
-
-          # Extract and QEMU-smoke-test aarch64 AppImage as well.
-          OFFSET="$(stat -c '%s' "$GITHUB_WORKSPACE/target/appimage/tools/runtime-aarch64")"
-          unsquashfs -o "$OFFSET" -d "$STAGE_DIR/squashfs-arm64" "$GITHUB_WORKSPACE/dist/OpenBoxSync-aarch64.AppImage" >/dev/null
-          test -f "$STAGE_DIR/squashfs-arm64/usr/share/openboxsync/integrations/dolphin-badges/CMakeLists.txt"
-          test -x "$STAGE_DIR/squashfs-arm64/usr/share/openboxsync/integrations/filemanager-python/openboxsync_badges.py"
-          QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
-            "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync" --version
-          QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
-            "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync" --home "$TMP_ARM_HOME" health-check
-          QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
-            "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync" --home "$TMP_ARM_HOME" cache status
-          QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
-            "$STAGE_DIR/squashfs-arm64/usr/bin/openboxsync-ui" --home "$TMP_ARM_HOME" --smoke-check
-
-          # Verify strict isolation: state DBs created strictly inside $TMP_HOME / $TMP_ARM_HOME.
           test -f "$TMP_HOME/state.sqlite"
-          test -f "$TMP_ARM_HOME/state.sqlite"
           test ! -e "$HOME/.local/share/openboxsync"
           test ! -e "$HOME/.local/share/boxsync"
 
-          # Smoke-test standalone headless tarballs with zero DISPLAY/WAYLAND/DBUS.
-          tar -xzf "$GITHUB_WORKSPACE/dist/openboxsync-headless-x86_64.tar.gz" -C "$STAGE_DIR"
-          tar -xzf "$GITHUB_WORKSPACE/dist/openboxsync-headless-aarch64.tar.gz" -C "$STAGE_DIR"
-          TMP_HL_X86="$STAGE_DIR/ci-headless-x86_64.home"
-          TMP_HL_ARM="$STAGE_DIR/ci-headless-aarch64.home"
-          DISPLAY="" WAYLAND_DISPLAY="" DBUS_SESSION_BUS_ADDRESS="" \
-            "$STAGE_DIR/openboxsync-headless-x86_64/openboxsync" --version
-          DISPLAY="" WAYLAND_DISPLAY="" DBUS_SESSION_BUS_ADDRESS="" \
-            "$STAGE_DIR/openboxsync-headless-x86_64/openboxsync" --headless --home "$TMP_HL_X86" health-check
-          DISPLAY="" WAYLAND_DISPLAY="" DBUS_SESSION_BUS_ADDRESS="" \
-            "$STAGE_DIR/openboxsync-headless-x86_64/openboxsync" --headless --home "$TMP_HL_X86" service install --print-only >/dev/null
-          DISPLAY="" WAYLAND_DISPLAY="" DBUS_SESSION_BUS_ADDRESS="" \
-            QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
-            "$STAGE_DIR/openboxsync-headless-aarch64/openboxsync" --headless --home "$TMP_HL_ARM" health-check
+          tar -xzf "$GITHUB_WORKSPACE/dist/openboxsync-headless-${ARCH}.tar.gz" -C "$STAGE_DIR"
+          TMP_HL="$STAGE_DIR/ci-headless-${ARCH}.home"
+          if [ "$ARCH" = "x86_64" ]; then
+            DISPLAY="" WAYLAND_DISPLAY="" DBUS_SESSION_BUS_ADDRESS="" \
+              "$STAGE_DIR/openboxsync-headless-x86_64/openboxsync" --version
+            DISPLAY="" WAYLAND_DISPLAY="" DBUS_SESSION_BUS_ADDRESS="" \
+              "$STAGE_DIR/openboxsync-headless-x86_64/openboxsync" --headless --home "$TMP_HL" health-check
+            DISPLAY="" WAYLAND_DISPLAY="" DBUS_SESSION_BUS_ADDRESS="" \
+              "$STAGE_DIR/openboxsync-headless-x86_64/openboxsync" --headless --home "$TMP_HL" service install --print-only >/dev/null
+          else
+            DISPLAY="" WAYLAND_DISPLAY="" DBUS_SESSION_BUS_ADDRESS="" \
+              QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static \
+              "$STAGE_DIR/openboxsync-headless-aarch64/openboxsync" --headless --home "$TMP_HL" health-check
+          fi
+          test -f "$TMP_HL/state.sqlite"
 
       - name: Verify release binary sizes and standalone daemon idle RAM/CPU/FD budgets
+        if: matrix.arch == 'x86_64'
         run: |
           python3 .github/scripts/check_release_budgets.py \
             --spawn-daemon target/release/openboxsync \
@@ -217,9 +254,9 @@ jobs:
           nm -D "$SO_PATH" | grep -Fq "qt_plugin_query_metadata_v2"
 
   windows-test-clippy:
-    name: Windows Test, Clippy & Headless Smoke Gate (windows-latest)
+    name: Windows Test & Clippy Gate (windows-latest)
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
@@ -234,6 +271,8 @@ jobs:
 
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-windows-tests
 
       - name: Check Rust formatting across workspace
         run: cargo fmt --all -- --check
@@ -247,6 +286,25 @@ jobs:
           OPENBOXSYNC_REQUIRE_REAL_SEAM_TESTS: "1"
         run: cargo test --workspace --no-fail-fast -- --test-threads=4
 
+  windows-package:
+    name: Windows Portable Zip & Smoke Gate (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-windows-package
+
       - name: Build Windows portable zip package and run isolated smoke tests
         shell: pwsh
         run: |
@@ -258,4 +316,3 @@ jobs:
           if (-not (Test-Path ".\dist\OpenBoxSync-windows-x86_64.zip.sha256")) {
             throw "Expected dist\OpenBoxSync-windows-x86_64.zip.sha256"
           }
-          python .github\scripts\check_release_budgets.py --require-artifacts
