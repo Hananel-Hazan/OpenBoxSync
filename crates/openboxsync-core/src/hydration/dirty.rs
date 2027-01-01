@@ -959,6 +959,30 @@ impl HydrationCacheManager {
         scratch_path: &Path,
         target_spec: Option<&RemoteFileSpec>,
     ) -> Result<DirtyStagingFile, HydrationError> {
+        self.adopt_scratch_into_dirty_staging_replacing(
+            sync_root_id,
+            parent_box_id,
+            dst_rel_path,
+            scratch_path,
+            target_spec,
+            None,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::adopt_scratch_into_dirty_staging`] that carries the dirty-staging row ID
+    /// of a local-only destination file being atomically replaced, so if that destination finished
+    /// its initial Box upload right before `write_staging_lock` was acquired, its newly assigned
+    /// Box file ID is inherited atomically instead of triggering a spurious HTTP 409 name conflict.
+    pub async fn adopt_scratch_into_dirty_staging_replacing(
+        &self,
+        sync_root_id: i64,
+        parent_box_id: &str,
+        dst_rel_path: &str,
+        scratch_path: &Path,
+        target_spec: Option<&RemoteFileSpec>,
+        replaced_dirty_id: Option<i64>,
+    ) -> Result<DirtyStagingFile, HydrationError> {
         let norm_dst = normalize_rel(dst_rel_path);
         let _mig_guard = self.migration_lock.read().await;
         let key_lock = self.staging_key_lock(sync_root_id, &norm_dst);
@@ -987,21 +1011,6 @@ impl HydrationCacheManager {
             .await
             .map_err(|e| HydrationError::Io(io::Error::other(e.to_string())))??;
         let mtime_rfc = format_mtime_ns_rfc3339(mtime_ns);
-        let new_row = NewDirtyStagingFile {
-            sync_root_id,
-            rel_path: norm_dst.clone(),
-            parent_box_id: parent_box_id.to_string(),
-            box_file_id: target_spec.map(|s| s.box_file_id.clone()),
-            base_etag: target_spec.and_then(|s| s.etag.clone()),
-            base_sha1: target_spec.and_then(|s| s.sha1.clone()),
-            content_modified_at: mtime_rfc,
-            staging_path: new_stg_path.to_string_lossy().into_owned(),
-            size: file_len,
-            local_mtime_ns: mtime_ns,
-            dirty_state: DirtyStagingState::PendingUpload,
-            rejection_reason: None,
-            last_error: None,
-        };
 
         let (row, unlink_prev) = {
             let _stg_guard = self.write_staging_lock.lock().await;
@@ -1009,6 +1018,40 @@ impl HydrationCacheManager {
             let prev_existing = self
                 .run_store(move |s| s.get_dirty_staging_by_rel_path(sync_root_id, &rel_lookup))
                 .await?;
+            let (box_file_id, base_etag, base_sha1) = if let Some(spec) = target_spec {
+                (
+                    Some(spec.box_file_id.clone()),
+                    spec.etag.clone(),
+                    spec.sha1.clone(),
+                )
+            } else if let Some(prev) = prev_existing.as_ref().filter(|p| p.box_file_id.is_some()) {
+                (
+                    prev.box_file_id.clone(),
+                    prev.base_etag.clone(),
+                    prev.base_sha1.clone(),
+                )
+            } else if let Some(settled) = replaced_dirty_id
+                .and_then(|rid| self.lookup_settled_upload_target(sync_root_id, rid))
+            {
+                (Some(settled.box_file_id), settled.etag, settled.sha1)
+            } else {
+                (None, None, None)
+            };
+            let new_row = NewDirtyStagingFile {
+                sync_root_id,
+                rel_path: norm_dst.clone(),
+                parent_box_id: parent_box_id.to_string(),
+                box_file_id,
+                base_etag,
+                base_sha1,
+                content_modified_at: mtime_rfc,
+                staging_path: new_stg_path.to_string_lossy().into_owned(),
+                size: file_len,
+                local_mtime_ns: mtime_ns,
+                dirty_state: DirtyStagingState::PendingUpload,
+                rejection_reason: None,
+                last_error: None,
+            };
             let row = match self
                 .run_store(move |s| s.upsert_dirty_staging_file(&new_row))
                 .await
@@ -1065,6 +1108,30 @@ impl HydrationCacheManager {
         to_rel_path: &str,
         to_parent_box_id: &str,
         target_spec: Option<&RemoteFileSpec>,
+    ) -> Result<(DirtyStagingFile, Option<String>), HydrationError> {
+        self.rebind_dirty_staging_target_replacing(
+            sync_root_id,
+            from_rel_path,
+            to_rel_path,
+            to_parent_box_id,
+            target_spec,
+            None,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::rebind_dirty_staging_target`] that carries the dirty-staging row ID of a
+    /// local-only destination file being atomically replaced, so if that destination settled its
+    /// initial Box upload right before `write_staging_lock` was acquired, the rebound row inherits
+    /// its Box file ID atomically instead of hitting HTTP 409.
+    pub async fn rebind_dirty_staging_target_replacing(
+        &self,
+        sync_root_id: i64,
+        from_rel_path: &str,
+        to_rel_path: &str,
+        to_parent_box_id: &str,
+        target_spec: Option<&RemoteFileSpec>,
+        replaced_dirty_id: Option<i64>,
     ) -> Result<(DirtyStagingFile, Option<String>), HydrationError> {
         let norm_from = normalize_rel(from_rel_path);
         let norm_to = normalize_rel(to_rel_path);
@@ -1141,12 +1208,47 @@ impl HydrationCacheManager {
                         superseded,
                     )
                 }
-                None => (
-                    src_dirty.box_file_id.clone(),
-                    src_dirty.base_etag.clone(),
-                    src_dirty.base_sha1.clone(),
-                    None,
-                ),
+                None => {
+                    let resolved_dst = if let Some(rid) = replaced_dirty_id {
+                        let to_lookup = norm_to.clone();
+                        let live_dst = self
+                            .run_store(move |s| {
+                                s.get_dirty_staging_by_rel_path(sync_root_id, &to_lookup)
+                            })
+                            .await?;
+                        match live_dst {
+                            Some(dst_row) if dst_row.id != src_dirty.id => {
+                                dst_row.box_file_id.map(|bid| super::SettledUploadTarget {
+                                    box_file_id: bid,
+                                    etag: dst_row.base_etag,
+                                    sha1: dst_row.base_sha1,
+                                })
+                            }
+                            _ => self.lookup_settled_upload_target(sync_root_id, rid),
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(dst_target) = resolved_dst {
+                        let superseded = src_dirty
+                            .box_file_id
+                            .clone()
+                            .filter(|id| id != &dst_target.box_file_id);
+                        (
+                            Some(dst_target.box_file_id),
+                            dst_target.etag,
+                            dst_target.sha1,
+                            superseded,
+                        )
+                    } else {
+                        (
+                            src_dirty.box_file_id.clone(),
+                            src_dirty.base_etag.clone(),
+                            src_dirty.base_sha1.clone(),
+                            None,
+                        )
+                    }
+                }
             };
 
             let src_id = src_dirty.id;

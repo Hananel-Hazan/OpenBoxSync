@@ -555,7 +555,23 @@ where
             let Some(target) = matching.next() else {
                 continue;
             };
-            if matching.next().is_some() || !claimed_targets.insert(target.rel_path.as_str()) {
+            if matching.next().is_some() {
+                continue;
+            }
+            // Guard against POSIX inode reuse after atomic-save replacement (`write tmp; rename
+            // tmp A` frees `A`'s old inode, and filesystems such as ext4 immediately assign that
+            // inode to an unrelated new file `B`). When `A` still holds a file locally and `B` is
+            // a brand-new path (not a swap/chain target), only treat `A -> B` as a move if `B`
+            // still matches `A`'s baseline content/metadata.
+            let is_atomic_save_inode_reuse = b.item_type == ItemType::File
+                && !self.base_by_rel.contains_key(target.rel_path.as_str())
+                && !self.remote_by_rel.contains_key(target.rel_path.as_str())
+                && self
+                    .local_by_rel
+                    .get(b.rel_path.as_str())
+                    .is_some_and(|l_here| l_here.item_type == ItemType::File)
+                && self.is_local_dirty(b, target);
+            if is_atomic_save_inode_reuse || !claimed_targets.insert(target.rel_path.as_str()) {
                 continue;
             }
             candidate_moves.insert(b_idx, target);
@@ -1017,9 +1033,7 @@ where
         }
 
         for l in self.local_entries {
-            if self.handled_local_rels.contains(l.rel_path.as_str())
-                || self.base_by_rel.contains_key(l.rel_path.as_str())
-            {
+            if self.handled_local_rels.contains(l.rel_path.as_str()) {
                 continue;
             }
             match l.item_type {

@@ -2564,3 +2564,108 @@ async fn test_pin_replace_unpin_forget_and_move_cache_evict_cached_read_handles(
         "move_cache_dir must evict all cached `.pin`/`.blk` read handles from old cache dir"
     );
 }
+
+#[tokio::test]
+async fn test_replacing_just_settled_local_dirty_file_inherits_box_id_without_409() {
+    use openboxsync_test_support::live_mock_box::{LiveMockBoxResponder, LiveMockBoxState};
+    use std::sync::Mutex;
+    use wiremock::matchers::any;
+
+    let tmp = TempDir::new().unwrap();
+    let (app_paths, store, root, _mount_dir) = setup_env(&tmp);
+    let server = MockServer::start().await;
+    let state = Arc::new(Mutex::new(LiveMockBoxState::new(
+        server.uri(),
+        &root.box_folder_id,
+        1024 * 1024,
+    )));
+    Mock::given(any())
+        .respond_with(LiveMockBoxResponder::new(Arc::clone(&state)))
+        .mount(&server)
+        .await;
+
+    let mgr = HydrationCacheManager::open(
+        app_paths,
+        Arc::clone(&store),
+        make_client(&server),
+        test_hydration_config(),
+    )
+    .unwrap();
+
+    // 1. Stage a brand-new local-only file (`box_file_id = None`), capture its dirty row ID (as
+    //    `op_rename` does from `overlay`), and let its first upload settle completely.
+    let w1 = mgr
+        .open_writable_new(root.id, &root.box_folder_id, "note.txt", true)
+        .await
+        .unwrap();
+    w1.write_at(0, b"first version").unwrap();
+    w1.sync_and_close().unwrap();
+    let first_dirty_id = store
+        .get_dirty_staging_by_rel_path(root.id, "note.txt")
+        .unwrap()
+        .unwrap()
+        .id;
+    let first_box_id = match mgr.flush_dirty_file(root.id, "note.txt").await.unwrap() {
+        DirtyFlushOutcome::Uploaded { entry, .. } => entry.id,
+        other => panic!("expected first upload to succeed, got {other:?}"),
+    };
+
+    // 2. Atomic rename from a non-ignored temp file (`save.new -> note.txt`) whose `try_rename`
+    //    captured `target_spec = None` + `dst_replaced_dirty_id = Some(first_dirty_id)` just
+    //    before the first upload finished: must inherit `first_box_id` and upload v2 with zero 409.
+    let w_tmp = mgr
+        .open_writable_new(root.id, &root.box_folder_id, "save.new", true)
+        .await
+        .unwrap();
+    w_tmp.write_at(0, b"second version from save.new").unwrap();
+    w_tmp.sync_and_close().unwrap();
+    let (rebound, superseded) = mgr
+        .rebind_dirty_staging_target_replacing(
+            root.id,
+            "save.new",
+            "note.txt",
+            &root.box_folder_id,
+            None,
+            Some(first_dirty_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rebound.box_file_id.as_deref(), Some(first_box_id.as_str()));
+    assert!(superseded.is_none());
+    let second_dirty_id = rebound.id;
+    match mgr.flush_dirty_file(root.id, "note.txt").await.unwrap() {
+        DirtyFlushOutcome::Uploaded { entry, .. } => {
+            assert_eq!(entry.id, first_box_id);
+        }
+        other => panic!("expected second upload as new version, got {other:?}"),
+    }
+
+    // 3. Atomic rename from an ignored scratch file (`adopt_scratch_into_dirty_staging_replacing`)
+    //    racing the settlement of `second_dirty_id` also inherits `first_box_id` cleanly.
+    let scratch = mgr.create_scratch_file(root.id).await.unwrap();
+    fs::write(&scratch, b"third version from scratch").unwrap();
+    let adopted = mgr
+        .adopt_scratch_into_dirty_staging_replacing(
+            root.id,
+            &root.box_folder_id,
+            "note.txt",
+            &scratch,
+            None,
+            Some(second_dirty_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(adopted.box_file_id.as_deref(), Some(first_box_id.as_str()));
+    match mgr.flush_dirty_file(root.id, "note.txt").await.unwrap() {
+        DirtyFlushOutcome::Uploaded { entry, .. } => {
+            assert_eq!(entry.id, first_box_id);
+        }
+        other => panic!("expected third upload as new version, got {other:?}"),
+    }
+
+    let on_box = state.lock().unwrap().collect_rel_files(&root.box_folder_id);
+    assert_eq!(
+        on_box.get("note.txt").map(|(_, b)| b.as_slice()),
+        Some(b"third version from scratch".as_slice())
+    );
+}

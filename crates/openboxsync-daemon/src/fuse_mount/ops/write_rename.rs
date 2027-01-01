@@ -56,6 +56,7 @@ struct RenameCtx {
     dst_rec_opt: Option<InodeRecord>,
     dst_is_ignored: bool,
     dst_target_spec: Option<RemoteFileSpec>,
+    dst_replaced_dirty_id: Option<i64>,
 }
 
 impl OnlineOnlyFs {
@@ -174,23 +175,40 @@ impl OnlineOnlyFs {
         self.cancel_pending_new_flush(&src_rec.rel_path);
         self.cancel_pending_new_flush(&dst_rel);
 
+        let dst_dirty_row = self.overlay.get_dirty_by_rel(&dst_rel);
         let mut dst_target_spec = dst_rec_opt
             .as_ref()
             .and_then(|d| d.remote_file_spec(self.root.id))
             .or_else(|| {
-                self.overlay.get_dirty_by_rel(&dst_rel).and_then(|d| {
-                    d.box_file_id.map(|bid| RemoteFileSpec {
+                dst_dirty_row.as_ref().and_then(|d| {
+                    d.box_file_id.clone().map(|bid| RemoteFileSpec {
                         sync_root_id: self.root.id,
                         box_file_id: bid,
-                        parent_box_id: d.parent_box_id,
+                        parent_box_id: d.parent_box_id.clone(),
                         rel_path: dst_rel.clone(),
                         size: d.size.max(0) as u64,
-                        sha1: d.base_sha1,
-                        etag: d.base_etag,
-                        content_modified_at: d.content_modified_at,
+                        sha1: d.base_sha1.clone(),
+                        etag: d.base_etag.clone(),
+                        content_modified_at: d.content_modified_at.clone(),
                     })
                 })
             });
+        let dst_replaced_dirty_id = if dst_target_spec.is_none() {
+            dst_dirty_row.as_ref().map(|d| d.id)
+        } else {
+            None
+        };
+        if dst_target_spec.is_none()
+            && dst_replaced_dirty_id.is_none()
+            && dst_rec_opt
+                .as_ref()
+                .is_some_and(|d| matches!(d.backing, NodeBacking::LocalDirtyOnlyFile { .. }))
+        {
+            // Destination was a newly created unsent file whose upload settled and refreshed
+            // `overlay` right between reading `meta` and reading `overlay`; retry so we pick up
+            // its newly assigned `RemoteFile` target.
+            return Err(RenameError::UploadJustFinished);
+        }
 
         if dst_rec_opt.is_none() && !dst_is_ignored && !src_rec.is_dir() {
             dst_target_spec = self.take_back_replaced(&dst_rel, &dst_parent_box_id).await;
@@ -209,6 +227,7 @@ impl OnlineOnlyFs {
             dst_rec_opt,
             dst_is_ignored,
             dst_target_spec,
+            dst_replaced_dirty_id,
         };
 
         if let NodeBacking::LocalScratchFolder { modified_ns } = ctx.src_rec.backing {
@@ -258,7 +277,7 @@ impl OnlineOnlyFs {
                 // rows) preserving read-only 403 rejection and atomic-save Box ID continuity.
                 return self.rename_clean_remote_to_ignored(&ctx, &src_spec).await;
             }
-            return Ok(self.rename_remote_file(&ctx, src_spec).await?);
+            return self.rename_remote_file(&ctx, src_spec).await;
         }
         if let NodeBacking::RemoteFolder { box_id, etag, .. } = &ctx.src_rec.backing {
             return Ok(self
@@ -651,12 +670,13 @@ impl OnlineOnlyFs {
 
         let adopted = match self
             .hydration
-            .adopt_scratch_into_dirty_staging(
+            .adopt_scratch_into_dirty_staging_replacing(
                 self.root.id,
                 &ctx.dst_parent_box_id,
                 &ctx.dst_rel,
                 &adopt_src_path,
                 ctx.dst_target_spec.as_ref(),
+                ctx.dst_replaced_dirty_id,
             )
             .await
         {
@@ -670,6 +690,18 @@ impl OnlineOnlyFs {
                 return Err(hydration_err_to_errno(err));
             }
         };
+        let effective_target_spec = ctx.dst_target_spec.clone().or_else(|| {
+            adopted.box_file_id.as_ref().map(|bid| RemoteFileSpec {
+                sync_root_id: self.root.id,
+                box_file_id: bid.clone(),
+                parent_box_id: ctx.dst_parent_box_id.clone(),
+                rel_path: ctx.dst_rel.clone(),
+                size: adopted.size.max(0) as u64,
+                sha1: adopted.base_sha1.clone(),
+                etag: adopted.base_etag.clone(),
+                content_modified_at: adopted.content_modified_at.clone(),
+            })
+        });
         self.refresh_overlay_async().await;
 
         let (new_ino, prev_open, displaced_scratch) = {
@@ -691,7 +723,7 @@ impl OnlineOnlyFs {
                 .get(ctx.src_rec.ino)
                 .map(|r| r.open_handles)
                 .unwrap_or(0);
-            let backing = if let Some(ref spec) = ctx.dst_target_spec {
+            let backing = if let Some(ref spec) = effective_target_spec {
                 NodeBacking::RemoteFile {
                     box_id: spec.box_file_id.clone(),
                     parent_box_id: ctx.dst_parent_box_id.clone(),
@@ -727,7 +759,7 @@ impl OnlineOnlyFs {
                 new_ino,
                 &ctx.dst_rel,
                 &ctx.dst_parent_box_id,
-                ctx.dst_target_spec.as_ref(),
+                effective_target_spec.as_ref(),
             )
             .await;
             drop(scratch_io_guards);
@@ -888,12 +920,13 @@ impl OnlineOnlyFs {
 
         let (mut rebound, superseded_remote_id) = match self
             .hydration
-            .rebind_dirty_staging_target(
+            .rebind_dirty_staging_target_replacing(
                 self.root.id,
                 &ctx.src_rec.rel_path,
                 &ctx.dst_rel,
                 &ctx.dst_parent_box_id,
                 ctx.dst_target_spec.as_ref(),
+                ctx.dst_replaced_dirty_id,
             )
             .await
         {
@@ -1332,17 +1365,17 @@ impl OnlineOnlyFs {
         &self,
         ctx: &RenameCtx,
         src_spec: RemoteFileSpec,
-    ) -> Result<(), i32> {
+    ) -> Result<(), RenameError> {
         if ctx.dst_is_ignored || ctx.dst_parent_box_id.is_empty() {
-            return Err(libc::EXDEV);
+            return Err(libc::EXDEV.into());
         }
         if let Some(ref target_spec) = ctx.dst_target_spec {
-            return self
+            return Ok(self
                 .rename_remote_file_overwrite(ctx, &src_spec, target_spec)
-                .await;
+                .await?);
         }
 
-        let moved = self
+        let moved = match self
             .client
             .move_or_rename_file(
                 &src_spec.box_file_id,
@@ -1351,7 +1384,13 @@ impl OnlineOnlyFs {
                 src_spec.etag.as_deref(),
             )
             .await
-            .map_err(box_api_err_to_errno)?;
+        {
+            Ok(entry) => entry,
+            Err(BoxApiError::Conflict { .. }) if ctx.dst_replaced_dirty_id.is_some() => {
+                return Err(RenameError::UploadJustFinished);
+            }
+            Err(err) => return Err(box_api_err_to_errno(err).into()),
+        };
         self.tell_listings_in_flight(&moved.id, Some(&moved));
 
         // Keep `pinned_items.rel_path` synchronized when a pinned clean RemoteFile is renamed/moved!

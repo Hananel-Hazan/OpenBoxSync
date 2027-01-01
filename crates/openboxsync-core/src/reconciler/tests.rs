@@ -413,3 +413,157 @@ fn test_daily_scan_is_due_after_a_day_and_when_the_last_one_lies_in_the_future()
     assert!(!is_due(Some(now + ChronoDuration::minutes(5))));
     assert!(is_due(Some(now + ChronoDuration::days(365))));
 }
+
+#[test]
+fn test_reconcile_three_way_local_move_and_replacement_at_vacated_path_uploads_replacement() {
+    let policy = sample_policy();
+    let old_sha = "1".repeat(40);
+    let new_sha = "2".repeat(40);
+    let base_a = TrackedItem {
+        sha1: Some(old_sha.clone()),
+        etag: Some("1".to_string()),
+        local_mtime_ns: Some(500),
+        ..base_item("f-a", "mine/a.bin", 100, 42, 1001)
+    };
+    let remotes = vec![RemoteSnapshotEntry {
+        box_id: "f-a".to_string(),
+        parent_box_id: Some("0".to_string()),
+        rel_path: "mine/a.bin".to_string(),
+        name: "a.bin".to_string(),
+        item_type: ItemType::File,
+        size: 100,
+        sha1: Some(old_sha.clone()),
+        etag: Some("1".to_string()),
+        modified_at: None,
+        content_modified_at: None,
+    }];
+    // User moved `mine/a.bin` -> `mine/b.bin` (same inode, unchanged content) AND created a brand-
+    // new `mine/a.bin` (different inode & content) in the same debounce window.
+    let locals = vec![
+        LocalSnapshotEntry {
+            rel_path: "mine/a.bin".to_string(),
+            name: "a.bin".to_string(),
+            item_type: ItemType::File,
+            size: 250,
+            mtime_ns: 900,
+            dev: Some(42),
+            ino: Some(2002),
+            sha1: Some(new_sha),
+            remote_name: None,
+        },
+        LocalSnapshotEntry {
+            rel_path: "mine/b.bin".to_string(),
+            name: "b.bin".to_string(),
+            item_type: ItemType::File,
+            size: 100,
+            mtime_ns: 500,
+            dev: Some(42),
+            ino: Some(1001),
+            sha1: Some(old_sha),
+            remote_name: None,
+        },
+    ];
+
+    let outcome = reconcile_three_way(1, &[base_a], &locals, &remotes, &policy, |_| None);
+    let ReconcileOutcome::Planned { actions } = outcome else {
+        panic!("expected Planned outcome");
+    };
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            SyncAction::RemoteMoveRename {
+                box_id,
+                from_rel_path,
+                to_rel_path,
+                ..
+            } if box_id == "f-a" && from_rel_path == "mine/a.bin" && to_rel_path == "mine/b.bin"
+        )),
+        "expected RemoteMoveRename mine/a.bin -> mine/b.bin, got {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            SyncAction::UploadNewFile { local } if local.rel_path == "mine/a.bin" && local.size == 250
+        )),
+        "replacement file at vacated path mine/a.bin must be uploaded, got {actions:?}"
+    );
+}
+
+#[test]
+fn test_reconcile_three_way_atomic_replace_with_recycled_inode_never_hijacks_box_id() {
+    let policy = sample_policy();
+    let old_sha = "a".repeat(40);
+    let saved_sha = "b".repeat(40);
+    let unrelated_sha = "c".repeat(40);
+    let base_m12 = TrackedItem {
+        sha1: Some(old_sha.clone()),
+        etag: Some("3".to_string()),
+        local_mtime_ns: Some(500),
+        ..base_item("f-m12", "mine/m12.bin", 13_532, 42, 7777)
+    };
+    let remotes = vec![RemoteSnapshotEntry {
+        box_id: "f-m12".to_string(),
+        parent_box_id: Some("0".to_string()),
+        rel_path: "mine/m12.bin".to_string(),
+        name: "m12.bin".to_string(),
+        item_type: ItemType::File,
+        size: 13_532,
+        sha1: Some(old_sha),
+        etag: Some("3".to_string()),
+        modified_at: None,
+        content_modified_at: None,
+    }];
+    // Atomic save replaced `mine/m12.bin` with a new inode (8888), freeing inode 7777, and the
+    // filesystem recycled inode 7777 for a brand-new unrelated file `mine/d2/new-1.bin`.
+    let locals = vec![
+        LocalSnapshotEntry {
+            rel_path: "mine/d2/new-1.bin".to_string(),
+            name: "new-1.bin".to_string(),
+            item_type: ItemType::File,
+            size: 45_000,
+            mtime_ns: 910,
+            dev: Some(42),
+            ino: Some(7777),
+            sha1: Some(unrelated_sha),
+            remote_name: None,
+        },
+        LocalSnapshotEntry {
+            rel_path: "mine/m12.bin".to_string(),
+            name: "m12.bin".to_string(),
+            item_type: ItemType::File,
+            size: 36_964,
+            mtime_ns: 900,
+            dev: Some(42),
+            ino: Some(8888),
+            sha1: Some(saved_sha),
+            remote_name: None,
+        },
+    ];
+
+    let outcome = reconcile_three_way(1, &[base_m12], &locals, &remotes, &policy, |_| None);
+    let ReconcileOutcome::Planned { actions } = outcome else {
+        panic!("expected Planned outcome");
+    };
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, SyncAction::RemoteMoveRename { .. })),
+        "recycled inode after atomic save must not hijack Box ID via RemoteMoveRename: {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            SyncAction::UploadFileVersion { box_id, local, .. }
+                if box_id == "f-m12" && local.rel_path == "mine/m12.bin" && local.size == 36_964
+        )),
+        "atomically saved mine/m12.bin must upload a new version of f-m12: {actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            SyncAction::UploadNewFile { local }
+                if local.rel_path == "mine/d2/new-1.bin" && local.size == 45_000
+        )),
+        "unrelated file reusing freed inode must upload as a new file: {actions:?}"
+    );
+}

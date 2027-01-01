@@ -696,6 +696,15 @@ impl HydrationCacheManager {
                 }
             })
             .await?;
+        self.record_settled_upload_target(
+            row.sync_root_id,
+            row.id,
+            super::SettledUploadTarget {
+                box_file_id: up.entry.id.clone(),
+                etag: up.entry.etag.clone(),
+                sha1: Some(up.file_sha1_hex.clone()),
+            },
+        );
         let post_io = if is_pinned {
             let pin_path = pinned_subdir(&settings.cache_dir).join(format!(
                 "{}_{}.pin",

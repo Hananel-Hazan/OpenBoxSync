@@ -22,7 +22,7 @@ use crate::box_api::{BoxApiClient, BoxEntry};
 use crate::db::{HydrationSettings, StateStore};
 use crate::paths::AppPaths;
 use crate::startup::is_path_inside;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -54,6 +54,38 @@ type StagingKeyLockMap = HashMap<(i64, String), Weak<AsyncMutex<()>>>;
 const RECLAIM_BATCH_OPS: u64 = 16;
 const RECLAIM_MIN_INTERVAL: Duration = Duration::from_secs(30);
 const RECLAIM_IDLE_DELAY: Duration = Duration::from_secs(2);
+const MAX_RECENTLY_SETTLED_UPLOADS: usize = 256;
+
+#[derive(Clone, Debug)]
+pub(super) struct SettledUploadTarget {
+    pub(super) box_file_id: String,
+    pub(super) etag: Option<String>,
+    pub(super) sha1: Option<String>,
+}
+
+#[derive(Default)]
+struct SettledUploadRing {
+    by_row: HashMap<(i64, i64), SettledUploadTarget>,
+    order: VecDeque<(i64, i64)>,
+}
+
+impl SettledUploadRing {
+    fn insert(&mut self, sync_root_id: i64, dirty_row_id: i64, target: SettledUploadTarget) {
+        let key = (sync_root_id, dirty_row_id);
+        if self.by_row.insert(key, target).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > MAX_RECENTLY_SETTLED_UPLOADS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.by_row.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn get(&self, sync_root_id: i64, dirty_row_id: i64) -> Option<SettledUploadTarget> {
+        self.by_row.get(&(sync_root_id, dirty_row_id)).cloned()
+    }
+}
 
 #[derive(Debug)]
 struct ReclaimDebouncerState {
@@ -111,6 +143,7 @@ pub struct HydrationCacheManager {
     /// tasks never issue duplicate moves or race `note_move_sent` on the same Box file.
     pub(super) edit_move_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     upload_observers: Mutex<HashMap<i64, Weak<dyn UploadObserver>>>,
+    recently_settled_uploads: Mutex<SettledUploadRing>,
     self_weak: OnceLock<Weak<Self>>,
     reclaim_debouncer: Mutex<ReclaimDebouncerState>,
 }
@@ -164,6 +197,7 @@ impl HydrationCacheManager {
             migration_lock: Arc::new(RwLock::new(())),
             edit_move_locks: Mutex::new(HashMap::new()),
             upload_observers: Mutex::new(HashMap::new()),
+            recently_settled_uploads: Mutex::new(SettledUploadRing::default()),
             self_weak: OnceLock::new(),
             reclaim_debouncer: Mutex::new(ReclaimDebouncerState::new(Instant::now())),
         });
@@ -187,6 +221,29 @@ impl HydrationCacheManager {
             .unwrap_or_else(|e| e.into_inner())
             .get(&sync_root_id)
             .and_then(Weak::upgrade)
+    }
+
+    pub(super) fn record_settled_upload_target(
+        &self,
+        sync_root_id: i64,
+        dirty_row_id: i64,
+        target: SettledUploadTarget,
+    ) {
+        self.recently_settled_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sync_root_id, dirty_row_id, target);
+    }
+
+    pub(super) fn lookup_settled_upload_target(
+        &self,
+        sync_root_id: i64,
+        dirty_row_id: i64,
+    ) -> Option<SettledUploadTarget> {
+        self.recently_settled_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sync_root_id, dirty_row_id)
     }
 
     pub(super) fn staging_key_lock(

@@ -2036,6 +2036,35 @@ async fn test_online_only_list_unsynced_folders_and_read_only_ipc_and_trailing_s
         })))
         .mount(&server)
         .await;
+    // Keep background startup sync on `disk_root` and `/2.0/events` completely clean so
+    // `disk_root` never fails with unmocked 404s and flips `"report trailing .txt "` to `Error`
+    // before the badge query runs on slower CI runners.
+    Mock::given(method("GET"))
+        .and(path("/2.0/folders/box-disk-root/items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "total_count": 1,
+            "entries": [
+                {
+                    "type": "file",
+                    "id": "f-spaced-1",
+                    "name": "report trailing .txt ",
+                    "etag": "1",
+                    "size": 2,
+                    "parent": { "type": "folder", "id": "box-disk-root" }
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/2.0/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk_size": 0,
+            "next_stream_position": "1",
+            "entries": []
+        })))
+        .mount(&server)
+        .await;
 
     let tmp = TempDir::new().unwrap();
     let paths = AppPaths::from_root(tmp.path().join(".AppImage.home"));
