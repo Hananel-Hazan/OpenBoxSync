@@ -11,6 +11,7 @@
 
 ### Fixes & Reliability
 - **Stop Repeat Disk-Alert Email Storms on Oscillating SSD Pending Sectors (`disk_health/mod.rs`, `disk_health/evaluate.rs`, `openboxsync-daemon/src/disk_health/mod.rs`):** Extended the isolated small ATA pending-sector confirmation window from a single extra SMART reading to 2 continuous hours with a fresher SMART snapshot (while still escalating immediately if pending sectors actively climb further, reallocated/uncorrectable sectors grow, or I/O/filesystem faults appear), and kept open disk-health alert watermarks strictly monotonic across `Failing` to `Watch` step-downs so live display state heals cleanly without wiping peak alert memory and re-sending duplicate emails on repeated `0 <-> 1` firmware flickers.
+- **Faster Bulk Local Deletes & Windows Online-Only Cleanup Lock-Retry (`db/tracked.rs`, `transfers/local_target.rs`, `reconciler/executor/local_deletes.rs`, `platform/fs_safety.rs`, `daemon/events.rs`, `daemon/ipc_handlers/online_only.rs`):** Batched tracked-item verification lookups under a single read lock and unlinked consecutive distinct files in bounded 4-worker waves per sync batch (preserving identical per-file edit checks, cancellation handling, and power-cut `sync_dir` ordering) to dramatically speed up large remote-side local deletions on Windows NTFS and Linux; added `remove_dir_with_lock_retry` and applied Windows lock retries when removing marker files and empty directories after remotely deleted Online-Only roots unmount.
 
 ---
 

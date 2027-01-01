@@ -112,6 +112,30 @@ impl SyncedVersions {
         Ok(known)
     }
 
+    /// Loads synced versions for a bounded batch of `(rel_path, box_id)` targets in one DB lock.
+    pub(crate) fn load_batch(
+        store: &StateStore,
+        sync_root_id: i64,
+        targets: &[(&str, &str)],
+    ) -> Result<Vec<Self>, DbError> {
+        let rows = store.load_tracked_file_stamps_batch(sync_root_id, targets)?;
+        Ok(rows
+            .into_iter()
+            .map(|stamps| {
+                Self(
+                    stamps
+                        .into_iter()
+                        .map(|(size, mtime_ns, sha1)| KnownVersion {
+                            size,
+                            mtime_ns,
+                            sha1,
+                        })
+                        .collect(),
+                )
+            })
+            .collect())
+    }
+
     fn add_record(&mut self, item: &TrackedItem) {
         if item.item_type == ItemType::File {
             self.0.push(KnownVersion {

@@ -579,8 +579,12 @@ impl DaemonController {
             let fid_rb = box_folder_id.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = store_rb.deselect_sync_root(child_id);
-                let _ = std::fs::remove_file(target_rb.join(ROOT_MARKER_FILENAME));
-                let _ = std::fs::remove_file(target_rb.join(LEGACY_ROOT_MARKER_FILENAME));
+                let _ = openboxsync_core::platform::remove_file_with_lock_retry(
+                    &target_rb.join(ROOT_MARKER_FILENAME),
+                );
+                let _ = openboxsync_core::platform::remove_file_with_lock_retry(
+                    &target_rb.join(LEGACY_ROOT_MARKER_FILENAME),
+                );
                 if !had_rel_path_rule {
                     let _ = store_rb.remove_exclusion_rule_by_key(
                         parent_id,
@@ -737,8 +741,12 @@ impl DaemonController {
             .await;
         let child_eff_rm = child_eff.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = std::fs::remove_file(child_eff_rm.join(ROOT_MARKER_FILENAME));
-            let _ = std::fs::remove_file(child_eff_rm.join(LEGACY_ROOT_MARKER_FILENAME));
+            let _ = openboxsync_core::platform::remove_file_with_lock_retry(
+                &child_eff_rm.join(ROOT_MARKER_FILENAME),
+            );
+            let _ = openboxsync_core::platform::remove_file_with_lock_retry(
+                &child_eff_rm.join(LEGACY_ROOT_MARKER_FILENAME),
+            );
         })
         .await;
 

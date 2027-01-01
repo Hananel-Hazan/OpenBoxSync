@@ -615,6 +615,13 @@ pub fn remove_file_with_lock_retry(path: &Path) -> io::Result<()> {
     retry_on_lock_io(|| fs::remove_file(&target))
 }
 
+/// Removes an empty directory, applying Windows `\\?\` extended-path prefixing and bounded retry
+/// around transient Windows sharing/lock errors.
+pub fn remove_dir_with_lock_retry(path: &Path) -> io::Result<()> {
+    let target = to_os_fs_path(path);
+    retry_on_lock_io(|| fs::remove_dir(&target))
+}
+
 /// Removes a directory recursively, applying Windows `\\?\` extended-path prefixing and bounded
 /// retry around transient Windows sharing/lock errors.
 pub fn remove_dir_all_with_lock_retry(path: &Path) -> io::Result<()> {

@@ -1926,6 +1926,66 @@ impl StateStore {
         }
     }
 
+    /// Loads lightweight `(size, local_mtime_ns, sha1)` stamps for a bounded batch of
+    /// `(rel_path, box_id)` targets under a single read lock, skipping redundant `box_id` lookups
+    /// whenever the `rel_path` row already carries the same `box_id`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn load_tracked_file_stamps_batch(
+        &self,
+        sync_root_id: i64,
+        targets: &[(&str, &str)],
+    ) -> Result<Vec<Vec<(u64, Option<i64>, Option<String>)>>, DbError> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_read_conn();
+        let mut stmt_by_rel = conn.prepare_cached(
+            "SELECT box_id, item_type, size, local_mtime_ns, sha1
+             FROM tracked_items
+             WHERE sync_root_id = ?1 AND rel_path = ?2;",
+        )?;
+        let mut stmt_by_box = conn.prepare_cached(
+            "SELECT item_type, size, local_mtime_ns, sha1
+             FROM tracked_items
+             WHERE box_id = ?1;",
+        )?;
+        let mut out = Vec::with_capacity(targets.len());
+        for &(rel_path, box_id) in targets {
+            let mut stamps = Vec::with_capacity(2);
+            let mut matched_same_box = false;
+            {
+                let mut rows = stmt_by_rel.query(params![sync_root_id, rel_path])?;
+                if let Some(row) = rows.next()? {
+                    let row_box_id: String = row.get(0)?;
+                    let item_type: String = row.get(1)?;
+                    if !box_id.is_empty() && row_box_id == box_id {
+                        matched_same_box = true;
+                    }
+                    if item_type == "file" {
+                        let size: i64 = row.get(2)?;
+                        let mtime_ns: Option<i64> = row.get(3)?;
+                        let sha1: Option<String> = row.get(4)?;
+                        stamps.push((size.max(0) as u64, mtime_ns, sha1));
+                    }
+                }
+            }
+            if !box_id.is_empty() && !matched_same_box {
+                let mut rows = stmt_by_box.query([box_id])?;
+                if let Some(row) = rows.next()? {
+                    let item_type: String = row.get(0)?;
+                    if item_type == "file" {
+                        let size: i64 = row.get(1)?;
+                        let mtime_ns: Option<i64> = row.get(2)?;
+                        let sha1: Option<String> = row.get(3)?;
+                        stamps.push((size.max(0) as u64, mtime_ns, sha1));
+                    }
+                }
+            }
+            out.push(stamps);
+        }
+        Ok(out)
+    }
+
     pub fn find_tracked_item_by_dev_ino(
         &self,
         sync_root_id: i64,

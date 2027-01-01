@@ -848,9 +848,23 @@ impl DaemonController {
             );
             let old_dir_rm = old_dir.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = std::fs::remove_file(old_dir_rm.join(ROOT_MARKER_FILENAME));
-                let _ = std::fs::remove_file(old_dir_rm.join(LEGACY_ROOT_MARKER_FILENAME));
-                let _ = std::fs::remove_dir(&old_dir_rm);
+                let _ = openboxsync_core::platform::remove_file_with_lock_retry(
+                    &old_dir_rm.join(ROOT_MARKER_FILENAME),
+                );
+                let _ = openboxsync_core::platform::remove_file_with_lock_retry(
+                    &old_dir_rm.join(LEGACY_ROOT_MARKER_FILENAME),
+                );
+                if let Err(err) =
+                    openboxsync_core::platform::remove_dir_with_lock_retry(&old_dir_rm)
+                {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        tracing::debug!(
+                            path = %old_dir_rm.display(),
+                            error = %err,
+                            "leaving remotely deleted Online-Only folder directory in place"
+                        );
+                    }
+                }
             })
             .await;
             let _ = self.store.deselect_sync_root(online_root.id);
