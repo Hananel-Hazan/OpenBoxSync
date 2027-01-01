@@ -17,7 +17,7 @@
   <a href="https://github.com/Hananel-Hazan/OpenBoxSync/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Hananel-Hazan/OpenBoxSync?label=release"></a>
   <a href="LICENSE"><img alt="License: AGPL-3.0-or-later" src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue"></a>
   <img alt="Linux and Windows" src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-555555">
-  <img alt="Tiny background memory" src="https://img.shields.io/badge/background%20RAM-~13%20MB-2ea44f">
+  <img alt="Tiny background memory" src="https://img.shields.io/badge/idle%20RAM-~29%20MB-2ea44f">
   <a href="#suggestions-contributors--ai-assisted-prs"><img alt="Human-driven AI PRs welcome" src="https://img.shields.io/badge/AI--assisted%20PRs-human%20behind%20the%20wheel-ff69b4"></a>
   <a href="https://github.com/sponsors/Hananel-Hazan"><img alt="Sponsor on GitHub" src="https://img.shields.io/badge/sponsor-%E2%9D%A4-EA4AAA?logo=githubsponsors&logoColor=white"></a>
 </p>
@@ -33,7 +33,7 @@ Box does not make an official Linux desktop sync app, and many cloud sync apps u
 
 **OpenBoxSync** keeps your Box folders in sync with your computer quietly, safely, and with almost no resource usage. It runs on **Linux desktops**, **Windows 10 & 11**, and **Linux servers**.
 
-- **Stays tiny in the background.** The background sync app uses only about 13–16 MB of memory while idle.
+- **Stays tiny in the background.** While idle, the background sync app uses about 10 MB of private working memory (around 29 MB total including shared system libraries).
 - **Zero wasted memory when closed.** Open the settings window whenever you want to manage folders; the moment you close the window, your computer gets 100% of that window memory back.
 - **Clean and portable.** Install it normally, or keep all of its settings and cache inside one portable folder next to the app so it leaves no clutter behind.
 - **Direct and private.** Your sign-in stays on your own computer and talks straight to Box—there is no middleman server in between.
@@ -170,7 +170,7 @@ Before opening a pull request, please read [ARCHITECTURE.md](ARCHITECTURE.md) an
 
 ## Support the Project
 
-OpenBoxSync is free and open source, and will stay that way. If it saves you time every day and you would like to say thanks, you can [sponsor it on GitHub](https://github.com/Hananel-Hazan). A helpful bug report, test report, or pull request is worth just as much.
+OpenBoxSync is free and open source, and will stay that way. If it saves you time every day and you would like to say thanks, you can [sponsor it on GitHub](https://github.com/sponsors/Hananel-Hazan). A helpful bug report, test report, or pull request is worth just as much.
 
 ---
 
