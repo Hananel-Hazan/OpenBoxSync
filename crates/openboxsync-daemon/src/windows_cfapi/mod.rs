@@ -129,6 +129,7 @@ impl OnlineOnlyMountHandle {
 
         let rt_handle = tokio::runtime::Handle::current();
         let root_id = root.id;
+        let root_marker_uuid = root.root_marker_uuid.clone();
         let box_folder_id = root.box_folder_id.clone();
         let provider = CfApiSyncRootProvider::new(
             root,
@@ -152,7 +153,7 @@ impl OnlineOnlyMountHandle {
 
         let connect_res =
             tokio::task::spawn_blocking(move || -> io::Result<(CF_CONNECTION_KEY, usize)> {
-                ffi::register_sync_root(&mp_for_connect, root_id, &box_folder_id)?;
+                ffi::register_sync_root(&mp_for_connect, &root_marker_uuid, &box_folder_id)?;
                 let callbacks = CfApiSyncRootProvider::callback_table();
                 let ctx_addr = Arc::into_raw(provider_for_connect) as usize;
                 // SAFETY: `ctx_addr` comes from `Arc::into_raw` and is only freed strictly

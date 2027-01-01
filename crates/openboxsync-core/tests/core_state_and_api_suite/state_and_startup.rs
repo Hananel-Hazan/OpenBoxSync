@@ -829,11 +829,16 @@ async fn test_backup_upload_only_detached_marker_dev_mismatch_emits_unmounted_wi
     // BackupUploadOnly must NEVER write `.openboxsync-root` inside `backup_dir`; it uses a detached marker.
     assert!(!backup_dir.join(".openboxsync-root").exists());
 
-    // Simulate external drive unmounted leaving an empty mountpoint on a different device (`st_dev` changed).
+    // Simulate external drive unmounted leaving an empty mountpoint on a different device (`st_dev`
+    // changed) with no matching permanent volume UUID (for example, tmpfs/FUSE or an unknown drive
+    // UUID fallback; permanent volume-UUID matching is tested separately below).
     let actual_dev = root
         .expected_device_id
         .expect("test filesystem must report a device id");
     let original_drive_dev = actual_dev.wrapping_add(4242);
+    store
+        .delete_meta(&openboxsync_core::db::root_volume_uuid_key(root.id))
+        .unwrap();
     store
         .update_sync_root_marker(
             root.id,

@@ -854,6 +854,22 @@ impl DaemonController {
                 let _ = openboxsync_core::platform::remove_file_with_lock_retry(
                     &old_dir_rm.join(LEGACY_ROOT_MARKER_FILENAME),
                 );
+                if let Ok(entries) =
+                    std::fs::read_dir(openboxsync_core::platform::to_os_fs_path(&old_dir_rm))
+                {
+                    for entry in entries.flatten() {
+                        if entry.file_type().is_ok_and(|t| t.is_file())
+                            && entry
+                                .file_name()
+                                .to_str()
+                                .is_some_and(openboxsync_core::ignore::is_worthless_leftover_name)
+                        {
+                            let _ = openboxsync_core::platform::remove_file_with_lock_retry(
+                                &entry.path(),
+                            );
+                        }
+                    }
+                }
                 if let Err(err) =
                     openboxsync_core::platform::remove_dir_with_lock_retry(&old_dir_rm)
                 {
@@ -1323,7 +1339,7 @@ impl DaemonController {
                         }
                     })
                     .await;
-                    if self
+                    match self
                         .relocate_unmounted_online_only_root_inner(
                             &online_root,
                             &clean_name,
@@ -1334,15 +1350,24 @@ impl DaemonController {
                             false,
                         )
                         .await
-                        .is_ok()
                     {
-                        healed += 1;
-                        needs_remount = true;
-                        if let Ok(refreshed) = self.store.list_sync_roots() {
-                            all_roots = refreshed;
+                        Ok(_) => {
+                            healed += 1;
+                            needs_remount = true;
+                            if let Ok(refreshed) = self.store.list_sync_roots() {
+                                all_roots = refreshed;
+                            }
                         }
-                    } else {
-                        needs_remount = true;
+                        Err((code, msg)) => {
+                            tracing::warn!(
+                                root_id = online_root.id,
+                                desired = %desired_dir.display(),
+                                code,
+                                error = %msg,
+                                "failed relocating Online-Only folder during ancestor heal"
+                            );
+                            needs_remount = true;
+                        }
                     }
                 }
             }
@@ -2004,6 +2029,7 @@ mod remote_event_coalesce_tests {
             "root B must relocate cleanly into A's vacated path"
         );
 
+        let _ = ctrl.mount_manager.unmount_root(root_b.id).await;
         handle.shutdown();
         handle.wait().await;
     }
@@ -2406,6 +2432,8 @@ mod remote_event_coalesce_tests {
             "stream cursor must advance once deferred rename completes"
         );
 
+        let _ = ctrl.mount_manager.unmount_root(root_a.id).await;
+        let _ = ctrl.mount_manager.unmount_root(root_b.id).await;
         handle.shutdown();
         handle.wait().await;
     }

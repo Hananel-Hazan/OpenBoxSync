@@ -181,12 +181,18 @@ pub struct CfPlaceholderEntrySpec {
 }
 
 /// Registers (or updates an existing registration for) a Windows `CfApi` sync root.
-pub fn register_sync_root(mountpoint: &Path, root_id: i64, box_folder_id: &str) -> io::Result<()> {
+pub fn register_sync_root(
+    mountpoint: &Path,
+    root_marker_uuid: &str,
+    box_folder_id: &str,
+) -> io::Result<()> {
     let clean = strip_windows_extended_prefix_path(mountpoint);
     let path_w = to_wide_null(clean.as_os_str());
     let name_w = to_wide_null("OpenBoxSync");
     let ver_w = to_wide_null(openboxsync_core::APP_VERSION);
-    let sync_root_id_bytes = format!("obs-root:{root_id}:{box_folder_id}").into_bytes();
+    // Include the globally unique `root_marker_uuid` so multiple profiles or parallel test
+    // daemons on the same Windows account never collide on SQLite auto-increment `root_id`.
+    let sync_root_id_bytes = format!("obs-root:{root_marker_uuid}:{box_folder_id}").into_bytes();
 
     let reg = CF_SYNC_REGISTRATION {
         StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,

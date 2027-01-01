@@ -1,0 +1,4 @@
+# Prevent Git CRLF conversion on Windows (`core.autocrlf=true`) from altering exact byte
+# lengths and SHA-256 digests of binary files and frozen backwards-compatibility test fixtures.
+*.bin binary
+crates/openboxsync-core/tests/fixtures/compat/** -text
