@@ -82,6 +82,7 @@ fn test_frozen_legacy_disk_alert_watermark_v080_deserializes_losslessly() {
     assert_eq!(wm.reason_codes, vec!["bad_sectors_many".to_string()]);
     assert_eq!(wm.unconfirmed_pending_sectors, None);
     assert_eq!(wm.unconfirmed_pending_smart_ts, None);
+    assert_eq!(wm.unconfirmed_pending_first_seen_at, None);
 }
 
 #[test]

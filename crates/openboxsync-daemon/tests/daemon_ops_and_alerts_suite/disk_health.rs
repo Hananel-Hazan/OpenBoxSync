@@ -1076,3 +1076,306 @@ async fn test_disk_health_alerts_once_then_weekly_only_unless_worse_and_heals_le
     .unwrap();
     assert_eq!(still_quiet, AlertDispatchOutcome::NothingDue);
 }
+
+#[tokio::test]
+async fn test_repeated_ssd_pending_sector_flickers_never_cause_email_storm() {
+    use async_trait::async_trait;
+    use openboxsync_core::alerts::{
+        dispatch_due_alert_emails_with_mode, AlertDeliveryError, AlertDispatchOutcome,
+        AlertEmailMessage, AlertEmailTransport,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct MockMail {
+        sent: Mutex<Vec<AlertEmailMessage>>,
+    }
+
+    #[async_trait]
+    impl AlertEmailTransport for MockMail {
+        fn kind_label(&self) -> &'static str {
+            "mock"
+        }
+
+        async fn send_email(&self, msg: &AlertEmailMessage) -> Result<(), AlertDeliveryError> {
+            self.sent.lock().unwrap().push(msg.clone());
+            Ok(())
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path().join("state"));
+    paths.ensure_dirs().unwrap();
+    let store = StateStore::open_in_app_paths(&paths).unwrap();
+
+    let t0 = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+    let mut cfg = AlertEmailConfig {
+        enabled: true,
+        recipients: vec!["user@example.com".to_string()],
+        from_address: "alerts@example.com".to_string(),
+        from_name: Some("OpenBoxSync Alerts".to_string()),
+        transport: openboxsync_core::alerts::AlertTransportConfig::Sendmail(
+            openboxsync_core::alerts::SendmailConfig::default(),
+        ),
+        reminder_interval_secs: 86_400,
+        preferred_digest_hour_local: None,
+        send_resolved_emails: true,
+        weekly_report: WeeklyReportSchedule::default(),
+        verified: false,
+        verified_at: None,
+        verified_transport_fingerprint: None,
+        recipient_verifications: std::collections::BTreeMap::new(),
+        pending_challenges: std::collections::BTreeMap::new(),
+    };
+    let code = cfg
+        .issue_verification_challenge("user@example.com", t0)
+        .unwrap();
+    cfg.verify_code(Some("user@example.com"), &code, t0)
+        .unwrap();
+
+    let make_worn_ssd = |pending: i64, reallocated: i64, smart_unix: u64| DiskProbeInput {
+        disk_id: hash_disk_id("udisks2-serial:CT500MX500SSD4:TEST-SSD-01"),
+        display_name: "CT500MX500SSD4".to_string(),
+        bus_kind: DiskBusKind::Ata,
+        is_ssd: Some(true),
+        roles: vec!["Cache".to_string(), "Records".to_string()],
+        mount_points: vec!["/".to_string()],
+        smart: DiskSmartProbe::Ata(AtaSmartSnapshot {
+            smart_supported: true,
+            smart_enabled: true,
+            smart_updated_unix: Some(smart_unix),
+            smart_failing: false,
+            num_attributes_failing: 0,
+            num_attributes_failed_in_past: 0,
+            num_bad_sectors: pending + reallocated,
+            power_on_seconds: Some(39_000 * 3600),
+            temperature_kelvin: Some(312.0),
+            selftest_status: Some("success".to_string()),
+            attributes: vec![
+                ata_attr(5, "reallocated-sector-count", 100, 10, reallocated, 3),
+                ata_attr(197, "current-pending-sector", 100, 0, pending, 3),
+                ata_attr(198, "offline-uncorrectable", 100, 0, 0, 3),
+                ata_attr(202, "ta-increase-count", -1, 1, 100, 1),
+            ],
+        }),
+        fs_errors: 0,
+        read_fault_files: 0,
+        io_delta: None,
+    };
+
+    let present: HashSet<String> = ["/".to_string()].into_iter().collect();
+    let roles: HashSet<String> = ["Cache".to_string(), "Records".to_string()]
+        .into_iter()
+        .collect();
+    let mut mon = DiskHealthMonitorState::default();
+    let transport = Arc::new(MockMail::default());
+    let mut now = t0;
+    let mut smart_unix = 1_798_800_000u64;
+
+    // 1. Initial worn SSD (100% wear, pending=0) sends ONE Watch email.
+    reconcile_disk_health_pass(
+        &store,
+        &[make_worn_ssd(0, 0, smart_unix)],
+        &present,
+        &roles,
+        now,
+        &mut mon,
+    );
+    let out_initial = dispatch_due_alert_emails_with_mode(
+        &store,
+        &cfg,
+        "Workstation",
+        true,
+        Some(transport.clone()),
+        now + Duration::seconds(20),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        out_initial,
+        AlertDispatchOutcome::SentOpenDigest { .. }
+    ));
+    assert_eq!(transport.sent.lock().unwrap().len(), 1);
+
+    // 2. Six 15-to-60 minute firmware blink episodes (0 -> 1 across 2-4 fresh SMART reads -> 0)
+    //    produce ZERO additional emails and ZERO desktop popups!
+    for episode in 0..6u64 {
+        let polls_at_one = 2 + (episode % 3); // 15m, 30m, 45m across fresh SMART timestamps
+        for _ in 0..polls_at_one {
+            now += Duration::minutes(15);
+            smart_unix += 900;
+            let (snap, popups, changed) = reconcile_disk_health_pass(
+                &store,
+                &[make_worn_ssd(1, 0, smart_unix)],
+                &present,
+                &roles,
+                now,
+                &mut mon,
+            );
+            assert_eq!(snap.watch_count, 1);
+            assert_eq!(snap.failing_count, 0);
+            assert!(popups.is_empty());
+            assert!(!changed);
+            let disp = dispatch_due_alert_emails_with_mode(
+                &store,
+                &cfg,
+                "Workstation",
+                true,
+                Some(transport.clone()),
+                now + Duration::seconds(20),
+            )
+            .await
+            .unwrap();
+            assert_eq!(disp, AlertDispatchOutcome::NothingDue);
+        }
+        // Blink clears back to 0.
+        now += Duration::minutes(15);
+        smart_unix += 900;
+        let (snap_clear, popups_clear, _) = reconcile_disk_health_pass(
+            &store,
+            &[make_worn_ssd(0, 0, smart_unix)],
+            &present,
+            &roles,
+            now,
+            &mut mon,
+        );
+        assert_eq!(snap_clear.watch_count, 1);
+        assert_eq!(snap_clear.failing_count, 0);
+        assert!(popups_clear.is_empty());
+    }
+    assert_eq!(
+        transport.sent.lock().unwrap().len(),
+        1,
+        "repeated multi-poll SSD firmware blinks under 2h must emit zero extra emails"
+    );
+
+    // 3. Even if pending=1 persists continuously for 2h -> escalates ONCE (email #2).
+    now += Duration::minutes(15);
+    smart_unix += 900;
+    reconcile_disk_health_pass(
+        &store,
+        &[make_worn_ssd(1, 0, smart_unix)],
+        &present,
+        &roles,
+        now,
+        &mut mon,
+    );
+    now += Duration::hours(2);
+    smart_unix += 7200;
+    let (snap_confirmed, popups_confirmed, changed_confirmed) = reconcile_disk_health_pass(
+        &store,
+        &[make_worn_ssd(1, 0, smart_unix)],
+        &present,
+        &roles,
+        now,
+        &mut mon,
+    );
+    assert_eq!(snap_confirmed.failing_count, 1);
+    assert_eq!(popups_confirmed.len(), 1);
+    assert!(changed_confirmed);
+    let out_escalated = dispatch_due_alert_emails_with_mode(
+        &store,
+        &cfg,
+        "Workstation",
+        true,
+        Some(transport.clone()),
+        now + Duration::seconds(20),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        out_escalated,
+        AlertDispatchOutcome::SentOpenDigest { .. }
+    ));
+    assert_eq!(transport.sent.lock().unwrap().len(), 2);
+
+    // 4. Subsequent 1 -> 0 -> 1 cycles (even lasting >= 2h each!) heal live Watch display cleanly
+    //    on 0, yet NEVER re-send email #2 because the monotonic watermark already alerted bad=1!
+    for _ in 0..3 {
+        now += Duration::minutes(15);
+        smart_unix += 900;
+        let (snap_watch, popups_watch, changed_watch) = reconcile_disk_health_pass(
+            &store,
+            &[make_worn_ssd(0, 0, smart_unix)],
+            &present,
+            &roles,
+            now,
+            &mut mon,
+        );
+        assert_eq!(snap_watch.watch_count, 1);
+        assert_eq!(snap_watch.failing_count, 0);
+        assert!(popups_watch.is_empty());
+        assert!(!changed_watch);
+
+        // Return to pending=1 and stay >= 2h.
+        now += Duration::minutes(15);
+        smart_unix += 900;
+        reconcile_disk_health_pass(
+            &store,
+            &[make_worn_ssd(1, 0, smart_unix)],
+            &present,
+            &roles,
+            now,
+            &mut mon,
+        );
+        now += Duration::hours(2);
+        smart_unix += 7200;
+        let (snap_again, popups_again, changed_again) = reconcile_disk_health_pass(
+            &store,
+            &[make_worn_ssd(1, 0, smart_unix)],
+            &present,
+            &roles,
+            now,
+            &mut mon,
+        );
+        assert_eq!(snap_again.failing_count, 1);
+        assert!(popups_again.is_empty());
+        assert!(!changed_again);
+        let disp = dispatch_due_alert_emails_with_mode(
+            &store,
+            &cfg,
+            "Workstation",
+            true,
+            Some(transport.clone()),
+            now + Duration::seconds(20),
+        )
+        .await
+        .unwrap();
+        assert_eq!(disp, AlertDispatchOutcome::NothingDue);
+    }
+    assert_eq!(
+        transport.sent.lock().unwrap().len(),
+        2,
+        "repeated 0 <-> 1 oscillations at the same peak must never re-send alert emails"
+    );
+
+    // 5. Genuine deterioration (bad sectors grow from 1 -> 2) wakes alert immediately (email #3)!
+    now += Duration::minutes(15);
+    smart_unix += 900;
+    let (snap_worse, popups_worse, changed_worse) = reconcile_disk_health_pass(
+        &store,
+        &[make_worn_ssd(2, 0, smart_unix)],
+        &present,
+        &roles,
+        now,
+        &mut mon,
+    );
+    assert_eq!(snap_worse.failing_count, 1);
+    assert_eq!(popups_worse.len(), 1);
+    assert!(changed_worse);
+    let out_worse = dispatch_due_alert_emails_with_mode(
+        &store,
+        &cfg,
+        "Workstation",
+        true,
+        Some(transport.clone()),
+        now + Duration::seconds(20),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        out_worse,
+        AlertDispatchOutcome::SentOpenDigest { .. }
+    ));
+    assert_eq!(transport.sent.lock().unwrap().len(), 3);
+}

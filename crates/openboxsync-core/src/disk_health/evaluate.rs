@@ -512,13 +512,15 @@ pub fn evaluate_disk_health(
     let mut smart = extract_smart_metrics(&input.smart, input.is_ssd);
     let prev_wm = prev_record.map(|p| &p.watermark);
 
-    // Guard against single-poll transient ATA pending-sector flickers (e.g. Crucial MX500
-    // firmware toggling SMART ID 197 `0 -> 1 -> 0` with zero reallocated sectors and zero I/O
+    // Guard against transient ATA pending-sector flickers (e.g. Crucial MX500 firmware toggling
+    // SMART ID 197 `0 -> 1 -> 0` for 15-60+ minutes with zero reallocated sectors and zero I/O
     // errors). Any real failure that grows reallocated/offline/reported-uncorrectable sectors,
-    // jumps pending sectors sharply (> 4 or >= 10), coincides with read/FS errors, or persists
-    // across a second distinct SMART reading still escalates to `Failing` cleanly.
+    // jumps pending sectors sharply (> 4 or >= 10), coincides with read/FS errors, climbs higher
+    // on a fresh SMART reading, or persists continuously across `DISK_TRANSIENT_PENDING_CONFIRM_MIN_SECS`
+    // (2 hours) on a fresher SMART reading still escalates to `Failing` cleanly.
     let mut next_unconfirmed_pending: Option<u64> = None;
     let mut next_unconfirmed_smart_ts: Option<String> = None;
+    let mut next_unconfirmed_first_seen_at: Option<String> = None;
     if smart.available && smart.media_errors.is_none() {
         let reallocated = smart.reallocated_sectors.unwrap_or(0);
         let pending = smart.pending_sectors.unwrap_or(0);
@@ -538,34 +540,47 @@ pub fn evaluate_disk_health(
             && reported_unc == 0
             && offline_unc <= prev_offline
             && reallocated <= prev_reallocated
-            && pending > prev_pending
+            && prev_pending == 0
+            && pending > 0
             && pending < DISK_PENDING_OR_UNCORRECTABLE_CRITICAL_THRESHOLD
-            && (pending - prev_pending) <= DISK_TRANSIENT_PENDING_MAX_SPIKE;
+            && pending <= DISK_TRANSIENT_PENDING_MAX_SPIKE;
 
         if is_small_isolated_pending_spike {
-            let prev_saw_unconfirmed = prev_wm
+            let prev_unconfirmed = prev_wm
                 .and_then(|w| w.unconfirmed_pending_sectors)
-                .is_some_and(|up| up > prev_pending);
+                .filter(|&up| up > prev_pending);
             let prev_ts = prev_wm.and_then(|w| w.unconfirmed_pending_smart_ts.as_deref());
-            let distinct_reading = if prev_saw_unconfirmed {
-                match (smart.smart_updated_at.as_deref(), prev_ts) {
+            let prev_first_seen = prev_wm
+                .and_then(|w| w.unconfirmed_pending_first_seen_at.as_deref())
+                .or(prev_ts)
+                .or_else(|| prev_record.map(|p| p.last_checked_at.as_str()));
+
+            let confirmed = if let Some(prev_up) = prev_unconfirmed {
+                let has_fresh_smart_reading = match (smart.smart_updated_at.as_deref(), prev_ts) {
                     (Some(cur_ts), Some(old_ts)) => cur_ts != old_ts,
-                    _ => prev_record
-                        .and_then(|p| DateTime::parse_from_rfc3339(&p.last_checked_at).ok())
-                        .is_some_and(|prev_at| {
-                            now.signed_duration_since(prev_at.with_timezone(&Utc))
+                    _ => true,
+                };
+                // Active growth on a fresh SMART reading (e.g. 0 -> 1 -> 2) is real deterioration,
+                // not a flat `0 <-> 1` firmware blink; escalate immediately.
+                let actively_growing = has_fresh_smart_reading && pending > prev_up;
+                let persisted_long_enough = has_fresh_smart_reading
+                    && prev_first_seen
+                        .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                        .is_some_and(|first_at| {
+                            now.signed_duration_since(first_at.with_timezone(&Utc))
                                 .num_seconds()
                                 >= DISK_TRANSIENT_PENDING_CONFIRM_MIN_SECS
-                        }),
-                }
+                        });
+                actively_growing || persisted_long_enough
             } else {
                 false
             };
 
-            if !distinct_reading {
-                // Hold off escalating until a second fresh SMART reading confirms this pending count.
+            if !confirmed {
+                // Hold off escalating until a fresh SMART reading confirms either active growth or
+                // continuous persistence across `DISK_TRANSIENT_PENDING_CONFIRM_MIN_SECS`.
                 next_unconfirmed_pending = Some(pending);
-                next_unconfirmed_smart_ts = if prev_saw_unconfirmed {
+                next_unconfirmed_smart_ts = if prev_unconfirmed.is_some() {
                     prev_ts
                         .map(str::to_string)
                         .or_else(|| smart.smart_updated_at.clone())
@@ -575,6 +590,13 @@ pub fn evaluate_disk_health(
                         .smart_updated_at
                         .clone()
                         .or_else(|| Some(now_str.clone()))
+                };
+                next_unconfirmed_first_seen_at = if prev_unconfirmed.is_some() {
+                    prev_first_seen
+                        .map(str::to_string)
+                        .or_else(|| Some(now_str.clone()))
+                } else {
+                    Some(now_str.clone())
                 };
                 smart.pending_sectors = Some(prev_pending);
                 smart.bad_sectors_total = Some(
@@ -890,28 +912,26 @@ pub fn evaluate_disk_health(
 
     // Update watermark for change detection and Acknowledge ("until changed") wake-up semantics.
     // - Reset watermark when verified Healthy (keeping only any in-progress unconfirmed pending
-    //   tracker so a single-poll flicker never leaves stale state).
+    //   tracker so a transient flicker never leaves stale state).
     // - Preserve watermark across Unavailable probes.
-    // - If a disk previously in `Failing` cleanly drops back to `Watch` because every critical
-    //   reason disappeared (for example, a pre-upgrade transient pending sector cleared back to 0),
-    //   rebuild the watermark from the active `Watch` state so the disk is not locked at Failing
-    //   forever.
+    // - While a disk stays in trouble (`Watch` or `Failing`), keep the watermark strictly
+    //   monotonic even if live display state steps down from `Failing` to `Watch` (for example,
+    //   when a transient pending sector returns to 0 on a worn SSD). Live `record.state`,
+    //   `record.summary`, and `alert_severity` still heal cleanly to `Watch`/`Warning`, while the
+    //   monotonic watermark guarantees `Failing -> Watch -> Failing` at the exact same level can
+    //   NEVER re-trigger duplicate alert emails; any genuinely worse reading (higher bad-sector
+    //   count or a new fault code) still changes the watermark and alerts immediately.
     let watermark = if state == DiskHealthState::Healthy {
         DiskAlertWatermark {
             unconfirmed_pending_sectors: next_unconfirmed_pending,
             unconfirmed_pending_smart_ts: next_unconfirmed_smart_ts,
+            unconfirmed_pending_first_seen_at: next_unconfirmed_first_seen_at,
             ..DiskAlertWatermark::default()
         }
     } else if state == DiskHealthState::Unavailable {
         prev_wm.cloned().unwrap_or_default()
     } else {
-        let stepped_down_from_failing = state == DiskHealthState::Watch
-            && prev_wm.and_then(|w| w.severity) == Some(DiskHealthState::Failing);
-        let base_wm = if stepped_down_from_failing {
-            None
-        } else {
-            prev_wm
-        };
+        let base_wm = prev_wm;
         let mut codes: BTreeSet<String> = base_wm
             .map(|w| w.reason_codes.iter().cloned().collect())
             .unwrap_or_default();
@@ -969,6 +989,7 @@ pub fn evaluate_disk_health(
             reason_codes: codes.into_iter().collect(),
             unconfirmed_pending_sectors: next_unconfirmed_pending,
             unconfirmed_pending_smart_ts: next_unconfirmed_smart_ts,
+            unconfirmed_pending_first_seen_at: next_unconfirmed_first_seen_at,
         }
     };
 

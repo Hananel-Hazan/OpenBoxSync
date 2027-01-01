@@ -68,15 +68,18 @@ pub const DISK_BAD_SECTORS_CRITICAL_THRESHOLD: u64 = 50;
 /// classifies a disk as `Failing`.
 pub const DISK_PENDING_OR_UNCORRECTABLE_CRITICAL_THRESHOLD: u64 = 10;
 
-/// Maximum small isolated pending-sector spike (`1..=4`) that waits for a second distinct SMART
-/// reading before escalating to `Failing`, filtering out well-known single-poll SSD firmware
-/// flickers (such as Crucial MX500 `Current_Pending_Sector` toggling `0 -> 1 -> 0`) without
-/// delaying real multi-sector or reallocated-sector failures.
+/// Maximum small isolated pending-sector spike (`1..=4`) that waits for sustained confirmation
+/// across `DISK_TRANSIENT_PENDING_CONFIRM_MIN_SECS` (or active further growth on a fresh SMART
+/// reading) before escalating to `Failing`, filtering out well-known SSD firmware flickers
+/// (such as Crucial MX500 `Current_Pending_Sector` toggling `0 -> 1 -> 0` for 15-60 minutes)
+/// without delaying real multi-sector, actively growing, or reallocated-sector failures.
 pub const DISK_TRANSIENT_PENDING_MAX_SPIKE: u64 = 4;
 
-/// Minimum elapsed seconds between probes required to confirm a small isolated pending-sector
-/// spike when the OS does not provide a SMART update timestamp (`10` minutes).
-pub const DISK_TRANSIENT_PENDING_CONFIRM_MIN_SECS: i64 = 10 * 60;
+/// Minimum continuous elapsed persistence (`2` hours) required alongside a fresher SMART reading
+/// before a flat small isolated pending-sector spike (`1..=4`, zero reallocated/offline/I/O
+/// faults) escalates to `Failing`. Active growth (`pending` rising further on a fresh SMART
+/// reading) escalates immediately without waiting for this window.
+pub const DISK_TRANSIENT_PENDING_CONFIRM_MIN_SECS: i64 = 2 * 3600;
 
 /// Number of NVMe media/integrity errors on first check that immediately classifies a disk as
 /// `Failing`.
@@ -337,6 +340,11 @@ pub struct DiskAlertWatermark {
     /// confirm a flicker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconfirmed_pending_smart_ts: Option<String>,
+    /// Probe UTC timestamp recorded when `unconfirmed_pending_sectors` was first seen, so the
+    /// confirmation window measures continuous elapsed persistence across intermediate polls.
+    /// Excluded from watermark fingerprints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_pending_first_seen_at: Option<String>,
 }
 
 /// Capped daily history record stored in SQLite `disk_health_daily` (max 90 days/disk).

@@ -859,7 +859,7 @@ pub fn reconcile_disk_health_pass(
                             || (!stepped_down
                                 && prev_inc.is_some_and(|p| {
                                     p.fingerprint != inc.fingerprint
-                                        || p.severity != inc.severity
+                                        || (p.fingerprint.is_none() && p.severity != inc.severity)
                                         || (p.is_snoozed_at(now) && !is_snoozed)
                                 }));
                         if woke_or_new || (!is_snoozed && inc.is_due_at(now)) {

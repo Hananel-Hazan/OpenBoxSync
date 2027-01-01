@@ -1055,8 +1055,8 @@ fn test_crucial_mx500_transient_pending_flicker_ignored_while_persistent_pending
     assert_eq!(e1.record.state, DiskHealthState::Watch);
     assert_eq!(e1.alert_severity, Some(AlertIncidentSeverity::Warning));
 
-    // Poll 2: firmware flickers pending 0 -> 1 on a single SMART reading -> stays Watch (unconfirmed),
-    // does NOT poison bad_sectors_max or change the alert fingerprint!
+    // Poll 2: firmware flickers pending 0 -> 1 on a first SMART reading -> stays Watch
+    // (unconfirmed), does NOT poison bad_sectors_max or change the alert fingerprint!
     let t1 = t0 + Duration::minutes(15);
     let e2 = evaluate_disk_health(
         &make_mx500(1, 1_798_425_780),
@@ -1069,6 +1069,11 @@ fn test_crucial_mx500_transient_pending_flicker_ignored_while_persistent_pending
     assert_eq!(e2.updated_today.bad_sectors_max, Some(0));
     assert_eq!(e2.alert_fingerprint, e1.alert_fingerprint);
     assert_eq!(e2.record.watermark.unconfirmed_pending_sectors, Some(1));
+    assert!(e2
+        .record
+        .watermark
+        .unconfirmed_pending_first_seen_at
+        .is_some());
 
     // Poll 2b: manual "Re-check Disks" 30s later with the SAME cached SMART timestamp -> still unconfirmed!
     let e2b = evaluate_disk_health(
@@ -1080,13 +1085,42 @@ fn test_crucial_mx500_transient_pending_flicker_ignored_while_persistent_pending
     assert_eq!(e2b.record.state, DiskHealthState::Watch);
     assert_eq!(e2b.alert_fingerprint, e1.alert_fingerprint);
 
-    // Poll 3a: blink clears back to 0 on next SMART snapshot -> stays calm Watch, tracker clears!
-    let t2 = t1 + Duration::minutes(15);
-    let e3_cleared = evaluate_disk_health(
-        &make_mx500(0, 1_798_426_680),
+    // Poll 2c: multi-poll 45-minute firmware blink across fresh SMART snapshots still stays Watch
+    // and preserves the original first_seen_at timestamp!
+    let t_45m = t1 + Duration::minutes(45);
+    let e2c = evaluate_disk_health(
+        &make_mx500(1, 1_798_428_480),
         Some(&e2b.record),
         std::slice::from_ref(&e2b.updated_today),
-        t2,
+        t_45m,
+    );
+    assert_eq!(e2c.record.state, DiskHealthState::Watch);
+    assert_eq!(e2c.record.bad_sectors_total, Some(0));
+    assert_eq!(e2c.alert_fingerprint, e1.alert_fingerprint);
+    assert_eq!(
+        e2c.record.watermark.unconfirmed_pending_first_seen_at,
+        e2.record.watermark.unconfirmed_pending_first_seen_at
+    );
+
+    // Poll 2d: active growth (pending 1 -> 2 on a fresh SMART reading at +15m) escalates
+    // immediately without waiting 2 hours because climbing pending sectors indicate real trouble!
+    let e2_growing = evaluate_disk_health(
+        &make_mx500(2, 1_798_426_680),
+        Some(&e2b.record),
+        std::slice::from_ref(&e2b.updated_today),
+        t1 + Duration::minutes(15),
+    );
+    assert_eq!(e2_growing.record.state, DiskHealthState::Failing);
+    assert_eq!(e2_growing.record.bad_sectors_total, Some(2));
+    assert_ne!(e2_growing.alert_fingerprint, e1.alert_fingerprint);
+
+    // Poll 3a: blink clears back to 0 at +60m -> stays calm Watch, tracker clears!
+    let t_60m = t1 + Duration::minutes(60);
+    let e3_cleared = evaluate_disk_health(
+        &make_mx500(0, 1_798_429_380),
+        Some(&e2c.record),
+        std::slice::from_ref(&e2c.updated_today),
+        t_60m,
     );
     assert_eq!(e3_cleared.record.state, DiskHealthState::Watch);
     assert_eq!(e3_cleared.alert_fingerprint, e1.alert_fingerprint);
@@ -1094,13 +1128,32 @@ fn test_crucial_mx500_transient_pending_flicker_ignored_while_persistent_pending
         e3_cleared.record.watermark.unconfirmed_pending_sectors,
         None
     );
+    assert_eq!(
+        e3_cleared
+            .record
+            .watermark
+            .unconfirmed_pending_first_seen_at,
+        None
+    );
 
-    // Poll 3b: if pending=1 PERSISTS onto a NEW distinct SMART snapshot -> confirmed Failing (Critical)!
+    // Poll 3b-stale: +2h later with the SAME stale cached SMART timestamp -> still unconfirmed!
+    let t_2h = t1 + Duration::hours(2);
+    let e3_stale = evaluate_disk_health(
+        &make_mx500(1, 1_798_425_780),
+        Some(&e2c.record),
+        std::slice::from_ref(&e2c.updated_today),
+        t_2h,
+    );
+    assert_eq!(e3_stale.record.state, DiskHealthState::Watch);
+    assert_eq!(e3_stale.alert_fingerprint, e1.alert_fingerprint);
+
+    // Poll 3b: if pending=1 PERSISTS continuously for >= 2h onto a NEW distinct SMART snapshot ->
+    // confirmed Failing (Critical)!
     let e3_confirmed = evaluate_disk_health(
-        &make_mx500(1, 1_798_426_680),
-        Some(&e2b.record),
-        std::slice::from_ref(&e2b.updated_today),
-        t2,
+        &make_mx500(1, 1_798_432_980),
+        Some(&e2c.record),
+        std::slice::from_ref(&e2c.updated_today),
+        t_2h,
     );
     assert_eq!(e3_confirmed.record.state, DiskHealthState::Failing);
     assert_eq!(
@@ -1110,13 +1163,15 @@ fn test_crucial_mx500_transient_pending_flicker_ignored_while_persistent_pending
     assert_eq!(e3_confirmed.record.bad_sectors_total, Some(1));
     assert_ne!(e3_confirmed.alert_fingerprint, e1.alert_fingerprint);
 
-    // Poll 4: if a previously poisoned Failing watermark drops cleanly back to Watch (pending=0),
-    // watermark heals back to Watch instead of staying stuck at Failing forever!
+    // Poll 4: when pending clears back to 0 on a worn SSD, live display state & severity heal
+    // cleanly back to Watch/Warning while the monotonic watermark keeps bad_sectors_max=1 and the
+    // same alert_fingerprint so repeated 0 -> 1 -> 0 flickers never trigger duplicate alerts!
+    let t_healed = t_2h + Duration::minutes(15);
     let e4_healed = evaluate_disk_health(
-        &make_mx500(0, 1_798_427_580),
+        &make_mx500(0, 1_798_433_880),
         Some(&e3_confirmed.record),
         std::slice::from_ref(&e3_confirmed.updated_today),
-        t2 + Duration::minutes(15),
+        t_healed,
     );
     assert_eq!(e4_healed.record.state, DiskHealthState::Watch);
     assert_eq!(
@@ -1125,9 +1180,47 @@ fn test_crucial_mx500_transient_pending_flicker_ignored_while_persistent_pending
     );
     assert_eq!(
         e4_healed.record.watermark.severity,
-        Some(DiskHealthState::Watch)
+        Some(DiskHealthState::Failing)
     );
-    assert_eq!(e4_healed.record.watermark.bad_sectors_max, 0);
+    assert_eq!(e4_healed.record.watermark.bad_sectors_max, 1);
+    assert_eq!(e4_healed.alert_fingerprint, e3_confirmed.alert_fingerprint);
+
+    // Poll 5: if pending=1 returns later (even past 2h), live state shows Failing again, but
+    // alert_fingerprint stays identical to e3_confirmed (zero duplicate alert storm)!
+    let t_rebounce_start = t_healed + Duration::minutes(15);
+    let e5_unconfirmed = evaluate_disk_health(
+        &make_mx500(1, 1_798_434_780),
+        Some(&e4_healed.record),
+        std::slice::from_ref(&e4_healed.updated_today),
+        t_rebounce_start,
+    );
+    assert_eq!(e5_unconfirmed.record.state, DiskHealthState::Watch);
+    assert_eq!(
+        e5_unconfirmed.alert_fingerprint,
+        e3_confirmed.alert_fingerprint
+    );
+    let e5_confirmed = evaluate_disk_health(
+        &make_mx500(1, 1_798_441_980),
+        Some(&e5_unconfirmed.record),
+        std::slice::from_ref(&e5_unconfirmed.updated_today),
+        t_rebounce_start + Duration::hours(2),
+    );
+    assert_eq!(e5_confirmed.record.state, DiskHealthState::Failing);
+    assert_eq!(
+        e5_confirmed.alert_fingerprint,
+        e3_confirmed.alert_fingerprint
+    );
+
+    // Poll 6: genuine worsening (pending=2) DOES change the watermark and wakes alerts immediately!
+    let e6_worse = evaluate_disk_health(
+        &make_mx500(2, 1_798_442_880),
+        Some(&e5_confirmed.record),
+        std::slice::from_ref(&e5_confirmed.updated_today),
+        t_rebounce_start + Duration::hours(2) + Duration::minutes(15),
+    );
+    assert_eq!(e6_worse.record.state, DiskHealthState::Failing);
+    assert_eq!(e6_worse.record.watermark.bad_sectors_max, 2);
+    assert_ne!(e6_worse.alert_fingerprint, e3_confirmed.alert_fingerprint);
 }
 
 #[test]

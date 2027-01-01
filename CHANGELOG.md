@@ -7,6 +7,13 @@
 
 ---
 
+## [0.8.2] — 2027-01-01
+
+### Fixes & Reliability
+- **Stop Repeat Disk-Alert Email Storms on Oscillating SSD Pending Sectors (`disk_health/mod.rs`, `disk_health/evaluate.rs`, `openboxsync-daemon/src/disk_health/mod.rs`):** Extended the isolated small ATA pending-sector confirmation window from a single extra SMART reading to 2 continuous hours with a fresher SMART snapshot (while still escalating immediately if pending sectors actively climb further, reallocated/uncorrectable sectors grow, or I/O/filesystem faults appear), and kept open disk-health alert watermarks strictly monotonic across `Failing` to `Watch` step-downs so live display state heals cleanly without wiping peak alert memory and re-sending duplicate emails on repeated `0 <-> 1` firmware flickers.
+
+---
+
 ## [0.8.1] — 2026-12-31
 
 ### Fixes & Reliability
