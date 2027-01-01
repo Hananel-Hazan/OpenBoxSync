@@ -69,11 +69,11 @@ Box does not make an official Linux desktop sync app, and many cloud sync apps u
 ### Peace of mind: email alerts, weekly reports & hard-drive health
 - 📬 **Actionable email alerts:** Optional on desktops and required on unattended servers. Get notified by email if syncing stops, a login expires, or a folder needs attention.
 - 📊 **Weekly backup status report:** Receive a clear weekly email summarizing how much is backed up in each folder, how it grew over the past week, and whether anything needs your attention.
-- 🩺 **Automatic local hard-drive health checks:** Quietly monitors the drives holding your synced folders and warns you in plain, non-technical English if a drive starts showing wear or damage—explaining what is happening, why you are seeing it, and what to do next. It alerts you once when a problem starts, keeps you updated calmly in your weekly report, and alerts you right away again only if the drive gets worse.
+- 🩺 **Automatic local hard-drive health checks:** Quietly monitors the drives holding your synced folders and warns you in plain, non-technical English via desktop notifications, inside the app, and by email if a drive starts showing wear or damage—explaining what is happening, why you are seeing it, and what to do next. It alerts you once when a problem starts, keeps you updated calmly in your weekly report, and alerts you right away again only if the drive gets worse.
 
 ### Servers, huge backups & easy maintenance
 - 🖥️ **Headless & server backup mode:** A lightweight standalone server download runs on Linux servers and research clusters without a graphical desktop, with full command-line control, automatic background services, multi-user system backup mode, and optional privacy-safe metrics export for server monitoring dashboards.
-- 🧩 **Huge files & tricky filenames (optional for backups):** Optionally split backup files that exceed Box's single-file size limit into restorable pieces, and safely map filenames that Box normally rejects—then restore everything back to its exact original name and contents with one command.
+- 🧩 **Verified restores, huge files & tricky filenames (optional for backups):** Restore any backed-up folder, subfolder, or single file back from Box with automatic checksum verification. For backup folders, you can also optionally split files larger than Box's single-file limit into restorable pieces and safely map filenames that Box normally rejects—then restore everything back to its exact original name and contents with one command.
 - 🔄 **One-click updates with safety rollback:** Built-in update checks let you upgrade in place and automatically roll back to the previous version if anything fails to start.
 - 🎒 **Easy migration & troubleshooting:** Export and import your settings to move to a new PC quickly, save a plain-text machine reconstruction checklist of your installed tools, or generate a privacy-cleaned diagnostic report in one click.
 
@@ -83,6 +83,7 @@ Box does not make an official Linux desktop sync app, and many cloud sync apps u
 
 Here is what is planned next on the road to `v1.0.0` (see [ROADMAP.md](ROADMAP.md) for the full technical roadmap and version history):
 
+- 🔔 **Full In-App Alerts & Live Backup Status Panel:** Bring every email-level alert (lost sign-in, overdue backups, unreadable folders, repeated skipped files, full account, and drive health) to friendly desktop notifications, a clear system-tray attention badge, and a plain-English Alert Box inside the app when email alerts are turned off—plus an always-visible Backup Status panel showing what is safely backed up per folder right beside clickable lists of anything skipped, ignored, or waiting.
 - 🤝 **Full Sharing Window:** Invite specific people by email, adjust collaborator permissions, and set link passwords or expiration dates directly from your desktop.
 - 🕰️ **File Version History & Cloud Trash Recovery:** Browse and restore older versions of your files or recover deleted items from Box Trash without opening a web browser.
 - 👥 **Multiple Box Accounts Side by Side:** Run a Personal account and a Work or University account together and switch between them easily.

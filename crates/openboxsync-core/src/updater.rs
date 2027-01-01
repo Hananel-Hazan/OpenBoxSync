@@ -2009,11 +2009,16 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  OpenBoxSync-aa
                             return;
                         }
                         let chunk = vec![b'a'; 16 * 1024];
-                        for _ in 0..512 {
+                        for i in 0..512 {
                             if stream.write_all(&chunk).await.is_err() {
                                 break;
                             }
                             sent_ctr.fetch_add(chunk.len(), Ordering::SeqCst);
+                            // Pace every 64 KiB so large Linux loopback socket buffers cannot
+                            // accept megabytes before the client task reads and closes the stream.
+                            if i % 4 == 3 {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
                         }
                     } else if first_line.starts_with("GET /release-oversized") {
                         let hdr = format!(
